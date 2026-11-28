@@ -16,8 +16,8 @@ use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow};
 use super::plan::Source;
 use super::sort::{Sorter, SpillPlace};
 
-/// Rows out of a sort, in its order, each projected.
-pub(crate) type SortedRows<'t> = Box<dyn Iterator<Item = Result<Vec<Value<'static>>>> + 't>;
+/// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
+pub(crate) type SortedRows<'t> = Box<dyn Iterator<Item = Result<RawRow<'t>>> + 't>;
 
 /// What a cursor does at its next read.
 enum Stage<'t> {
@@ -30,11 +30,11 @@ enum Stage<'t> {
     /// The source, to be sorted at the first read.
     ToSort {
         source: Box<dyn Source<'t> + 't>,
-        sorter: Box<Sorter>,
+        sorter: Box<Sorter<'t>>,
         skip: u64,
         remaining: u64,
     },
-    /// Rows out of the sort, already projected.
+    /// Rows out of the sort.
     Sorted {
         rows: SortedRows<'t>,
         skip: u64,
@@ -138,6 +138,8 @@ impl<'t> Cursor<'t> {
                 };
                 let skip = value(offset).unwrap_or(0);
                 let remaining = value(count).unwrap_or(u64::MAX);
+                // The projection maps the rows of both stages: a sort's rows are the source's, or rows read back from
+                // its spill, which hold their values at the same positions.
                 if sort.is_empty() || exec.ordered {
                     (
                         Stage::Stream {
@@ -163,7 +165,7 @@ impl<'t> Cursor<'t> {
                             skip,
                             remaining,
                         },
-                        (0..project.len()).collect(),
+                        project.clone(),
                     )
                 }
             }
@@ -275,11 +277,11 @@ impl<'t> Cursor<'t> {
                     };
                     while let Some(row) = source.next(&mut self.control)? {
                         if passes(&self.columns, &row) {
-                            sorter.push(&self.columns, &row, &mut self.control)?;
+                            sorter.push(&self.columns, row, &mut self.control)?;
                         }
                     }
                     drop(source);
-                    let rows = sorter.finish(&mut self.control)?;
+                    let rows = sorter.finish(&self.columns, &mut self.control)?;
                     self.stage = Stage::Sorted {
                         rows,
                         skip,
@@ -306,7 +308,7 @@ impl<'t> Cursor<'t> {
                             continue;
                         }
                         *remaining -= 1;
-                        self.rows.push(RawRow::Owned(row));
+                        self.rows.push(row);
                     }
                     return Ok(());
                 }
@@ -408,7 +410,8 @@ impl<'c> Row<'c, '_> {
     }
 
     /// The value of the result column at `at`. A text, bytes, vector or JSON value read from a table row borrows the
-    /// transaction's page; one from an index entry's key, an aggregate or a sort is a copy that the cursor owns.
+    /// transaction's page, also after a sort that kept its rows in memory; one from an index entry's key, an aggregate
+    /// or a sort that spilled to disk is a copy that the cursor owns.
     pub fn value(&self, at: usize) -> Option<Value<'c>> {
         let at = *self.map.get(at)?;
         Some(self.columns.value(self.raw, at))

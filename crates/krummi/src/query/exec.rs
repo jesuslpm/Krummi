@@ -44,6 +44,9 @@ pub(crate) struct Control {
     pub(crate) budgets: ExecutionBudgets,
     /// The memory the execution keeps for its sort, union or intersection (CU16).
     memory: u64,
+    /// The rows its sort moved, for the test hook.
+    #[cfg(feature = "test-hooks")]
+    sorted: u64,
 }
 
 impl Control {
@@ -65,6 +68,8 @@ impl Control {
             scan_path,
             budgets,
             memory: 0,
+            #[cfg(feature = "test-hooks")]
+            sorted: 0,
         }
     }
 
@@ -134,6 +139,17 @@ impl Control {
         self.tick()
     }
 
+    /// One row moved by the sort: a unit of work (CU16).
+    #[inline]
+    pub(crate) fn sorted(&mut self) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.sorted += 1;
+            testing::sorted(self.sorted);
+        }
+        self.tick()
+    }
+
     /// One unit of work: every [`CHECK_EVERY`], the cancellation and the deadline.
     #[inline]
     pub(crate) fn tick(&mut self) -> Result<()> {
@@ -174,7 +190,8 @@ pub(crate) fn timed_out(ms: u64) -> Error {
 pub(crate) enum RawRow<'t> {
     Table(TableRow<'t>),
     Entry(IndexEntry<'t>),
-    /// Values in the order of the result's columns, after a sort or an aggregation.
+    /// Owned values: an aggregation's, in the order of its result's columns; or a row read back from a sort's spill,
+    /// at the schema positions of its projected columns.
     Owned(Vec<Value<'static>>),
 }
 
@@ -437,7 +454,7 @@ pub(crate) fn value_bytes(value: &Value<'_>) -> usize {
 }
 
 /// A test hook, not part of the interface (AC-CU12): cancels a token when this thread's execution has examined a number
-/// of rows, so that a test sees where the execution notices it.
+/// of rows, or its sort has moved them, so that a test sees where the execution notices it.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod testing {
@@ -445,25 +462,50 @@ pub mod testing {
 
     use super::CancelToken;
 
+    type At = RefCell<Option<(u64, CancelToken)>>;
+
     thread_local! {
-        static AT: RefCell<Option<(u64, CancelToken)>> = const { RefCell::new(None) };
+        static AT: At = const { RefCell::new(None) };
+        static SORTED_AT: At = const { RefCell::new(None) };
     }
 
     /// Runs `f`, cancelling `token` when an execution of this thread examines its row number `rows`.
     pub fn with_cancel_at<R>(rows: u64, token: CancelToken, f: impl FnOnce() -> R) -> R {
-        AT.with(|at| *at.borrow_mut() = Some((rows, token)));
+        with(&AT, rows, token, f)
+    }
+
+    /// Runs `f`, cancelling `token` when the sort of an execution of this thread moves its row number `rows`.
+    pub fn with_cancel_at_sorted<R>(rows: u64, token: CancelToken, f: impl FnOnce() -> R) -> R {
+        with(&SORTED_AT, rows, token, f)
+    }
+
+    fn with<R>(
+        hook: &'static std::thread::LocalKey<At>,
+        rows: u64,
+        token: CancelToken,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        hook.with(|at| *at.borrow_mut() = Some((rows, token)));
         let result = f();
-        AT.with(|at| *at.borrow_mut() = None);
+        hook.with(|at| *at.borrow_mut() = None);
         result
     }
 
-    pub(super) fn examined(n: u64) {
-        AT.with(|at| {
+    fn reached(hook: &'static std::thread::LocalKey<At>, n: u64) {
+        hook.with(|at| {
             if let Some((rows, token)) = &*at.borrow()
                 && *rows == n
             {
                 token.cancel();
             }
         });
+    }
+
+    pub(super) fn examined(n: u64) {
+        reached(&AT, n);
+    }
+
+    pub(super) fn sorted(n: u64) {
+        reached(&SORTED_AT, n);
     }
 }

@@ -205,4 +205,53 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         Some(krummi::Detail::text("spill_bytes"))
     );
     assert!(counted.peak < 2 * MIB, "spill_bytes: {counted:?}");
+    drop(read);
+
+    // One row of 16 MiB, sorted by its text in a temporary store with 1 MiB of memory: it fails before the sort copies
+    // it or encodes its key.
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("pad", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    write
+        .insert_row(
+            &table,
+            &[("id", Value::I64(1)), ("pad", s(&"x".repeat(16 * MIB)))],
+        )
+        .unwrap();
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let sort = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"sort","keys":[{"col":"pad"}],"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let (error, counted) = failure(
+        &read,
+        &sort,
+        &sort.args(),
+        &with_limits(ExecutionLimits {
+            memory_bytes: Some(MIB as u64),
+            ..ExecutionLimits::default()
+        }),
+    );
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        error.query().unwrap().found,
+        Some(krummi::Detail::text("memory_bytes"))
+    );
+    // Measured: under 1 KiB live at the peak, and 64 KiB at most at once (the scan's own); before the sort measured
+    // the row first, it copied the text and encoded its key, about 50 MB with one allocation of 32 MiB.
+    assert!(
+        counted.peak < 256 << 10 && counted.largest < 256 << 10,
+        "wide row: {counted:?}"
+    );
 }

@@ -1,9 +1,12 @@
-//! The sort of an execution (CU10, CU16 and CU17 of the single-table queries PRD): rows kept in memory, as their sort
+//! The sort of an execution (CU10, CU16 and CU17 of the single-table queries PRD): rows kept in memory as the source
+//! gave them, so that their values still borrow the transaction's pages (AC-CS10 of the queries PRD), with their sort
 //! keys encoded as index keys are (so that the order of their bytes is the order of the keys, with their directions,
-//! their nulls and the folded form of `ci` text), cut back to the rows a `count` keeps. Past the execution's memory
-//! budget, a store on disk spills sorted runs to files of its own in `krummi.sort` and merges them at the end, counting
-//! them against the spill budget; a temporary store, which cannot spill, fails with limit exceeded. Dropping the sort,
-//! or the rows out of it, removes its files.
+//! their nulls and the folded form of `ci` text), cut back to the rows a `count` keeps. A row's cost is measured and
+//! admitted before anything is allocated for it (CS8). Past the execution's memory budget, a store on disk spills
+//! sorted runs of the projected values to files of its own in `krummi.sort` and merges them at the end, counting them
+//! against the spill budget; a temporary store, which cannot spill, fails with limit exceeded. Dropping the sort, or
+//! the rows out of it, removes its files. Ordering the rows in memory is a unit of work of [`Control`] for each row it
+//! moves, so that it notices the cancellation and the deadline as it goes (CU16).
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -12,6 +15,7 @@ use std::path::PathBuf;
 use krummi_pager::{SortFiles, SortReader, SortRun, SortWriter};
 
 use crate::Result;
+use crate::table::Collation;
 use crate::table::key::KeyColumn;
 use crate::table::value::Value;
 
@@ -41,24 +45,34 @@ const _: () = assert!(MIN_MERGE_WAYS <= MERGE_WAYS);
 /// whole execution makes it spill: a run smaller than that would not be worth its file.
 const RUN_FRACTION: u64 = 4;
 const RUN_FLOOR_CAP: u64 = 1 << 20;
+/// The rows that ordering the rows in memory sorts at once, in place, before it merges them one row at a time.
+const SORT_RUN: usize = 1_024;
+
+/// A row a sort keeps in memory: its encoded sort key, the row as the source gave it, and what it costs.
+struct Kept<'t> {
+    key: Vec<u8>,
+    row: RawRow<'t>,
+    cost: usize,
+}
 
 /// A sort of the rows of an execution.
-pub(crate) struct Sorter {
+pub(crate) struct Sorter<'t> {
     keys: Vec<(usize, KeyColumn)>,
+    /// The schema positions of the projected columns: the values a spilled row holds, and where they are read back.
     project: Vec<usize>,
     /// The rows that the query keeps from the front, `offset + count`, or `u64::MAX`.
     keep: u64,
     budgets: ExecutionBudgets,
     spill: Option<SpillPlace>,
     path: Box<str>,
-    rows: Vec<(Vec<u8>, Vec<Value<'static>>)>,
+    rows: Vec<Kept<'t>>,
     memory: usize,
     files: Option<SortFiles<'static>>,
     runs: Vec<SortRun>,
     spilled: u64,
 }
 
-impl Sorter {
+impl<'t> Sorter<'t> {
     pub(crate) fn new(
         keys: Vec<(usize, KeyColumn)>,
         project: Vec<usize>,
@@ -66,7 +80,7 @@ impl Sorter {
         budgets: ExecutionBudgets,
         spill: Option<SpillPlace>,
         path: Box<str>,
-    ) -> Sorter {
+    ) -> Sorter<'t> {
         Sorter {
             keys,
             project,
@@ -86,25 +100,14 @@ impl Sorter {
     pub(crate) fn push(
         &mut self,
         columns: &Columns,
-        row: &RawRow<'_>,
+        row: RawRow<'t>,
         control: &mut Control,
     ) -> Result<()> {
         control.tick()?;
         if self.keep == 0 {
             return Ok(());
         }
-        let mut key = Vec::new();
-        for (at, column) in &self.keys {
-            column
-                .encode(&columns.value(row, *at), &mut key)
-                .expect("a value of its column");
-        }
-        let values: Vec<Value<'static>> = self
-            .project
-            .iter()
-            .map(|&at| columns.value(row, at).into_owned())
-            .collect();
-        let bytes = cost(&key, &values);
+        let (key_len, bytes) = self.measure(columns, &row, control)?;
         // A sort that can spill does so before its memory, or the execution's, passes the budget (CS8); for the
         // execution's, only once its own rows make a run worth a file, so that other operators' memory does not turn
         // every row into a run.
@@ -117,27 +120,72 @@ impl Sorter {
                 || (total > budget
                     && self.memory as u64 >= (budget / RUN_FRACTION).min(RUN_FLOOR_CAP)))
         {
-            self.spill_run(control)?;
+            self.spill_run(columns, control)?;
         }
-        self.memory += bytes;
-        self.rows.push((key, values));
+        // Admitted before its key is encoded: a row past the budget fails without allocating in proportion to it.
         control.reserve_at(bytes as u64, &self.path)?;
+        let mut key = Vec::with_capacity(key_len);
+        for (at, column) in &self.keys {
+            column
+                .encode(&columns.value(&row, *at), &mut key)
+                .expect("a value of its column");
+        }
+        debug_assert_eq!(key.len(), key_len, "the key's measured length");
+        self.memory += bytes;
+        self.rows.push(Kept {
+            key,
+            row,
+            cost: bytes,
+        });
         // A top-k keeps at most twice its rows before cutting them back.
         if let Ok(keep) = usize::try_from(self.keep)
             && keep <= self.rows.len() / 2
         {
             let before = self.memory;
-            self.cut(keep);
+            self.cut(keep, control)?;
             control.release((before - self.memory) as u64);
         }
         Ok(())
     }
 
+    /// The length of `row`'s sort key, and what the row costs kept: [`ROW_OVERHEAD`], its key and its projected
+    /// values as if they were copies; measured without allocating for them. Only a `ci` or `ci_ai` text key is folded
+    /// to measure it, and one longer than the memory budget fails first, since its folded copy would take more.
+    fn measure(
+        &self,
+        columns: &Columns,
+        row: &RawRow<'_>,
+        control: &Control,
+    ) -> Result<(usize, usize)> {
+        let mut key_len = 0;
+        for (at, column) in &self.keys {
+            let value = columns.value(row, *at);
+            if let Value::String(text) = &value
+                && column.collation != Collation::Binary
+                && text.len() as u64 > self.budgets.memory_bytes
+            {
+                control.check()?;
+                return Err(exceeded(
+                    names::MEMORY_BYTES,
+                    self.budgets.memory_bytes,
+                    Some(&self.path),
+                ));
+            }
+            key_len += column.element_len(&value);
+        }
+        let values: usize = self
+            .project
+            .iter()
+            .map(|&at| value_bytes(&columns.value(row, at)))
+            .sum();
+        Ok((key_len, ROW_OVERHEAD + key_len + values))
+    }
+
     /// Sorts the rows and keeps the first `keep`.
-    fn cut(&mut self, keep: usize) {
-        self.rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        self.rows.truncate(keep);
-        self.memory = self.rows.iter().map(|(k, v)| cost(k, v)).sum();
+    fn cut(&mut self, keep: usize, control: &mut Control) -> Result<()> {
+        self.rows = sort_kept(std::mem::take(&mut self.rows), keep, control)?;
+        self.memory = self.rows.iter().map(|kept| kept.cost).sum();
+        Ok(())
     }
 
     /// Counts `bytes` more written to disk: past the spill budget fails.
@@ -155,15 +203,15 @@ impl Sorter {
     }
 
     /// Writes the rows in memory, sorted, as a run, and gives their memory back.
-    fn spill_run(&mut self, control: &mut Control) -> Result<()> {
+    fn spill_run(&mut self, columns: &Columns, control: &mut Control) -> Result<()> {
         let path = self.path.clone();
-        self.write_run(control).map_err(|e| at(&path, e))
+        self.write_run(columns, control).map_err(|e| at(&path, e))
     }
 
-    fn write_run(&mut self, control: &mut Control) -> Result<()> {
+    fn write_run(&mut self, columns: &Columns, control: &mut Control) -> Result<()> {
         let keep = usize::try_from(self.keep).unwrap_or(usize::MAX);
         let before = self.memory;
-        self.cut(keep.min(self.rows.len()));
+        self.cut(keep.min(self.rows.len()), control)?;
         control.release((before - self.memory) as u64);
         let folder = self
             .spill
@@ -177,10 +225,16 @@ impl Sorter {
         let mut writer = files.create()?;
         let mut payload = Vec::new();
         let rows = std::mem::take(&mut self.rows);
-        for (key, values) in &rows {
+        for kept in &rows {
+            // The projected values, copied only into the run's file.
+            let values: Vec<Value<'_>> = self
+                .project
+                .iter()
+                .map(|&at| columns.value(&kept.row, at))
+                .collect();
             payload.clear();
-            encode_row(values, &mut payload);
-            let written = write_record(&mut writer, key, &payload)?;
+            encode_row(&values, &mut payload);
+            let written = write_record(&mut writer, &kept.key, &payload)?;
             self.count_spilled(written, control)?;
         }
         self.runs.push(writer.finish()?);
@@ -189,23 +243,22 @@ impl Sorter {
         Ok(())
     }
 
-    /// The rows in order, each its projected values.
-    pub(crate) fn finish<'t>(self, control: &mut Control) -> Result<SortedRows<'t>> {
+    /// The rows in order: those kept in memory as the source gave them, or, after a spill, each with its projected
+    /// values at their columns' positions.
+    pub(crate) fn finish(self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
         let path = self.path.clone();
-        self.merge(control).map_err(|e| at(&path, e))
+        self.merge(columns, control).map_err(|e| at(&path, e))
     }
 
-    fn merge<'t>(mut self, control: &mut Control) -> Result<SortedRows<'t>> {
+    fn merge(mut self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
         control.check()?;
         let keep = usize::try_from(self.keep).unwrap_or(usize::MAX);
         if self.runs.is_empty() {
-            self.cut(keep.min(self.rows.len()));
-            return Ok(Box::new(
-                self.rows.into_iter().map(|(_, values)| Ok(values)),
-            ));
+            self.cut(keep.min(self.rows.len()), control)?;
+            return Ok(Box::new(self.rows.into_iter().map(|kept| Ok(kept.row))));
         }
         if !self.rows.is_empty() {
-            self.spill_run(control)?;
+            self.spill_run(columns, control)?;
         }
         // The files a merge reads at once: as many buffers as fit in the memory budget, at least MIN_MERGE_WAYS.
         let ways = usize::try_from(self.budgets.memory_bytes / (2 * FILE_BUFFER))
@@ -234,13 +287,71 @@ impl Sorter {
             runs.push(writer.finish()?);
         }
         let merge = Merge::new(&files, &runs)?;
-        Ok(Box::new(MergedRows {
+        let width = self.project.iter().max().map_or(0, |&at| at + 1);
+        let rows = MergedRows {
             merge,
             _files: files,
             left: self.keep,
             path: self.path.clone(),
-        }))
+            project: std::mem::take(&mut self.project),
+            width,
+        };
+        Ok(Box::new(rows.map(|row| row.map(RawRow::Owned))))
     }
+}
+
+/// `rows` in the order of their keys, the first `keep` of them: runs of [`SORT_RUN`] rows sorted in place, then merged
+/// in pairs, with a unit of work for each row that each step moves, so that ordering them notices the cancellation and
+/// the deadline as it goes (CU16).
+fn sort_kept<'t>(rows: Vec<Kept<'t>>, keep: usize, control: &mut Control) -> Result<Vec<Kept<'t>>> {
+    let mut runs = Vec::with_capacity(rows.len().div_ceil(SORT_RUN));
+    let mut rows = rows.into_iter();
+    loop {
+        let mut run: Vec<Kept<'t>> = rows.by_ref().take(SORT_RUN).collect();
+        if run.is_empty() {
+            break;
+        }
+        for _ in &run {
+            control.sorted()?;
+        }
+        run.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        run.truncate(keep);
+        runs.push(run);
+    }
+    while runs.len() > 1 {
+        let mut pairs = std::mem::take(&mut runs).into_iter();
+        while let Some(a) = pairs.next() {
+            runs.push(match pairs.next() {
+                Some(b) => merge_kept(a, b, keep, control)?,
+                None => a,
+            });
+        }
+    }
+    Ok(runs.pop().unwrap_or_default())
+}
+
+/// The first `keep` rows of two sorted runs, merged.
+fn merge_kept<'t>(
+    a: Vec<Kept<'t>>,
+    b: Vec<Kept<'t>>,
+    keep: usize,
+    control: &mut Control,
+) -> Result<Vec<Kept<'t>>> {
+    let mut out = Vec::with_capacity((a.len() + b.len()).min(keep));
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    while out.len() < keep {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if y.key < x.key => b.next(),
+            (Some(_), _) => a.next(),
+            (None, _) => b.next(),
+        };
+        let Some(next) = next else {
+            break;
+        };
+        control.sorted()?;
+        out.push(next);
+    }
+    Ok(out)
 }
 
 /// A failure of a sort's files, at the sort's path (CU19): of its class, and its execution's only. A query error
@@ -250,10 +361,6 @@ fn at(path: &str, error: crate::Error) -> crate::Error {
         crate::Error::Query(_) => error,
         error => krummi_pager::QueryError::engine(error, Some(path.into())).into(),
     }
-}
-
-fn cost(key: &[u8], values: &[Value<'static>]) -> usize {
-    ROW_OVERHEAD + key.len() + values.iter().map(value_bytes).sum::<usize>()
 }
 
 /// The bytes of the length of a record and of the length of its key.
@@ -334,12 +441,17 @@ impl Merge {
     }
 }
 
-/// The rows out of a merge, decoded, up to the rows the query keeps; it owns the sort's files until it is dropped.
+/// The rows out of a merge, decoded, up to the rows the query keeps, each projected value at its column's position
+/// and null at the others; it owns the sort's files until it is dropped.
 struct MergedRows {
     merge: Merge,
     _files: SortFiles<'static>,
     left: u64,
     path: Box<str>,
+    /// The schema positions of the values of a record.
+    project: Vec<usize>,
+    /// The positions of a row: one past the last projected.
+    width: usize,
 }
 
 impl Iterator for MergedRows {
@@ -351,9 +463,16 @@ impl Iterator for MergedRows {
         }
         self.left -= 1;
         let row = match self.merge.next_record() {
-            Ok(Some((_, payload, run))) => {
-                decode_row(&payload).ok_or_else(|| self.merge.readers[run].malformed())
-            }
+            Ok(Some((_, payload, run))) => decode_row(&payload)
+                .filter(|values| values.len() == self.project.len())
+                .map(|values| {
+                    let mut row = vec![Value::Null; self.width];
+                    for (&at, value) in self.project.iter().zip(values) {
+                        row[at] = value;
+                    }
+                    row
+                })
+                .ok_or_else(|| self.merge.readers[run].malformed()),
             Ok(None) => {
                 self.left = 0;
                 return None;
