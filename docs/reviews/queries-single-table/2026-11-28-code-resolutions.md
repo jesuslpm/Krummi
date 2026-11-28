@@ -163,3 +163,15 @@ Artifact versions: fix commits `1af3283` (R8) and `50edf03` (R2, R6).
 Checks before the follow-up, at `50edf03`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets --
 -D warnings` clean; `cargo test --workspace --no-fail-fast` 1,491 passed, 0 failed, 38 ignored; the tests of R2, R6
 and R8 named above pass.
+
+## 2026-11-28 (verification)
+
+Review record: [2026-11-28-code-03.md](2026-11-28-code-03.md), wrapper status `violation` (`unexpectedChanges`:
+`odd/tasks/queries-single-table-phases.tsv`), thread `01a22400-3140-73f0-bbdf-4ada7ce03a1c`. Telemetry: coordinator
+`gpt-6.1-sol` / `high`; reviewer `krummi-review-critical` (Darwin) `gpt-6-astra` / `xhigh`. Verdict quoted: «Approved
+for the requested follow-up scope.» Per ID: R2 «Verified resolved», R6 «Verified resolved», R8 «Verified resolved»; no
+open findings or product questions. The violation is the parent's: while the review ran, the parent appended the phase
+mark `2026-11-28T21:17:01+00:00 bg-start acceptance Linux bench full --solo-krummi-voron 4d2b255` to the phase log; the
+report records it under *Repository side effects* («This review did not issue that remote command or modify the phase
+log»), with HEAD and `Cargo.lock` unchanged. The user chose to accept this approval instead of repeating the round
+(«acepta»). The chain ends here, after three rounds.

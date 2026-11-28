@@ -60,3 +60,8 @@
 2026-11-28T20:47:49+00:00	bg-end	review	codex-R2
 2026-11-28T20:58:33+00:00	bg-start	checks	cargo test --workspace 50edf03
 2026-11-28T21:11:29+00:00	bg-end	checks	cargo test --workspace 50edf03
+2026-11-28T21:11:45+00:00	bg-start	review	codex-R3
+2026-11-28T21:11:46+00:00	bg-end	review	codex-R3
+2026-11-28T21:11:59+00:00	bg-start	review	codex-R3 (retry)
+2026-11-28T21:17:01+00:00	bg-start	acceptance	Linux bench full --solo-krummi-voron 4d2b255
+2026-11-28T21:18:00+00:00	bg-end	review	codex-R3 (retry)

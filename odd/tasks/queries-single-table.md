@@ -249,3 +249,11 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
   `1af3283` (a statement checks the identities pinned when prepared), R2 and R6 in `50edf03` (the ODD Worker:
   `IndexEntry::value_held` for measuring, a check before each run a sort orders). `cargo test --workspace` at
   `50edf03`: 1,491 passed, 0 failed, 38 ignored.
+- **L20** — 2026-11-28, the user asked how long was left, then «Y por qué no descargas RavenDB?»; answered that the
+  remote download had not been authorized, and asked where. Answer, verbatim: «En los dos.» RavenDB 7.2.7 cloned into
+  `work/ravendb-7.2.7` (Windows) and `~/krummi-runner/deps/ravendb-7.2.7` (Linux, run
+  `work/runner/20261128T211641.592Z-4d2b2559010e-run`, 331 MB). Codex round 3
+  ([report](../../docs/reviews/queries-single-table/2026-11-28-code-03.md)): R2, R6, R8 verified resolved, «Approved
+  for the requested follow-up scope», but the wrapper said `violation`: the parent wrote a phase mark to the phase log
+  during the review. Asked whether to repeat the round; answer, verbatim: «acepta». The Codex chain ends with three
+  rounds.
