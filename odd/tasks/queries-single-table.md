@@ -267,3 +267,9 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
   does not change `krummi-tree` or `krummi-tx` (`git diff --stat 403a3e5 HEAD` on them is empty) and they meet on
   Linux, so the misses are the reference's variation, not this change; `multivalor-carga` stays to recheck. Both
   commands end with 1, as K13 says when a threshold is missed.
+- **L22** â€” T13, RDD of the last slice `dd20541..cc520d0` (858 lines), four lenses, lineage
+  `review-eac3c74b9bb3f337`: approved and acknowledged, suggestions only, left as found: R2 the hook counters reset as
+  a side effect of `Control::new`; R2 a bare `bool` for copy against borrow in `IndexEntry::held`; R2 `pinned` an
+  anonymous tuple; R2 the 0 sentinel of `with_cancel_at_sorted`; R3 the cadence test counts only rows moved, not rows
+  examined and moved together; R3 `bound_identities` after a rebinding untested. The last code change is `50edf03`,
+  whose full checks are in L19; later commits change only documents and benchmark reports.
