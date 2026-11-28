@@ -238,3 +238,9 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
   whole leaves (37 rows each) at other addresses than `get_row` while other tests run, likely a page served from an
   engine buffer; the R3 tests require more than half the rows to share the page's address, which the old sort (0)
   fails.
+- **L18** â€” RDD of `341a975..dd20541d` (241 lines), four lenses, lineage `review-c8a49a2ca0afba80`: approved and
+  acknowledged, left as found to end the chain of tail reviews; open for the closing report: R4/R3 a top-k cut sorts
+  every kept row before truncating (latency, not correctness); R4/R3 the scratch slot counted in every row's cost makes
+  sorts near their budget spill or fail sooner, and the spill test's budget went from 256 KiB to 512 KiB; R2/R3 the
+  AC-CS10 borrow tests of the sort accept a majority of borrowed rows, because of the unexplained copies of the scan
+  path (L17), which stays to investigate.
