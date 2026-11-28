@@ -112,3 +112,54 @@ run, outside the sort, which stays to investigate (ODD L17, L18).
 Checks before the follow-up, at `a7a6688`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets --
 -D warnings` clean; `cargo test --workspace --no-fail-fast` 1,488 passed, 0 failed, 38 ignored; the tests of R1–R7
 named above pass.
+
+## 2026-11-28 (verification)
+
+Review record: [2026-11-28-code-02.md](2026-11-28-code-02.md), wrapper status `findings` (R2, R6, R8 open), thread
+`01a223e4-812e-7301-963e-d3f6f3d4e3a0`. Telemetry: coordinator `gpt-6.1-sol` / `high`; reviewer
+`krummi-review-critical` (Confucius) `gpt-6-astra` / `xhigh`. Verdict quoted: «Changes requested.» Per ID: R1
+«Verified resolved for the original finding»; R2 «Still open»; R3 «Verified resolved»; R4 «Verified resolved»; R5
+«Verified resolved»; R6 «Still open»; R7 «Verified resolved»; R8 new.
+
+## 2026-11-28 (round 2)
+
+Artifact versions: fix commits `1af3283` (R8) and `50edf03` (R2, R6).
+
+### R2 — blocker: measuring a sorted index row still copies an oversized value before memory admission
+
+- Disposition: fixed.
+- Fix (`50edf03`): `IndexEntry::value_held` (`crates/krummi/src/table/index_scan.rs`, crate-internal) gives a value as
+  `value` does, except that a `ci` or `ci_ai` key text is the original borrowed from the entry's value instead of a
+  copy; `Columns::held` uses it for index entries, and `Sorter::measure` reads every key and projected value through
+  it, so nothing is copied before `reserve_at`. The public `IndexEntry::value` is unchanged.
+- Test: `allocations.rs`, Codex's case (`pad string ci_ai` of 4,194,305 bytes in `ix_pad(pad) INCLUDE n`, sort by `n`,
+  project `pad, id`, `memory_bytes` 1 MiB, the alternative `index ix_pad entries (all)`). RED: `Counted { peak:
+  4080573, largest: 4194305 }`; GREEN: `LimitExceeded` with found `memory_bytes`, peak and largest under 256 KiB.
+- Status: claimed fixed, unverified until a follow-up review.
+
+### R6 — major: pre-counting sort runs still permits more than 1,024 moved rows between checks
+
+- Disposition: fixed.
+- Fix (`50edf03`): `Control::ahead(units)` checks the cancellation and the deadline now, restarting the periodic count,
+  when `units` more would pass the next periodic check; `sort_kept` calls it before each run's in-place sort and counts
+  the run's rows after it, and the merge counts each row it moves. Every interval between two checks is at most 1,024
+  units, rows examined and rows moved together.
+- Tests: `sort_rows.rs` `ac_cu12_a_cancellation_after_the_sort_of_its_runs_is_noticed_before_it_merges_them` (the
+  token cancelled once the five runs are sorted; RED: 6,144 rows moved; GREEN: `Cancelled` with 5,120 moved) and
+  `ac_cu12_the_sort_checks_its_cancellation_every_1024_rows_it_moves` (RED: 2,048 rows moved between two checks;
+  GREEN: at most 1,024), through the test hooks `rows_sorted` and `longest_unchecked_sort`.
+- Status: claimed fixed, unverified until a follow-up review.
+
+### R8 — major: rebinding an implicit projection invalidates an unchanged older snapshot
+
+- Disposition: fixed.
+- Fix (`1af3283`): a statement keeps the identities it pinned when prepared (`Statement::pinned`), and binding again
+  checks those, not the used columns of its latest binding; `bound_identities` returns them.
+- Test: `statements.rs` `ac_cs5_an_older_snapshot_runs_an_implicit_projection_after_a_newer_one_bound_it_again`
+  (RED: `column "extra" of table "t" has identity none`; GREEN: the old snapshot gives 3 columns, the new one 4, in
+  either order).
+- Status: claimed fixed, unverified until a follow-up review.
+
+Checks before the follow-up, at `50edf03`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets --
+-D warnings` clean; `cargo test --workspace --no-fail-fast` 1,491 passed, 0 failed, 38 ignored; the tests of R2, R6
+and R8 named above pass.

@@ -244,3 +244,8 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
   sorts near their budget spill or fail sooner, and the spill test's budget went from 256 KiB to 512 KiB; R2/R3 the
   AC-CS10 borrow tests of the sort accept a majority of borrowed rows, because of the unexplained copies of the scan
   path (L17), which stays to investigate.
+- **L19** â€” Codex round 2 ([report](../../docs/reviews/queries-single-table/2026-11-28-code-02.md)): R1, R3, R4, R5
+  and R7 verified resolved; R2 and R6 still open, R8 new (a regression of `5fdc04f`). Fixed test first: R8 in
+  `1af3283` (a statement checks the identities pinned when prepared), R2 and R6 in `50edf03` (the ODD Worker:
+  `IndexEntry::value_held` for measuring, a check before each run a sort orders). `cargo test --workspace` at
+  `50edf03`: 1,491 passed, 0 failed, 38 ignored.

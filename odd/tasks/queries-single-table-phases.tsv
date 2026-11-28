@@ -51,3 +51,12 @@
 2026-11-28T19:44:43+00:00	bg-end	review	codex-R1
 2026-11-28T20:04:38+00:00	bg-start	review	RDD 5107813..HEAD (Codex R1 fixes)
 2026-11-28T20:07:22+00:00	bg-end	review	RDD 5107813..HEAD (Codex R1 fixes)
+2026-11-28T20:22:56+00:00	mark	review	T13 Codex R2
+2026-11-28T20:23:03+00:00	bg-start	checks	cargo test --workspace ae00f8b
+2026-11-28T20:31:32+00:00	bg-end	checks	cargo test --workspace ae00f8b
+2026-11-28T20:32:24+00:00	bg-start	checks	cargo test --workspace a7a6688
+2026-11-28T20:41:29+00:00	bg-end	checks	cargo test --workspace a7a6688
+2026-11-28T20:41:44+00:00	bg-start	review	codex-R2
+2026-11-28T20:47:49+00:00	bg-end	review	codex-R2
+2026-11-28T20:58:33+00:00	bg-start	checks	cargo test --workspace 50edf03
+2026-11-28T21:11:29+00:00	bg-end	checks	cargo test --workspace 50edf03
