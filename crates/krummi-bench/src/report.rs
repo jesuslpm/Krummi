@@ -1,4 +1,5 @@
-//! The Markdown report and the summary line (PRD, *Salida*; K7, K13).
+//! The Markdown report and the summary line (PRD, *Salida*; K7, K13). The column *Krummi / Voron* of a query load
+//! W33–W35 holds the ratio to Krummi's direct operation, its threshold (CU22).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -97,13 +98,15 @@ impl Run {
         }
         Load::ALL
             .into_iter()
-            .filter(|&load| {
-                !meets(
-                    self.metric(load, Engine::Krummi),
-                    self.metric(load, Engine::Voron),
-                )
-            })
+            .filter(|&load| !meets(self.metric(load, Engine::Krummi), self.reference(load)))
             .collect()
+    }
+
+    /// The metric Krummi's in `load` is compared with (K7): Voron's in the same load, or Krummi's in the direct
+    /// operation of a query load (CU22).
+    fn reference(&self, load: Load) -> f64 {
+        let (load, engine) = load.threshold_reference();
+        self.metric(load, engine)
     }
 
     fn metric(&self, load: Load, engine: Engine) -> f64 {
@@ -240,10 +243,7 @@ impl Run {
                     }
                 })
                 .collect();
-            let (k, vo) = (
-                self.metric(load, Engine::Krummi),
-                self.metric(load, Engine::Voron),
-            );
+            let (k, vo) = (self.metric(load, Engine::Krummi), self.reference(load));
             let verdict = match self.scale {
                 Scale::Reduced => "sin evaluar",
                 Scale::Full if meets(k, vo) => "cumple",
@@ -309,7 +309,8 @@ mod tests {
                 if !runs(e, load) {
                     continue;
                 }
-                let voron = 1_000.0 * load.number() as f64;
+                // A query load has the rates of its reference, Krummi's scaled by its own factor (CU22).
+                let voron = 1_000.0 * load.reference().unwrap_or(load).number() as f64;
                 let value = match e {
                     Engine::Krummi => voron * krummi_factor(load),
                     Engine::Voron => voron,
@@ -385,7 +386,7 @@ mod tests {
         let text = r.render();
         assert!(text.starts_with(HEADER), "{text}");
         let rest = &text[HEADER.len()..];
-        let expected_start = "Krummi cumple 32 de 32 umbrales.
+        let expected_start = "Krummi cumple 35 de 35 umbrales.
 
 ## Operaciones por segundo
 
@@ -415,6 +416,19 @@ mod tests {
         assert_eq!(
             row(&text, Load::W32),
             "| tabla-intervalos-de-indice | 32.640 | 32.000 | no aplica | no aplica | no aplica | no aplica | 1,02 | cumple |"
+        );
+        // CU22: the query loads, after W32, only in Krummi, with the ratio to their direct operation.
+        assert_eq!(
+            row(&text, Load::W33),
+            "| consulta-lecturas | 26.520 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,00 | cumple |"
+        );
+        assert_eq!(
+            row(&text, Load::W34),
+            "| consulta-intervalos | 27.540 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,00 | cumple |"
+        );
+        assert_eq!(
+            row(&text, Load::W35),
+            "| consulta-intervalos-de-indice | 32.640 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,00 | cumple |"
         );
         let rates: Vec<&str> = text
             .lines()
@@ -453,12 +467,12 @@ mod tests {
         assert!(text.ends_with(tail), "{text}");
         assert_eq!(
             text.lines().filter(|l| l.starts_with("| ")).count(),
-            1 + 32 + 1 + 13
+            1 + 35 + 1 + 13
         );
         assert_eq!(r.exit_code(), 0);
         assert_eq!(
             r.summary_line("banco-20261103-101500.md"),
-            "Krummi cumple 32 de 32 umbrales. Informe: banco-20261103-101500.md"
+            "Krummi cumple 35 de 35 umbrales. Informe: banco-20261103-101500.md"
         );
     }
 
@@ -490,7 +504,7 @@ mod tests {
                 "",
             );
         let mut expected = header
-            + "Krummi cumple 32 de 32 umbrales.
+            + "Krummi cumple 35 de 35 umbrales.
 
 ## Operaciones por segundo
 
@@ -498,13 +512,17 @@ mod tests {
 |---|---|---|---|---|
 ";
         for load in Load::ALL {
-            let voron = 1_000 * load.number();
+            let voron = 1_000 * load.reference().unwrap_or(load).number();
+            // A query load: Voron says `no aplica`, and the ratio is to the same rate of the reference.
+            let (voron_cell, ratio) = match load.reference() {
+                Some(_) => (NOT_APPLICABLE.to_string(), "1,00"),
+                None => (thousands(voron), "1,02"),
+            };
             expected += &format!(
-                "| {} | {} | {} | 1,02 | cumple |
+                "| {} | {} | {voron_cell} | {ratio} | cumple |
 ",
                 load.name(),
                 thousands(voron * 102 / 100),
-                thousands(voron)
             );
         }
         expected += "
@@ -529,11 +547,11 @@ mod tests {
 Ninguna.
 ";
         assert_eq!(text, expected);
-        assert!(!text.contains(NOT_APPLICABLE));
+        assert_eq!(text.matches(NOT_APPLICABLE).count(), 3);
         assert_eq!(r.exit_code(), 0);
         assert_eq!(
             r.summary_line("x.md"),
-            "Krummi cumple 32 de 32 umbrales. Informe: x.md"
+            "Krummi cumple 35 de 35 umbrales. Informe: x.md"
         );
     }
 
@@ -546,7 +564,7 @@ Ninguna.
             "
 ## Resultado
 
-Krummi cumple 31 de 32 umbrales. Incumple: `tabla-actualizacion`.
+Krummi cumple 34 de 35 umbrales. Incumple: `tabla-actualizacion`.
 "
         ));
         assert_eq!(
@@ -556,7 +574,7 @@ Krummi cumple 31 de 32 umbrales. Incumple: `tabla-actualizacion`.
         assert_eq!(missed.exit_code(), 1);
         assert_eq!(
             missed.summary_line("x.md"),
-            "Krummi cumple 31 de 32 umbrales. Informe: x.md"
+            "Krummi cumple 34 de 35 umbrales. Informe: x.md"
         );
 
         let reduced = only_krummi_voron(Scale::Reduced, |_| 0.1);
@@ -593,7 +611,7 @@ Ejecución reducida, sin umbrales.
         let one = run(Scale::Full, |l| if l == Load::W6 { 0.7996 } else { 0.8 });
         let text = one.render();
         assert!(text.contains(
-            "\n## Resultado\n\nKrummi cumple 31 de 32 umbrales. Incumple: `escrituras-concurrentes-16`.\n"
+            "\n## Resultado\n\nKrummi cumple 34 de 35 umbrales. Incumple: `escrituras-concurrentes-16`.\n"
         ));
         assert!(
             row(&text, Load::W6).ends_with("| 0,79 | incumple |"),
@@ -608,7 +626,7 @@ Ejecución reducida, sin umbrales.
         assert_eq!(one.exit_code(), 1);
         assert_eq!(
             one.summary_line("x.md"),
-            "Krummi cumple 31 de 32 umbrales. Informe: x.md"
+            "Krummi cumple 34 de 35 umbrales. Informe: x.md"
         );
 
         let several = run(Scale::Full, |l| match l {
@@ -616,7 +634,7 @@ Ejecución reducida, sin umbrales.
             _ => 1.0,
         });
         assert!(several.render().contains(
-            "Krummi cumple 29 de 32 umbrales. Incumple: `carga-en-orden`, `escritor-con-lectores`, `tamano-fijo-lectura`.\n"
+            "Krummi cumple 32 de 35 umbrales. Incumple: `carga-en-orden`, `escritor-con-lectores`, `tamano-fijo-lectura`.\n"
         ));
         assert_eq!(several.missed(), [Load::W1, Load::W13, Load::W22]);
 
@@ -624,7 +642,7 @@ Ejecución reducida, sin umbrales.
         let table = run(Scale::Full, |l| if l == Load::W28 { 0.79 } else { 1.0 });
         let text = table.render();
         assert!(text.contains(
-            "\n## Resultado\n\nKrummi cumple 31 de 32 umbrales. Incumple: `tabla-actualizacion`.\n"
+            "\n## Resultado\n\nKrummi cumple 34 de 35 umbrales. Incumple: `tabla-actualizacion`.\n"
         ));
         assert_eq!(
             row(&text, Load::W28),
@@ -638,11 +656,33 @@ Ejecución reducida, sin umbrales.
             "
 ## Resultado
 
-Krummi cumple 31 de 32 umbrales. Incumple: `tabla-busqueda-por-indice`.
+Krummi cumple 34 de 35 umbrales. Incumple: `tabla-busqueda-por-indice`.
 "
         ));
         assert_eq!(index.missed(), [Load::W31]);
         assert_eq!(index.exit_code(), 1);
+
+        // So does a query load's, against its direct operation and not Voron (CU22): W34 at 0.79 of W27 misses,
+        // and W35 at the rate of a slower W32 meets it, though W32 misses its own against Voron.
+        let query = run(Scale::Full, |l| match l {
+            Load::W34 => 0.79,
+            Load::W32 => 0.5,
+            _ => 1.0,
+        });
+        let text = query.render();
+        assert!(text.contains(
+            "\n## Resultado\n\nKrummi cumple 33 de 35 umbrales. Incumple: `tabla-intervalos-de-indice`, `consulta-intervalos`.\n"
+        ));
+        assert_eq!(
+            row(&text, Load::W34),
+            "| consulta-intervalos | 21.330 | no aplica | no aplica | no aplica | no aplica | no aplica | 0,79 | incumple |"
+        );
+        assert_eq!(
+            row(&text, Load::W35),
+            "| consulta-intervalos-de-indice | 32.000 | no aplica | no aplica | no aplica | no aplica | no aplica | 2,00 | cumple |"
+        );
+        assert_eq!(query.missed(), [Load::W32, Load::W34]);
+        assert_eq!(query.exit_code(), 1);
     }
 
     // AC-K2 and AC-K3: a Voron metric of 0 (W12 with no Voron read finished) shows `∞` when Krummi's is positive
@@ -664,11 +704,11 @@ Krummi cumple 31 de 32 umbrales. Incumple: `tabla-busqueda-por-indice`.
             r.metrics.insert((Load::W12, Engine::Krummi), krummi);
             let text = r.render();
             assert_eq!(row(&text, Load::W12), expected_row);
-            assert!(text.contains("\n## Resultado\n\nKrummi cumple 32 de 32 umbrales.\n"));
+            assert!(text.contains("\n## Resultado\n\nKrummi cumple 35 de 35 umbrales.\n"));
             assert_eq!(r.exit_code(), 0);
             assert_eq!(
                 r.summary_line("x.md"),
-                "Krummi cumple 32 de 32 umbrales. Informe: x.md"
+                "Krummi cumple 35 de 35 umbrales. Informe: x.md"
             );
         }
     }
@@ -715,7 +755,7 @@ Krummi cumple 31 de 32 umbrales. Incumple: `tabla-busqueda-por-indice`.
         assert!(text.starts_with(HEADER), "{text}");
         assert_eq!(
             r.summary_line("x.md"),
-            "Krummi cumple 31 de 32 umbrales. Informe: x.md"
+            "Krummi cumple 34 de 35 umbrales. Informe: x.md"
         );
     }
 

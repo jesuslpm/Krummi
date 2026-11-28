@@ -1,7 +1,7 @@
 //! The Rust worker (task T2): runs one load of one Rust engine and prints the protocol lines of
 //! [`crate::protocol`]. The loads follow design D10 of the execution document; they are generic over
 //! [`engines::Store`], so the five engines run the same code. The table loads W23–W32, which of the Rust engines only
-//! Krummi runs (E21), are in [`tables`].
+//! Krummi runs (E21), and the query loads W33–W35, which only Krummi runs (CU22), are in [`tables`].
 //!
 //! Every load generates its data, its random orders, its expected sums and its digest before the first repetition,
 //! so no timer covers them (K8). A timer covers the operations of a repetition, from the first to the last commit or
@@ -113,7 +113,7 @@ fn command(args: Vec<OsString>) -> Result<()> {
     }
 }
 
-mod tables;
+pub mod tables;
 
 fn rust_engine(id: &str) -> Result<Engine> {
     match Engine::from_id(id) {
@@ -439,13 +439,27 @@ impl Context {
         tree: Tree,
         mut body: impl FnMut(&E) -> Result<Measured>,
     ) -> Result<()> {
+        self.read_only_prepared::<E, ()>(tree, |_| Ok(()), |store, ()| body(store))
+    }
+
+    /// [`Context::read_only`], with `prepare(store)` run once when the store opens, before the first repetition and
+    /// outside every measured time; `body` receives what it returned, which is dropped before the store closes (a
+    /// query load's prepared statement, CU22).
+    fn read_only_prepared<E: Store, P>(
+        &self,
+        tree: Tree,
+        prepare: impl FnOnce(&E) -> Result<P>,
+        mut body: impl FnMut(&E, &P) -> Result<Measured>,
+    ) -> Result<()> {
         let folder = self.fresh(0)?;
         let store = E::open(&folder, tree)?;
+        let prepared = prepare(&store)?;
         for i in 0..self.repetitions() {
             self.inject()?;
-            let measured = body(&store)?;
+            let measured = body(&store, &prepared)?;
             self.report(i, &measured)?;
         }
+        drop(prepared);
         store.close()
     }
 }
@@ -668,7 +682,10 @@ fn run<E: Store>(cx: &Context) -> Result<()> {
         | Load::W29
         | Load::W30
         | Load::W31
-        | Load::W32 => unreachable!("the table loads run in tables::run"),
+        | Load::W32
+        | Load::W33
+        | Load::W34
+        | Load::W35 => unreachable!("the table loads run in tables::run"),
         Load::W14 => {
             let removed = keys(0..n);
             feed_keys(&mut digest, &removed);

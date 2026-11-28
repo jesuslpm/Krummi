@@ -1,6 +1,6 @@
-//! The engines and the 32 loads of the benchmark (decisions K1, K5, K6 and K11 and the workload table of the PRD; the
-//! table loads W23–W29 come from E21 and *Cargas del banco* of tables-schema.prd.md, and W30–W32 from IX15 and
-//! *Cargas del banco* of tables-indexes.prd.md).
+//! The engines and the 35 loads of the benchmark (decisions K1, K5, K6 and K11 and the workload table of the PRD; the
+//! table loads W23–W29 come from E21 and *Cargas del banco* of tables-schema.prd.md, W30–W32 from IX15 and *Cargas
+//! del banco* of tables-indexes.prd.md, and the query loads W33–W35 from CU22 of queries-single-table.prd.md).
 
 /// The six engines, in the order of K3: the order of the runs, of the report's columns and of the options list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,7 +82,7 @@ impl Engine {
     }
 }
 
-/// The 32 loads, in the order of the workload table.
+/// The 35 loads, in the order of the workload table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Load {
     W1,
@@ -117,6 +117,9 @@ pub enum Load {
     W30,
     W31,
     W32,
+    W33,
+    W34,
+    W35,
 }
 
 /// Where the store of a load starts (column *Empieza en*).
@@ -131,7 +134,7 @@ pub enum Start {
 }
 
 impl Load {
-    pub const ALL: [Load; 32] = [
+    pub const ALL: [Load; 35] = [
         Load::W1,
         Load::W2,
         Load::W3,
@@ -164,6 +167,9 @@ impl Load {
         Load::W30,
         Load::W31,
         Load::W32,
+        Load::W33,
+        Load::W34,
+        Load::W35,
     ];
 
     /// The loads of K9, whose store size the report gives (W23, W24, W25 and W29 by E21; W30 by IX15).
@@ -232,6 +238,9 @@ impl Load {
             Load::W30 => "tabla-insercion-con-indices",
             Load::W31 => "tabla-busqueda-por-indice",
             Load::W32 => "tabla-intervalos-de-indice",
+            Load::W33 => "consulta-lecturas",
+            Load::W34 => "consulta-intervalos",
+            Load::W35 => "consulta-intervalos-de-indice",
         }
     }
 
@@ -254,6 +263,9 @@ impl Load {
             Load::W26 | Load::W27 | Load::W28 | Load::W29 => Start::After(Load::W23),
             // Each in its own copy of W30's store (K4 as annotated on 2026-11-18).
             Load::W31 | Load::W32 => Start::After(Load::W30),
+            // A query load in its own copy of the store of its reference (K4 as annotated on 2026-11-28).
+            Load::W33 | Load::W34 => Start::After(Load::W23),
+            Load::W35 => Start::After(Load::W30),
             _ => Start::Base,
         }
     }
@@ -274,6 +286,9 @@ impl Load {
                 | Load::W27
                 | Load::W31
                 | Load::W32
+                | Load::W33
+                | Load::W34
+                | Load::W35
         )
     }
 
@@ -282,7 +297,7 @@ impl Load {
         matches!(self, Load::W19 | Load::W20 | Load::W21 | Load::W22)
     }
 
-    /// The table loads W23–W32 (E21, IX15): only Krummi and Voron run them.
+    /// The table loads W23–W35 (E21, IX15, CU22): their Krummi side runs on Krummi's table API.
     pub fn is_table(self) -> bool {
         matches!(
             self,
@@ -296,7 +311,35 @@ impl Load {
                 | Load::W30
                 | Load::W31
                 | Load::W32
+                | Load::W33
+                | Load::W34
+                | Load::W35
         )
+    }
+
+    /// The direct table operation a query load W33–W35 does with a prepared statement, on its store and with its
+    /// data and quantities (CU22): W26, W27 and W32. `None` for the other loads.
+    pub fn reference(self) -> Option<Load> {
+        match self {
+            Load::W33 => Some(Load::W26),
+            Load::W34 => Some(Load::W27),
+            Load::W35 => Some(Load::W32),
+            _ => None,
+        }
+    }
+
+    /// The query loads W33–W35 (CU22): only Krummi runs them.
+    pub fn is_query(self) -> bool {
+        self.reference().is_some()
+    }
+
+    /// The measurement Krummi's metric in this load is compared with for its threshold (K7): Voron's in the same load,
+    /// or, in a query load, Krummi's in its reference (CU22).
+    pub fn threshold_reference(self) -> (Load, Engine) {
+        match self.reference() {
+            Some(reference) => (reference, Engine::Krummi),
+            None => (self, Engine::Voron),
+        }
     }
 
     /// Whether a worker process runs this load. W13 is measured in the same process as W12 (K3).
@@ -305,9 +348,12 @@ impl Load {
     }
 }
 
-/// Whether `engine` runs `load` (K6): canopydb and fjall have no multi-value trees or integer keys, and the table
-/// loads compare Krummi only with Voron's tables (E21).
+/// Whether `engine` runs `load` (K6): canopydb and fjall have no multi-value trees or integer keys, the table loads
+/// compare Krummi only with Voron's tables (E21), and only Krummi has queries (CU22).
 pub fn runs(engine: Engine, load: Load) -> bool {
+    if load.is_query() {
+        return engine == Engine::Krummi;
+    }
     if load.is_table() {
         return matches!(engine, Engine::Krummi | Engine::Voron);
     }
@@ -511,13 +557,19 @@ pub fn params(load: Load, scale: Scale) -> Params {
             range_len: 100,
             ..NONE
         },
+        // A query load has the quantities of its reference (K11 as annotated on 2026-11-28).
+        Load::W33 | Load::W34 | Load::W35 => params(load.reference().expect("a query load"), scale),
     }
 }
 
 /// The operations a repetition of `load` counts (column *Operaciones*), or `None` when they depend on the run (W11,
-/// W27 and W32 count the entries read, W12 the reads finished while the writer runs). The orchestrator checks every worker's
+/// W27, W32, W34 and W35 count the entries read, W12 the reads finished while the writer runs); a query load counts
+/// as its reference. The orchestrator checks every worker's
 /// count against it (AC-K5).
 pub fn expected_operations(load: Load, scale: Scale) -> Option<u64> {
+    if let Some(reference) = load.reference() {
+        return expected_operations(reference, scale);
+    }
     let p = params(load, scale);
     match load {
         Load::W11 | Load::W12 | Load::W27 | Load::W32 => None,
@@ -536,7 +588,7 @@ mod tests {
 
     #[test]
     fn names_and_ids_follow_the_workload_table() {
-        assert_eq!(Load::ALL.len(), 32);
+        assert_eq!(Load::ALL.len(), 35);
         assert_eq!(Load::W1.id(), "W1");
         assert_eq!(Load::W22.id(), "W22");
         assert_eq!(Load::from_id("W13"), Some(Load::W13));
@@ -608,6 +660,9 @@ mod tests {
                 m,
                 m,
                 m,
+                None,
+                m,
+                None,
                 None
             ]
         );
@@ -728,12 +783,11 @@ mod tests {
     #[test]
     fn index_loads_follow_the_indexes_prd() {
         let indexes = [Load::W30, Load::W31, Load::W32];
-        assert_eq!(Load::ALL.len(), 32);
-        assert_eq!(Load::ALL[29..], indexes);
+        assert_eq!(Load::ALL[29..32], indexes);
         let ids: Vec<_> = indexes.iter().map(|l| l.id()).collect();
         assert_eq!(ids, ["W30", "W31", "W32"]);
         assert_eq!(Load::from_id("W32"), Some(Load::W32));
-        assert_eq!(Load::from_id("W33"), None);
+        assert_eq!(Load::from_id("W36"), None);
         let names: Vec<_> = indexes.iter().map(|l| l.name()).collect();
         assert_eq!(
             names,
@@ -787,6 +841,71 @@ mod tests {
         }
     }
 
+    // CU22 of queries-single-table.prd.md; K4, K7 and K11 of the benchmark PRD as annotated on 2026-11-28.
+    #[test]
+    fn query_loads_follow_the_queries_prd() {
+        let queries = [Load::W33, Load::W34, Load::W35];
+        assert_eq!(Load::ALL[32..], queries);
+        let ids: Vec<_> = queries.iter().map(|l| l.id()).collect();
+        assert_eq!(ids, ["W33", "W34", "W35"]);
+        assert_eq!(Load::from_id("W35"), Some(Load::W35));
+        let names: Vec<_> = queries.iter().map(|l| l.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "consulta-lecturas",
+                "consulta-intervalos",
+                "consulta-intervalos-de-indice",
+            ]
+        );
+        // Each has its direct operation as its reference, and starts in that operation's store, only reading.
+        let references: Vec<_> = queries.iter().map(|l| l.reference()).collect();
+        assert_eq!(
+            references,
+            [Some(Load::W26), Some(Load::W27), Some(Load::W32)]
+        );
+        for load in queries {
+            let reference = load.reference().unwrap();
+            assert_eq!(load.start(), reference.start(), "{load:?}");
+            assert!(
+                load.read_only() && load.is_query() && load.has_process(),
+                "{load:?}"
+            );
+            assert!(
+                !load.native_only() && !Load::SIZED.contains(&load),
+                "{load:?}"
+            );
+            // The threshold is against Krummi's direct operation, not Voron (K7 as annotated on 2026-11-28).
+            assert_eq!(
+                load.threshold_reference(),
+                (reference, Engine::Krummi),
+                "{load:?}"
+            );
+            // Only Krummi runs them: Voron and the other engines say `no aplica`.
+            for engine in Engine::ALL {
+                assert_eq!(
+                    runs(engine, load),
+                    engine == Engine::Krummi,
+                    "{engine:?} {load:?}"
+                );
+            }
+            // The quantities of the reference, also in the reduced run (K11).
+            for scale in [Scale::Full, Scale::Reduced] {
+                assert_eq!(params(load, scale), params(reference, scale), "{load:?}");
+                assert_eq!(
+                    expected_operations(load, scale),
+                    expected_operations(reference, scale),
+                    "{load:?}"
+                );
+            }
+        }
+        // Every other load is compared with Voron in the same load.
+        for load in &Load::ALL[..32] {
+            assert!(!load.is_query(), "{load:?}");
+            assert_eq!(load.threshold_reference(), (*load, Engine::Voron));
+        }
+    }
+
     #[test]
     fn table_quantities_are_those_of_the_table_loads() {
         for (scale, rows, ranges) in [
@@ -832,12 +951,16 @@ mod tests {
         for load in [Load::W26, Load::W27, Load::W28] {
             assert_eq!(after(load), [load], "{load:?}");
         }
-        assert_eq!(after(Load::W29), [Load::W29, Load::W23]);
+        // W33 and W34 start from W23's store too, so it stays until W34 (K4 as annotated on 2026-11-28).
+        assert_eq!(after(Load::W29), [Load::W29]);
+        assert_eq!(after(Load::W33), [Load::W33]);
+        assert_eq!(after(Load::W34), [Load::W34, Load::W23]);
         assert_eq!(after(Load::W24), [Load::W24]);
-        // W30's store stays until W32, the last load that starts from it.
+        // W30's store stays until W35, the last load that starts from it.
         assert_eq!(after(Load::W30), []);
         assert_eq!(after(Load::W31), [Load::W31]);
-        assert_eq!(after(Load::W32), [Load::W32, Load::W30]);
+        assert_eq!(after(Load::W32), [Load::W32]);
+        assert_eq!(after(Load::W35), [Load::W35, Load::W30]);
         // Every store is released exactly once.
         let mut all: Vec<Load> = (0..krummi.len())
             .flat_map(|i| released(&krummi, i))

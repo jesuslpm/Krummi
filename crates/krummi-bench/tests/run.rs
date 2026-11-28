@@ -164,8 +164,9 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
     assert_eq!(names(bench.cwd.path()), [name]);
     assert_eq!(names(bench.work.path()), Vec::<String>::new(), "work");
 
-    // AC-K1's structure: the 32 loads and the 13 sizes, `no aplica` only for canopydb and fjall in W19–W22 and for
-    // every engine but Krummi and Voron in the table loads W23–W32 (AC16, AC-IX16).
+    // AC-K1's structure: the 35 loads and the 13 sizes, `no aplica` only for canopydb and fjall in W19–W22, for
+    // every engine but Krummi and Voron in the table loads W23–W32 (AC16, AC-IX16) and for every engine but Krummi in
+    // the query loads W33–W35 (AC-CU16).
     let report = fs::read_to_string(bench.cwd.path().join(name)).unwrap();
     assert!(report.starts_with("# Banco comparativo de Krummi\n"));
     assert!(report.contains("\n- Ejecución: reducida\n"));
@@ -199,7 +200,7 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
     check_engine_cells(&sizes, &Load::SIZED);
     assert_eq!(
         report.matches("no aplica").count(),
-        4 * 2 + 2 * 2 + 10 * 4 + 5 * 4
+        4 * 2 + 2 * 2 + 10 * 4 + 5 * 4 + 3 * 5
     );
 
     // AC-K11: one progress line per process, engines in the order of K3 and loads in table order.
@@ -403,7 +404,8 @@ fn a_krummi_and_voron_only_run_measures_only_those_two() {
     let sizes = table(&report, "Tamaño del almacén (bytes)");
     check_cells_of(&sizes, &Load::SIZED, &Engine::KRUMMI_VORON);
     assert!(sizes.iter().all(|r| r.len() == 3));
-    assert!(!report.contains("no aplica"));
+    // Only Voron in the query loads W33–W35 (AC-CU16).
+    assert_eq!(report.matches("no aplica").count(), 3);
     assert!(report.ends_with(
         "
 ## Opciones cambiadas
@@ -417,7 +419,7 @@ Ninguna.
         .flat_map(|e| {
             Load::ALL
                 .into_iter()
-                .filter(|l| l.has_process())
+                .filter(move |&l| l.has_process() && runs(e, l))
                 .map(move |l| (e.name().to_string(), l.name().to_string()))
         })
         .collect();

@@ -33,8 +33,9 @@ pub fn load_metric(repetitions: &[Repetition], warmups: u32) -> f64 {
     }
 }
 
-/// Whether Krummi meets the threshold of a load: its metric is at least 0.80 times Voron's, without rounding (K7).
-/// Compared as `5 · krummi ≥ 4 · voron`, so `800` against `1000` meets it exactly.
+/// Whether Krummi meets the threshold of a load: its metric is at least 0.80 times Voron's, without rounding (K7), or,
+/// in a query load, 0.80 times Krummi's in its direct operation, passed as `voron` (CU22). Compared as
+/// `5 · krummi ≥ 4 · voron`, so `800` against `1000` meets it exactly.
 pub fn meets(krummi: f64, voron: f64) -> bool {
     krummi * 5.0 >= voron * 4.0
 }

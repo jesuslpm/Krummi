@@ -1,8 +1,9 @@
 //! The table loads W23–W32 on Krummi (E21 and *Cargas del banco* of tables-schema.prd.md; IX15 and *Cargas del
-//! banco* of tables-indexes.prd.md). Only Krummi and Voron run them, so they use Krummi's table API directly instead of [`crate::engines::Store`]; the Voron side is
-//! `voron/Tables.cs`. The data, the orders, the expected checksums and the digests come from [`crate::table_data`] and
-//! are generated before any timer starts (K4); building a row's values from them is part of the operation, as Voron's
-//! builder is.
+//! banco* of tables-indexes.prd.md), and the query loads W33–W35, which only Krummi runs (CU22 of
+//! queries-single-table.prd.md). Only Krummi and Voron run the table loads, so they use Krummi's table API directly
+//! instead of [`crate::engines::Store`]; the Voron side is `voron/Tables.cs`. The data, the orders, the expected
+//! checksums and the digests come from [`crate::table_data`] and are generated before any timer starts (K4); building
+//! a row's values from them is part of the operation, as Voron's builder is.
 //!
 //! The table `table` has the primary key `id` (`ulid`, or `uuid` in the order of RFC 9562 for W24) and the columns
 //! `n` (`i64`), `x` (`f64`), `ts` (`timestamp`), `flag` (`bool`) and `name` (`string`), none nullable. Every commit
@@ -13,6 +14,12 @@
 //! W26, W27, W31 and W32 read the columns of their rows with a projection prepared at the start of each repetition,
 //! inside its measured time (PY7 of tables-projection.prd.md). `KRUMMI_BENCH_PROJECTION=off` reads them by position
 //! instead, a diagnostic hook to measure the projection (AC-PY11), not part of the benchmark's interface.
+//!
+//! W33, W34 and W35 do what W26, W27 and W32 do, on their stores and with their data, with a prepared statement of
+//! `krummi-query` ([`READ_BY_KEY`], [`RANGES`], [`INDEX_RANGES`]) instead of the direct operation: the statement is
+//! prepared once when the store opens, outside the measured time, and each measured operation sets its values,
+//! executes it and reads every row of its cursor by batches, in one read transaction for the whole repetition as its
+//! reference, with the same checksums. Queries use no projection (CU13), so the projection hook does not apply to them.
 //!
 //! `KRUMMI_BENCH_ESTIMATES` adds statistics estimates to W23 and W28 for the measurements of ST15 of
 //! tables-statistics.prd.md, a measuring hook outside the benchmark's interface that writes only to stderr:
@@ -32,10 +39,12 @@ use krummi::{
     ReadTable, ReadTransaction, Schema, TableMode, TableRow, WriteTable, WriteTransaction,
 };
 
-use super::{Context, check_count, check_sum, hex, missing, timed};
+use krummi_query::{Row as QueryRow, Statement};
+
+use super::{Context, Measured, check_count, check_sum, hex, missing, timed};
 use crate::engines::{self, Result, Tree, cause};
 use crate::table_data::{self, ID_LEN, KeyKind, Row};
-use crate::workload::{Load, params};
+use crate::workload::{BATCH, Load, params};
 
 type Krummi = engines::krummi::Store;
 
@@ -86,14 +95,16 @@ fn estimates_of(value: Option<&std::ffi::OsStr>) -> Result<Estimates> {
     }
 }
 
-/// Runs the table load of `cx` (W23–W32).
+/// Runs the table load of `cx` (W23–W35).
 pub(super) fn run(cx: &Context) -> Result<()> {
     let load = cx.load;
     let p = params(load, cx.scale);
     let n = p.entries;
+    // A query load receives the data of its reference (CU22).
+    let data = load.reference().unwrap_or(load);
     cx.data(
         load,
-        table_data::digest(load.number(), n, p.ranges, p.range_len),
+        table_data::digest(data.number(), n, p.ranges, p.range_len),
     )?;
     match load {
         Load::W23 | Load::W24 | Load::W25 | Load::W30 => {
@@ -156,23 +167,30 @@ pub(super) fn run(cx: &Context) -> Result<()> {
                 Ok(vec![(load, n, time)])
             })
         }
-        Load::W26 => {
-            let keys = ulid_keys(table_data::order(load.number(), n));
+        Load::W26 | Load::W33 => {
+            let keys = ulid_keys(table_data::order(table_data::W26, n));
             let expected = table_data::expected_read_sum(n);
             let projected = with_projection();
-            cx.read_only::<Krummi>(Tree::Normal, |store| {
-                let (sum, time) = timed(|| read_by_key(store.inner(), &keys, projected))?;
+            read_measured(cx, READ_BY_KEY, |store, statement| {
+                let (sum, time) = match statement {
+                    Some(statement) => timed(|| query_by_key(store, statement, &keys))?,
+                    None => timed(|| read_by_key(store, &keys, projected))?,
+                };
                 check_sum(expected, sum)?;
                 Ok(vec![(load, n, time)])
             })
         }
-        Load::W27 => {
+        Load::W27 | Load::W34 => {
             let starts = ulid_keys(table_data::range_starts(n, p.ranges));
             let (rows, expected) = table_data::expected_ranges(n, p.ranges, p.range_len);
             let projected = with_projection();
-            cx.read_only::<Krummi>(Tree::Normal, |store| {
-                let ((count, sum), time) =
-                    timed(|| read_ranges(store.inner(), &starts, p.range_len, projected))?;
+            read_measured(cx, RANGES, |store, statement| {
+                let ((count, sum), time) = match statement {
+                    Some(statement) => {
+                        timed(|| query_ranges(store, statement, &starts, p.range_len))?
+                    }
+                    None => timed(|| read_ranges(store, &starts, p.range_len, projected))?,
+                };
                 check_count(rows, count)?;
                 check_sum(expected, sum)?;
                 Ok(vec![(load, count, time)])
@@ -218,16 +236,20 @@ pub(super) fn run(cx: &Context) -> Result<()> {
                 Ok(vec![(load, n, time)])
             })
         }
-        Load::W32 => {
+        Load::W32 | Load::W35 => {
             let starts: Vec<i64> = table_data::index_range_starts(n, p.ranges)
                 .into_iter()
                 .map(|r| table_data::ts(u64::from(r)))
                 .collect();
             let (rows, expected) = table_data::expected_index_ranges(n, p.ranges, p.range_len);
             let projected = with_projection();
-            cx.read_only::<Krummi>(Tree::Normal, |store| {
-                let ((count, sum), time) =
-                    timed(|| read_index_ranges(store.inner(), &starts, p.range_len, projected))?;
+            read_measured(cx, INDEX_RANGES, |store, statement| {
+                let ((count, sum), time) = match statement {
+                    Some(statement) => {
+                        timed(|| query_index_ranges(store, statement, &starts, p.range_len))?
+                    }
+                    None => timed(|| read_index_ranges(store, &starts, p.range_len, projected))?,
+                };
                 check_count(rows, count)?;
                 check_sum(expected, sum)?;
                 Ok(vec![(load, count, time)])
@@ -266,6 +288,8 @@ pub(super) fn run(cx: &Context) -> Result<()> {
 
 /// The number of columns of [`schema`].
 const COLUMNS: usize = 6;
+/// The names of the columns of [`schema`], in their order.
+const COLUMN_NAMES: [&str; COLUMNS] = ["id", "n", "x", "ts", "flag", "name"];
 
 /// The schema of the table of every table load, with its key of `kind`.
 fn schema(kind: KeyKind) -> Schema {
@@ -438,6 +462,176 @@ fn read_index_ranges(
     Ok((count, sum))
 }
 
+/// Runs the read-only load of `cx` with `body(store, statement)`: in a query load, `statement` is `document` prepared
+/// once when the store opens, outside every measured time (CU22); in its reference, `None`.
+fn read_measured(
+    cx: &Context,
+    document: &str,
+    mut body: impl FnMut(&krummi::Store, Option<&Statement>) -> Result<Measured>,
+) -> Result<()> {
+    let query = cx.load.is_query();
+    cx.read_only_prepared::<Krummi, _>(
+        Tree::Normal,
+        |store| query.then(|| prepare(store.inner(), document)).transpose(),
+        |store, statement| body(store.inner(), statement.as_ref()),
+    )
+}
+
+/// W33's statement: the row whose primary key is the parameter 0, as [`read_by_key`] reads it.
+pub const READ_BY_KEY: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"ulid"}],"root":{"op":"filter","predicate":{"op":"eq","col":"id","value":{"param":0}},"input":{"op":"scan"}}}"#;
+
+/// W34's statement: from the primary key of the parameter 0, included, the rows in the order of the primary key, up to
+/// the parameter 1, as [`read_ranges`] reads them.
+pub const RANGES: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"ulid"},{"type":"u64"}],"root":{"op":"limit","count":{"param":1},"input":{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"ge","col":"id","value":{"param":0}},"input":{"op":"scan"}}}}}"#;
+
+/// W35's statement: from the `ts` of the parameter 0, included, the rows in the order of `ts` and of the primary key,
+/// up to the parameter 1, as [`read_index_ranges`] reads them from `ix_ts`.
+pub const INDEX_RANGES: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"timestamp"},{"type":"u64"}],"root":{"op":"limit","count":{"param":1},"input":{"op":"sort","keys":[{"col":"ts"},{"col":"id"}],"input":{"op":"filter","predicate":{"op":"ge","col":"ts","value":{"param":0}},"input":{"op":"scan"}}}}}"#;
+
+/// `document` prepared in a read of its own. Its result must have the columns of [`schema`] in their order, which
+/// [`query_checksum`] reads by position.
+pub fn prepare(store: &krummi::Store, document: &str) -> Result<Statement> {
+    let tx = store.read().map_err(cause)?;
+    let statement = krummi_query::prepare(&tx, document).map_err(cause)?;
+    let names: Vec<String> = statement.columns().into_iter().map(|c| c.name).collect();
+    if names != COLUMN_NAMES {
+        return Err(format!(
+            "la consulta da las columnas {names:?} y se esperaban {COLUMN_NAMES:?}"
+        ));
+    }
+    Ok(statement)
+}
+
+/// Executes `statement` in `tx` with `args` and reads every row of its cursor, by batches: the number of rows and the
+/// sum of their checksums ([`query_checksum`]), after `first` has checked the first row, if there is one.
+pub fn run_query(
+    tx: &ReadTransaction<'_>,
+    statement: &Statement,
+    args: &krummi_query::Args,
+    first: impl FnOnce(&QueryRow<'_, '_>) -> Result<()>,
+) -> Result<(u64, u64)> {
+    let mut cursor = statement
+        .execute(tx, args, &krummi_query::ExecuteOptions::default())
+        .map_err(cause)?;
+    let mut first = Some(first);
+    let (mut count, mut sum) = (0u64, 0u64);
+    loop {
+        let batch = cursor.next_batch().map_err(cause)?;
+        if batch.is_empty() {
+            return Ok((count, sum));
+        }
+        for row in batch.iter() {
+            if let Some(first) = first.take() {
+                first(&row)?;
+            }
+            sum = sum.wrapping_add(query_checksum(&row)?);
+            count += 1;
+        }
+    }
+}
+
+/// W33: the sum of the checksums of the rows of `keys`, each read by executing `statement` ([`READ_BY_KEY`]) with its
+/// key, which must give exactly one row, as [`read_by_key`] does directly.
+pub fn query_by_key(
+    store: &krummi::Store,
+    statement: &Statement,
+    keys: &[[u8; ID_LEN]],
+) -> Result<u64> {
+    let tx = store.read().map_err(cause)?;
+    let mut args = statement.args();
+    let mut sum = 0u64;
+    for key in keys {
+        args.set(0, ulid(key)).map_err(cause)?;
+        let (found, checksum) = run_query(&tx, statement, &args, |_| Ok(()))?;
+        if found != 1 {
+            return Err(missing(key));
+        }
+        sum = sum.wrapping_add(checksum);
+    }
+    Ok(sum)
+}
+
+/// W34: [`read_ranges`] with `statement` ([`RANGES`]) executed from each of `starts`.
+pub fn query_ranges(
+    store: &krummi::Store,
+    statement: &Statement,
+    starts: &[[u8; ID_LEN]],
+    range_len: u64,
+) -> Result<(u64, u64)> {
+    query_from(store, statement, starts, range_len, 0, ulid, |start| {
+        missing(start)
+    })
+}
+
+/// W35: [`read_index_ranges`] with `statement` ([`INDEX_RANGES`]) executed from each of `starts`, values of `ts` in
+/// microseconds.
+pub fn query_index_ranges(
+    store: &krummi::Store,
+    statement: &Statement,
+    starts: &[i64],
+    range_len: u64,
+) -> Result<(u64, u64)> {
+    let timestamp = |ts: &i64| Value::Timestamp(*ts);
+    query_from(store, statement, starts, range_len, 3, timestamp, |ts| {
+        missing_ts(*ts)
+    })
+}
+
+/// The number of rows read and the sum of their checksums of `statement` executed, in one read, from each of `starts`
+/// as its parameter 0 (`value(start)`) with `range_len` as its parameter 1: each must give at least one row, the first
+/// with that value in its column `at`, or it fails with `missing(start)`.
+fn query_from<T>(
+    store: &krummi::Store,
+    statement: &Statement,
+    starts: &[T],
+    range_len: u64,
+    at: usize,
+    value: impl Fn(&T) -> Value<'static>,
+    missing: impl Fn(&T) -> String,
+) -> Result<(u64, u64)> {
+    let tx = store.read().map_err(cause)?;
+    let mut args = statement.args();
+    let (mut count, mut sum) = (0u64, 0u64);
+    for start in starts {
+        let from = value(start);
+        args.set(0, from.clone()).map_err(cause)?;
+        args.set(1, Value::U64(range_len)).map_err(cause)?;
+        let first = |row: &QueryRow<'_, '_>| match row.value(at) {
+            Some(found) if found == from => Ok(()),
+            _ => Err(missing(start)),
+        };
+        let (read, checksum) = run_query(&tx, statement, &args, first)?;
+        if read == 0 {
+            return Err(missing(start));
+        }
+        count += read;
+        sum = sum.wrapping_add(checksum);
+    }
+    Ok((count, sum))
+}
+
+/// The checksum of a row of a query's result with the columns of [`schema`] in their order: the one [`checksum`]
+/// gives for the same row of the table.
+fn query_checksum(row: &QueryRow<'_, '_>) -> Result<u64> {
+    let value = |at| row.value(at);
+    if row.len() == COLUMNS
+        && let (
+            Some(Value::Ulid(id)),
+            Some(Value::I64(n)),
+            Some(Value::F64(x)),
+            Some(Value::Timestamp(ts)),
+            Some(Value::Bool(flag)),
+            Some(Value::String(name)),
+        ) = (value(0), value(1), value(2), value(3), value(4), value(5))
+    {
+        return Ok(table_data::checksum(&id.0, n, x, ts, flag, name.as_bytes()));
+    }
+    Err(format!(
+        "la fila de la consulta no tiene las columnas de la tabla: {:?}",
+        row.values()
+    ))
+}
+
 /// The message of an interval of W32 that does not start at its value of `ts`, in microseconds.
 fn missing_ts(ts: i64) -> String {
     format!("no se encuentra ts = {ts} en {IX_TS}")
@@ -464,11 +658,10 @@ impl<'s> Columns<'s> {
         if !projected {
             return Ok(None);
         }
-        const NAMES: [&str; COLUMNS] = ["id", "n", "x", "ts", "flag", "name"];
-        let projection = tx.projection(table, &NAMES).map_err(cause)?;
+        let projection = tx.projection(table, &COLUMN_NAMES).map_err(cause)?;
         // Each field takes the position of its own name in the list.
         let at = |name| {
-            NAMES
+            COLUMN_NAMES
                 .iter()
                 .position(|n| *n == name)
                 .expect("a listed column")
@@ -529,6 +722,17 @@ fn create_table(store: &krummi::Store, schema: &Schema, indexes: &[IndexDefiniti
             .map_err(cause)?;
     }
     tx.commit().map_err(cause)
+}
+
+/// Fills an empty `store` with W30's table, with its two indexes, and W23's first `n` rows, in writes of 1,000 rows
+/// (the comparison with SQLite of CU22 runs every query on it).
+pub fn load_indexed(store: &krummi::Store, n: u64) -> Result<()> {
+    create_table(store, &schema(KeyKind::Ulid), &indexes())?;
+    let rows = table_data::rows(n, KeyKind::Ulid);
+    batches(store, rows.len(), BATCH, None, |tx, table, j| {
+        tx.insert_row(table, &values(&rows[j], KeyKind::Ulid))
+            .map_err(cause)
+    })
 }
 
 /// Writes `n` items in write transactions of `batch`, `op(tx, table, j)` for item `j`, with the table opened in each
@@ -848,14 +1052,82 @@ mod tests {
     /// A store with W30's table, with its two indexes, and W23's first `n` rows.
     fn indexed(n: u64) -> krummi::Store {
         let store = krummi::Store::open_temporary(&krummi::StoreOptions::default()).unwrap();
-        create_table(&store, &schema(KeyKind::Ulid), &indexes()).unwrap();
-        let rows = table_data::rows(n, KeyKind::Ulid);
-        batches(&store, rows.len(), 1_000, None, |tx, table, j| {
-            tx.insert_row(table, &values(&rows[j], KeyKind::Ulid))
-                .map_err(cause)
-        })
-        .unwrap();
+        load_indexed(&store, n).unwrap();
         store
+    }
+
+    /// The rows `statement` examines executed once with `args`, read to the end.
+    fn examined(store: &krummi::Store, statement: &Statement, args: &[Value<'_>]) -> u64 {
+        let tx = store.read().unwrap();
+        let mut values = statement.args();
+        for (at, value) in args.iter().enumerate() {
+            values.set(at, value.clone()).unwrap();
+        }
+        let options = krummi_query::ExecuteOptions::default();
+        let mut cursor = statement.execute(&tx, &values, &options).unwrap();
+        while !cursor.next_batch().unwrap().is_empty() {}
+        cursor.rows_examined()
+    }
+
+    /// CU22: W33, W34 and W35 give with their prepared statements the checksums of W26, W27 and W32 on the same stores,
+    /// reading only the rows they return (the planner looks the key up and reads the intervals in order, with the
+    /// limit); a key or a `ts` that no row has fails as in the direct operation.
+    #[test]
+    fn the_query_loads_give_the_checksums_of_their_references() {
+        let n = 2_000;
+        let keys = ulid_keys(table_data::order(Load::W26.number(), n));
+        let starts = ulid_keys(table_data::range_starts(n, 20));
+        let ts_starts: Vec<i64> = table_data::index_range_starts(n, 20)
+            .into_iter()
+            .map(|r| table_data::ts(u64::from(r)))
+            .collect();
+        // W33 and W34 on W23's table, as their reference.
+        let store = loaded(n);
+        let by_key = prepare(&store, READ_BY_KEY).unwrap();
+        let ranges = prepare(&store, RANGES).unwrap();
+        assert_eq!(
+            query_by_key(&store, &by_key, &keys).unwrap(),
+            table_data::expected_read_sum(n)
+        );
+        assert_eq!(
+            query_ranges(&store, &ranges, &starts, 50).unwrap(),
+            table_data::expected_ranges(n, 20, 50)
+        );
+        assert_eq!(examined(&store, &by_key, &[ulid(&keys[0])]), 1);
+        let range = [ulid(&starts[0]), Value::U64(50)];
+        assert!(examined(&store, &ranges, &range) <= 51);
+        let absent = [0xff; ID_LEN];
+        assert_eq!(
+            query_by_key(&store, &by_key, &[absent]).unwrap_err(),
+            missing(&absent)
+        );
+        assert_eq!(
+            query_ranges(&store, &ranges, &[absent], 50).unwrap_err(),
+            missing(&absent)
+        );
+        // W35 on W30's table, as W32.
+        let store = indexed(n);
+        let index_ranges = prepare(&store, INDEX_RANGES).unwrap();
+        assert_eq!(
+            query_index_ranges(&store, &index_ranges, &ts_starts, 50).unwrap(),
+            table_data::expected_index_ranges(n, 20, 50)
+        );
+        let range = [Value::Timestamp(ts_starts[0]), Value::U64(50)];
+        assert!(examined(&store, &index_ranges, &range) <= 51);
+        let before = table_data::TS_MIN - 1;
+        assert_eq!(
+            query_index_ranges(&store, &index_ranges, &[before], 50).unwrap_err(),
+            format!("no se encuentra ts = {before} en ix_ts")
+        );
+        // A statement whose result has other columns than the table's is refused.
+        let other = READ_BY_KEY.replace(
+            r#""root":{"#,
+            r#""root":{"op":"project","columns":["n","id"],"input":{"#,
+        ) + "}";
+        assert_eq!(
+            prepare(&store, &other).unwrap_err(),
+            r#"la consulta da las columnas ["n", "id"] y se esperaban ["id", "n", "x", "ts", "flag", "name"]"#
+        );
     }
 
     /// IX15 and PY7: W31 looks every row of W30's table up in `ix_n` and W32 scans intervals of `ix_ts`, with a

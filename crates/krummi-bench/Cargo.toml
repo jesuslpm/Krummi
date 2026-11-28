@@ -15,6 +15,8 @@ ctrlc = "3.5.2"
 fjall = "3.1.13"
 heed = "0.23.1"
 krummi = { version = "0.1.0", path = "../krummi" }
+# The query loads W33–W35 (CU22 of the single-table queries PRD).
+krummi-query = { version = "0.1.0", path = "../krummi-query" }
 redb = "4.4.0"
 sysinfo = "0.38.4"
 
@@ -32,4 +34,7 @@ nix = { version = "0.31.3", default-features = false, features = ["sched"] }
 unsafe_code = "deny"
 
 [dev-dependencies]
+# Only the example `sqlite_compare` (CU22 of the single-table queries PRD): SQLite enters the benchmark for the
+# comparison without threshold of the closing reports, and never reaches the library (CS14, K14).
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 tempfile = "3.27.0"

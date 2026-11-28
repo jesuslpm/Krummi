@@ -3,8 +3,9 @@
 //!
 //! Checks: exit code `0`; the operations of every repetition are those of the *Reducida* column (AC-K5); every engine
 //! receives the same data as Krummi, load by load (AC-K7); canopydb and fjall are never asked to run W19–W22 and
-//! refuse them (K6), and only Krummi runs the table loads W23–W32 (E21, IX15), with the data and the checksums of
-//! `table_data`; and every simulated failure ends the worker with its code (AC-K10).
+//! refuse them (K6), and only Krummi runs the table loads W23–W32 (E21, IX15) and the query loads W33–W35 (CU22), with
+//! the data and the checksums of `table_data`, a query load with those of its reference; and every simulated failure
+//! ends the worker with its code (AC-K10).
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -200,6 +201,14 @@ fn check_engine(engine: Engine) {
                 let (rows, _) = table_data::expected_index_ranges(p.entries, p.ranges, p.range_len);
                 assert_eq!(reps[0].operations, rows, "{engine:?} {load:?}");
             }
+            // CU22: W34 and W35 read the rows of W27 and W32.
+            None if load.is_query() => {
+                let reference = load.reference().unwrap();
+                assert_eq!(
+                    reps[0].operations, results.repetitions[&reference][0].operations,
+                    "{engine:?} {load:?}"
+                );
+            }
             None => {}
         }
     }
@@ -213,11 +222,20 @@ fn krummi_runs_every_load() {
     assert_eq!(digests[&Load::W1], 0x815d_0f5b_abf1_acd0);
     assert_eq!(digests[&Load::W22], 0xec13_19b2_5c52_8055);
     // AC16: the table loads receive the data of `table_data`, whose reduced digests the Voron program's selftest
-    // prints too; the digests of W26, W27, W31 and W32 carry the checksums both engines check.
+    // prints too; the digests of W26, W27, W31 and W32 carry the checksums both engines check. A query load W33–W35
+    // receives the data of its reference and checks the same checksums (CU22), which it met, as its exit code says.
     for load in &Load::ALL[22..] {
         let p = workload::params(*load, Scale::Reduced);
-        let expected = table_data::digest(load.number(), p.entries, p.ranges, p.range_len);
+        let data = load.reference().unwrap_or(*load);
+        let expected = table_data::digest(data.number(), p.entries, p.ranges, p.range_len);
         assert_eq!(digests[load], expected.value(), "{load:?}");
+    }
+    for load in [Load::W33, Load::W34, Load::W35] {
+        assert_eq!(
+            digests[&load],
+            digests[&load.reference().unwrap()],
+            "{load:?}"
+        );
     }
 }
 

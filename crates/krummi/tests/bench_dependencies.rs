@@ -46,6 +46,9 @@ fn the_library_depends_on_no_package_of_the_benchmark() {
         "canopydb",
         "fjall",
         "lsm-tree",
+        // SQLite, only for the comparison of the queries with it (CS14 of the queries PRD).
+        "rusqlite",
+        "libsqlite3-sys",
         "krummi-ann-lab",
         "hnsw_rs",
         "parquet",
