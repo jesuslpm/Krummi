@@ -447,6 +447,28 @@ impl QueryBuilder {
         let filter = self.filter.as_ref().map(|c| model::Filter {
             predicate: expr(c, &mut constants, &mut param),
         });
+        // The limit's constants come after the filter's, also beside an aggregate, where they make the chain invalid.
+        let limit_ref = |v: Option<u64>, constants: &mut Vec<Constant>| {
+            v.map(|v| param(&Constant::from(v), constants))
+        };
+        let count = limit_ref(self.count, &mut constants);
+        let offset = limit_ref(self.offset, &mut constants);
+        let rows = model::Output::Rows {
+            sort: self.sort.as_ref().map(|keys| {
+                keys.iter()
+                    .map(|k| model::SortKey {
+                        col: column(&k.col),
+                        desc: k.desc,
+                        nulls: k.nulls,
+                    })
+                    .collect()
+            }),
+            limit: (count.is_some() || offset.is_some()).then_some(model::Limit { count, offset }),
+            project: self
+                .project
+                .as_ref()
+                .map(|cols| cols.iter().map(|c| column(c)).collect()),
+        };
         let output = match &self.aggregates {
             Some(aggregates) => model::Output::Aggregate(
                 aggregates
@@ -460,30 +482,7 @@ impl QueryBuilder {
                     })
                     .collect(),
             ),
-            None => {
-                let limit_ref = |v: Option<u64>, constants: &mut Vec<Constant>| {
-                    v.map(|v| param(&Constant::from(v), constants))
-                };
-                let count = limit_ref(self.count, &mut constants);
-                let offset = limit_ref(self.offset, &mut constants);
-                model::Output::Rows {
-                    sort: self.sort.as_ref().map(|keys| {
-                        keys.iter()
-                            .map(|k| model::SortKey {
-                                col: column(&k.col),
-                                desc: k.desc,
-                                nulls: k.nulls,
-                            })
-                            .collect()
-                    }),
-                    limit: (count.is_some() || offset.is_some())
-                        .then_some(model::Limit { count, offset }),
-                    project: self
-                        .project
-                        .as_ref()
-                        .map(|cols| cols.iter().map(|c| column(c)).collect()),
-                }
-            }
+            None => rows,
         };
         let params = constants
             .iter()
@@ -504,9 +503,43 @@ impl QueryBuilder {
         )
     }
 
-    /// The `query/1` document of the query, in Krummi's form, without `bind`.
+    /// The `query/1` document of the query, in Krummi's form, without `bind`. A sort, a limit or a projection with an
+    /// aggregate is written as it was built, above the aggregate, which CU2 does not admit: preparing it fails with
+    /// `invalid_chain`.
     pub fn document(&self) -> String {
-        crate::write::query(&self.build().0)
+        let (query, _) = self.build();
+        let doc = crate::write::query(&query);
+        let above = self.sort.is_some()
+            || self.count.is_some()
+            || self.offset.is_some()
+            || self.project.is_some();
+        if self.aggregates.is_none() || !above {
+            return doc;
+        }
+        // The nodes above the aggregate, written over the filter as a chain of rows, with the filter's chain replaced
+        // by the aggregate's; the constants keep their numbers, as `build` gives them.
+        let root = |d: &str| d[d.find(r#""root":"#).expect("a root") + 7..d.len() - 1].to_owned();
+        let rows = QueryBuilder {
+            aggregates: None,
+            ..self.clone()
+        };
+        let below = QueryBuilder {
+            table: self.table.clone(),
+            filter: self.filter.clone(),
+            ..table(self.table.clone())
+        };
+        let (rows_root, below_root, aggregate_root) =
+            (root(&rows.document()), root(&below.document()), root(&doc));
+        let at = rows_root.rfind(&below_root).expect("the filter's chain");
+        let chained = format!(
+            "{}{aggregate_root}{}",
+            &rows_root[..at],
+            &rows_root[at + below_root.len()..]
+        );
+        format!(
+            "{}{chained}}}",
+            &doc[..doc.find(r#""root":"#).expect("a root") + 7]
+        )
     }
 
     /// Prepares the query's document in `tx` (its errors' paths are those of [`document`](Self::document)) and gives

@@ -139,3 +139,31 @@ fn ac_cu1_ac_cs2_the_fluent_api_writes_the_same_documents() {
         r#"{"krummi":"query/1","table":"f","params":[{"type":"i32"},{"type":"i32"}],"root":{"op":"filter","predicate":{"op":"and","args":[{"op":"ge","col":"i32","value":{"param":0}},{"op":"le","col":"i32","value":{"param":1}}]},"input":{"op":"scan"}}}"#
     );
 }
+
+#[test]
+fn the_fluent_api_writes_a_sort_limit_or_projection_with_an_aggregate_as_built_and_preparing_it_fails()
+ {
+    let store = fixture();
+    let read = store.read().unwrap();
+    let query = table("f")
+        .filter(col("i32").gt(0i32))
+        .sort([desc("id")])
+        .limit(2)
+        .aggregate([count_rows().named("n")]);
+    assert_eq!(
+        query.document(),
+        r#"{"krummi":"query/1","table":"f","params":[{"type":"i32"},{"type":"u64"}],"root":{"op":"limit","count":{"param":1},"input":{"op":"sort","keys":[{"col":"id","desc":true,"nulls":"first"}],"input":{"op":"aggregate","aggregates":[{"fn":"count","as":"n"}],"input":{"op":"filter","predicate":{"op":"gt","col":"i32","value":{"param":0}},"input":{"op":"scan"}}}}}}"#
+    );
+    let error = query.prepare(&read).err().unwrap();
+    let q = error.query().unwrap();
+    assert_eq!(q.code, Some(krummi::DocumentCode::InvalidChain));
+    assert_eq!(q.path.as_deref(), Some("/root/input/input"));
+    let projected = table("f")
+        .project(["id"])
+        .aggregate([count_rows().named("n")]);
+    let error = projected.prepare(&read).err().unwrap();
+    assert_eq!(
+        error.query().unwrap().code,
+        Some(krummi::DocumentCode::InvalidChain)
+    );
+}
