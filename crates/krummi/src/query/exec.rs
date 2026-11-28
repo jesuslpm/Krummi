@@ -182,7 +182,8 @@ pub(crate) fn timed_out(ms: u64) -> Error {
     .into()
 }
 
-/// A row as the execution has it: a table row, an index entry, or owned values.
+/// A row as the execution has it: a table row, an index entry, owned values at the table's positions, or the row of
+/// the aggregates.
 #[allow(
     dead_code,
     reason = "index entries come with the index paths of the planner (T7)"
@@ -190,12 +191,15 @@ pub(crate) fn timed_out(ms: u64) -> Error {
 pub(crate) enum RawRow<'t> {
     Table(TableRow<'t>),
     Entry(IndexEntry<'t>),
-    /// Owned values: an aggregation's, in the order of its result's columns; or a row read back from a sort's spill,
-    /// at the schema positions of its projected columns.
+    /// Owned values at the schema positions of the table's columns, null at those the row does not hold: a union's
+    /// row of an index entry, or a row read back from a sort's spill.
     Owned(Vec<Value<'static>>),
+    /// The one row of the aggregates, in the order of the result's columns.
+    Aggregate(Vec<Value<'static>>),
 }
 
-/// How the execution finds the value of a column of the table, by its position in the schema, in a raw row.
+/// How the execution finds the value of a column of the table, by its position in the schema, in a raw row; in the
+/// row of the aggregates, the position is the result's.
 #[derive(Debug, Clone)]
 #[allow(
     dead_code,
@@ -216,7 +220,7 @@ impl Columns {
             (Columns::Entry(map), RawRow::Entry(entry)) => {
                 entry.value(map[at]).expect("a column of the entry")
             }
-            (_, RawRow::Owned(values)) => values[at].reborrow(),
+            (_, RawRow::Owned(values) | RawRow::Aggregate(values)) => values[at].reborrow(),
             (Columns::Table, RawRow::Entry(_)) => unreachable!("entries come with their map"),
         }
     }

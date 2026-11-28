@@ -351,7 +351,7 @@ impl<'t> Cursor<'t> {
                 }
                 Stage::Aggregated(row) => {
                     match row.take() {
-                        Some(row) => self.rows.push(RawRow::Owned(row)),
+                        Some(row) => self.rows.push(RawRow::Aggregate(row)),
                         None => self.stage = Stage::Done,
                     }
                     return Ok(());

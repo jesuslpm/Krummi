@@ -32,6 +32,9 @@ pub(crate) struct SpillPlace {
 
 /// The bytes a kept row costs beyond its key and values: its vectors' headers.
 const ROW_OVERHEAD: usize = 64;
+/// The bytes of a kept row's slot in the scratch buffer that ordering the rows takes ([`sort_kept`]): counted in the
+/// row's cost, so that the buffer is admitted with the rows and the decisions to spill or fail account for it.
+const SCRATCH_SLOT: usize = std::mem::size_of::<Kept<'static>>();
 /// The most runs a merge reads at once; more are merged in passes.
 const MERGE_WAYS: usize = 64;
 /// The bytes of the buffer of each file a merge reads, for the ways that fit in the memory budget.
@@ -53,6 +56,18 @@ struct Kept<'t> {
     key: Vec<u8>,
     row: RawRow<'t>,
     cost: usize,
+}
+
+/// An empty row, which allocates nothing: what a slot of the scratch buffer holds before and after a merge moves a row
+/// through it.
+impl Default for Kept<'_> {
+    fn default() -> Self {
+        Kept {
+            key: Vec::new(),
+            row: RawRow::Owned(Vec::new()),
+            cost: 0,
+        }
+    }
 }
 
 /// A sort of the rows of an execution.
@@ -148,9 +163,10 @@ impl<'t> Sorter<'t> {
         Ok(())
     }
 
-    /// The length of `row`'s sort key, and what the row costs kept: [`ROW_OVERHEAD`], its key and its projected
-    /// values as if they were copies; measured without allocating for them. Only a `ci` or `ci_ai` text key is folded
-    /// to measure it, and one longer than the memory budget fails first, since its folded copy would take more.
+    /// The length of `row`'s sort key, and what the row costs kept: [`ROW_OVERHEAD`], [`SCRATCH_SLOT`], its key and
+    /// its projected values as if they were copies; measured without allocating for them. Only a `ci` or `ci_ai` text
+    /// key is folded to measure it, and one longer than the memory budget fails first, since its folded copy would
+    /// take more.
     fn measure(
         &self,
         columns: &Columns,
@@ -178,12 +194,13 @@ impl<'t> Sorter<'t> {
             .iter()
             .map(|&at| value_bytes(&columns.value(row, at)))
             .sum();
-        Ok((key_len, ROW_OVERHEAD + key_len + values))
+        Ok((key_len, ROW_OVERHEAD + SCRATCH_SLOT + key_len + values))
     }
 
     /// Sorts the rows and keeps the first `keep`.
     fn cut(&mut self, keep: usize, control: &mut Control) -> Result<()> {
-        self.rows = sort_kept(std::mem::take(&mut self.rows), keep, control)?;
+        sort_kept(&mut self.rows, control)?;
+        self.rows.truncate(keep);
         self.memory = self.rows.iter().map(|kept| kept.cost).sum();
         Ok(())
     }
@@ -300,58 +317,71 @@ impl<'t> Sorter<'t> {
     }
 }
 
-/// `rows` in the order of their keys, the first `keep` of them: runs of [`SORT_RUN`] rows sorted in place, then merged
-/// in pairs, with a unit of work for each row that each step moves, so that ordering them notices the cancellation and
-/// the deadline as it goes (CU16).
-fn sort_kept<'t>(rows: Vec<Kept<'t>>, keep: usize, control: &mut Control) -> Result<Vec<Kept<'t>>> {
-    let mut runs = Vec::with_capacity(rows.len().div_ceil(SORT_RUN));
-    let mut rows = rows.into_iter();
-    loop {
-        let mut run: Vec<Kept<'t>> = rows.by_ref().take(SORT_RUN).collect();
-        if run.is_empty() {
-            break;
-        }
-        for _ in &run {
+/// Sorts `rows` by their keys in place: runs of [`SORT_RUN`] rows sorted where they are, then merged bottom-up back and
+/// forth between the rows and one scratch buffer of their length, whose slots the rows' costs already hold
+/// ([`SCRATCH_SLOT`]). Each row a step moves is a unit of work, so that ordering them notices the cancellation and the
+/// deadline as it goes (CU16).
+fn sort_kept(rows: &mut Vec<Kept<'_>>, control: &mut Control) -> Result<()> {
+    for run in rows.chunks_mut(SORT_RUN) {
+        for _ in run.iter() {
             control.sorted()?;
         }
         run.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        run.truncate(keep);
-        runs.push(run);
     }
-    while runs.len() > 1 {
-        let mut pairs = std::mem::take(&mut runs).into_iter();
-        while let Some(a) = pairs.next() {
-            runs.push(match pairs.next() {
-                Some(b) => merge_kept(a, b, keep, control)?,
-                None => a,
-            });
+    let len = rows.len();
+    if len <= SORT_RUN {
+        return Ok(());
+    }
+    let mut scratch = Vec::with_capacity(len);
+    scratch.resize_with(len, Kept::default);
+    let mut in_rows = true;
+    let mut width = SORT_RUN;
+    while width < len {
+        let (from, to) = if in_rows {
+            (&mut rows[..], &mut scratch[..])
+        } else {
+            (&mut scratch[..], &mut rows[..])
+        };
+        for start in (0..len).step_by(2 * width) {
+            let mid = (start + width).min(len);
+            let end = (start + 2 * width).min(len);
+            merge_kept(
+                &mut from[start..end],
+                mid - start,
+                &mut to[start..end],
+                control,
+            )?;
         }
+        in_rows = !in_rows;
+        width *= 2;
     }
-    Ok(runs.pop().unwrap_or_default())
+    if !in_rows {
+        std::mem::swap(rows, &mut scratch);
+    }
+    Ok(())
 }
 
-/// The first `keep` rows of two sorted runs, merged.
+/// Moves the sorted runs `from[..mid]` and `from[mid..]` into `to`, merged, leaving empty rows behind.
 fn merge_kept<'t>(
-    a: Vec<Kept<'t>>,
-    b: Vec<Kept<'t>>,
-    keep: usize,
+    from: &mut [Kept<'t>],
+    mid: usize,
+    to: &mut [Kept<'t>],
     control: &mut Control,
-) -> Result<Vec<Kept<'t>>> {
-    let mut out = Vec::with_capacity((a.len() + b.len()).min(keep));
-    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
-    while out.len() < keep {
-        let next = match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) if y.key < x.key => b.next(),
-            (Some(_), _) => a.next(),
-            (None, _) => b.next(),
-        };
-        let Some(next) = next else {
-            break;
-        };
+) -> Result<()> {
+    let (left, right) = from.split_at_mut(mid);
+    let (mut i, mut j) = (0, 0);
+    for slot in to.iter_mut() {
         control.sorted()?;
-        out.push(next);
+        let next = if j < right.len() && (i == left.len() || right[j].key < left[i].key) {
+            j += 1;
+            &mut right[j - 1]
+        } else {
+            i += 1;
+            &mut left[i - 1]
+        };
+        *slot = std::mem::take(next);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// A failure of a sort's files, at the sort's path (CU19): of its class, and its execution's only. A query error
