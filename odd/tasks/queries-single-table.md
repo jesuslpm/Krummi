@@ -217,3 +217,10 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
     untested (test added: 1 MiB is read, one byte more is not); R3 the refusal of extra arguments of `sqlite_compare`
     unproved (run by hand: `sqlite_compare work/sq-x --completa extra` prints `Opción no válida: extra`, exits 2 and
     creates no folder).
+  - `42085b7..0bff4e8` (18 lines, `under_budget`), lenses readability, reliability, lineage `review-0ff2e3a38e72e861`:
+    approved and acknowledged, nothing changed after it. R2/R3 the size test writes the default as `1 << 20` (accepted:
+    it pins the PRD's default of the table of limits, so a change of the default fails it on purpose); R3 the refusal
+    of extra arguments of `sqlite_compare` has no automated test (accepted: the bench's examples have no tests; left
+    pending in the closing report).
+- **L16** — Final checks at `0bff4e8`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D
+  warnings` clean; `cargo test --workspace` 1,478 passed, 0 failed, 38 ignored (`work/test-ws-final.txt`).

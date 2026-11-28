@@ -43,3 +43,6 @@
 2026-11-28T19:06:54+00:00	bg-start	review	RDD 1911afd..3bbffdc
 2026-11-28T19:08:01+00:00	bg-end	review	RDD 1911afd..3bbffdc
 2026-11-28T19:08:18+00:00	mark	fix	T13 review advisories
+2026-11-28T19:17:01+00:00	mark	checks	T13 final checks
+2026-11-28T19:17:10+00:00	bg-start	checks	cargo test --workspace 0bff4e8
+2026-11-28T19:32:24+00:00	bg-end	checks	cargo test --workspace 0bff4e8
