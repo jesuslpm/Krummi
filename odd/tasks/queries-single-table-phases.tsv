@@ -69,3 +69,5 @@
 2026-11-28T21:28:53+00:00	bg-end	acceptance	Linux bench full --solo-krummi-voron 4d2b255
 2026-11-28T21:46:53+00:00	bg-end	acceptance	Windows bench full --solo-krummi-voron 30a65b1
 2026-11-28T21:47:32+00:00	mark	review	T13 last slice
+2026-11-28T21:48:55+00:00	mark	close	T13 closing report
+2026-11-28T21:48:55+00:00	end		

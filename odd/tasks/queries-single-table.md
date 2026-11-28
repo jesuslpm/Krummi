@@ -69,7 +69,7 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
 | T10 | S1: fuzzing as a property test (AC-CS3, CU23) | inline | done | `cfebd05` |
 | T11 | S1, S2: W33â€“W35, the SQLite comparison, measurements on Windows and Linux (CU22), AC-CU16 | code delegated to one ODD Worker (writer reason: a parallel unit in `krummi-bench` only, L12); measurements inline | done; CU22's 0.80 missed and AC-CS17's full benchmark blocked (L13, L14) | `3bbffdc`, `524a6fc`, `c2663c9` |
 | T12 | S1: guides and reference docs, PRD annotation of D12 | inline | done | `7fa9eb9` |
-| T13 | S3: RDD of the last slice, Codex review, closing report, archive | inline | pending | |
+| T13 | S3: RDD of the last slice, Codex review, closing report, archive | inline | done | `b0b61f0`, report |
 
 ## Log
 
@@ -273,3 +273,4 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
   anonymous tuple; R2 the 0 sentinel of `with_cancel_at_sorted`; R3 the cadence test counts only rows moved, not rows
   examined and moved together; R3 `bound_identities` after a rebinding untested. The last code change is `50edf03`,
   whose full checks are in L19; later commits change only documents and benchmark reports.
+- **L23** â€” Closing report: [queries-single-table-report.md](queries-single-table-report.md).
