@@ -58,17 +58,17 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
 | T1 | S1: CU19 error classes and the `Query` error variant, class names; CU13 close with live objects | inline | done (close in T2's commit) | `930efe2` |
-| T2 | S1: typed query model, binding, types, normalization (CU2, CU3, CU5, CU7–CU10, CU12, CU13) | inline; the exact sums of CU12 delegated (writer reason: parallel unit, L4) | code done, ACs pending in T4–T9 | `98d2e68` |
-| T3 | S1: `krummi-query` crate, dependency check (CS11, AC-CS9), D12 annotation; JSON reading and writing, codes and paths, value forms, rewrite (CU2–CU6, CU19, CU20), AC-CU1, AC-CU2, AC-CU9, AC-CS2, AC-CS7, AC-CS12 | inline | code done, ACs and the dependency check pending | `f38bf0e` |
-| T4 | S1: executor and cursor without the planner (full scan, filter, sort in memory, top-k, limit, project, aggregates with exact sums), AC-CU4–AC-CU7, AC-CU11, AC-CS8, AC-CS10 | inline | pending | |
-| T5 | S1: limits, cancellation, deadlines, rows examined, `in` budget, options at open, prepare and execute (CU14, CU16), AC-CU11, AC-CU12, AC-CU17, AC-CS5, AC-CS6 | inline | done (AC-CS6's counting allocator pending) | next commits |
+| T2 | S1: typed query model, binding, types, normalization (CU2, CU3, CU5, CU7–CU10, CU12, CU13) | inline; the exact sums of CU12 delegated (writer reason: parallel unit, L4) | done (ACs in T4–T9) | `98d2e68` |
+| T3 | S1: `krummi-query` crate, dependency check (CS11, AC-CS9), D12 annotation; JSON reading and writing, codes and paths, value forms, rewrite (CU2–CU6, CU19, CU20), AC-CU1, AC-CU2, AC-CU9, AC-CS2, AC-CS7, AC-CS12 | inline | done | `f38bf0e`, `969b739`, `36dde78`, `1911afd` |
+| T4 | S1: executor and cursor without the planner (full scan, filter, sort in memory, top-k, limit, project, aggregates with exact sums), AC-CU4–AC-CU7, AC-CU11, AC-CS8, AC-CS10 | inline | done | `98d2e68`, `c546892` |
+| T5 | S1: limits, cancellation, deadlines, rows examined, `in` budget, options at open, prepare and execute (CU14, CU16), AC-CU11, AC-CU12, AC-CU17, AC-CS5, AC-CS6 | inline | done | `83a3700`, `ff044d7` |
 | T6 | S1: spill (CU17, CU18, P3, IX2), AC-CU8, AC-CU13 | inline | done | `503d308` |
-| T7 | S1: planner, plan cache, re-planning (CU21, CS5), AC-CU15, AC-CU17, AC-CS1, AC-CS4, AC-CS5 | inline | planner, cache, AC-CU15 and AC-CS1 done; AC-CU17, AC-CS4, AC-CS5 pending | `5850284` |
-| T8 | S1: statements across transactions and stores, invalidation (CU13, CU14), AC-CU10, AC-CS4, AC-CS11, AC-CS13 | inline | done (AC-CS4's lost commit pending) | next commits |
-| T9 | S1: fluent API, `store/1`, validate without executing, JSON Schemas (CU1, CU20), AC-CU1, AC-CU3, AC-CU14, AC-CS2, AC-CS14 | inline | done | next commit |
-| T10 | S1: fuzzing as a property test (AC-CS3, CU23) | inline | pending | |
-| T11 | S1, S2: W33–W35, the SQLite comparison, measurements on Windows and Linux (CU22), AC-CU16 | code delegated to one ODD Worker (writer reason: a parallel unit in `krummi-bench` only, L12); measurements inline | in progress | |
-| T12 | S1: guides and reference docs, PRD annotation of D12 | inline | pending | |
+| T7 | S1: planner, plan cache, re-planning (CU21, CS5), AC-CU15, AC-CU17, AC-CS1, AC-CS4, AC-CS5 | inline | done | `5850284`, `a34f7ba`, `83a3700` |
+| T8 | S1: statements across transactions and stores, invalidation (CU13, CU14), AC-CU10, AC-CS4, AC-CS11, AC-CS13 | inline | done | `83a3700`, `cfebd05`, `ff044d7` |
+| T9 | S1: fluent API, `store/1`, validate without executing, JSON Schemas (CU1, CU20), AC-CU1, AC-CU3, AC-CU14, AC-CS2, AC-CS14 | inline | done | `9730523`, `29d6a0d`, `354d9a3` |
+| T10 | S1: fuzzing as a property test (AC-CS3, CU23) | inline | done | `cfebd05` |
+| T11 | S1, S2: W33–W35, the SQLite comparison, measurements on Windows and Linux (CU22), AC-CU16 | code delegated to one ODD Worker (writer reason: a parallel unit in `krummi-bench` only, L12); measurements inline | done; CU22's 0.80 missed and AC-CS17's full benchmark blocked (L13, L14) | `3bbffdc`, `524a6fc`, `c2663c9` |
+| T12 | S1: guides and reference docs, PRD annotation of D12 | inline | done | `7fa9eb9` |
 | T13 | S3: RDD of the last slice, Codex review, closing report, archive | inline | pending | |
 
 ## Log
@@ -157,3 +157,34 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
   test offset; accepted: up to eight merge buffers beyond a tiny budget (named `MIN_MERGE_WAYS`, CS8); untested: the
   execution-wide spill trigger above a memory-keeping operator. T11's code went to one ODD Worker (opus, high) with
   `crates/krummi-bench/**`, `crates/krummi/tests/bench_dependencies.rs` and `Cargo.lock` as its surfaces.
+- **L13** — T11. `query_overhead` (an example outside the benchmark: the same worker functions, the same store) gave,
+  reduced, at `3bbffdc`: W33/W26 0.11, W34/W27 0.18, W35/W32 0.59, far from CU22's 0.80. Fixed in `524a6fc` the costs
+  an execution paid for nothing: the schema copied, the column names and result columns cloned, the descriptions of the
+  planner's hook written. Reduced at `524a6fc`: W33/W26 0.22, W34/W27 0.17, W35/W32 0.57. A samply profile of the
+  reduced run (`work/prof.json.gz`) places the rest: in W34, 44 % in `TableRow::value` (each column read on its own,
+  where the direct reference binds a projection once) and 13 % in the filter evaluated again on rows the key range
+  already bounds; in W33, building the ranges and the source of each execution (`choose` 21 %, `source` 13 %, their
+  drops); in W35, the index lookups that the direct path also pays (46 %). Dropping the residual filter where the range
+  is exact needs the exactness of every conversion between family types and of nulls in indexes, a correctness change:
+  per K13 a missed threshold does not block the closing, so it is left as a separate change. The every-f32 release
+  run after `1911afd` passed (`work/ac-cs12-f32.txt`, 760 s). RDD: `29d6a0d..c2663c9` assessed `medium`,
+  `under_budget` (3,862 lines), left for the review of the last slice. The Linux runner has no RavenDB sources
+  (`~/krummi-runner/deps` does not exist; runs `work/runner/20261128T183106.475Z-c2663c971bb9-bench`, `…183149…-run`,
+  `…183204…-run`), and the worktree cannot reach the main copy's, so the full benchmark of AC-CS17 cannot run on
+  either system; installing them on the remote machine is outside the run's authorization. Measured instead, full:
+  `query_overhead` and `sqlite_compare` on Windows and on Linux.
+- **L14** — T11, full measurements of `c2663c9` (1,000,000 rows). `query_overhead`, ratio of the query to its direct
+  operation, Windows (`work/qo-full.txt`, 18:34 UTC) / Linux (`work/runner/20261128T183308.166Z-c2663c971bb9-run`,
+  `qo.txt`): W33/W26 0.32 / 0.47; W34/W27 0.22 / 0.22; W35/W32 0.77 / 0.78. None reaches CU22's 0.80 (K13: a separate
+  change; causes in L13). `sqlite_compare`, rows read per second, Krummi / SQLite with prepared statements and WAL,
+  Windows (`work/sq-full.txt`, 18:34–18:47) / Linux (same run, `sq.txt`): `consulta-lecturas` 2.59 / 1.61;
+  `consulta-intervalos` 1.80 / 1.28; `consulta-intervalos-de-indice` 8.04 / 2.95; `intervalo-de-n-por-ts-descendente`
+  66.16 / 23.56. T5 and T8 closed in `ff044d7`: AC-CS6's counting allocator lives in `krummi_pager::testing` (the only
+  crate allowed unsafe code, D12) and its test runs alone in `tests/allocations.rs`. Measured peaks of the failing
+  calls: a 32 MiB document 219 B; a list of 1,000,000 values 395 B; 1,000 rows examined of 100,000 909 B; a sort with
+  1 MiB of memory 1.17 MB; a spill with 256 KiB of memory 409 KB; 50,000 nodes or parameters about 23 times the
+  document's checked size (its JSON tree; CS8: no allocation in proportion to a size not checked). A first version of
+  the parameters case failed with `unused_param` instead of `too_many_params`: the fault of lowest reading order wins,
+  as the PRD says; the test was wrong. AC-CS4's lost deferred commit: a crash materialized just before the commit
+  (`Model::Written`), then the table created again: the document bound to the lost one fails with a different schema,
+  the one bound to the kept table runs.

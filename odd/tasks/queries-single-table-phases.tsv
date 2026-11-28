@@ -19,3 +19,15 @@
 2026-11-28T17:57:02+00:00	bg-start	review	RDD 29d6a0d..8a2589c
 2026-11-28T17:57:08+00:00	mark	docs	T12
 2026-11-28T17:57:14+00:00	bg-end	review	RDD 29d6a0d..8a2589c
+2026-11-28T18:08:51+00:00	bg-end	acceptance	AC-CS12 every f32 (release, after the -0 fix)
+2026-11-28T18:29:46+00:00	mark	fix	T11 per-execution overhead
+2026-11-28T18:31:03+00:00	mark	acceptance	T11 measurements
+2026-11-28T18:31:03+00:00	bg-start	acceptance	Linux bench full --solo-krummi-voron c2663c9
+2026-11-28T18:31:24+00:00	bg-end	acceptance	Linux bench full --solo-krummi-voron c2663c9
+2026-11-28T18:32:02+00:00	bg-start	acceptance	Windows query_overhead and sqlite_compare --completa c2663c9
+2026-11-28T18:32:17+00:00	bg-start	acceptance	Linux query_overhead and sqlite_compare --completa c2663c9
+2026-11-28T18:32:48+00:00	bg-end	acceptance	Linux query_overhead and sqlite_compare --completa c2663c9
+2026-11-28T18:33:05+00:00	bg-start	acceptance	Linux query_overhead and sqlite_compare --completa c2663c9 (retry)
+2026-11-28T18:38:30+00:00	bg-end	acceptance	Linux query_overhead and sqlite_compare --completa c2663c9 (retry)
+2026-11-28T18:47:01+00:00	bg-end	acceptance	Windows query_overhead and sqlite_compare --completa c2663c9
+2026-11-28T18:47:10+00:00	mark	implement	T5 T8 AC-CS6 allocator, AC-CS4 lost commit
