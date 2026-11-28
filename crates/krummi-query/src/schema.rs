@@ -14,11 +14,11 @@ pub enum DocumentKind {
 /// The names of the scalar types of parameters, in both the declarations and the elements of lists.
 const SCALARS: &str = r#"["bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "string", "bytes", "date", "time", "timestamp", "duration", "uuid", "ulid"]"#;
 
-/// The shared definitions of the query documents, with `SCALARS` in place of the list of scalar types: parameters,
+/// The shared definitions of the query documents, with `@SCALARS@` in place of the list of scalar types: parameters,
 /// references, expressions and nodes.
 const QUERY_DEFS: &str = r##""param_type": {
       "oneOf": [
-        {"type": "object", "properties": {"type": {"enum": SCALARS},
+        {"type": "object", "properties": {"type": {"enum": @SCALARS@},
           "name": {"type": "string"}}, "required": ["type"], "additionalProperties": false},
         {"type": "object", "properties": {"type": {"const": "decimal"}, "precision": {"type": "integer", "minimum": 1,
           "maximum": 38}, "scale": {"type": "integer", "minimum": 0, "maximum": 38}, "name": {"type": "string"}},
@@ -29,7 +29,7 @@ const QUERY_DEFS: &str = r##""param_type": {
     },
     "element_type": {
       "oneOf": [
-        {"type": "object", "properties": {"type": {"enum": SCALARS}},
+        {"type": "object", "properties": {"type": {"enum": @SCALARS@}},
           "required": ["type"], "additionalProperties": false},
         {"type": "object", "properties": {"type": {"const": "decimal"}, "precision": {"type": "integer", "minimum": 1,
           "maximum": 38}, "scale": {"type": "integer", "minimum": 0, "maximum": 38}},
@@ -110,7 +110,7 @@ const QUERY_DEFS: &str = r##""param_type": {
 
 /// The JSON Schema of `kind`, as a JSON text.
 pub fn json_schema(kind: DocumentKind) -> String {
-    let defs = QUERY_DEFS.replace("SCALARS", SCALARS);
+    let defs = QUERY_DEFS.replace("@SCALARS@", SCALARS);
     match kind {
         DocumentKind::Query => format!(
             r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/query/1",

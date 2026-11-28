@@ -138,7 +138,7 @@ macro_rules! constants {
     ($($t:ty => $variant:ident),* $(,)?) => {
         $(impl From<$t> for Constant {
             fn from(v: $t) -> Constant {
-                Constant::try_from(Value::$variant(v)).expect("every value of a Rust number or identifier is valid")
+                Constant::try_from(Value::$variant(v)).expect("every value of a Rust scalar type is valid")
             }
         })*
     };

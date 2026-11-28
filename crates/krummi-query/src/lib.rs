@@ -375,8 +375,13 @@ pub fn value_text(value: &Value<'_>) -> String {
 /// The value of type `ty` that the JSON text `json` holds, in an accepted form of the table of value forms (CU6), or
 /// `None` when it holds none: the reading of a value of `args`, for tests and tools.
 pub fn read_value(ty: krummi::query::ScalarType, json: &str) -> Option<Value<'static>> {
+    // A value is read with the default size budget of a document; the JSON nesting ceiling bounds its depth, and the
+    // nodes, parameters and planning budgets do not apply to the syntax phase.
     let budgets = DocumentBudgets {
-        document_bytes: u64::MAX,
+        document_bytes: krummi::query::QueryLimits::default()
+            .document(&krummi::query::PrepareLimits::default())
+            .expect("the defaults are within their maxima")
+            .document_bytes,
         depth: u64::MAX,
         nodes: u64::MAX,
         params: u64::MAX,

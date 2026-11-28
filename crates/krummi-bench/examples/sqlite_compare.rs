@@ -331,6 +331,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Some(extra) = args.next() {
+        eprintln!("Opción no válida: {extra}");
+        std::process::exit(2);
+    }
     if let Err(e) = run(&folder, scale) {
         eprintln!("{e}");
         std::process::exit(1);

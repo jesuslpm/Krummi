@@ -124,7 +124,8 @@ fn holds(kind: Kind, op: &str, v: &Value<'_>, p: &Value<'_>) -> Option<bool> {
         "lt" => o == Ordering::Less,
         "le" => o != Ordering::Greater,
         "gt" => o == Ordering::Greater,
-        _ => o != Ordering::Less,
+        "ge" => o != Ordering::Less,
+        other => panic!("the model has no comparison {other}"),
     })
 }
 

@@ -83,6 +83,9 @@ pub fn changed_options(engines: &[Engine]) -> Vec<(Engine, Vec<String>)> {
         .collect()
 }
 
+/// The note under the table of operations: what the ratio of a query load compares (CU22).
+const QUERY_RATIO_NOTE: &str = "En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su operación directa en Krummi.";
+
 const UNKNOWN: &str = "desconocido";
 const NOT_APPLICABLE: &str = "no aplica";
 
@@ -243,10 +246,10 @@ impl Run {
                     }
                 })
                 .collect();
-            let (k, vo) = (self.metric(load, Engine::Krummi), self.reference(load));
+            let (k, reference) = (self.metric(load, Engine::Krummi), self.reference(load));
             let verdict = match self.scale {
                 Scale::Reduced => "sin evaluar",
-                Scale::Full if meets(k, vo) => "cumple",
+                Scale::Full if meets(k, reference) => "cumple",
                 Scale::Full => "incumple",
             };
             let _ = writeln!(
@@ -254,9 +257,14 @@ impl Run {
                 "| {} | {} | {} | {verdict} |",
                 load.name(),
                 cells.join(" | "),
-                ratio_text(k, vo)
+                ratio_text(k, reference)
             );
         }
+        let _ = writeln!(
+            out,
+            "
+{QUERY_RATIO_NOTE}"
+        );
 
         let _ = writeln!(out, "\n## Tamaño del almacén (bytes)\n");
         let _ = writeln!(out, "| Carga | {} |", engines.join(" | "));
@@ -440,6 +448,8 @@ mod tests {
         let names: Vec<&str> = Load::ALL.iter().map(|l| l.name()).collect();
         assert_eq!(rates, names);
         let tail = "
+En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su operación directa en Krummi.
+
 ## Tamaño del almacén (bytes)
 
 | Carga | Krummi | Voron | LMDB | redb | canopydb | fjall |
@@ -526,6 +536,8 @@ mod tests {
             );
         }
         expected += "
+En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su operación directa en Krummi.
+
 ## Tamaño del almacén (bytes)
 
 | Carga | Krummi | Voron |

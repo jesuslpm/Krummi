@@ -290,6 +290,13 @@ pub(super) fn run(cx: &Context) -> Result<()> {
 const COLUMNS: usize = 6;
 /// The names of the columns of [`schema`], in their order.
 const COLUMN_NAMES: [&str; COLUMNS] = ["id", "n", "x", "ts", "flag", "name"];
+/// The positions of `id` and `ts` in [`COLUMN_NAMES`], the columns the ranges of W34 and W35 start from.
+const ID_AT: usize = 0;
+const TS_AT: usize = 3;
+const _: () = assert!(
+    matches!(COLUMN_NAMES[ID_AT].as_bytes(), b"id")
+        && matches!(COLUMN_NAMES[TS_AT].as_bytes(), b"ts")
+);
 
 /// The schema of the table of every table load, with its key of `kind`.
 fn schema(kind: KeyKind) -> Schema {
@@ -558,7 +565,7 @@ pub fn query_ranges(
     starts: &[[u8; ID_LEN]],
     range_len: u64,
 ) -> Result<(u64, u64)> {
-    query_from(store, statement, starts, range_len, 0, ulid, |start| {
+    query_from(store, statement, starts, range_len, ID_AT, ulid, |start| {
         missing(start)
     })
 }
@@ -572,9 +579,15 @@ pub fn query_index_ranges(
     range_len: u64,
 ) -> Result<(u64, u64)> {
     let timestamp = |ts: &i64| Value::Timestamp(*ts);
-    query_from(store, statement, starts, range_len, 3, timestamp, |ts| {
-        missing_ts(*ts)
-    })
+    query_from(
+        store,
+        statement,
+        starts,
+        range_len,
+        TS_AT,
+        timestamp,
+        |ts| missing_ts(*ts),
+    )
 }
 
 /// The number of rows read and the sum of their checksums of `statement` executed, in one read, from each of `starts`

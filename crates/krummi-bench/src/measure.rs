@@ -33,18 +33,18 @@ pub fn load_metric(repetitions: &[Repetition], warmups: u32) -> f64 {
     }
 }
 
-/// Whether Krummi meets the threshold of a load: its metric is at least 0.80 times Voron's, without rounding (K7), or,
-/// in a query load, 0.80 times Krummi's in its direct operation, passed as `voron` (CU22). Compared as
-/// `5 · krummi ≥ 4 · voron`, so `800` against `1000` meets it exactly.
-pub fn meets(krummi: f64, voron: f64) -> bool {
-    krummi * 5.0 >= voron * 4.0
+/// Whether Krummi meets the threshold of a load: its metric is at least 0.80 times the reference's, without rounding:
+/// Voron's (K7), or, in a query load, Krummi's in its direct operation (CU22). Compared as
+/// `5 · krummi ≥ 4 · reference`, so `800` against `1000` meets it exactly.
+pub fn meets(krummi: f64, reference: f64) -> bool {
+    krummi * 5.0 >= reference * 4.0
 }
 
-/// The ratio Krummi / Voron as the report shows it: two decimals with a comma, **truncated**, so that a shown
+/// The ratio of Krummi to the reference (Voron, or the direct operation of a query load) as the report shows it: two decimals with a comma, **truncated**, so that a shown
 /// `0,80` or more always meets the threshold and a lower one never does.
-pub fn ratio_text(krummi: f64, voron: f64) -> String {
-    // Without Voron operations there is no ratio to truncate: it is infinite, or 0 when Krummi has none either.
-    if voron <= 0.0 || !voron.is_finite() {
+pub fn ratio_text(krummi: f64, reference: f64) -> String {
+    // Without reference operations there is no ratio to truncate: it is infinite, or 0 when Krummi has none either.
+    if reference <= 0.0 || !reference.is_finite() {
         return if krummi > 0.0 {
             "∞".into()
         } else {
@@ -52,18 +52,18 @@ pub fn ratio_text(krummi: f64, voron: f64) -> String {
         };
     }
     let scaled = krummi * 100.0;
-    let mut hundredths = (scaled / voron).floor().max(0.0) as u64;
-    // Correct the floating-point division: `hundredths` is the largest whole number with `hundredths · voron ≤
+    let mut hundredths = (scaled / reference).floor().max(0.0) as u64;
+    // Correct the floating-point division: `hundredths` is the largest whole number with `hundredths · reference ≤
     // 100 · krummi`.
-    while (hundredths + 1) as f64 * voron <= scaled {
+    while (hundredths + 1) as f64 * reference <= scaled {
         hundredths += 1;
     }
-    while hundredths > 0 && hundredths as f64 * voron > scaled {
+    while hundredths > 0 && hundredths as f64 * reference > scaled {
         hundredths -= 1;
     }
     // That comparison and the one of `meets` agree in exact arithmetic but can round differently, so at the
     // threshold the verdict decides: a met threshold never shows less than `0,80`, a missed one never `0,80`.
-    if meets(krummi, voron) {
+    if meets(krummi, reference) {
         hundredths = hundredths.max(80);
     } else {
         // A missed threshold is a ratio below 0.80, so only a rounding error can have reached 80.
