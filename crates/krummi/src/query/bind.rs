@@ -96,12 +96,14 @@ pub(crate) struct Bound {
     pub schema_state: u64,
     pub index_state: u64,
     pub columns: Vec<BoundColumn>,
+    /// The comparison kinds of the columns, in schema order, shared by the executions.
+    pub kinds: std::sync::Arc<[ColumnKind]>,
     pub predicate: Option<Pred>,
     /// How many `in` expressions the predicate has: each has its slot of lists.
     pub lists: usize,
     pub output: BoundOutput,
     pub params: Vec<ParamType>,
-    pub result: Vec<ResultColumn>,
+    pub result: std::sync::Arc<[ResultColumn]>,
     /// The columns the query uses, by their names' bytes, with their identities: the `bind` of the query.
     pub used: Vec<(String, u64)>,
     pub paths: NodePaths,
@@ -278,7 +280,9 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         .as_ref()
         .map(|f| compile(&normalize(&f.predicate), &position, prefix, &mut lists));
     let (output, result) = bind_output(query, &columns, &position, prefix);
+    let kinds = columns.iter().map(|c| c.kind).collect();
     Ok(Bound {
+        kinds,
         table_id: schema.table_id(),
         schema_state: schema.schema_state(),
         index_state: schema.index_state(),
@@ -287,7 +291,7 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         lists,
         output,
         params: query.params.iter().map(|p| p.ty).collect(),
-        result,
+        result: result.into(),
         used,
         paths: prefixed(paths, prefix),
     })

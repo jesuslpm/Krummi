@@ -63,7 +63,7 @@ pub struct Cursor<'t> {
     bound: Arc<Bound>,
     args: Vec<Arg>,
     lists: Vec<Option<Vec<Value<'static>>>>,
-    kinds: Vec<ColumnKind>,
+    kinds: Arc<[ColumnKind]>,
     /// How the source's rows hold the table's columns.
     columns: Columns,
     rows: Vec<RawRow<'t>>,
@@ -117,7 +117,7 @@ fn sort_keys(keys: &[BoundKey], bound: &Bound) -> Vec<(usize, KeyColumn)> {
 impl<'t> Cursor<'t> {
     pub(crate) fn new(exec: Execution<'t>, table: Rc<dyn TableAccess<'t> + 't>) -> Cursor<'t> {
         let bound = exec.bound;
-        let kinds = bound.columns.iter().map(|c| c.kind).collect();
+        let kinds = Arc::clone(&bound.kinds);
         let (stage, map) = match &bound.output {
             BoundOutput::Aggregate(aggregates) => (
                 Stage::ToAggregate {
@@ -169,7 +169,7 @@ impl<'t> Cursor<'t> {
             }
         };
         Cursor {
-            result: bound.result.clone().into(),
+            result: Arc::clone(&bound.result),
             batch_rows: exec.batch_rows,
             control: exec.control,
             stage,

@@ -216,7 +216,7 @@ impl Statement {
             .expect("not poisoned")
             .bound
             .result
-            .clone()
+            .to_vec()
     }
 
     /// The identities it bound, by the names of its columns (its `bind`) and the table's identity.
@@ -248,14 +248,15 @@ impl Statement {
         args: &Args,
         options: &ExecuteOptions,
     ) -> Result<Cursor<'t>> {
-        self.run(tx, args, options, None).map(|(cursor, _)| cursor)
+        self.run(tx, args, options, None, false)
+            .map(|(cursor, _)| cursor)
     }
 
     /// A test hook, not part of the interface (AC-CS1, AC-CU15): the paths the planner considers for `args` in `tx`,
     /// with their costs, whether each gives the order asked for, and which it chooses.
     #[doc(hidden)]
     pub fn considered(&self, tx: &dyn QueryTx, args: &Args) -> Result<Vec<Considered>> {
-        self.run(tx, args, &ExecuteOptions::default(), None)
+        self.run(tx, args, &ExecuteOptions::default(), None, true)
             .map(|(_, considered)| considered)
     }
 
@@ -269,7 +270,7 @@ impl Statement {
         options: &ExecuteOptions,
         alternative: usize,
     ) -> Result<Cursor<'t>> {
-        self.run(tx, args, options, Some(alternative))
+        self.run(tx, args, options, Some(alternative), false)
             .map(|(cursor, _)| cursor)
     }
 
@@ -279,6 +280,7 @@ impl Statement {
         args: &Args,
         options: &ExecuteOptions,
         forced: Option<usize>,
+        explain: bool,
     ) -> Result<(Cursor<'t>, Vec<Considered>)> {
         let start = Instant::now();
         if tx.store_id() != self.store || args.store != self.store {
@@ -349,7 +351,6 @@ impl Statement {
         } else {
             None
         };
-        let schema = table.schema()?.into_owned();
         let samples = tx.samples();
         let chosen = if row_count.is_some() {
             None
@@ -362,12 +363,12 @@ impl Statement {
             let chosen = choose(
                 &compiled.candidates,
                 bound,
-                &schema,
                 &*table,
                 &kept,
                 &in_values,
                 &mut planning,
                 forced,
+                explain,
             )
             .map_err(|e| control.store_error(e))?;
             // Planning that may have waited for a sample (the store read one while it planned, this call's or another's)
@@ -385,7 +386,7 @@ impl Statement {
         let (source, columns, ordered) = match chosen {
             Some(chosen) => {
                 let ordered = chosen.ordered;
-                let (source, columns) = source(chosen, bound, Rc::clone(&table), &schema);
+                let (source, columns) = source(chosen, &compiled.candidates, Rc::clone(&table));
                 (source, columns, ordered)
             }
             None => (empty_source(), Columns::Table, true),

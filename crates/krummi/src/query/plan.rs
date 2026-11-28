@@ -57,6 +57,8 @@ enum Point {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Keyed {
     index: Option<usize>,
+    /// The index's name, for its scans.
+    index_name: Option<String>,
     /// The key columns of the path, as their elements are encoded, with their schema positions.
     key: Vec<(usize, KeyColumn)>,
     prefix: Vec<Point>,
@@ -127,6 +129,10 @@ pub(crate) struct Candidate {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Candidates {
     pub list: Vec<Candidate>,
+    /// The description of each candidate, for the test hook of the planner.
+    descriptions: Vec<String>,
+    /// The primary key's columns, for unions and intersections.
+    primary: Vec<(usize, KeyColumn)>,
     /// The leaves of the predicate's top-level conjunction.
     leaves: usize,
 }
@@ -282,6 +288,7 @@ fn keyed(leaves: &[&Pred], key: Vec<(usize, KeyColumn)>, index: Option<usize>) -
     }
     Keyed {
         index,
+        index_name: None,
         key,
         prefix,
         lower,
@@ -381,8 +388,12 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         });
     }
     let mut keyed_paths = Vec::new();
+    let named = |mut k: Keyed| {
+        k.index_name = k.index.map(|i| schema.indexes()[i].name.clone());
+        k
+    };
     for index in std::iter::once(None).chain((0..schema.indexes().len()).map(Some)) {
-        let mut k = keyed(&leaves, key_columns(bound, schema, index), index);
+        let mut k = named(keyed(&leaves, key_columns(bound, schema, index), index));
         if let Some(i) = index {
             k.covering = covering(bound, schema, i);
         }
@@ -411,7 +422,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
             let leaves = conjunction(Some(branch));
             let best = std::iter::once(None)
                 .chain((0..schema.indexes().len()).map(Some))
-                .map(|index| keyed(&leaves, key_columns(bound, schema, index), index))
+                .map(|index| named(keyed(&leaves, key_columns(bound, schema, index), index)))
                 .filter(|k| !k.consumed.is_empty())
                 .max_by_key(|k| (k.prefix.len(), k.consumed.len()));
             match best {
@@ -444,8 +455,11 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
             }
         }
     }
+    let descriptions = list.iter().map(|c| c.access.describe(schema)).collect();
     Candidates {
         list,
+        descriptions,
+        primary: key_columns(bound, schema, None),
         leaves: leaves.len(),
     }
 }
@@ -824,7 +838,7 @@ fn estimate_rows(
     k: &Keyed,
     ranges: &Ranges,
     table: &dyn TableAccess<'_>,
-    names: &[String],
+    columns: &[super::bind::BoundColumn],
     rows: f64,
     planning: &mut Planning<'_>,
 ) -> Result<f64> {
@@ -844,7 +858,7 @@ fn estimate_rows(
             let pairs: Vec<(&str, Value<'_>)> = prefix
                 .iter()
                 .enumerate()
-                .map(|(i, v)| (names[k.key[i].0].as_str(), v.reborrow()))
+                .map(|(i, v)| (columns[k.key[i].0].name.as_str(), v.reborrow()))
                 .collect();
             let condition = if pairs.len() == 1 {
                 let (column, value) = pairs.into_iter().next().expect("one");
@@ -865,7 +879,7 @@ fn estimate_rows(
         && (!matches!(ranges.lower, Bound::Unbounded) || !matches!(ranges.upper, Bound::Unbounded))
         && planning.allow()?
     {
-        let column = names[k.key[used].0].as_str();
+        let column = columns[k.key[used].0].name.as_str();
         let range = table.estimate(&Condition::Range {
             column,
             lower: ranges.lower.clone(),
@@ -890,15 +904,14 @@ pub(crate) struct Chosen {
 pub(crate) fn choose(
     candidates: &Candidates,
     bound: &BoundQuery,
-    schema: &TableSchema,
     table: &dyn TableAccess<'_>,
     args: &[Arg],
     lists: &[Option<Vec<Value<'static>>>],
     planning: &mut Planning<'_>,
     forced: Option<usize>,
+    explain: bool,
 ) -> Result<Chosen> {
-    let kinds: Vec<ColumnKind> = bound.columns.iter().map(|c| c.kind).collect();
-    let names: Vec<String> = bound.columns.iter().map(|c| c.name.clone()).collect();
+    let kinds = &bound.kinds;
     let limit = match &bound.output {
         BoundOutput::Rows {
             count: Some(c),
@@ -927,7 +940,7 @@ pub(crate) fn choose(
         let mut all = Vec::new();
         let mut empty = false;
         for k in &paths {
-            match ranges(k, &kinds, args, lists) {
+            match ranges(k, kinds, args, lists) {
                 Some(r) => all.push(r),
                 None => {
                     empty = true;
@@ -971,26 +984,44 @@ pub(crate) fn choose(
                         None => {
                             let read = match &c.access {
                                 Access::FullScan { .. } => rows * ROW,
-                                Access::Keyed(k) => {
-                                    keyed_cost(k, &options[i].1[0], table, &names, rows, planning)?
-                                }
+                                Access::Keyed(k) => keyed_cost(
+                                    k,
+                                    &options[i].1[0],
+                                    table,
+                                    &bound.columns,
+                                    rows,
+                                    planning,
+                                )?,
                                 Access::Union(ks) => {
                                     let mut sum = 0.0;
                                     for (k, r) in ks.iter().zip(&options[i].1) {
-                                        sum += keyed_cost(k, r, table, &names, rows, planning)?;
+                                        sum += keyed_cost(
+                                            k,
+                                            r,
+                                            table,
+                                            &bound.columns,
+                                            rows,
+                                            planning,
+                                        )?;
                                     }
                                     sum
                                 }
                                 Access::Intersect(a, b) => {
-                                    keyed_cost(a, &options[i].1[0], table, &names, rows, planning)?
-                                        + keyed_cost(
-                                            b,
-                                            &options[i].1[1],
-                                            table,
-                                            &names,
-                                            rows,
-                                            planning,
-                                        )?
+                                    keyed_cost(
+                                        a,
+                                        &options[i].1[0],
+                                        table,
+                                        &bound.columns,
+                                        rows,
+                                        planning,
+                                    )? + keyed_cost(
+                                        b,
+                                        &options[i].1[1],
+                                        table,
+                                        &bound.columns,
+                                        rows,
+                                        planning,
+                                    )?
                                 }
                             };
                             let read = match limit {
@@ -1016,17 +1047,22 @@ pub(crate) fn choose(
             }
         },
     };
-    let considered = candidates
-        .list
-        .iter()
-        .enumerate()
-        .map(|(i, c)| Considered {
-            description: c.access.describe(schema),
-            cost: options[i].0.unwrap_or(f64::NAN),
-            ordered: c.ordered,
-            chosen: i == chosen,
-        })
-        .collect();
+    // The considered paths are written only for the test hook, not at every execution.
+    let considered = if explain {
+        candidates
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Considered {
+                description: candidates.descriptions[i].clone(),
+                cost: options[i].0.unwrap_or(f64::NAN),
+                ordered: c.ordered,
+                chosen: i == chosen,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (_, ranges, ordered, _) = options.swap_remove(chosen);
     Ok(Chosen {
         access: candidates.list[chosen].access.clone(),
@@ -1041,7 +1077,7 @@ fn keyed_cost(
     k: &Keyed,
     r: &Ranges,
     table: &dyn TableAccess<'_>,
-    names: &[String],
+    columns: &[super::bind::BoundColumn],
     rows: f64,
     planning: &mut Planning<'_>,
 ) -> Result<f64> {
@@ -1051,7 +1087,7 @@ fn keyed_cost(
     if r.points {
         return Ok(r.prefixes.len() as f64 * LOOKUP);
     }
-    let n = estimate_rows(k, r, table, names, rows, planning)?;
+    let n = estimate_rows(k, r, table, columns, rows, planning)?;
     let per = match (k.index, &k.covering) {
         (None, _) => ROW,
         (Some(_), Some(_)) => ENTRY,
@@ -1257,7 +1293,6 @@ fn keyed_source<'t>(
     k: &Keyed,
     ranges: Ranges,
     table: &Rc<dyn TableAccess<'t> + 't>,
-    schema: &TableSchema,
 ) -> (Box<dyn Source<'t> + 't>, Columns) {
     let columns = match &k.covering {
         Some(map) => Columns::Entry(map.clone()),
@@ -1265,7 +1300,7 @@ fn keyed_source<'t>(
     };
     let source = KeyedScan {
         table: Rc::clone(table),
-        index: k.index.map(|i| schema.indexes()[i].name.clone()),
+        index: k.index_name.clone(),
         covering: k.covering.is_some(),
         reverse: k.reverse,
         ranges,
@@ -1278,12 +1313,11 @@ fn keyed_source<'t>(
 /// The source of the chosen path over `table`, and how its rows hold the columns.
 pub(crate) fn source<'t>(
     chosen: Chosen,
-    bound: &BoundQuery,
+    candidates: &Candidates,
     table: Rc<dyn TableAccess<'t> + 't>,
-    schema: &TableSchema,
 ) -> (Box<dyn Source<'t> + 't>, Columns) {
     let mut ranges = chosen.ranges.into_iter();
-    let key = key_columns(bound, schema, None);
+    let key = candidates.primary.clone();
     match chosen.access {
         Access::FullScan { reverse } => (
             Box::new(FullScan {
@@ -1293,11 +1327,11 @@ pub(crate) fn source<'t>(
             }),
             Columns::Table,
         ),
-        Access::Keyed(k) => keyed_source(&k, ranges.next().expect("its ranges"), &table, schema),
+        Access::Keyed(k) => keyed_source(&k, ranges.next().expect("its ranges"), &table),
         Access::Union(ks) => {
             let sources = ks
                 .iter()
-                .map(|k| keyed_source(k, ranges.next().expect("its ranges"), &table, schema))
+                .map(|k| keyed_source(k, ranges.next().expect("its ranges"), &table))
                 .collect();
             (
                 Box::new(Union {
@@ -1310,9 +1344,9 @@ pub(crate) fn source<'t>(
             )
         }
         Access::Intersect(a, b) => {
-            let first = keyed_source(&a, ranges.next().expect("its ranges"), &table, schema);
+            let first = keyed_source(&a, ranges.next().expect("its ranges"), &table);
             let (second, second_columns) =
-                keyed_source(&b, ranges.next().expect("its ranges"), &table, schema);
+                keyed_source(&b, ranges.next().expect("its ranges"), &table);
             (
                 Box::new(Intersect {
                     first: Some(first),
