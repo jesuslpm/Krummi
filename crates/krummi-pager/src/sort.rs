@@ -120,7 +120,9 @@ impl<'p> SortFiles<'p> {
     pub fn create(&mut self) -> Result<SortWriter<'p>> {
         self.files += 1;
         let path = self.dir.join(format!("{}.{:010}", self.name, self.files));
-        // Another sort may remove the folder, empty, between creating it and creating the file: then again.
+        // Another sort may remove the folder, empty, between creating it and creating the file: then again, a few times,
+        // which bounds a race between sorts that each create and remove the folder.
+        const TRIES: u32 = 8;
         let mut tries = 0;
         let file = loop {
             match sys::create_sort_dir(&self.dir) {
@@ -131,7 +133,7 @@ impl<'p> SortFiles<'p> {
             }
             match sys::create_sort_file(&path) {
                 Ok(file) => break file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && tries < 8 => tries += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && tries < TRIES => tries += 1,
                 Err(e) => return Err(self.owner.create_error(e)),
             }
         };

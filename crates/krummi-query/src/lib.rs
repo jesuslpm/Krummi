@@ -240,8 +240,9 @@ pub fn execute<'t>(
 
 /// Sets `args` from a JSON array of values (the form of `args` in `execution/1`), each at `/args/i` in its errors.
 pub fn set_args(args: &mut Args, values: impl AsRef<[u8]>) -> Result<()> {
-    // The values are no query document: no budget of a document applies to them (a list for `in` may be long), and
-    // their nesting has only the JSON ceiling.
+    // The values are no query document: no budget of a document applies to them (a list for `in` may be long; the
+    // caller already holds their bytes), their nesting has only the JSON ceiling of the reader, and reading values
+    // plans nothing, so its planning budget is zero.
     let budgets = DocumentBudgets {
         document_bytes: u64::MAX,
         depth: u64::MAX,

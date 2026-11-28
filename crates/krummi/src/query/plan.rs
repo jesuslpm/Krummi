@@ -807,9 +807,9 @@ pub(crate) struct Planning<'c> {
 }
 
 impl Planning<'_> {
-    /// Counts one estimate: whether the budget allows it, after checking the cancellation and the deadline.
+    /// Counts one estimate: whether the budget allows it, after checking the cancellation.
     fn allow(&mut self) -> Result<bool> {
-        self.control.check()?;
+        self.control.check_cancel()?;
         if self.work >= self.budget {
             return Ok(false);
         }
@@ -854,8 +854,12 @@ fn estimate_rows(
             };
             total += table.estimate(&condition)?.rows;
         }
-        let estimated = estimated.max(1) as f64;
-        fraction = (total / estimated * ranges.prefixes.len() as f64 / rows).min(1.0);
+        // Without any estimate, the planning budget spent, the path counts as reading the whole table.
+        fraction = if estimated == 0 {
+            1.0
+        } else {
+            (total / estimated as f64 * ranges.prefixes.len() as f64 / rows).min(1.0)
+        };
     }
     if used < k.key.len()
         && (!matches!(ranges.lower, Bound::Unbounded) || !matches!(ranges.upper, Bound::Unbounded))

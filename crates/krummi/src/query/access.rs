@@ -22,6 +22,8 @@ pub trait QueryTx {
     fn store_id(&self) -> u64;
     /// The store's query state.
     fn queries(&self) -> &super::QueryShared;
+    /// How many samples of statistics the store read so far: one taken while planning is a wait (CU14).
+    fn samples(&self) -> u64;
     /// The table `name`, with the failures of opening it.
     fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>>;
     /// The folder of the store, `None` for a temporary one: whether an execution can spill (CU17).
@@ -159,6 +161,9 @@ impl QueryTx for ReadTransaction<'_> {
     fn queries(&self) -> &super::QueryShared {
         &self.store.queries
     }
+    fn samples(&self) -> u64 {
+        self.store.statistics.samples()
+    }
     fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>> {
         let table = {
             let mut tables = self.query_tables.lock().expect("not poisoned");
@@ -243,6 +248,9 @@ impl QueryTx for WriteTransaction<'_> {
     }
     fn queries(&self) -> &super::QueryShared {
         &self.store.queries
+    }
+    fn samples(&self) -> u64 {
+        self.store.statistics.samples()
     }
     fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>> {
         let table = self.open_table(name)?;

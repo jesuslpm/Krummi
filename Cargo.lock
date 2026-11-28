@@ -1111,6 +1111,7 @@ name = "krummi-query"
 version = "0.1.0"
 dependencies = [
  "krummi",
+ "krummi-pager",
  "serde",
  "serde_json",
  "tempfile",

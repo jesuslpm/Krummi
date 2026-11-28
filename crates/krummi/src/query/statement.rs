@@ -350,6 +350,7 @@ impl Statement {
             None
         };
         let schema = table.schema()?.into_owned();
+        let samples = tx.samples();
         let chosen = if row_count.is_some() {
             None
         } else {
@@ -369,8 +370,11 @@ impl Statement {
                 forced,
             )
             .map_err(|e| control.store_error(e))?;
-            // Planning may have waited for a sample: its deadline and cancellation count from the call (CU14).
-            control.check()?;
+            // Planning that waited for a sample fails the call when its deadline passed or its token was cancelled in
+            // the wait (CU14); otherwise they show at the first read.
+            if tx.samples() != samples {
+                control.check()?;
+            }
             Some(chosen)
         };
         let considered = chosen

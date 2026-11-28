@@ -254,3 +254,50 @@ fn ac_cu8_a_temporary_store_fails_past_its_memory_without_files() {
     assert_eq!(q.path.as_deref(), Some("/root"));
     assert_eq!(q.found, Some(krummi::Detail::text("memory_bytes")));
 }
+
+#[test]
+fn ac_cu8_more_runs_than_a_merge_reads_merge_in_passes_and_leave_no_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store(tmp.path());
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, BY_K).unwrap();
+    let args = statement.args();
+    // 64 KiB: runs of about 64 KiB, merged two at a time.
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(64 << 10),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    let got = rows(&mut cursor);
+    drop(cursor);
+    assert_eq!(ks(&got), (0..ROWS).rev().collect::<Vec<_>>());
+    assert_eq!(sort_files(tmp.path()), None);
+}
+
+#[test]
+fn ac_cs6_a_spill_past_its_budget_fails_at_the_sort_and_removes_its_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store(tmp.path());
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, BY_K).unwrap();
+    let args = statement.args();
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(256 << 10),
+            spill_bytes: Some(300_000),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    let error = cursor.next_batch().err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    let q = error.query().unwrap();
+    assert_eq!(q.found, Some(krummi::Detail::text("spill_bytes")));
+    assert_eq!(q.path.as_deref(), Some("/root"));
+    drop(cursor);
+    assert_eq!(sort_files(tmp.path()), None);
+}

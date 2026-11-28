@@ -130,7 +130,8 @@ fn first_run(dir: &Path) -> PathBuf {
         .expect("a first run")
 }
 
-/// The bytes before the data of each block of a file of the sort: its length and its checksum.
+/// The bytes before the data of each block of a file of the sort: its length and its checksum, as `BLOCK_HEADER` of
+/// `krummi-pager/src/sort.rs` writes them.
 const BLOCK_HEADER: usize = 12;
 
 fn sort_dir(folder: &Path) -> PathBuf {

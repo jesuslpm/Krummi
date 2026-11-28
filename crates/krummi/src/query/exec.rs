@@ -88,14 +88,17 @@ impl Control {
         Ok(())
     }
 
-    /// The memory kept now.
-    pub(crate) fn memory(&self) -> u64 {
-        self.memory
-    }
-
     /// Gives back `bytes` of the memory kept.
     pub(crate) fn release(&mut self, bytes: u64) {
         self.memory = self.memory.saturating_sub(bytes);
+    }
+
+    /// The cancellation alone.
+    pub(crate) fn check_cancel(&self) -> Result<()> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(cancelled());
+        }
+        Ok(())
     }
 
     /// The cancellation, then the deadline (CU16).
@@ -113,6 +116,8 @@ impl Control {
     #[inline]
     pub(crate) fn examine(&mut self) -> Result<()> {
         self.examined += 1;
+        #[cfg(feature = "test-hooks")]
+        testing::examined(self.examined);
         if self.rows_limit.is_some_and(|limit| self.examined > limit) {
             self.check()?;
             return Err(exceeded(
@@ -424,4 +429,36 @@ pub(crate) fn value_bytes(value: &Value<'_>) -> usize {
             Value::Json(j) => j.as_bytes().len(),
             _ => 0,
         }
+}
+
+/// A test hook, not part of the interface (AC-CU12): cancels a token when this thread's execution has examined a number
+/// of rows, so that a test sees where the execution notices it.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod testing {
+    use std::cell::RefCell;
+
+    use super::CancelToken;
+
+    thread_local! {
+        static AT: RefCell<Option<(u64, CancelToken)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f`, cancelling `token` when an execution of this thread examines its row number `rows`.
+    pub fn with_cancel_at<R>(rows: u64, token: CancelToken, f: impl FnOnce() -> R) -> R {
+        AT.with(|at| *at.borrow_mut() = Some((rows, token)));
+        let result = f();
+        AT.with(|at| *at.borrow_mut() = None);
+        result
+    }
+
+    pub(super) fn examined(n: u64) {
+        AT.with(|at| {
+            if let Some((rows, token)) = &*at.borrow()
+                && *rows == n
+            {
+                token.cancel();
+            }
+        });
+    }
 }

@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
 
-use krummi_pager::{SortFiles, SortReader, SortRun};
+use krummi_pager::{SortFiles, SortReader, SortRun, SortWriter};
 
 use crate::Result;
 use crate::table::key::KeyColumn;
@@ -30,6 +30,8 @@ pub(crate) struct SpillPlace {
 const ROW_OVERHEAD: usize = 64;
 /// The most runs a merge reads at once; more are merged in passes.
 const MERGE_WAYS: usize = 64;
+/// The bytes of the buffer of each file a merge reads, for the ways that fit in the memory budget.
+const FILE_BUFFER: u64 = 64 << 10;
 
 /// A sort of the rows of an execution.
 pub(crate) struct Sorter {
@@ -94,10 +96,10 @@ impl Sorter {
             .map(|&at| columns.value(row, at).into_owned())
             .collect();
         let bytes = cost(&key, &values);
-        // A sort that can spill does so before its memory runs out (CS8).
+        // A sort that can spill does so before its own memory reaches the budget (CS8).
         if self.spill.is_some()
             && !self.rows.is_empty()
-            && control.memory().saturating_add(bytes as u64) > self.budgets.memory_bytes
+            && (self.memory + bytes) as u64 > self.budgets.memory_bytes
         {
             self.spill_run(control)?;
         }
@@ -136,17 +138,10 @@ impl Sorter {
         control.tick()
     }
 
-    /// A failure of the spill's files, at the sort's path (CU19): the class of the failure, its execution's only.
-    fn at(&self, error: crate::Error) -> crate::Error {
-        match error {
-            crate::Error::Query(_) => error,
-            error => krummi_pager::QueryError::engine(error, Some(self.path.clone())).into(),
-        }
-    }
-
     /// Writes the rows in memory, sorted, as a run, and gives their memory back.
     fn spill_run(&mut self, control: &mut Control) -> Result<()> {
-        self.write_run(control).map_err(|e| self.at(e))
+        let path = self.path.clone();
+        self.write_run(control).map_err(|e| at(&path, e))
     }
 
     fn write_run(&mut self, control: &mut Control) -> Result<()> {
@@ -164,16 +159,13 @@ impl Sorter {
             .files
             .get_or_insert_with(|| SortFiles::for_query(&folder));
         let mut writer = files.create()?;
-        let mut record = Vec::new();
+        let mut payload = Vec::new();
         let rows = std::mem::take(&mut self.rows);
         for (key, values) in &rows {
-            record.clear();
-            record.extend_from_slice(&(key.len() as u32).to_le_bytes());
-            record.extend_from_slice(key);
-            encode_row(values, &mut record);
-            writer.write(&(record.len() as u32).to_le_bytes())?;
-            writer.write(&record)?;
-            self.count_spilled(4 + record.len() as u64, control)?;
+            payload.clear();
+            encode_row(values, &mut payload);
+            let written = write_record(&mut writer, key, &payload)?;
+            self.count_spilled(written, control)?;
         }
         self.runs.push(writer.finish()?);
         control.release(self.memory as u64);
@@ -184,11 +176,7 @@ impl Sorter {
     /// The rows in order, each its projected values.
     pub(crate) fn finish<'t>(self, control: &mut Control) -> Result<SortedRows<'t>> {
         let path = self.path.clone();
-        let at = |error: crate::Error| match error {
-            crate::Error::Query(_) => error,
-            error => krummi_pager::QueryError::engine(error, Some(path.clone())).into(),
-        };
-        self.merge(control).map_err(at)
+        self.merge(control).map_err(|e| at(&path, e))
     }
 
     fn merge<'t>(mut self, control: &mut Control) -> Result<SortedRows<'t>> {
@@ -203,25 +191,25 @@ impl Sorter {
         if !self.rows.is_empty() {
             self.spill_run(control)?;
         }
+        // The files a merge reads at once: as many buffers as fit in the memory budget, at least two.
+        let ways = usize::try_from(self.budgets.memory_bytes / (2 * FILE_BUFFER))
+            .unwrap_or(MERGE_WAYS)
+            .clamp(2, MERGE_WAYS);
         let mut files = self.files.take().expect("files of the runs");
         let mut runs = std::mem::take(&mut self.runs);
-        // Merges of at most MERGE_WAYS runs until one merge reads them all.
-        while runs.len() > MERGE_WAYS {
-            let group: Vec<SortRun> = runs.drain(..MERGE_WAYS).collect();
+        // Merges of at most `ways` runs until one merge reads them all.
+        while runs.len() > ways {
+            let group: Vec<SortRun> = runs.drain(..ways).collect();
             let mut merged = Merge::new(&files, &group)?;
             let mut writer = files.create()?;
             let mut n = 0u64;
             while n < self.keep {
-                let Some((key, payload)) = merged.next_record()? else {
+                let Some((key, payload, _)) = merged.next_record()? else {
                     break;
                 };
                 n += 1;
-                let len = 4 + key.len() + payload.len();
-                writer.write(&(len as u32).to_le_bytes())?;
-                writer.write(&(key.len() as u32).to_le_bytes())?;
-                writer.write(&key)?;
-                writer.write(&payload)?;
-                self.count_spilled(4 + len as u64, control)?;
+                let written = write_record(&mut writer, &key, &payload)?;
+                self.count_spilled(written, control)?;
             }
             drop(merged);
             for run in group {
@@ -239,9 +227,55 @@ impl Sorter {
     }
 }
 
+/// A failure of a sort's files, at the sort's path (CU19): of its class, and its execution's only. A query error
+/// already has its place.
+fn at(path: &str, error: crate::Error) -> crate::Error {
+    match error {
+        crate::Error::Query(_) => error,
+        error => krummi_pager::QueryError::engine(error, Some(path.into())).into(),
+    }
+}
+
 fn cost(key: &[u8], values: &[Value<'static>]) -> usize {
     ROW_OVERHEAD + key.len() + values.iter().map(value_bytes).sum::<usize>()
 }
+
+/// The bytes of the length of a record and of the length of its key.
+const LENGTH: usize = 4;
+
+/// Writes one record of a run: its length, then its key's length, its key and its payload. Returns the bytes written.
+fn write_record(writer: &mut SortWriter<'_>, key: &[u8], payload: &[u8]) -> Result<u64> {
+    let len = LENGTH + key.len() + payload.len();
+    writer.write(&(len as u32).to_le_bytes())?;
+    writer.write(&(key.len() as u32).to_le_bytes())?;
+    writer.write(key)?;
+    writer.write(payload)?;
+    Ok((LENGTH + len) as u64)
+}
+
+/// Reads the next record of a run, as [`write_record`] wrote it: its key and its payload, or `None` at the run's end.
+fn read_record(reader: &mut SortReader) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut len = [0u8; LENGTH];
+    if !reader.read(&mut len)? {
+        return Ok(None);
+    }
+    let len = u64::from(u32::from_le_bytes(len));
+    if len < LENGTH as u64 || len > reader.left() {
+        return Err(reader.malformed());
+    }
+    let mut record = vec![0u8; len as usize];
+    reader.read_rest(&mut record)?;
+    let key_len = u32::from_le_bytes(record[..LENGTH].try_into().expect("4 bytes")) as usize;
+    if LENGTH + key_len > record.len() {
+        return Err(reader.malformed());
+    }
+    let payload = record.split_off(LENGTH + key_len);
+    let key = record.split_off(LENGTH);
+    Ok(Some((key, payload)))
+}
+
+/// A record out of a merge: its key, its payload and its run.
+type Record = (Vec<u8>, Vec<u8>, usize);
 
 /// A record at the head of a run: its key, the run, and its payload.
 type Head = Reverse<(Vec<u8>, usize, Vec<u8>)>;
@@ -268,34 +302,19 @@ impl Merge {
 
     /// Reads the next record of run `at` into the heads.
     fn advance(&mut self, at: usize) -> Result<()> {
-        let reader = &mut self.readers[at];
-        let mut len = [0u8; 4];
-        if !reader.read(&mut len)? {
-            return Ok(());
+        if let Some((key, payload)) = read_record(&mut self.readers[at])? {
+            self.heads.push(Reverse((key, at, payload)));
         }
-        let len = u64::from(u32::from_le_bytes(len));
-        if len < 4 || len > reader.left() {
-            return Err(reader.malformed());
-        }
-        let mut record = vec![0u8; len as usize];
-        reader.read_rest(&mut record)?;
-        let key_len = u32::from_le_bytes(record[..4].try_into().expect("4 bytes")) as usize;
-        if 4 + key_len > record.len() {
-            return Err(reader.malformed());
-        }
-        let payload = record.split_off(4 + key_len);
-        let key = record.split_off(4);
-        self.heads.push(Reverse((key, at, payload)));
         Ok(())
     }
 
-    /// The next record in key order: its key and its payload.
-    fn next_record(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    /// The next record in key order: its key, its payload and its run.
+    fn next_record(&mut self) -> Result<Option<Record>> {
         let Some(Reverse((key, at, payload))) = self.heads.pop() else {
             return Ok(None);
         };
         self.advance(at)?;
-        Ok(Some((key, payload)))
+        Ok(Some((key, payload, at)))
     }
 }
 
@@ -315,28 +334,19 @@ impl Iterator for MergedRows {
             return None;
         }
         self.left -= 1;
-        match self.merge.next_record() {
-            Ok(Some((_, payload))) => Some(decode_row(&payload).ok_or_else(|| {
-                let error = self
-                    .merge
-                    .readers
-                    .first()
-                    .map(SortReader::malformed)
-                    .expect("a run");
-                krummi_pager::QueryError::engine(error, Some(self.path.clone())).into()
-            })),
+        let row = match self.merge.next_record() {
+            Ok(Some((_, payload, run))) => {
+                decode_row(&payload).ok_or_else(|| self.merge.readers[run].malformed())
+            }
             Ok(None) => {
                 self.left = 0;
-                None
+                return None;
             }
-            Err(error) => {
-                self.left = 0;
-                Some(Err(krummi_pager::QueryError::engine(
-                    error,
-                    Some(self.path.clone()),
-                )
-                .into()))
-            }
+            Err(error) => Err(error),
+        };
+        if row.is_err() {
+            self.left = 0;
         }
+        Some(row.map_err(|e| at(&self.path, e)))
     }
 }

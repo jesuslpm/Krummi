@@ -22,6 +22,8 @@ mod statement;
 pub use access::{QueryTx, TableAccess};
 pub use bind::{ResultColumn, normalized};
 pub use cursor::{Batch, Cursor, Row};
+#[cfg(feature = "test-hooks")]
+pub use exec::testing;
 pub use limits::{
     CancelToken, DEFAULT_BATCH_ROWS, DocumentBudgets, EXECUTION_BUDGETS, ExecuteOptions,
     ExecutionBudgets, ExecutionLimits, JSON_NESTING, MAX_BATCH_ROWS, PrepareLimits, QueryLimits,

@@ -413,6 +413,8 @@ impl Reader<'_> {
             .and_then(|n| self.chain(n, &top.at("root"), &mut refs));
         let bind = top.get("bind").and_then(|n| self.bind(n, &top.at("bind")));
         let params = params?;
+        // A chain that failed did not collect all its references: its failure is the document's.
+        chain.as_ref()?;
         // References and parameters, now that both are known.
         let mut used = vec![false; params.len()];
         for r in &refs.params {

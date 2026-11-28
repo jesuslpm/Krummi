@@ -61,10 +61,10 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
 | T2 | S1: typed query model, binding, types, normalization (CU2, CU3, CU5, CU7–CU10, CU12, CU13) | inline; the exact sums of CU12 delegated (writer reason: parallel unit, L4) | code done, ACs pending in T4–T9 | `98d2e68` |
 | T3 | S1: `krummi-query` crate, dependency check (CS11, AC-CS9), D12 annotation; JSON reading and writing, codes and paths, value forms, rewrite (CU2–CU6, CU19, CU20), AC-CU1, AC-CU2, AC-CU9, AC-CS2, AC-CS7, AC-CS12 | inline | code done, ACs and the dependency check pending | `f38bf0e` |
 | T4 | S1: executor and cursor without the planner (full scan, filter, sort in memory, top-k, limit, project, aggregates with exact sums), AC-CU4–AC-CU7, AC-CU11, AC-CS8, AC-CS10 | inline | pending | |
-| T5 | S1: limits, cancellation, deadlines, rows examined, `in` budget, options at open, prepare and execute (CU14, CU16), AC-CU12, AC-CS6 | inline | pending | |
-| T6 | S1: spill (CU17, CU18, P3, IX2), AC-CU8, AC-CU13 | inline | pending | |
+| T5 | S1: limits, cancellation, deadlines, rows examined, `in` budget, options at open, prepare and execute (CU14, CU16), AC-CU11, AC-CU12, AC-CU17, AC-CS5, AC-CS6 | inline | done (AC-CS6's counting allocator pending) | next commits |
+| T6 | S1: spill (CU17, CU18, P3, IX2), AC-CU8, AC-CU13 | inline | done | `503d308` |
 | T7 | S1: planner, plan cache, re-planning (CU21, CS5), AC-CU15, AC-CU17, AC-CS1, AC-CS4, AC-CS5 | inline | planner, cache, AC-CU15 and AC-CS1 done; AC-CU17, AC-CS4, AC-CS5 pending | `5850284` |
-| T8 | S1: statements across transactions and stores, invalidation (CU13, CU14), AC-CU10, AC-CS11, AC-CS13 | inline | pending | |
+| T8 | S1: statements across transactions and stores, invalidation (CU13, CU14), AC-CU10, AC-CS4, AC-CS11, AC-CS13 | inline | done (AC-CS4's lost commit pending) | next commits |
 | T9 | S1: fluent API, `store/1`, validate without executing, JSON Schemas (CU1, CU20), AC-CU3, AC-CU14, AC-CS14 | inline | pending | |
 | T10 | S1: fuzzing as a property test (AC-CS3, CU23) | inline | pending | |
 | T11 | S1, S2: W33–W35, the SQLite comparison, measurements on Windows and Linux (CU22), AC-CU16 | inline | pending | |
@@ -121,3 +121,18 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
   forms (dismissed: `values::read` takes a `u64` only from a JSON string without sign or leading zeros; test added);
   R4 a union or intersection can fail with a tight memory budget where the full scan does not (accepted: what counts as
   an execution's memory is left to the implementation, CS8; their key sets count, so that memory stays bounded).
+- **L8** — `5850284..503d308` (the fixes `a34f7ba` and the spill `503d308`, 1,321 lines), four lenses, run `r8`:
+  assessed `under_budget` and reviewed anyway; approved and acknowledged. Advisories, fixed in the next commit unless
+  said: R4/R3 the spill fired on the whole execution's memory (fixed: on the sort's own); R4 a merge's buffers are not
+  counted (fixed: the ways of a merge are those whose buffers fit in the memory budget, at least two; the buffers stay
+  out of the count, which the implementation chooses, CS8); R2 one wrapper of spill errors in three copies and the
+  record format in three places (fixed: one each), the error of an undecodable payload named the first run (fixed: its
+  own), a bare retry count, a mirrored test constant, a zero planning budget without a note (fixed); R3 a path whose
+  estimates the planning budget left out cost almost nothing (fixed: it counts as reading the whole table); R3 merge
+  passes, the spill budget and four earlier fixes untested (tests added); R1 `set_args` reads values of any size
+  (accepted: the caller already holds the bytes, and the reader's JSON ceiling bounds the nesting). The union's memory
+  of kept keys only has no direct test (its accounting is internal; noted).
+- **L9** — Tests of T5 and T8 found two defects, fixed: a broken node made the structure phase report a spurious
+  `unused_param` (its references were not all read), and the planning check after the estimates failed the call with
+  an expired deadline although no sample was waited for; it now runs only when the store read a sample while planning
+  (CU14), and cancellation alone is checked before each estimate.

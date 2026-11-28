@@ -163,3 +163,78 @@ fn the_plan_cache_drops_its_least_used_entry_and_both_statements_still_run() {
     assert_eq!(run(&all).len(), 5);
     assert_eq!(run(&count), vec![vec![Value::U64(5)]]);
 }
+
+#[test]
+fn a_planning_budget_spent_early_still_gives_an_admissible_result() {
+    let store = numbers(500);
+    let read = store.read().unwrap();
+    let doc = r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}},{"type":"i32"}],
+        "root":{"op":"filter","predicate":{"op":"and","args":[{"op":"in","col":"id","values":{"param":0}},
+        {"op":"eq","col":"n","value":{"param":1}}]},"input":{"op":"scan"}}}"#;
+    for planning in [0, 1, 2, 65_536] {
+        let statement = krummi_query::prepare_with(
+            &read,
+            doc,
+            &krummi::query::PrepareLimits {
+                planning: Some(planning),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut args = statement.args();
+        args.set_list(0, Some((0..100).map(Value::I64).collect()))
+            .unwrap();
+        args.set(1, Value::I32(3)).unwrap();
+        let mut cursor = statement
+            .execute(&read, &args, &ExecuteOptions::default())
+            .unwrap();
+        assert_eq!(rows(&mut cursor).len(), 10, "{planning}");
+    }
+}
+
+#[test]
+fn prepare_checks_its_budgets_before_the_document_and_the_catalog() {
+    let store = numbers(1);
+    let read = store.read().unwrap();
+    let error = krummi_query::prepare_with(
+        &read,
+        r#"{"krummi":"query/1","table":"missing","params":[],"root":{"op":"scan"}}"#,
+        &krummi::query::PrepareLimits {
+            nodes: Some(1 << 20),
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidOptions);
+}
+
+#[test]
+fn set_args_reads_values_longer_than_a_document_budget() {
+    let store = numbers(10);
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"string"}}],
+            "root":{"op":"filter","predicate":{"op":"in","col":"name","values":{"param":0}},"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let mut args = statement.args();
+    let long = format!("[[{}\"row 1\"]]", "\"x\",".repeat(300_000));
+    assert!(long.len() > 1 << 20);
+    krummi_query::set_args(&mut args, &long).unwrap();
+    let mut cursor = statement
+        .execute(
+            &read,
+            &args,
+            &ExecuteOptions {
+                limits: ExecutionLimits {
+                    in_list: Some(1_000_000),
+                    ..ExecutionLimits::default()
+                },
+                ..ExecuteOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(rows(&mut cursor).len(), 1);
+}
