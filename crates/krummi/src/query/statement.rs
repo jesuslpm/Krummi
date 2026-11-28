@@ -105,6 +105,9 @@ pub struct Statement {
     query: Query,
     prefix: Box<str>,
     params: Arc<[ParamType]>,
+    /// The identities it bound when it was prepared, the table's and its used columns': what every later catalog must
+    /// still have to bind it again (CS5), whatever the catalogs it was bound to since added.
+    pinned: (u64, Vec<(String, u64)>),
     compiled: Mutex<Arc<Compiled>>,
     _live: Live,
 }
@@ -207,6 +210,7 @@ impl Statement {
             params: query.params.iter().map(|p| p.ty).collect(),
             query,
             prefix: prefix.into(),
+            pinned: (compiled.bound.table_id, compiled.bound.used.clone()),
             compiled: Mutex::new(compiled),
             _live: Live::new(shared),
         })
@@ -229,8 +233,7 @@ impl Statement {
 
     /// The identities it bound, by the names of its columns (its `bind`) and the table's identity.
     pub fn bound_identities(&self) -> (u64, Vec<(String, u64)>) {
-        let compiled = self.compiled.lock().expect("not poisoned");
-        (compiled.bound.table_id, compiled.bound.used.clone())
+        self.pinned.clone()
     }
 
     /// A set of values for its parameters, all unset.
@@ -424,7 +427,7 @@ impl Statement {
         tx: &'t dyn QueryTx,
     ) -> Result<(Box<dyn TableAccess<'t> + 't>, Arc<Compiled>)> {
         let current = Arc::clone(&self.compiled.lock().expect("not poisoned"));
-        let table = open(tx, &self.query, Some(current.bound.table_id))?;
+        let table = open(tx, &self.query, Some(self.pinned.0))?;
         let schema = table.schema()?;
         if same_state(&current.bound, &schema) {
             drop(schema);
@@ -432,8 +435,8 @@ impl Statement {
         }
         check_bind(
             &self.query.table,
-            current.bound.table_id,
-            &current.bound.used,
+            self.pinned.0,
+            &self.pinned.1,
             Some(&schema),
         )?;
         let compiled = compile(tx.queries(), &self.query, &schema, &self.prefix)?;

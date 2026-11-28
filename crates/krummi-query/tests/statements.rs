@@ -517,3 +517,31 @@ fn ac_cs4_a_column_added_after_an_implicit_projection_is_bound_again_and_returne
     let again = krummi_query::prepare(&read, &bound).unwrap();
     assert_eq!(again.columns().len(), 4);
 }
+
+#[test]
+fn ac_cs5_an_older_snapshot_runs_an_implicit_projection_after_a_newer_one_bound_it_again() {
+    const SCAN: &str = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
+    let store = numbers(1);
+    let old = store.read().unwrap();
+    let statement = krummi_query::prepare(&old, SCAN).unwrap();
+    let args = statement.args();
+    let columns = |read: &krummi::ReadTransaction<'_>| {
+        let mut cursor = statement
+            .execute(read, &args, &ExecuteOptions::default())
+            .unwrap();
+        let n = cursor.columns().len();
+        assert_eq!(rows(&mut cursor).len(), 1);
+        n
+    };
+    assert_eq!(columns(&old), 3);
+    change(&store, |w| {
+        let table = w.open_table("t").unwrap();
+        w.add_column(&table, &Column::new("extra", ColumnType::Bool))
+            .unwrap();
+    });
+    let new = store.read().unwrap();
+    assert_eq!(columns(&new), 4);
+    // Validity depends only on what the executing transaction sees (CS5): the old snapshot still runs it.
+    assert_eq!(columns(&old), 3);
+    assert_eq!(columns(&new), 4);
+}
