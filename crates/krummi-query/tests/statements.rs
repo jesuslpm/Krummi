@@ -1,0 +1,366 @@
+//! Statements across transactions, catalogs and stores (CU13 and CU14 of the single-table queries PRD; CS5 of the
+//! queries PRD): AC-CU10, AC-CS4 (the table of invalidation), AC-CS11 and AC-CS13.
+
+mod support;
+
+use krummi::table::value::{ColumnType, Value};
+use krummi::{
+    Column, Detail, DocumentCode, ErrorKind, IndexDefinition, IndexKey, IndexMode, Schema, Store,
+    StoreOptions, TableMode,
+};
+use krummi_query::{ExecuteOptions, Statement};
+use support::{numbers, rows, s};
+
+const BY_N: &str = r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"}],"root":{"op":"project","columns":["id","n"],"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}"#;
+
+fn run(store: &Store, statement: &Statement, n: i32) -> krummi::Result<Vec<Vec<Value<'static>>>> {
+    let read = store.read()?;
+    let mut args = statement.args();
+    args.set(0, Value::I32(n))?;
+    let mut cursor = statement.execute(&read, &args, &ExecuteOptions::default())?;
+    Ok(rows(&mut cursor))
+}
+
+fn change(store: &Store, f: impl FnOnce(&mut krummi::WriteTransaction<'_>)) {
+    let mut write = store.write().unwrap();
+    f(&mut write);
+    write.commit().unwrap();
+}
+
+#[test]
+fn ac_cu10_a_missing_table_a_tree_name_and_unknown_columns() {
+    let store = numbers(5);
+    change(&store, |w| {
+        w.open_tree_with("tree", krummi::OpenMode::CreateNew)
+            .unwrap();
+    });
+    let read = store.read().unwrap();
+    let doc = |table: &str| {
+        format!(r#"{{"krummi":"query/1","table":"{table}","params":[],"root":{{"op":"scan"}}}}"#)
+    };
+    assert_eq!(
+        krummi_query::prepare(&read, doc("missing"))
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::TreeNotFound
+    );
+    assert_eq!(
+        krummi_query::prepare(&read, doc("tree"))
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::DifferentTreeType
+    );
+    // A column that does not exist: unknown column without bind, different schema with it.
+    let unknown = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"project","columns":["m"],"input":{"op":"scan"}}}"#;
+    let error = krummi_query::prepare(&read, unknown).err().unwrap();
+    assert_eq!(
+        error.query().unwrap().code,
+        Some(DocumentCode::UnknownColumn)
+    );
+    let validated = krummi_query::validate(&read, BY_N).unwrap();
+    let at = validated.find(r#""bind":{"table":""#).unwrap() + 17;
+    let table_id = &validated[at..at + 16];
+    let bound = format!(
+        r#"{{"krummi":"query/1","table":"t","bind":{{"table":"{table_id}","columns":{{"m":"0000000000000001"}}}},"params":[],"root":{{"op":"project","columns":["m"],"input":{{"op":"scan"}}}}}}"#
+    );
+    let error = krummi_query::prepare(&read, bound).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+    assert_eq!(error.query().unwrap().found, Some(Detail::Null));
+    // A bind of a table that was deleted.
+    drop(read);
+    change(&store, |w| w.delete_table("t").unwrap());
+    let read = store.read().unwrap();
+    let error = krummi_query::prepare(&read, &validated).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+    assert_eq!(error.query().unwrap().found, Some(Detail::Null));
+}
+
+#[test]
+fn ac_cu10_execute_checks_store_values_options_catalog_count_and_lists_in_this_order() {
+    let store = numbers(20);
+    let other = numbers(20);
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}},{"type":"u64"}],
+            "root":{"op":"limit","count":{"param":1},"input":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}}"#,
+    )
+    .unwrap();
+    let other_read = other.read().unwrap();
+    let mut args = statement.args();
+    // Several failures at once: the first of CU14's order wins.
+    let bad_options = ExecuteOptions {
+        batch_rows: Some(0),
+        ..ExecuteOptions::default()
+    };
+    let kind =
+        |tx: &dyn krummi::query::QueryTx, args: &krummi_query::Args, options: &ExecuteOptions| {
+            statement.execute(tx, args, options).err().unwrap().kind()
+        };
+    assert_eq!(kind(&other_read, &args, &bad_options), ErrorKind::Misuse);
+    assert_eq!(
+        kind(&read, &args, &bad_options),
+        ErrorKind::Misuse,
+        "values missing"
+    );
+    args.set_list(0, Some((0..20).map(Value::I64).collect()))
+        .unwrap();
+    args.set(1, Value::Null).unwrap();
+    assert_eq!(kind(&read, &args, &bad_options), ErrorKind::InvalidOptions);
+    let small_lists = ExecuteOptions {
+        limits: krummi::query::ExecutionLimits {
+            in_list: Some(5),
+            ..Default::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    assert_eq!(
+        kind(&read, &args, &small_lists),
+        ErrorKind::InvalidValue,
+        "count null"
+    );
+    let error = statement.execute(&read, &args, &small_lists).err().unwrap();
+    assert_eq!(error.query().unwrap().path.as_deref(), Some("/root"));
+    args.set(1, Value::U64(3)).unwrap();
+    assert_eq!(kind(&read, &args, &small_lists), ErrorKind::LimitExceeded);
+    let mut cursor = statement
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    assert_eq!(rows(&mut cursor).len(), 3);
+}
+
+#[test]
+fn ac_cu10_a_query_in_a_write_sees_what_the_write_did_before_and_projections_stay_free() {
+    let store = numbers(5);
+    let projections = store.kept_projections();
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    write
+        .insert_row(&table, &[("id", Value::I64(100)), ("n", Value::I32(3))])
+        .unwrap();
+    let statement = krummi_query::prepare(&write, BY_N).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I32(3)).unwrap();
+    let mut cursor = statement
+        .execute(&write, &args, &ExecuteOptions::default())
+        .unwrap();
+    let got = rows(&mut cursor);
+    drop(cursor);
+    assert_eq!(
+        got,
+        vec![
+            vec![Value::I64(3), Value::I32(3)],
+            vec![Value::I64(100), Value::I32(3)]
+        ]
+    );
+    drop(write);
+    for _ in 0..2_000 {
+        let _ = run(&store, &statement, 3).unwrap();
+    }
+    assert_eq!(store.kept_projections(), projections);
+}
+
+#[test]
+fn ac_cs11_closing_with_a_live_statement_or_argument_set_is_misuse_and_the_store_stays_open() {
+    let store = numbers(3);
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, BY_N).unwrap();
+    drop(read);
+    let error = store.close().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Misuse);
+    let store = error.into_store().expect("still open");
+    assert_eq!(run(&store, &statement, 1).unwrap().len(), 1);
+    let args = statement.args();
+    drop(statement);
+    let error = store.close().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Misuse, "an argument set lives");
+    let store = error.into_store().unwrap();
+    drop(args);
+    store.close().unwrap();
+}
+
+#[test]
+fn ac_cs13_a_bound_query_fails_after_its_column_is_replaced_and_the_unbound_one_binds_the_new_one()
+{
+    let store = numbers(3);
+    let read = store.read().unwrap();
+    let bound = krummi_query::validate(&read, BY_N).unwrap();
+    drop(read);
+    change(&store, |w| {
+        let t = w.open_table("t").unwrap();
+        w.drop_column(&t, "n").unwrap();
+        w.add_column(&t, &Column::new("n", ColumnType::I32))
+            .unwrap();
+    });
+    let read = store.read().unwrap();
+    let error = krummi_query::prepare(&read, &bound).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+    let statement = krummi_query::prepare(&read, BY_N).unwrap();
+    drop(read);
+    // The new column holds nulls: no row equals 1.
+    assert_eq!(run(&store, &statement, 1).unwrap().len(), 0);
+}
+
+#[test]
+fn ac_cs4_a_statement_follows_the_table_of_invalidation() {
+    // A column renamed, dropped, or dropped and added again under its name: different schema.
+    type Change = fn(&mut krummi::WriteTransaction<'_>);
+    let fails: [(&str, Change); 5] = [
+        ("renamed column", |w| {
+            let t = w.open_table("t").unwrap();
+            w.rename_column(&t, "n", "m").unwrap();
+        }),
+        ("dropped column", |w| {
+            let t = w.open_table("t").unwrap();
+            w.drop_column(&t, "n").unwrap();
+        }),
+        ("column dropped and added", |w| {
+            let t = w.open_table("t").unwrap();
+            w.drop_column(&t, "n").unwrap();
+            w.add_column(&t, &Column::new("n", ColumnType::I32))
+                .unwrap();
+        }),
+        ("table renamed", |w| {
+            w.rename_table("t", "u", false).unwrap()
+        }),
+        ("table dropped and created", |w| {
+            w.delete_table("t").unwrap();
+            let schema = Schema::new(
+                vec![
+                    Column::new("id", ColumnType::I64).not_null(),
+                    Column::new("n", ColumnType::I32),
+                ],
+                &["id"],
+            );
+            w.open_table_with("t", TableMode::CreateNew(&schema))
+                .unwrap();
+        }),
+    ];
+    for (case, f) in fails {
+        let store = numbers(20);
+        let statement = krummi_query::prepare(&store.read().unwrap(), BY_N).unwrap();
+        change(&store, f);
+        let error = run(&store, &statement, 1).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::DifferentSchema, "{case}");
+    }
+    // Another schema change binds again; an index created or dropped plans again; rows changed run the same.
+    let store = numbers(20);
+    let statement = krummi_query::prepare(&store.read().unwrap(), BY_N).unwrap();
+    change(&store, |w| {
+        let t = w.open_table("t").unwrap();
+        w.add_column(&t, &Column::new("extra", ColumnType::Bool))
+            .unwrap();
+    });
+    assert_eq!(run(&store, &statement, 1).unwrap().len(), 2);
+    let considered = |store: &Store| {
+        let read = store.read().unwrap();
+        let mut args = statement.args();
+        args.set(0, Value::I32(1)).unwrap();
+        statement
+            .considered(&read, &args)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.description)
+            .collect::<Vec<_>>()
+    };
+    let uses_ix = |store: &Store| {
+        considered(store)
+            .iter()
+            .any(|c| c.starts_with("index ix_n"))
+    };
+    assert!(!uses_ix(&store));
+    change(&store, |w| {
+        let t = w.open_table("t").unwrap();
+        let ix = IndexDefinition::new("ix_n", vec![IndexKey::new("n")]);
+        w.create_index(&t, &ix, IndexMode::CreateNew).unwrap();
+    });
+    assert!(uses_ix(&store));
+    assert_eq!(run(&store, &statement, 1).unwrap().len(), 2);
+    change(&store, |w| {
+        let t = w.open_table("t").unwrap();
+        w.drop_index(&t, "ix_n").unwrap();
+    });
+    assert!(!uses_ix(&store));
+    change(&store, |w| {
+        let t = w.open_table("t").unwrap();
+        w.insert_row(&t, &[("id", Value::I64(500)), ("n", Value::I32(1))])
+            .unwrap();
+    });
+    assert_eq!(run(&store, &statement, 1).unwrap().len(), 3);
+    // Statistics rebuilt: the next execution plans with them, the same rows.
+    store.analyze("t", None).unwrap();
+    assert_eq!(run(&store, &statement, 1).unwrap().len(), 3);
+}
+
+#[test]
+fn ac_cs4_a_statement_prepared_in_a_write_follows_its_changes_commit_and_abort() {
+    let store = numbers(10);
+    // Bound to a committed state the write does not change: valid in it, after its commit and after its abort.
+    for commit in [true, false] {
+        let mut write = store.write().unwrap();
+        let statement = krummi_query::prepare(&write, BY_N).unwrap();
+        let t = write.open_table("t").unwrap();
+        write
+            .insert_row(&t, &[("id", Value::I64(77)), ("n", Value::I32(1))])
+            .unwrap();
+        let mut args = statement.args();
+        args.set(0, Value::I32(1)).unwrap();
+        let mut cursor = statement
+            .execute(&write, &args, &ExecuteOptions::default())
+            .unwrap();
+        assert_eq!(rows(&mut cursor).len(), 2);
+        drop(cursor);
+        if commit {
+            write.commit().unwrap();
+            let got = run(&store, &statement, 1).unwrap();
+            assert_eq!(got.len(), 2);
+            change(&store, |w| {
+                let t = w.open_table("t").unwrap();
+                w.delete_row(&t, &[Value::I64(77)]).unwrap();
+            });
+        } else {
+            drop(write);
+            assert_eq!(run(&store, &statement, 1).unwrap().len(), 1);
+        }
+    }
+    // Bound to a state only the write created: valid in it, elsewhere after its commit, nowhere after its abort.
+    for (commit, x) in [(true, "x"), (false, "y")] {
+        let mut write = store.write().unwrap();
+        let t = write.open_table("t").unwrap();
+        write
+            .add_column(&t, &Column::new(x, ColumnType::I32))
+            .unwrap();
+        let statement = krummi_query::prepare(
+            &write,
+            format!(
+                r#"{{"krummi":"query/1","table":"t","params":[{{"type":"i32"}}],"root":{{"op":"filter","predicate":{{"op":"is_null","col":"{x}"}},"input":{{"op":"filter","predicate":{{"op":"eq","col":"n","value":{{"param":0}}}},"input":{{"op":"scan"}}}}}}}}"#
+            ),
+        );
+        // A chain with two filters is not a document: the structure phase says so.
+        assert!(statement.is_err());
+        let statement = krummi_query::prepare(
+            &write,
+            format!(r#"{{"krummi":"query/1","table":"t","params":[{{"type":"i32"}}],"root":{{"op":"project","columns":["id","{x}"],"input":{{"op":"filter","predicate":{{"op":"eq","col":"n","value":{{"param":0}}}},"input":{{"op":"scan"}}}}}}}}"#),
+        )
+        .unwrap();
+        let mut args = statement.args();
+        args.set(0, Value::I32(1)).unwrap();
+        let mut cursor = statement
+            .execute(&write, &args, &ExecuteOptions::default())
+            .unwrap();
+        assert_eq!(rows(&mut cursor).len(), 1);
+        drop(cursor);
+        if commit {
+            write.commit().unwrap();
+            assert_eq!(run(&store, &statement, 1).unwrap().len(), 1);
+        } else {
+            drop(write);
+            let error = run(&store, &statement, 1).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+        }
+    }
+    let _ = s("unused");
+    let _ = Store::open_temporary(&StoreOptions::default()).unwrap();
+}
