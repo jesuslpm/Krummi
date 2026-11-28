@@ -15,8 +15,9 @@ use krummi_query::{DocumentKind, ExecuteOptions, json_schema};
 use support::{rows, s, schema::valid};
 
 fn root_of(document: &str) -> &str {
-    let at = document.find(r#""root":"#).unwrap();
-    &document[at + 7..document.len() - 1]
+    let member = r#""root":"#;
+    let at = document.find(member).unwrap() + member.len();
+    &document[at..document.len() - 1]
 }
 
 fn store() -> Store {

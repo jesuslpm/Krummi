@@ -67,7 +67,7 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
 | T8 | S1: statements across transactions and stores, invalidation (CU13, CU14), AC-CU10, AC-CS4, AC-CS11, AC-CS13 | inline | done (AC-CS4's lost commit pending) | next commits |
 | T9 | S1: fluent API, `store/1`, validate without executing, JSON Schemas (CU1, CU20), AC-CU1, AC-CU3, AC-CU14, AC-CS2, AC-CS14 | inline | done | next commit |
 | T10 | S1: fuzzing as a property test (AC-CS3, CU23) | inline | pending | |
-| T11 | S1, S2: W33â€“W35, the SQLite comparison, measurements on Windows and Linux (CU22), AC-CU16 | inline | pending | |
+| T11 | S1, S2: W33â€“W35, the SQLite comparison, measurements on Windows and Linux (CU22), AC-CU16 | code delegated to one ODD Worker (writer reason: a parallel unit in `krummi-bench` only, L12); measurements inline | in progress | |
 | T12 | S1: guides and reference docs, PRD annotation of D12 | inline | pending | |
 | T13 | S3: RDD of the last slice, Codex review, closing report, archive | inline | pending | |
 
@@ -147,3 +147,13 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
   keywords they use, not with a JSON Schema crate, so that no dependency is added. `serde_json` writes `1e300` as
   `1e+300`: that is Krummi's form of the number (the writer of numbers is `serde_json`'s, CU6). The fluent API numbers
   its constants in the filter's order as built, then `count` and `offset`; chained `and` or `or` make one operation.
+- **L12** â€” `83a3700..9730523` (T9, 1,856 lines), lenses risk, readability, reliability, run `r10`: correction required
+  by two CRITICAL findings (R2/R3: the fluent API dropped a sort, limit or projection given with an aggregate, where
+  its doc comment promised an invalid document). Correction plan of 90 lines; corrected in `29d6a0d` (the nodes are
+  written above the aggregate as built, and preparing fails with `invalid_chain`); targeted validation approved;
+  acknowledged. Advisories, fixed next: named thresholds of the spill trigger, an honest comment and a compile-time
+  assertion of the merge's ways, two filters of the fluent API combined with `and`, `TryFrom<Value>` and a checked
+  `Constant::typed` instead of a panic, the shared listing of tables, the scalar names of the schema written once, a
+  test offset; accepted: up to eight merge buffers beyond a tiny budget (named `MIN_MERGE_WAYS`, CS8); untested: the
+  execution-wide spill trigger above a memory-keeping operator. T11's code went to one ODD Worker (opus, high) with
+  `crates/krummi-bench/**`, `crates/krummi/tests/bench_dependencies.rs` and `Cargo.lock` as its surfaces.

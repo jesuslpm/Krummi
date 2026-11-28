@@ -187,12 +187,7 @@ impl QueryTx for ReadTransaction<'_> {
         self.folder.0
     }
     fn table_names(&self) -> Result<Vec<String>> {
-        Ok(self
-            .list_trees()?
-            .into_iter()
-            .filter(|(_, kind)| *kind == crate::TreeKind::Table)
-            .map(|(name, _)| name)
-            .collect())
+        Ok(tables(self.list_trees()?))
     }
     fn table_schema(&self, name: &str) -> Result<TableSchema> {
         self.describe_table(name)
@@ -276,14 +271,18 @@ impl QueryTx for WriteTransaction<'_> {
         self.folder.0
     }
     fn table_names(&self) -> Result<Vec<String>> {
-        Ok(self
-            .list_trees()?
-            .into_iter()
-            .filter(|(_, kind)| *kind == crate::TreeKind::Table)
-            .map(|(name, _)| name)
-            .collect())
+        Ok(tables(self.list_trees()?))
     }
     fn table_schema(&self, name: &str) -> Result<TableSchema> {
         self.describe_table(name)
     }
+}
+
+/// The names of the tables among the objects of a catalog.
+fn tables(objects: Vec<(String, crate::TreeKind)>) -> Vec<String> {
+    objects
+        .into_iter()
+        .filter(|(_, kind)| *kind == crate::TreeKind::Table)
+        .map(|(name, _)| name)
+        .collect()
 }

@@ -43,14 +43,21 @@ fn fluent() -> Vec<QueryBuilder> {
                     mantissa: 1234,
                     scale: 2,
                 }),
-            ),
+            )
+            .unwrap(),
         ),
         eq("s", "Bea".into()),
-        eq("bin", Value::Bytes(Cow::Owned(vec![1, 2])).into()),
-        eq("d", Value::Date(-719_162).into()),
-        eq("tm", Value::Time(49_507_123_456).into()),
-        eq("ts", Value::Timestamp(0).into()),
-        eq("du", Value::Duration(-1).into()),
+        eq(
+            "bin",
+            Constant::try_from(Value::Bytes(Cow::Owned(vec![1, 2]))).unwrap(),
+        ),
+        eq("d", Constant::try_from(Value::Date(-719_162)).unwrap()),
+        eq(
+            "tm",
+            Constant::try_from(Value::Time(49_507_123_456)).unwrap(),
+        ),
+        eq("ts", Constant::try_from(Value::Timestamp(0)).unwrap()),
+        eq("du", Constant::try_from(Value::Duration(-1)).unwrap()),
         eq("u", UUID_1.parse::<Uuid>().unwrap().into()),
         eq("l", ULID_1.parse::<Ulid>().unwrap().into()),
         table("f")
@@ -166,4 +173,26 @@ fn the_fluent_api_writes_a_sort_limit_or_projection_with_an_aggregate_as_built_a
         error.query().unwrap().code,
         Some(krummi::DocumentCode::InvalidChain)
     );
+}
+
+#[test]
+fn the_fluent_api_combines_two_filters_and_refuses_constants_without_a_type() {
+    assert_eq!(
+        table("f")
+            .filter(col("i32").gt(0i32))
+            .filter(col("b").eq(true))
+            .document(),
+        table("f")
+            .filter(col("i32").gt(0i32).and(col("b").eq(true)))
+            .document()
+    );
+    for value in [Value::Null, Value::Vector(Cow::Owned(vec![0; 4]))] {
+        let error = Constant::try_from(value).err().unwrap();
+        assert_eq!(error.kind(), krummi::ErrorKind::InvalidValue);
+    }
+    let error = Constant::typed(ScalarType::Date, Value::I32(1))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), krummi::ErrorKind::InvalidValue);
+    assert!(Constant::typed(ScalarType::Date, Value::Null).is_ok());
 }

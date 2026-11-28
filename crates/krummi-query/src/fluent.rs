@@ -90,12 +90,22 @@ fn scalar_type(value: &Value<'_>) -> Option<ScalarType> {
 }
 
 impl Constant {
-    /// A constant of `value`, whose variant gives its type; a null takes the type `ty`.
-    pub fn typed(ty: ScalarType, value: Value<'_>) -> Constant {
-        Constant {
+    /// A constant of type `ty` with `value`, which must be a value of `ty` or a null (CU5, CU6); else invalid value.
+    pub fn typed(ty: ScalarType, value: Value<'_>) -> Result<Constant> {
+        let value = krummi::query::check_value(ty, value).map_err(|found| {
+            krummi::Error::from(
+                krummi::QueryError::new(
+                    krummi::ErrorKind::InvalidValue,
+                    format!("a constant of type {ty} cannot be {found}"),
+                )
+                .expected(krummi::Detail::text(ty.to_string()))
+                .found(krummi::Detail::text(found)),
+            )
+        })?;
+        Ok(Constant {
             ty: ParamType::Scalar(ty),
-            value: ConstantValue::Scalar(value.into_owned()),
-        }
+            value: ConstantValue::Scalar(value),
+        })
     }
 
     /// A list for `in` of values of `element`.
@@ -107,12 +117,20 @@ impl Constant {
     }
 }
 
-impl From<Value<'_>> for Constant {
-    /// A constant of the type of `value`'s variant. A null, a vector or JSON has none: use [`Constant::typed`].
-    fn from(value: Value<'_>) -> Constant {
-        let ty =
-            scalar_type(&value).expect("a value of a parameter type; a null needs Constant::typed");
-        Constant::typed(ty, value)
+impl TryFrom<Value<'_>> for Constant {
+    type Error = krummi::Error;
+
+    /// A constant of the type of `value`'s variant. A null, a vector or JSON has no type of a parameter (CU5) and
+    /// fails with invalid value: a null takes its type with [`Constant::typed`].
+    fn try_from(value: Value<'_>) -> Result<Constant> {
+        match scalar_type(&value) {
+            Some(ty) => Constant::typed(ty, value),
+            None => Err(krummi::QueryError::new(
+                krummi::ErrorKind::InvalidValue,
+                "a null, a vector or a JSON value has no type of a parameter",
+            )
+            .into()),
+        }
     }
 }
 
@@ -120,7 +138,7 @@ macro_rules! constants {
     ($($t:ty => $variant:ident),* $(,)?) => {
         $(impl From<$t> for Constant {
             fn from(v: $t) -> Constant {
-                Constant::from(Value::$variant(v))
+                Constant::try_from(Value::$variant(v)).expect("every value of a Rust number or identifier is valid")
             }
         })*
     };
@@ -131,19 +149,19 @@ constants!(bool => Bool, i8 => I8, i16 => I16, i32 => I32, i64 => I64, u8 => U8,
 
 impl From<&str> for Constant {
     fn from(v: &str) -> Constant {
-        Constant::from(Value::String(Cow::Owned(v.to_owned())))
+        Constant::from(v.to_owned())
     }
 }
 
 impl From<String> for Constant {
     fn from(v: String) -> Constant {
-        Constant::from(Value::String(Cow::Owned(v)))
+        Constant::try_from(Value::String(Cow::Owned(v))).expect("any text is a valid string")
     }
 }
 
 impl From<&[u8]> for Constant {
     fn from(v: &[u8]) -> Constant {
-        Constant::from(Value::Bytes(Cow::Owned(v.to_vec())))
+        Constant::try_from(Value::Bytes(Cow::Owned(v.to_vec()))).expect("any bytes are valid")
     }
 }
 
@@ -344,10 +362,14 @@ pub fn table(name: impl Into<String>) -> QueryBuilder {
 }
 
 impl QueryBuilder {
-    /// Keeps the rows that `condition` makes true.
+    /// Keeps the rows that `condition` makes true; a second filter keeps those both make true, with `and`.
     pub fn filter(self, condition: Condition) -> QueryBuilder {
+        let filter = match self.filter {
+            Some(first) => first.and(condition),
+            None => condition,
+        };
         QueryBuilder {
-            filter: Some(condition),
+            filter: Some(filter),
             ..self
         }
     }
@@ -545,6 +567,7 @@ impl QueryBuilder {
     /// Prepares the query's document in `tx` (its errors' paths are those of [`document`](Self::document)) and gives
     /// its statement with the values of its constants.
     pub fn prepare(&self, tx: &dyn QueryTx) -> Result<(Statement, Args)> {
+        // The document's parameters are numbered as `build` numbers the constants, which this takes again.
         let (_, constants) = self.build();
         let statement = crate::prepare(tx, self.document())?;
         let mut args = statement.args();

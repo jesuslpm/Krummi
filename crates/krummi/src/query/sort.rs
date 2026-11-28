@@ -32,6 +32,15 @@ const ROW_OVERHEAD: usize = 64;
 const MERGE_WAYS: usize = 64;
 /// The bytes of the buffer of each file a merge reads, for the ways that fit in the memory budget.
 const FILE_BUFFER: u64 = 64 << 10;
+/// The fewest runs a merge reads at once: below it a small budget would rewrite its rows in many passes. Their
+/// buffers, like the files', stay out of the memory budget (what counts as an execution's memory is the
+/// implementation's, CS8), so a merge may hold up to this many of them beyond a tiny budget.
+const MIN_MERGE_WAYS: usize = 8;
+const _: () = assert!(MIN_MERGE_WAYS <= MERGE_WAYS);
+/// The fraction of the memory budget, and the most bytes, that a sort's own rows must reach before the memory of the
+/// whole execution makes it spill: a run smaller than that would not be worth its file.
+const RUN_FRACTION: u64 = 4;
+const RUN_FLOOR_CAP: u64 = 1 << 20;
 
 /// A sort of the rows of an execution.
 pub(crate) struct Sorter {
@@ -104,7 +113,9 @@ impl Sorter {
         let total = control.memory().saturating_add(bytes as u64);
         if self.spill.is_some()
             && !self.rows.is_empty()
-            && (own > budget || (total > budget && self.memory as u64 >= (budget / 4).min(1 << 20)))
+            && (own > budget
+                || (total > budget
+                    && self.memory as u64 >= (budget / RUN_FRACTION).min(RUN_FLOOR_CAP)))
         {
             self.spill_run(control)?;
         }
@@ -196,11 +207,10 @@ impl Sorter {
         if !self.rows.is_empty() {
             self.spill_run(control)?;
         }
-        // The files a merge reads at once: as many buffers as fit in the memory budget, at least eight, so that a small
-        // budget does not rewrite its rows in many passes.
+        // The files a merge reads at once: as many buffers as fit in the memory budget, at least MIN_MERGE_WAYS.
         let ways = usize::try_from(self.budgets.memory_bytes / (2 * FILE_BUFFER))
             .unwrap_or(MERGE_WAYS)
-            .clamp(8, MERGE_WAYS);
+            .clamp(MIN_MERGE_WAYS, MERGE_WAYS);
         let mut files = self.files.take().expect("files of the runs");
         let mut runs = std::mem::take(&mut self.runs);
         // Merges of at most `ways` runs until one merge reads them all.

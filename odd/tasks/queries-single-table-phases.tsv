@@ -11,3 +11,6 @@
 2026-11-28T17:22:43+00:00	mark	implement	T9
 2026-11-28T17:22:44+00:00	bg-start	review	RDD 503d308..83a3700
 2026-11-28T17:23:57+00:00	bg-end	review	RDD 503d308..83a3700
+2026-11-28T17:31:48+00:00	bg-start	review	RDD 83a3700..9730523
+2026-11-28T17:33:28+00:00	bg-end	review	RDD 83a3700..9730523
+2026-11-28T17:39:39+00:00	bg-start	acceptance	AC-CS12 every f32 and 1e8 f64 (release)
