@@ -1135,6 +1135,8 @@ impl<'t> Source<'t> for FullScan<'t> {
 enum Current<'t> {
     None,
     Rows(Rows<'t>),
+    /// The rows of an index that does not cover the query: each is an entry and its row, two decoded (CU16).
+    Through(Rows<'t>),
     Entries(Entries<'t>),
 }
 
@@ -1153,12 +1155,17 @@ impl<'t> Source<'t> for KeyedScan<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
         loop {
             let item = match &mut self.current {
-                Current::Rows(rows) => rows.next().map(|r| r.map(RawRow::Table)),
+                Current::Rows(rows) | Current::Through(rows) => {
+                    rows.next().map(|r| r.map(RawRow::Table))
+                }
                 Current::Entries(entries) => entries.next().map(|r| r.map(RawRow::Entry)),
                 Current::None => None,
             };
             match item {
                 Some(Ok(row)) => {
+                    if matches!(self.current, Current::Through(_)) {
+                        control.examine()?;
+                    }
                     control.examine()?;
                     return Ok(Some(row));
                 }
@@ -1193,7 +1200,7 @@ impl<'t> Source<'t> for KeyedScan<'t> {
                         .index_entries(index, prefix, lower, upper, self.reverse)
                         .map_err(|e| control.store_error(e))?,
                 ),
-                Some(index) => Current::Rows(
+                Some(index) => Current::Through(
                     self.table
                         .index_rows(index, prefix, lower, upper, self.reverse)
                         .map_err(|e| control.store_error(e))?,

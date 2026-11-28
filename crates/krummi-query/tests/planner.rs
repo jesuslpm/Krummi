@@ -278,3 +278,65 @@ fn ac_cu15_a_long_text_on_an_indexed_column_gives_the_same_rows_with_every_path(
         assert_eq!(n, expected, "{op}");
     }
 }
+
+/// CU16: the rows examined are the rows and the index entries an execution decodes, so a path through an index that
+/// does not cover the query counts each entry and its row; one that covers it, each entry.
+#[test]
+fn ac_cu12_a_path_through_an_index_counts_its_entries_and_their_rows() {
+    let store = store();
+    let read = store.read().unwrap();
+    let by_b = query(
+        r#"{"type":"i32"}"#,
+        r#"{"op":"filter","predicate":{"op":"eq","col":"b","value":{"param":0}},"input":{"op":"scan"}}"#,
+    );
+    let statement = krummi_query::prepare(&read, &by_b).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I32(3)).unwrap();
+    let matching = (0..2_000).filter(|id| id % 7 == 3).count() as u64;
+    let (all, _) = considered(&store, &statement, &args);
+    let at = all
+        .iter()
+        .position(|d| d == "index ix_b")
+        .unwrap_or_else(|| panic!("{all:?}"));
+    let limited = |rows| ExecuteOptions {
+        limits: krummi::query::ExecutionLimits {
+            rows_examined: Some(rows),
+            ..Default::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let mut cursor = statement
+        .execute_alternative(&read, &args, &limited(2 * matching), at)
+        .unwrap();
+    assert_eq!(rows(&mut cursor).len() as u64, matching);
+    assert_eq!(cursor.rows_examined(), 2 * matching);
+    let mut cursor = statement
+        .execute_alternative(&read, &args, &limited(2 * matching - 1), at)
+        .unwrap();
+    let error = loop {
+        match cursor.next_batch() {
+            Ok(batch) if batch.is_empty() => panic!("the budget passes"),
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.kind(), krummi::ErrorKind::LimitExceeded);
+    // Covered by its entries alone (`t` is included in `ix_a`): one per entry.
+    let by_a = query(
+        r#"{"type":"i32"}"#,
+        r#"{"op":"project","columns":["id","t"],"input":{"op":"filter","predicate":{"op":"eq","col":"a","value":{"param":0}},"input":{"op":"scan"}}}"#,
+    );
+    let statement = krummi_query::prepare(&read, &by_a).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I32(3)).unwrap();
+    let (all, _) = considered(&store, &statement, &args);
+    let at = all
+        .iter()
+        .position(|d| d == "index ix_a entries")
+        .unwrap_or_else(|| panic!("{all:?}"));
+    let mut cursor = statement
+        .execute_alternative(&read, &args, &ExecuteOptions::default(), at)
+        .unwrap();
+    assert_eq!(rows(&mut cursor).len(), 40);
+    assert_eq!(cursor.rows_examined(), 40);
+}
