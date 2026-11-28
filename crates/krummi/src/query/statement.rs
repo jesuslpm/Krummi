@@ -1,6 +1,7 @@
 //! Statements and argument sets (CU13–CU16 of the single-table queries PRD): a query prepared against the catalog a
 //! transaction sees, its parameters' values, and its executions.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -16,10 +17,10 @@ use crate::{Error, Result};
 use super::access::{QueryTx, TableAccess};
 use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
 use super::cursor::{Cursor, Execution};
-use super::exec::{Arg, Columns, Control, cancelled, normalize_list};
+use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
 use super::limits::{ExecuteOptions, PrepareLimits, QueryLimits, exceeded, names};
 use super::model::{Expr, Output, ParamType, Query, ScalarType};
-use super::plan::{Access, source};
+use super::plan::{Candidates, Considered, Source, candidates, choose, counts_rows, source};
 use super::sort::SpillPlace;
 
 /// What a store keeps for its queries: its identity, the count of its live statements and argument sets, and its
@@ -28,6 +29,7 @@ pub struct QueryShared {
     pub(crate) id: u64,
     live: Arc<AtomicUsize>,
     pub(crate) limits: QueryLimits,
+    cache: Mutex<PlanCache>,
 }
 
 impl QueryShared {
@@ -36,6 +38,7 @@ impl QueryShared {
             id,
             live: Arc::default(),
             limits,
+            cache: Mutex::default(),
         }
     }
 
@@ -47,6 +50,11 @@ impl QueryShared {
     /// The store's query budgets.
     pub fn limits(&self) -> &QueryLimits {
         &self.limits
+    }
+
+    /// The entries of the plan cache (a test hook of CS8).
+    pub fn cached_plans(&self) -> usize {
+        self.cache.lock().expect("not poisoned").len()
     }
 }
 
@@ -76,11 +84,11 @@ impl std::fmt::Debug for Live {
     }
 }
 
-/// A bound query with its plan, for one catalog state of its table.
+/// A bound query with its candidate paths, for one catalog state of its table.
 #[derive(Debug)]
 pub(crate) struct Compiled {
     pub bound: Arc<Bound>,
-    pub access: Access,
+    pub candidates: Candidates,
 }
 
 /// A prepared query (CS5): it belongs to its store and can be executed in any of its transactions, also from several
@@ -88,6 +96,9 @@ pub(crate) struct Compiled {
 #[derive(Debug)]
 pub struct Statement {
     store: u64,
+    /// The budget of its planning's work (CU16): estimates, and elements of `in` lists, past which the planner keeps
+    /// the best plan so far. The budgets of the document itself apply where it is read (`krummi-query`).
+    planning: u64,
     query: Query,
     prefix: Box<str>,
     params: Arc<[ParamType]>,
@@ -173,18 +184,19 @@ impl Statement {
         limits: &PrepareLimits,
     ) -> Result<Statement> {
         let shared = tx.queries();
-        shared.limits.document(limits)?;
         check_refs(&query, prefix)?;
         let pinned = query.bind.as_ref().map(|b| b.table);
         let table = open(tx, &query, pinned)?;
-        let compiled = compile(&query, &*table.schema()?, prefix)?;
+        let budgets = shared.limits.document(limits)?;
+        let compiled = compile(shared, &query, &*table.schema()?, prefix)?;
         drop(table);
         Ok(Statement {
             store: shared.id,
+            planning: budgets.planning,
             params: query.params.iter().map(|p| p.ty).collect(),
             query,
             prefix: prefix.into(),
-            compiled: Mutex::new(Arc::new(compiled)),
+            compiled: Mutex::new(compiled),
             _live: Live::new(shared),
         })
     }
@@ -223,14 +235,48 @@ impl Statement {
     /// Executes the statement in `tx` with `args` (CU14). The call checks, in this order: that the statement is of the
     /// store of `tx` and that every parameter has a value (misuse), the options (invalid options), the catalog `tx`
     /// sees (it binds again, or fails with different schema), the values of `count` and `offset` (invalid value) and
-    /// the budget of the `in` lists (limit exceeded); then a token already cancelled fails with cancelled. On the first
-    /// failure it returns no cursor. A query in a write transaction sees the changes that write made before.
+    /// the budget of the `in` lists (limit exceeded); then a token already cancelled fails with cancelled. Planning
+    /// may wait for a sample of statistics (ST3), and a deadline or a cancellation reached in that wait fails the call
+    /// with its class. On the first failure it returns no cursor. A query in a write transaction sees the changes that
+    /// write made before.
     pub fn execute<'t>(
         &self,
         tx: &'t dyn QueryTx,
         args: &Args,
         options: &ExecuteOptions,
     ) -> Result<Cursor<'t>> {
+        self.run(tx, args, options, None).map(|(cursor, _)| cursor)
+    }
+
+    /// A test hook, not part of the interface (AC-CS1, AC-CU15): the paths the planner considers for `args` in `tx`,
+    /// with their costs, whether each gives the order asked for, and which it chooses.
+    #[doc(hidden)]
+    pub fn considered(&self, tx: &dyn QueryTx, args: &Args) -> Result<Vec<Considered>> {
+        self.run(tx, args, &ExecuteOptions::default(), None)
+            .map(|(_, considered)| considered)
+    }
+
+    /// A test hook, not part of the interface (AC-CS1): executes with the path the planner considered at `alternative`
+    /// in the order of [`considered`](Self::considered).
+    #[doc(hidden)]
+    pub fn execute_alternative<'t>(
+        &self,
+        tx: &'t dyn QueryTx,
+        args: &Args,
+        options: &ExecuteOptions,
+        alternative: usize,
+    ) -> Result<Cursor<'t>> {
+        self.run(tx, args, options, Some(alternative))
+            .map(|(cursor, _)| cursor)
+    }
+
+    fn run<'t>(
+        &self,
+        tx: &'t dyn QueryTx,
+        args: &Args,
+        options: &ExecuteOptions,
+        forced: Option<usize>,
+    ) -> Result<(Cursor<'t>, Vec<Considered>)> {
         let start = Instant::now();
         if tx.store_id() != self.store || args.store != self.store {
             return Err(misuse(
@@ -246,8 +292,7 @@ impl Statement {
         }
         let batch_rows = options.batch()?;
         let budgets = tx.queries().limits.execution(&options.limits)?;
-        let compiled = self.compiled_for(tx)?;
-        let (table, compiled) = compiled;
+        let (table, compiled) = self.compiled_for(tx)?;
         let bound = &compiled.bound;
         let values: Vec<&Arg> = args
             .values
@@ -295,25 +340,50 @@ impl Statement {
             options.cancel.clone(),
             bound.paths.scan.clone().into(),
         );
-        let table: std::rc::Rc<dyn TableAccess<'t> + 't> = table.into();
-        let row_count = match &bound.output {
-            BoundOutput::Aggregate(aggregates)
-                if bound.predicate.is_none()
-                    && aggregates
-                        .iter()
-                        .all(|a| a.func == super::model::AggregateFn::Count && a.col.is_none()) =>
-            {
-                Some(table.row_count().map_err(|e| control.store_error(e))?)
+        let table: Rc<dyn TableAccess<'t> + 't> = table.into();
+        let row_count = if counts_rows(bound) {
+            Some(table.row_count().map_err(|e| control.store_error(e))?)
+        } else {
+            None
+        };
+        let schema = table.schema()?.into_owned();
+        let chosen = if row_count.is_some() {
+            None
+        } else {
+            let chosen = choose(
+                &compiled.candidates,
+                bound,
+                &schema,
+                &*table,
+                &kept,
+                &in_values,
+                self.planning,
+                forced,
+            )
+            .map_err(|e| control.store_error(e))?;
+            // Planning may have waited for a sample: its deadline and cancellation count from the call (CU14).
+            control.check()?;
+            Some(chosen)
+        };
+        let considered = chosen
+            .as_ref()
+            .map(|c| c.considered.clone())
+            .unwrap_or_default();
+        let (source, columns, ordered) = match chosen {
+            Some(chosen) => {
+                let ordered = chosen.ordered;
+                let (source, columns) = source(chosen, bound, Rc::clone(&table), &schema);
+                (source, columns, ordered)
             }
-            _ => None,
+            None => (empty_source(), Columns::Table, true),
         };
         let exec = Execution {
             bound: Arc::clone(bound),
             args: kept,
             lists: in_values,
-            source: source(&compiled.access, std::rc::Rc::clone(&table)),
-            columns: Columns::Table,
-            ordered: false,
+            source,
+            columns,
+            ordered,
             row_count,
             control,
             batch_rows: batch_rows as usize,
@@ -321,7 +391,7 @@ impl Statement {
                 folder: folder.to_path_buf(),
             }),
         };
-        Ok(Cursor::new(exec, table))
+        Ok((Cursor::new(exec, table), considered))
     }
 
     /// The table and the compiled statement for the catalog that `tx` sees: the one it has when the table's state is
@@ -344,11 +414,22 @@ impl Statement {
             &current.bound.used,
             Some(&schema),
         )?;
-        let compiled = Arc::new(compile(&self.query, &schema, &self.prefix)?);
+        let compiled = compile(tx.queries(), &self.query, &schema, &self.prefix)?;
         drop(schema);
         *self.compiled.lock().expect("not poisoned") = Arc::clone(&compiled);
         Ok((table, compiled))
     }
+}
+
+/// A source without rows, for the aggregates that the row count answers.
+fn empty_source<'t>() -> Box<dyn Source<'t> + 't> {
+    struct Empty;
+    impl<'t> Source<'t> for Empty {
+        fn next(&mut self, _: &mut Control) -> Result<Option<RawRow<'t>>> {
+            Ok(None)
+        }
+    }
+    Box::new(Empty)
 }
 
 /// Whether `schema` is the catalog state `bound` was bound to.
@@ -358,13 +439,158 @@ fn same_state(bound: &Bound, schema: &TableSchema) -> bool {
         && bound.index_state == schema.index_state()
 }
 
-/// `query` bound to `schema` and planned.
-fn compile(query: &Query, schema: &TableSchema, prefix: &str) -> Result<Compiled> {
+/// `query` bound to `schema` and its candidate paths listed: from the store's plan cache when a statement of the same
+/// shape compiled it for the same catalog state (CS5, CS8), else compiled and kept there.
+fn compile(
+    shared: &QueryShared,
+    query: &Query,
+    schema: &TableSchema,
+    prefix: &str,
+) -> Result<Arc<Compiled>> {
+    let key = PlanKey {
+        shape: shape(query, prefix),
+        table: schema.table_id(),
+        schema_state: schema.schema_state(),
+        index_state: schema.index_state(),
+    };
+    if let Some(found) = shared.cache.lock().expect("not poisoned").get(&key) {
+        return Ok(found);
+    }
     let bound = bind(query, schema, prefix)?;
-    Ok(Compiled {
+    let candidates = candidates(&bound, schema);
+    let compiled = Arc::new(Compiled {
         bound: Arc::new(bound),
-        access: Access::FullScan,
-    })
+        candidates,
+    });
+    shared.cache.lock().expect("not poisoned").insert(
+        key,
+        Arc::clone(&compiled),
+        shared.limits.plan_cache_entries(),
+    );
+    Ok(compiled)
+}
+
+/// The shape of a query for the plan cache: the query without the places of its values in the reading order, which
+/// the member order of its text changes, and the prefix of its paths.
+fn shape(query: &Query, prefix: &str) -> String {
+    let mut query = query.clone();
+    clear_orders(&mut query);
+    format!("{prefix}{query:?}")
+}
+
+fn clear_orders(query: &mut Query) {
+    fn expr(e: &mut Expr) {
+        match e {
+            Expr::Cmp { col, value, at, .. }
+            | Expr::In {
+                col,
+                values: value,
+                at,
+            } => {
+                col.at.order = 0;
+                value.at.order = 0;
+                at.order = 0;
+            }
+            Expr::IsNull { col, at } => {
+                col.at.order = 0;
+                at.order = 0;
+            }
+            Expr::And { args, at } | Expr::Or { args, at } => {
+                at.order = 0;
+                args.iter_mut().for_each(expr);
+            }
+            Expr::Not { arg, at } => {
+                at.order = 0;
+                expr(arg);
+            }
+        }
+    }
+    if let Some(bind) = &mut query.bind {
+        bind.at.order = 0;
+    }
+    for p in &mut query.params {
+        p.at.order = 0;
+        p.name = None;
+    }
+    if let Some(filter) = &mut query.chain.filter {
+        expr(&mut filter.predicate);
+    }
+    match &mut query.chain.output {
+        Output::Rows {
+            sort,
+            limit,
+            project,
+        } => {
+            for k in sort.iter_mut().flatten() {
+                k.col.at.order = 0;
+            }
+            if let Some(limit) = limit {
+                for r in [&mut limit.count, &mut limit.offset].into_iter().flatten() {
+                    r.at.order = 0;
+                }
+            }
+            for c in project.iter_mut().flatten() {
+                c.at.order = 0;
+            }
+        }
+        Output::Aggregate(aggregates) => {
+            for a in aggregates {
+                a.at.order = 0;
+                a.name_at.order = 0;
+                if let Some(c) = &mut a.col {
+                    c.at.order = 0;
+                }
+            }
+        }
+    }
+}
+
+/// The key of a compiled statement in the plan cache.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PlanKey {
+    shape: String,
+    table: u64,
+    schema_state: u64,
+    index_state: u64,
+}
+
+/// The store's plan cache (CS8): compiled statements by shape and catalog state, the least used dropped when it is full.
+#[derive(Default)]
+pub(crate) struct PlanCache {
+    entries: std::collections::HashMap<PlanKey, (Arc<Compiled>, u64)>,
+    clock: u64,
+}
+
+impl PlanCache {
+    fn get(&mut self, key: &PlanKey) -> Option<Arc<Compiled>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(key).map(|(compiled, used)| {
+            *used = clock;
+            Arc::clone(compiled)
+        })
+    }
+
+    fn insert(&mut self, key: PlanKey, compiled: Arc<Compiled>, capacity: u64) {
+        self.clock += 1;
+        if !self.entries.contains_key(&key) && self.entries.len() as u64 >= capacity {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        if capacity > 0 {
+            self.entries.insert(key, (compiled, self.clock));
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// The `in` expressions of a predicate: their column, their parameter, their slot and their path.

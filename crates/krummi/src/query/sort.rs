@@ -9,7 +9,7 @@ use crate::table::value::Value;
 
 use super::cursor::SortedRows;
 use super::exec::{Columns, Control, RawRow, value_bytes};
-use super::limits::{ExecutionBudgets, exceeded, names};
+use super::limits::ExecutionBudgets;
 
 /// Where an execution may spill (CU17): the folder of a store that is not temporary.
 #[derive(Debug, Clone)]
@@ -27,6 +27,7 @@ pub(crate) struct Sorter {
     project: Vec<usize>,
     /// The rows that the query keeps from the front, `offset + count`, or `u64::MAX`.
     keep: u64,
+    #[allow(dead_code, reason = "the spill budget comes with the spill (T6)")]
     budgets: ExecutionBudgets,
     #[allow(dead_code)]
     spill: Option<SpillPlace>,
@@ -78,20 +79,17 @@ impl Sorter {
             .iter()
             .map(|&at| columns.value(row, at).into_owned())
             .collect();
-        self.memory += cost(&key, &values);
+        let bytes = cost(&key, &values);
+        self.memory += bytes;
         self.rows.push((key, values));
+        control.reserve_at(bytes as u64, &self.path)?;
         // A top-k keeps at most twice its rows before cutting them back.
         if let Ok(keep) = usize::try_from(self.keep)
             && keep <= self.rows.len() / 2
         {
+            let before = self.memory;
             self.cut(keep);
-        }
-        if self.memory as u64 > self.budgets.memory_bytes {
-            return Err(exceeded(
-                names::MEMORY_BYTES,
-                self.budgets.memory_bytes,
-                Some(&self.path),
-            ));
+            control.release((before - self.memory) as u64);
         }
         Ok(())
     }

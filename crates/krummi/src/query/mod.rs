@@ -26,4 +26,5 @@ pub use limits::{
     ExecutionBudgets, ExecutionLimits, JSON_NESTING, MAX_BATCH_ROWS, PrepareLimits, QueryLimits,
 };
 pub use model::*;
+pub use plan::Considered;
 pub use statement::{Args, QueryShared, Statement, check_value};

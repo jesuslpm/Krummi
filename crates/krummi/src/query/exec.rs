@@ -42,6 +42,8 @@ pub(crate) struct Control {
     /// The path of the scan, which the budget of rows examined and a failure of reading the store name.
     pub(crate) scan_path: Box<str>,
     pub(crate) budgets: ExecutionBudgets,
+    /// The memory the execution keeps for its sort, union or intersection (CU16).
+    memory: u64,
 }
 
 impl Control {
@@ -62,7 +64,33 @@ impl Control {
             since_check: 0,
             scan_path,
             budgets,
+            memory: 0,
         }
+    }
+
+    /// Keeps `bytes` more memory, at the scan's path: past the budget fails.
+    pub(crate) fn reserve(&mut self, bytes: u64) -> Result<()> {
+        let path = self.scan_path.clone();
+        self.reserve_at(bytes, &path)
+    }
+
+    /// Keeps `bytes` more memory for the work of the node at `path`: past the budget fails with limit exceeded.
+    pub(crate) fn reserve_at(&mut self, bytes: u64, path: &str) -> Result<()> {
+        self.memory = self.memory.saturating_add(bytes);
+        if self.memory > self.budgets.memory_bytes {
+            self.check()?;
+            return Err(exceeded(
+                names::MEMORY_BYTES,
+                self.budgets.memory_bytes,
+                Some(path),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Gives back `bytes` of the memory kept.
+    pub(crate) fn release(&mut self, bytes: u64) {
+        self.memory = self.memory.saturating_sub(bytes);
     }
 
     /// The cancellation, then the deadline (CU16).

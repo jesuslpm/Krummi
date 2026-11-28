@@ -1,12 +1,39 @@
-//! The access paths of an execution and their sources of rows (CU21 of the single-table queries PRD).
+//! The planner and the access paths of an execution (CU21 of the single-table queries PRD; document 4 of the table
+//! design, *The planner, step by step*, within the bounds of document 11, §2.5).
+//!
+//! For a bound query and its table's schema, the planner lists once its candidate paths: the full scan; the primary
+//! key and each index, each with the prefix of key columns that the top-level conjunction fixes (by `eq`, `in` or
+//! `is_null`) and the bounds that it puts on the next one, forward and, when it gives the order asked for, backward;
+//! an index whose entries hold every column the query needs is read without its rows; an `or` whose branches all
+//! have a keyed path, as their union; and an `and` of two keyed paths among the cheapest, as their intersection.
+//!
+//! With an execution's values, each candidate gets the values of its prefix and bounds in its columns' types (a value
+//! of another type of the family becomes the bound it means; one that no row can equal empties the path) and a cost
+//! from the estimates of 7.3 (ST2: missing statistics are sampled and waited for, ST3). Where a path is certainly the
+//! best, no estimate is made: an equality on the whole primary key, or a path without a residual condition that gives
+//! the order asked for and has a `count`. Every path gives a superset of the rows of the predicate in its order, and
+//! the execution filters its rows with the whole predicate, so every candidate gives an admissible result (CS7).
 
+use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::Result;
+use crate::table::key::KeyColumn;
+use crate::table::value::{ColumnType, Decimal, Value};
+use crate::table::{Condition, Direction, Nulls, TableSchema};
 
-use super::access::{Rows, TableAccess};
-use super::exec::{Control, RawRow};
+use super::access::{Entries, Rows, TableAccess};
+use super::bind::{Bound as BoundQuery, BoundOutput, Pred};
+use super::compare::{ColumnKind, compare, integer};
+use super::exec::{Arg, Columns, Control, RawRow};
+use super::model::{AggregateFn, CmpOp};
+
+/// The most bytes of a key or of a prefix with its bound (E18, IX9).
+const MAX_KEY: usize = 2048;
+/// The most key tuples a path builds from the `in` lists of its prefix; past it the prefix stops before that column.
+const MAX_POINTS: usize = 100_000;
 
 /// Where an execution's rows come from: a superset of the rows its predicate makes true, which the execution filters
 /// with the whole predicate.
@@ -15,33 +42,1013 @@ pub(crate) trait Source<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>>;
 }
 
-/// The access path a plan reads.
+/// What fixes the value of one key column in a path's prefix.
+#[derive(Debug, Clone, PartialEq)]
+enum Point {
+    /// `eq` with the parameter.
+    Param(usize),
+    /// `in` with the list of this slot.
+    List(usize),
+    /// `is_null`.
+    Null,
+}
+
+/// A path through the primary key (`index` is `None`) or an index.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Keyed {
+    index: Option<usize>,
+    /// The key columns of the path, as their elements are encoded, with their schema positions.
+    key: Vec<(usize, KeyColumn)>,
+    prefix: Vec<Point>,
+    /// The bounds on the key column after the prefix: each a parameter and whether it is included.
+    lower: Vec<(usize, bool)>,
+    upper: Vec<(usize, bool)>,
+    reverse: bool,
+    /// For an index whose entries hold every column the query needs: the entry's position of each schema position.
+    covering: Option<Vec<usize>>,
+    /// The leaves of the top-level conjunction that the path's prefix and bounds express.
+    consumed: Vec<usize>,
+}
+
+/// An access path.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Access {
-    /// The whole table, in primary key order.
-    FullScan,
+    FullScan {
+        reverse: bool,
+    },
+    Keyed(Keyed),
+    /// The rows of any of the paths, each once.
+    Union(Vec<Keyed>),
+    /// The rows of the second path whose primary key the first path also gives.
+    Intersect(Box<Keyed>, Box<Keyed>),
 }
 
-/// A table's rows, opened when the first is asked for.
-pub(crate) struct Scan<'t> {
-    table: Rc<dyn TableAccess<'t> + 't>,
-    rows: Option<Rows<'t>>,
-}
-
-impl<'t> Scan<'t> {
-    pub(crate) fn full(table: Rc<dyn TableAccess<'t> + 't>) -> Scan<'t> {
-        Scan { table, rows: None }
+impl Access {
+    /// A short description, for the test hook of the planner.
+    pub(crate) fn describe(&self, schema: &TableSchema) -> String {
+        let keyed = |k: &Keyed| {
+            let name = match k.index {
+                Some(i) => format!("index {}", schema.indexes()[i].name),
+                None => "primary key".to_owned(),
+            };
+            format!(
+                "{name}{}{}{}",
+                if k.covering.is_some() { " entries" } else { "" },
+                if k.prefix.is_empty() && k.lower.is_empty() && k.upper.is_empty() {
+                    " (all)"
+                } else {
+                    ""
+                },
+                if k.reverse { " backward" } else { "" }
+            )
+        };
+        match self {
+            Access::FullScan { reverse } => {
+                format!("full scan{}", if *reverse { " backward" } else { "" })
+            }
+            Access::Keyed(k) => keyed(k),
+            Access::Union(ks) => format!(
+                "union of {}",
+                ks.iter().map(keyed).collect::<Vec<_>>().join(", ")
+            ),
+            Access::Intersect(a, b) => format!("intersection of {} and {}", keyed(a), keyed(b)),
+        }
     }
 }
 
-impl<'t> Source<'t> for Scan<'t> {
+/// A candidate of the planner: its path, whether it gives the order of the sort keys, and whether it is certainly the
+/// best when it applies.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Candidate {
+    pub access: Access,
+    pub ordered: bool,
+}
+
+/// The candidates of a bound query, listed once for its catalog state.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Candidates {
+    pub list: Vec<Candidate>,
+    /// The leaves of the predicate's top-level conjunction.
+    leaves: usize,
+}
+
+/// The leaves of the top-level conjunction of a predicate.
+fn conjunction(pred: Option<&Pred>) -> Vec<&Pred> {
+    match pred {
+        None => Vec::new(),
+        Some(Pred::And(args)) => args.iter().collect(),
+        Some(other) => vec![other],
+    }
+}
+
+/// The key columns of the primary key, or of the index at `index`, with their schema positions.
+fn key_columns(
+    bound: &BoundQuery,
+    schema: &TableSchema,
+    index: Option<usize>,
+) -> Vec<(usize, KeyColumn)> {
+    let position = |id: u64| {
+        bound
+            .columns
+            .iter()
+            .position(|c| c.id == id)
+            .expect("a live column")
+    };
+    match index {
+        None => schema
+            .key_ids()
+            .iter()
+            .map(|id| {
+                let at = position(*id);
+                (at, KeyColumn::primary(bound.columns[at].kind.ty))
+            })
+            .collect(),
+        Some(i) => schema.indexes()[i]
+            .key
+            .iter()
+            .map(|k| {
+                let at = position(k.id);
+                let c = &bound.columns[at];
+                (
+                    at,
+                    KeyColumn {
+                        ty: c.kind.ty,
+                        direction: k.direction,
+                        nulls: k.nulls,
+                        nullable: c.nullable,
+                        collation: c.kind.collation,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The schema positions of the columns that the query reads: its predicate's, its sort keys', and those of its result
+/// or its aggregates.
+fn needed(bound: &BoundQuery) -> HashSet<usize> {
+    fn walk(p: &Pred, out: &mut HashSet<usize>) {
+        match p {
+            Pred::Cmp { col, .. } | Pred::In { col, .. } | Pred::IsNull { col } => {
+                out.insert(*col);
+            }
+            Pred::Not(a) => walk(a, out),
+            Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| walk(a, out)),
+        }
+    }
+    let mut out = HashSet::new();
+    if let Some(p) = &bound.predicate {
+        walk(p, &mut out);
+    }
+    match &bound.output {
+        BoundOutput::Rows { sort, project, .. } => {
+            out.extend(sort.iter().map(|k| k.col));
+            out.extend(project.iter().copied());
+        }
+        BoundOutput::Aggregate(aggregates) => out.extend(aggregates.iter().filter_map(|a| a.col)),
+    }
+    out
+}
+
+/// The entry position of each schema position for an index whose entries hold every needed column.
+fn covering(bound: &BoundQuery, schema: &TableSchema, index: usize) -> Option<Vec<usize>> {
+    let ix = &schema.indexes()[index];
+    let position = |id: u64| {
+        bound
+            .columns
+            .iter()
+            .position(|c| c.id == id)
+            .expect("a live column")
+    };
+    let mut order: Vec<usize> = ix.key.iter().map(|k| position(k.id)).collect();
+    order.extend(ix.included.iter().map(|c| position(c.id)));
+    for id in schema.key_ids() {
+        if !ix.key.iter().any(|k| k.id == *id) {
+            order.push(position(*id));
+        }
+    }
+    let needed = needed(bound);
+    if !needed.iter().all(|c| order.contains(c)) {
+        return None;
+    }
+    let mut map = vec![usize::MAX; bound.columns.len()];
+    for (entry_at, col) in order.iter().enumerate() {
+        map[*col] = entry_at;
+    }
+    Some(map)
+}
+
+/// The keyed path of `key` from the leaves: the prefix that they fix and the bounds they put on the next column.
+fn keyed(leaves: &[&Pred], key: Vec<(usize, KeyColumn)>, index: Option<usize>) -> Keyed {
+    let mut prefix = Vec::new();
+    let mut consumed = Vec::new();
+    let (mut lower, mut upper) = (Vec::new(), Vec::new());
+    for (col, column) in &key {
+        let fixed = leaves.iter().enumerate().find_map(|(i, leaf)| match leaf {
+            Pred::Cmp {
+                op: CmpOp::Eq,
+                col: c,
+                param,
+            } if c == col => Some((i, Point::Param(*param))),
+            Pred::In { col: c, list, .. } if c == col => Some((i, Point::List(*list))),
+            // Only an index holds nulls; a primary key column has none.
+            Pred::IsNull { col: c } if c == col && index.is_some() && column.nullable => {
+                Some((i, Point::Null))
+            }
+            _ => None,
+        });
+        match fixed {
+            Some((i, point)) => {
+                consumed.push(i);
+                prefix.push(point);
+            }
+            None => {
+                for (i, leaf) in leaves.iter().enumerate() {
+                    if let Pred::Cmp { op, col: c, param } = leaf
+                        && c == col
+                    {
+                        match op {
+                            CmpOp::Gt => lower.push((*param, false)),
+                            CmpOp::Ge => lower.push((*param, true)),
+                            CmpOp::Lt => upper.push((*param, false)),
+                            CmpOp::Le => upper.push((*param, true)),
+                            CmpOp::Eq => continue,
+                        }
+                        consumed.push(i);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Keyed {
+        index,
+        key,
+        prefix,
+        lower,
+        upper,
+        reverse: false,
+        covering: None,
+        consumed,
+    }
+}
+
+/// The order a path gives: its key columns with their directions and null orders, then for an index the primary key
+/// columns not in its key, ascending; all reversed backward. A column the prefix fixes to one value is left out, as it
+/// orders nothing.
+fn provided(k: &Keyed, bound: &BoundQuery, schema: &TableSchema) -> Vec<(usize, bool, Nulls)> {
+    let mut out: Vec<(usize, bool, Nulls)> = Vec::new();
+    for (i, (col, column)) in k.key.iter().enumerate() {
+        if matches!(k.prefix.get(i), Some(Point::Param(_) | Point::Null)) {
+            continue;
+        }
+        out.push((
+            *col,
+            column.direction == Direction::Descending,
+            column.nulls,
+        ));
+    }
+    if k.index.is_some() {
+        for id in schema.key_ids() {
+            let col = bound
+                .columns
+                .iter()
+                .position(|c| c.id == *id)
+                .expect("a live column");
+            if !k.key.iter().any(|(c, _)| *c == col) {
+                out.push((col, false, Nulls::First));
+            }
+        }
+    }
+    if k.reverse {
+        for (_, desc, nulls) in &mut out {
+            *desc = !*desc;
+            *nulls = match nulls {
+                Nulls::First => Nulls::Last,
+                Nulls::Last => Nulls::First,
+            };
+        }
+    }
+    out
+}
+
+/// Whether a path's order gives the sort keys: after leaving out the columns the query fixes to one value, the keys
+/// are the first columns of the order, with the same direction and, for a column with nulls, the same null order.
+fn gives_order(order: &[(usize, bool, Nulls)], bound: &BoundQuery, fixed: &HashSet<usize>) -> bool {
+    let BoundOutput::Rows { sort, .. } = &bound.output else {
+        return true;
+    };
+    let mut order = order.iter().filter(|(c, _, _)| !fixed.contains(c));
+    for key in sort.iter().filter(|k| !fixed.contains(&k.col)) {
+        let Some((col, desc, nulls)) = order.next() else {
+            return false;
+        };
+        let nullable = bound.columns[key.col].nullable;
+        if *col != key.col || *desc != key.desc || (nullable && *nulls != key.nulls) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The candidates of `bound` over `schema`.
+pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates {
+    let leaves = conjunction(bound.predicate.as_ref());
+    // The columns an `eq` or `is_null` of the conjunction fixes: they order nothing.
+    let fixed: HashSet<usize> = leaves
+        .iter()
+        .filter_map(|l| match l {
+            Pred::Cmp {
+                op: CmpOp::Eq, col, ..
+            }
+            | Pred::IsNull { col } => Some(*col),
+            _ => None,
+        })
+        .collect();
+    let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
+    let mut list = Vec::new();
+    let full = keyed(&[], key_columns(bound, schema, None), None);
+    let full_order = provided(&full, bound, schema);
+    list.push(Candidate {
+        access: Access::FullScan { reverse: false },
+        ordered: gives_order(&full_order, bound, &fixed),
+    });
+    let mut backward = full.clone();
+    backward.reverse = true;
+    if sorted && gives_order(&provided(&backward, bound, schema), bound, &fixed) {
+        list.push(Candidate {
+            access: Access::FullScan { reverse: true },
+            ordered: true,
+        });
+    }
+    let mut keyed_paths = Vec::new();
+    for index in std::iter::once(None).chain((0..schema.indexes().len()).map(Some)) {
+        let mut k = keyed(&leaves, key_columns(bound, schema, index), index);
+        if let Some(i) = index {
+            k.covering = covering(bound, schema, i);
+        }
+        let useful = !k.consumed.is_empty();
+        for reverse in [false, true] {
+            let mut k = k.clone();
+            k.reverse = reverse;
+            let ordered = gives_order(&provided(&k, bound, schema), bound, &fixed);
+            // A path that constrains nothing is a candidate only for the order it gives, or for its entries.
+            let worth = useful || (sorted && ordered) || (!reverse && k.covering.is_some());
+            if worth && (!reverse || (sorted && ordered)) {
+                if useful && !reverse {
+                    keyed_paths.push(k.clone());
+                }
+                list.push(Candidate {
+                    access: Access::Keyed(k),
+                    ordered,
+                });
+            }
+        }
+    }
+    // An `or` whose branches all have a keyed path: their union.
+    if let Some(Pred::Or(branches)) = bound.predicate.as_ref() {
+        let mut paths = Vec::new();
+        for branch in branches {
+            let leaves = conjunction(Some(branch));
+            let best = std::iter::once(None)
+                .chain((0..schema.indexes().len()).map(Some))
+                .map(|index| keyed(&leaves, key_columns(bound, schema, index), index))
+                .filter(|k| !k.consumed.is_empty())
+                .max_by_key(|k| (k.prefix.len(), k.consumed.len()));
+            match best {
+                Some(k) => paths.push(k),
+                None => {
+                    paths.clear();
+                    break;
+                }
+            }
+        }
+        if !paths.is_empty() {
+            list.push(Candidate {
+                access: Access::Union(paths),
+                ordered: !sorted,
+            });
+        }
+    }
+    // An `and` of two keyed paths that constrain different leaves: their intersection, among the first four.
+    let pairs: Vec<&Keyed> = keyed_paths.iter().take(4).collect();
+    for (i, a) in pairs.iter().enumerate() {
+        for b in &pairs[i + 1..] {
+            if a.consumed.iter().any(|c| !b.consumed.contains(c))
+                && b.consumed.iter().any(|c| !a.consumed.contains(c))
+            {
+                let ordered = gives_order(&provided(b, bound, schema), bound, &fixed);
+                list.push(Candidate {
+                    access: Access::Intersect(Box::new((*a).clone()), Box::new((*b).clone())),
+                    ordered,
+                });
+            }
+        }
+    }
+    Candidates {
+        list,
+        leaves: leaves.len(),
+    }
+}
+
+/// A value of a parameter as a key element of a column, or what it means for the range.
+#[derive(Debug, Clone, PartialEq)]
+enum Converted {
+    /// A value of the column's type.
+    Value(Value<'static>),
+    /// No value of the column meets it: an `eq` that no row can equal, a bound beyond every value, or a null.
+    Empty,
+    /// Every value of the column meets it: a bound beyond every value on its other side.
+    All,
+}
+
+/// The smallest `f32` above `v` and the largest below `v`, for a `v` no `f32` equals.
+fn f32_around(v: f64) -> (f32, f32) {
+    let f = v as f32;
+    let next = |f: f32| {
+        f32::from_bits(if f >= 0.0 {
+            (f + 0.0).to_bits() + 1
+        } else {
+            f.to_bits() - 1
+        })
+    };
+    let prev = |f: f32| {
+        if f > 0.0 {
+            f32::from_bits(f.to_bits() - 1)
+        } else if f == 0.0 {
+            -f32::from_bits(1)
+        } else {
+            f32::from_bits(f.to_bits() + 1)
+        }
+    };
+    if f64::from(f) > v {
+        (f, prev(f))
+    } else {
+        (next(f), f)
+    }
+}
+
+/// The bounds of the integer type `ty`.
+fn int_range(ty: &ColumnType) -> (i128, i128) {
+    match ty {
+        ColumnType::I8 => (i8::MIN.into(), i8::MAX.into()),
+        ColumnType::I16 => (i16::MIN.into(), i16::MAX.into()),
+        ColumnType::I32 => (i32::MIN.into(), i32::MAX.into()),
+        ColumnType::I64 => (i64::MIN.into(), i64::MAX.into()),
+        ColumnType::U8 => (0, u8::MAX.into()),
+        ColumnType::U16 => (0, u16::MAX.into()),
+        ColumnType::U32 => (0, u32::MAX.into()),
+        _ => (0, u64::MAX.into()),
+    }
+}
+
+fn int_value(ty: &ColumnType, v: i128) -> Value<'static> {
+    match ty {
+        ColumnType::I8 => Value::I8(v as i8),
+        ColumnType::I16 => Value::I16(v as i16),
+        ColumnType::I32 => Value::I32(v as i32),
+        ColumnType::I64 => Value::I64(v as i64),
+        ColumnType::U8 => Value::U8(v as u8),
+        ColumnType::U16 => Value::U16(v as u16),
+        ColumnType::U32 => Value::U32(v as u32),
+        _ => Value::U64(v as u64),
+    }
+}
+
+/// What a value means for a column: `side` is `None` for an `eq`, `Some(true)` for a lower bound and `Some(false)`
+/// for an upper one. The exact candidates of a value that no column value equals are the column values around it:
+/// the next above it for a lower bound, the next below for an upper one, always included.
+fn convert(kind: &ColumnKind, value: &Value<'_>, side: Option<bool>) -> (Converted, bool) {
+    let exact = |v: Value<'static>| (Converted::Value(v), false);
+    // Between two values of the column: a lower bound becomes the one above, an upper one the one below, included.
+    let between = |above: Option<Value<'static>>, below: Option<Value<'static>>| match side {
+        None => (Converted::Empty, false),
+        Some(true) => (above.map_or(Converted::Empty, Converted::Value), true),
+        Some(false) => (below.map_or(Converted::Empty, Converted::Value), true),
+    };
+    let ty = kind.ty;
+    match (ty, value) {
+        (_, Value::Null) => (Converted::Empty, false),
+        (
+            ColumnType::I8
+            | ColumnType::I16
+            | ColumnType::I32
+            | ColumnType::I64
+            | ColumnType::U8
+            | ColumnType::U16
+            | ColumnType::U32
+            | ColumnType::U64,
+            v,
+        ) => {
+            let v = integer(v).expect("an integer parameter");
+            let (lo, hi) = int_range(&ty);
+            if v < lo {
+                match side {
+                    None => (Converted::Empty, false),
+                    Some(true) => (Converted::All, false),
+                    Some(false) => (Converted::Empty, false),
+                }
+            } else if v > hi {
+                match side {
+                    None => (Converted::Empty, false),
+                    Some(true) => (Converted::Empty, false),
+                    Some(false) => (Converted::All, false),
+                }
+            } else {
+                exact(int_value(&ty, v))
+            }
+        }
+        (ColumnType::F32, Value::F64(v)) => {
+            if v.is_nan() || f64::from(*v as f32) == *v {
+                exact(Value::F32(*v as f32))
+            } else {
+                let (above, below) = f32_around(*v);
+                between(Some(Value::F32(above)), Some(Value::F32(below)))
+            }
+        }
+        (ColumnType::F64, Value::F32(v)) => exact(Value::F64(f64::from(*v))),
+        (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => {
+            convert_decimal(*d, precision, scale, side)
+        }
+        (_, v) => exact(v.clone().into_owned()),
+    }
+}
+
+/// A decimal parameter as a value of a `decimal(precision, scale)` column.
+fn convert_decimal(d: Decimal, precision: u8, scale: u8, side: Option<bool>) -> (Converted, bool) {
+    let limit = 10i128.pow(u32::from(precision));
+    let beyond = |positive: bool| match (side, positive) {
+        (None, _) => (Converted::Empty, false),
+        (Some(true), true) | (Some(false), false) => (Converted::Empty, false),
+        _ => (Converted::All, false),
+    };
+    let value = |m: i128| Value::Decimal(Decimal { mantissa: m, scale });
+    if d.scale <= scale {
+        match 10i128
+            .checked_pow(u32::from(scale - d.scale))
+            .and_then(|f| d.mantissa.checked_mul(f))
+        {
+            Some(m) if m.abs() < limit => (Converted::Value(value(m)), false),
+            _ => beyond(d.mantissa > 0),
+        }
+    } else {
+        let factor = 10i128.pow(u32::from(d.scale - scale));
+        let (q, r) = (d.mantissa.div_euclid(factor), d.mantissa.rem_euclid(factor));
+        if r == 0 {
+            return if q.abs() < limit {
+                (Converted::Value(value(q)), false)
+            } else {
+                beyond(q > 0)
+            };
+        }
+        // Between q and q + 1 at the column's scale.
+        let (below, above) = (q, q + 1);
+        let fits = |m: i128| (m.abs() < limit).then(|| value(m));
+        match side {
+            None => (Converted::Empty, false),
+            Some(true) => match fits(above) {
+                Some(v) => (Converted::Value(v), true),
+                None => beyond(above > 0),
+            },
+            Some(false) => match fits(below) {
+                Some(v) => (Converted::Value(v), true),
+                None => beyond(below > 0),
+            },
+        }
+    }
+}
+
+/// A path's prefix tuples and bounds with an execution's values: `None` when no row can be in it.
+#[derive(Debug, Clone)]
+pub(crate) struct Ranges {
+    /// The prefixes, in the order of the path's key (or the reverse of it backward).
+    prefixes: Vec<Vec<Value<'static>>>,
+    lower: Bound<Value<'static>>,
+    upper: Bound<Value<'static>>,
+    /// Whether the prefix covers every column of the primary key: lookups by key.
+    points: bool,
+}
+
+/// The tighter of two lower bounds (or, with `upper`, of two upper bounds) of a column.
+fn tighter(
+    kind: &ColumnKind,
+    a: Bound<Value<'static>>,
+    b: Bound<Value<'static>>,
+    upper: bool,
+) -> Bound<Value<'static>> {
+    let value = |x: &Bound<Value<'static>>| match x {
+        Bound::Included(v) | Bound::Excluded(v) => Some(v.clone()),
+        Bound::Unbounded => None,
+    };
+    match (value(&a), value(&b)) {
+        (None, _) => b,
+        (_, None) => a,
+        (Some(x), Some(y)) => match compare(kind, &x, &y).expect("not null") {
+            Ordering::Equal => {
+                if matches!(a, Bound::Excluded(_)) {
+                    a
+                } else {
+                    b
+                }
+            }
+            Ordering::Less => {
+                if upper {
+                    a
+                } else {
+                    b
+                }
+            }
+            Ordering::Greater => {
+                if upper {
+                    b
+                } else {
+                    a
+                }
+            }
+        },
+    }
+}
+
+/// The ranges of `k` with the execution's values; `None` when no row can be in them.
+fn ranges(
+    k: &Keyed,
+    kinds: &[ColumnKind],
+    args: &[Arg],
+    lists: &[Option<Vec<Value<'static>>>],
+) -> Option<Ranges> {
+    let mut prefixes: Vec<Vec<Value<'static>>> = vec![Vec::new()];
+    let mut size = 0usize;
+    let mut used = 0;
+    for (i, point) in k.prefix.iter().enumerate() {
+        let (col, column) = &k.key[i];
+        let kind = &kinds[*col];
+        let values: Vec<Value<'static>> = match point {
+            Point::Null => vec![Value::Null],
+            Point::Param(p) => match &args[*p] {
+                Arg::Scalar(v) => match convert(kind, v, None).0 {
+                    Converted::Value(v) => vec![v],
+                    _ => return None,
+                },
+                Arg::List(_) => unreachable!("a scalar"),
+            },
+            Point::List(slot) => {
+                let list = lists[*slot].as_ref()?;
+                let mut out: Vec<Value<'static>> = list
+                    .iter()
+                    .filter_map(|v| match convert(kind, v, None).0 {
+                        Converted::Value(v) => Some(v),
+                        _ => None,
+                    })
+                    .collect();
+                out.sort_by(|a, b| key_order(column, a, b));
+                out.dedup_by(|a, b| key_order(column, a, b) == Ordering::Equal);
+                if out.is_empty() {
+                    return None;
+                }
+                out
+            }
+        };
+        // A prefix that would not fit the key or that would build too many tuples stops before this column.
+        let longest = values
+            .iter()
+            .map(|v| column.element_len(v))
+            .max()
+            .unwrap_or(0);
+        if size + longest > MAX_KEY || prefixes.len().saturating_mul(values.len()) > MAX_POINTS {
+            break;
+        }
+        size += longest;
+        prefixes = prefixes
+            .into_iter()
+            .flat_map(|p| {
+                values.iter().map(move |v| {
+                    let mut p = p.clone();
+                    p.push(v.clone());
+                    p
+                })
+            })
+            .collect();
+        used += 1;
+    }
+    let full_key = k.index.is_none() && used == k.key.len();
+    let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
+    if used == k.prefix.len() && used < k.key.len() {
+        let (col, column) = &k.key[used];
+        let kind = &kinds[*col];
+        for (side, bounds) in [(true, &k.lower), (false, &k.upper)] {
+            for (p, included) in bounds {
+                let Arg::Scalar(v) = &args[*p] else {
+                    unreachable!("a scalar")
+                };
+                let bound = match convert(kind, v, Some(side)) {
+                    (Converted::Empty, _) => return None,
+                    (Converted::All, _) => continue,
+                    (Converted::Value(v), widened) => {
+                        // A bound that does not fit with the prefix is left out: the filter applies it.
+                        if size + column.element_len(&v) > MAX_KEY {
+                            continue;
+                        }
+                        if *included || widened {
+                            Bound::Included(v)
+                        } else {
+                            Bound::Excluded(v)
+                        }
+                    }
+                };
+                if side {
+                    lower = tighter(kind, lower, bound, false);
+                } else {
+                    upper = tighter(kind, upper, bound, true);
+                }
+            }
+        }
+    }
+    if k.reverse {
+        prefixes.reverse();
+    }
+    Some(Ranges {
+        prefixes,
+        lower,
+        upper,
+        points: full_key,
+    })
+}
+
+/// The order of two values of a key column, as its index orders them.
+fn key_order(column: &KeyColumn, a: &Value<'_>, b: &Value<'_>) -> Ordering {
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    let _ = column.encode(a, &mut x);
+    let _ = column.encode(b, &mut y);
+    x.cmp(&y)
+}
+
+/// Costs of the planner, in units of a row decoded in sequence (document 4, *Cost model*).
+const ROW: f64 = 1.0;
+const ENTRY: f64 = 0.5;
+const LOOKUP: f64 = 4.0;
+const SORT: f64 = 0.05;
+
+/// What the planner chose and what it considered, for the test hook (AC-CS1, AC-CU15).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Considered {
+    pub description: String,
+    pub cost: f64,
+    /// Whether it gives the order asked for, so that no sort runs.
+    pub ordered: bool,
+    pub chosen: bool,
+}
+
+/// The rows a keyed path reads, from the estimates of 7.3, and the estimates it made.
+fn estimate_rows(
+    k: &Keyed,
+    ranges: &Ranges,
+    table: &dyn TableAccess<'_>,
+    names: &[String],
+    rows: f64,
+    work: &mut u64,
+) -> Result<f64> {
+    if rows == 0.0 {
+        return Ok(0.0);
+    }
+    let mut fraction = 1.0;
+    let used = ranges.prefixes.first().map_or(0, Vec::len);
+    if used > 0 {
+        let mut total = 0.0;
+        for prefix in &ranges.prefixes {
+            *work += 1;
+            let pairs: Vec<(&str, Value<'_>)> = prefix
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (names[k.key[i].0].as_str(), v.reborrow()))
+                .collect();
+            let condition = if pairs.len() == 1 {
+                let (column, value) = pairs.into_iter().next().expect("one");
+                Condition::Equal { column, value }
+            } else {
+                Condition::EqualColumns(pairs)
+            };
+            total += table.estimate(&condition)?.rows;
+        }
+        fraction = (total / rows).min(1.0);
+    }
+    if used < k.key.len()
+        && (!matches!(ranges.lower, Bound::Unbounded) || !matches!(ranges.upper, Bound::Unbounded))
+    {
+        *work += 1;
+        let column = names[k.key[used].0].as_str();
+        let range = table.estimate(&Condition::Range {
+            column,
+            lower: ranges.lower.clone(),
+            upper: ranges.upper.clone(),
+        })?;
+        fraction *= (range.rows / rows).min(1.0);
+    }
+    Ok(fraction * rows)
+}
+
+/// The chosen access path of an execution, with its values.
+pub(crate) struct Chosen {
+    pub access: Access,
+    pub ranges: Vec<Ranges>,
+    pub ordered: bool,
+    pub considered: Vec<Considered>,
+}
+
+/// Plans an execution: the values of every candidate, then the cheapest, or the one `forced` names (the test hook
+/// that runs every alternative, AC-CS1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose(
+    candidates: &Candidates,
+    bound: &BoundQuery,
+    schema: &TableSchema,
+    table: &dyn TableAccess<'_>,
+    args: &[Arg],
+    lists: &[Option<Vec<Value<'static>>>],
+    planning: u64,
+    forced: Option<usize>,
+) -> Result<Chosen> {
+    let kinds: Vec<ColumnKind> = bound.columns.iter().map(|c| c.kind).collect();
+    let names: Vec<String> = bound.columns.iter().map(|c| c.name.clone()).collect();
+    let limit = match &bound.output {
+        BoundOutput::Rows {
+            count: Some(c),
+            offset,
+            ..
+        } => {
+            let value = |p: usize| match &args[p] {
+                Arg::Scalar(Value::U64(v)) => *v,
+                _ => 0,
+            };
+            Some(value(*c).saturating_add(offset.map_or(0, value)))
+        }
+        _ => None,
+    };
+    let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
+    let mut options: Vec<(Option<f64>, Vec<Ranges>, bool, bool)> = Vec::new();
+    // First the values of each candidate, and whether one is certainly the best.
+    let mut certain = None;
+    for (i, c) in candidates.list.iter().enumerate() {
+        let (paths, residual_free): (Vec<&Keyed>, bool) = match &c.access {
+            Access::FullScan { .. } => (Vec::new(), false),
+            Access::Keyed(k) => (vec![k], k.consumed.len() == candidates.leaves),
+            Access::Union(ks) => (ks.iter().collect(), false),
+            Access::Intersect(a, b) => (vec![a, b], false),
+        };
+        let mut all = Vec::new();
+        let mut empty = false;
+        for k in &paths {
+            match ranges(k, &kinds, args, lists) {
+                Some(r) => all.push(r),
+                None => {
+                    empty = true;
+                    all.push(Ranges {
+                        prefixes: Vec::new(),
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        points: false,
+                    });
+                }
+            }
+        }
+        let empty = match &c.access {
+            Access::Union(_) => all.iter().all(|r| r.prefixes.is_empty()),
+            _ => empty,
+        };
+        if certain.is_none() && matches!(c.access, Access::Keyed(_)) {
+            let one_point = all[0].points && all[0].prefixes.len() == 1;
+            let bounded = residual_free && c.ordered && limit.is_some();
+            if empty || one_point || bounded {
+                certain = Some(i);
+            }
+        }
+        options.push((if empty { Some(0.0) } else { None }, all, c.ordered, empty));
+    }
+    if candidates.list.len() == 1 {
+        certain = Some(0);
+    }
+    let chosen = match forced {
+        Some(i) => i.min(candidates.list.len() - 1),
+        None => match certain {
+            Some(i) => i,
+            None => {
+                // The costs, from the estimates.
+                let rows = table.row_count()? as f64;
+                let mut work = 0u64;
+                let mut best = (0, f64::INFINITY);
+                for (i, c) in candidates.list.iter().enumerate() {
+                    let cost = match options[i].0 {
+                        Some(cost) => cost,
+                        None if work >= planning && i > 0 => continue,
+                        None => {
+                            let read = match &c.access {
+                                Access::FullScan { .. } => rows * ROW,
+                                Access::Keyed(k) => {
+                                    keyed_cost(k, &options[i].1[0], table, &names, rows, &mut work)?
+                                }
+                                Access::Union(ks) => {
+                                    let mut sum = 0.0;
+                                    for (k, r) in ks.iter().zip(&options[i].1) {
+                                        sum += keyed_cost(k, r, table, &names, rows, &mut work)?;
+                                    }
+                                    sum
+                                }
+                                Access::Intersect(a, b) => {
+                                    keyed_cost(a, &options[i].1[0], table, &names, rows, &mut work)?
+                                        + keyed_cost(
+                                            b,
+                                            &options[i].1[1],
+                                            table,
+                                            &names,
+                                            rows,
+                                            &mut work,
+                                        )?
+                                }
+                            };
+                            let read = match limit {
+                                Some(l) if c.ordered || !sorted => {
+                                    read.min(l as f64 * LOOKUP + LOOKUP)
+                                }
+                                _ => read,
+                            };
+                            let sort = if sorted && !c.ordered {
+                                read * SORT * read.max(2.0).log2()
+                            } else {
+                                0.0
+                            };
+                            read + sort
+                        }
+                    };
+                    options[i].0 = Some(cost);
+                    if cost < best.1 {
+                        best = (i, cost);
+                    }
+                }
+                best.0
+            }
+        },
+    };
+    let considered = candidates
+        .list
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Considered {
+            description: c.access.describe(schema),
+            cost: options[i].0.unwrap_or(f64::NAN),
+            ordered: c.ordered,
+            chosen: i == chosen,
+        })
+        .collect();
+    let (_, ranges, ordered, _) = options.swap_remove(chosen);
+    Ok(Chosen {
+        access: candidates.list[chosen].access.clone(),
+        ranges,
+        ordered,
+        considered,
+    })
+}
+
+/// The cost of reading a keyed path: its lookups or its rows, and for an index the row of each entry unless it covers.
+fn keyed_cost(
+    k: &Keyed,
+    r: &Ranges,
+    table: &dyn TableAccess<'_>,
+    names: &[String],
+    rows: f64,
+    work: &mut u64,
+) -> Result<f64> {
+    if r.prefixes.is_empty() {
+        return Ok(0.0);
+    }
+    if r.points {
+        return Ok(r.prefixes.len() as f64 * LOOKUP);
+    }
+    let n = estimate_rows(k, r, table, names, rows, work)?;
+    let per = match (k.index, &k.covering) {
+        (None, _) => ROW,
+        (Some(_), Some(_)) => ENTRY,
+        (Some(_), None) => ENTRY + LOOKUP,
+    };
+    Ok(r.prefixes.len() as f64 * LOOKUP + n * per)
+}
+
+// --- Sources ---
+
+/// The rows of the whole table.
+struct FullScan<'t> {
+    table: Rc<dyn TableAccess<'t> + 't>,
+    reverse: bool,
+    rows: Option<Rows<'t>>,
+}
+
+impl<'t> Source<'t> for FullScan<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
         let rows = match &mut self.rows {
             Some(rows) => rows,
             None => {
                 let rows = self
                     .table
-                    .range(&[], Bound::Unbounded, Bound::Unbounded, false)
+                    .range(&[], Bound::Unbounded, Bound::Unbounded, self.reverse)
                     .map_err(|e| control.store_error(e))?;
                 self.rows.insert(rows)
             }
@@ -57,12 +1064,242 @@ impl<'t> Source<'t> for Scan<'t> {
     }
 }
 
-/// The source of `access` over `table`.
-pub(crate) fn source<'t>(
-    access: &Access,
+/// What a keyed path is scanning now.
+enum Current<'t> {
+    None,
+    Rows(Rows<'t>),
+    Entries(Entries<'t>),
+}
+
+/// The rows of a keyed path: its lookups by key, or its ranges one after another.
+struct KeyedScan<'t> {
     table: Rc<dyn TableAccess<'t> + 't>,
-) -> Box<dyn Source<'t> + 't> {
-    match access {
-        Access::FullScan => Box::new(Scan::full(table)),
+    index: Option<String>,
+    covering: bool,
+    reverse: bool,
+    ranges: Ranges,
+    next: usize,
+    current: Current<'t>,
+}
+
+impl<'t> Source<'t> for KeyedScan<'t> {
+    fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        loop {
+            let item = match &mut self.current {
+                Current::Rows(rows) => rows.next().map(|r| r.map(RawRow::Table)),
+                Current::Entries(entries) => entries.next().map(|r| r.map(RawRow::Entry)),
+                Current::None => None,
+            };
+            match item {
+                Some(Ok(row)) => {
+                    control.examine()?;
+                    return Ok(Some(row));
+                }
+                Some(Err(error)) => return Err(control.store_error(error)),
+                None => {}
+            }
+            let Some(prefix) = self.ranges.prefixes.get(self.next) else {
+                return Ok(None);
+            };
+            self.next += 1;
+            control.tick()?;
+            if self.ranges.points {
+                self.current = Current::None;
+                match self.table.get(prefix).map_err(|e| control.store_error(e))? {
+                    Some(row) => {
+                        control.examine()?;
+                        return Ok(Some(RawRow::Table(row)));
+                    }
+                    None => continue,
+                }
+            }
+            let lower = self.ranges.lower.as_ref();
+            let upper = self.ranges.upper.as_ref();
+            self.current = match &self.index {
+                None => Current::Rows(
+                    self.table
+                        .range(prefix, lower, upper, self.reverse)
+                        .map_err(|e| control.store_error(e))?,
+                ),
+                Some(index) if self.covering => Current::Entries(
+                    self.table
+                        .index_entries(index, prefix, lower, upper, self.reverse)
+                        .map_err(|e| control.store_error(e))?,
+                ),
+                Some(index) => Current::Rows(
+                    self.table
+                        .index_rows(index, prefix, lower, upper, self.reverse)
+                        .map_err(|e| control.store_error(e))?,
+                ),
+            };
+        }
     }
+}
+
+/// The encoded primary key of a raw row, for unions and intersections.
+fn primary_key(row: &RawRow<'_>, columns: &Columns, key: &[(usize, KeyColumn)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (col, column) in key {
+        let _ = column.encode(&columns.value(row, *col), &mut out);
+    }
+    out
+}
+
+/// The rows of several paths, each row once.
+struct Union<'t> {
+    sources: Vec<(Box<dyn Source<'t> + 't>, Columns)>,
+    at: usize,
+    seen: HashSet<Vec<u8>>,
+    key: Vec<(usize, KeyColumn)>,
+}
+
+impl<'t> Source<'t> for Union<'t> {
+    fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        while let Some((source, columns)) = self.sources.get_mut(self.at) {
+            match source.next(control)? {
+                Some(row) => {
+                    let key = primary_key(&row, columns, &self.key);
+                    control.reserve(key.len() as u64 + 32)?;
+                    if self.seen.insert(key) {
+                        return Ok(Some(owned_row(row, columns)));
+                    }
+                }
+                None => self.at += 1,
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A row of a union as table rows or owned values in the order of the schema, so that every row of a union reads the
+/// same way.
+fn owned_row<'t>(row: RawRow<'t>, columns: &Columns) -> RawRow<'t> {
+    match (row, columns) {
+        (RawRow::Entry(entry), Columns::Entry(map)) => {
+            let values = map
+                .iter()
+                .map(|&at| {
+                    if at == usize::MAX {
+                        Value::Null
+                    } else {
+                        entry.value(at).expect("a column of the entry").into_owned()
+                    }
+                })
+                .collect();
+            RawRow::Owned(values)
+        }
+        (row, _) => row,
+    }
+}
+
+/// The rows of the second path whose primary key the first one gives too.
+struct Intersect<'t> {
+    first: Option<(Box<dyn Source<'t> + 't>, Columns)>,
+    second: Box<dyn Source<'t> + 't>,
+    second_columns: Columns,
+    keys: HashSet<Vec<u8>>,
+    key: Vec<(usize, KeyColumn)>,
+}
+
+impl<'t> Source<'t> for Intersect<'t> {
+    fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        if let Some((mut first, columns)) = self.first.take() {
+            while let Some(row) = first.next(control)? {
+                let key = primary_key(&row, &columns, &self.key);
+                control.reserve(key.len() as u64 + 32)?;
+                self.keys.insert(key);
+            }
+        }
+        while let Some(row) = self.second.next(control)? {
+            if self
+                .keys
+                .contains(&primary_key(&row, &self.second_columns, &self.key))
+            {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The source of a keyed path and how its rows hold the columns.
+fn keyed_source<'t>(
+    k: &Keyed,
+    ranges: Ranges,
+    table: &Rc<dyn TableAccess<'t> + 't>,
+    schema: &TableSchema,
+) -> (Box<dyn Source<'t> + 't>, Columns) {
+    let columns = match &k.covering {
+        Some(map) => Columns::Entry(map.clone()),
+        None => Columns::Table,
+    };
+    let source = KeyedScan {
+        table: Rc::clone(table),
+        index: k.index.map(|i| schema.indexes()[i].name.clone()),
+        covering: k.covering.is_some(),
+        reverse: k.reverse,
+        ranges,
+        next: 0,
+        current: Current::None,
+    };
+    (Box::new(source), columns)
+}
+
+/// The source of the chosen path over `table`, and how its rows hold the columns.
+pub(crate) fn source<'t>(
+    chosen: Chosen,
+    bound: &BoundQuery,
+    table: Rc<dyn TableAccess<'t> + 't>,
+    schema: &TableSchema,
+) -> (Box<dyn Source<'t> + 't>, Columns) {
+    let mut ranges = chosen.ranges.into_iter();
+    let key = key_columns(bound, schema, None);
+    match chosen.access {
+        Access::FullScan { reverse } => (
+            Box::new(FullScan {
+                table,
+                reverse,
+                rows: None,
+            }),
+            Columns::Table,
+        ),
+        Access::Keyed(k) => keyed_source(&k, ranges.next().expect("its ranges"), &table, schema),
+        Access::Union(ks) => {
+            let sources = ks
+                .iter()
+                .map(|k| keyed_source(k, ranges.next().expect("its ranges"), &table, schema))
+                .collect();
+            (
+                Box::new(Union {
+                    sources,
+                    at: 0,
+                    seen: HashSet::new(),
+                    key,
+                }),
+                Columns::Table,
+            )
+        }
+        Access::Intersect(a, b) => {
+            let first = keyed_source(&a, ranges.next().expect("its ranges"), &table, schema);
+            let (second, second_columns) =
+                keyed_source(&b, ranges.next().expect("its ranges"), &table, schema);
+            (
+                Box::new(Intersect {
+                    first: Some(first),
+                    second,
+                    second_columns: second_columns.clone(),
+                    keys: HashSet::new(),
+                    key,
+                }),
+                second_columns,
+            )
+        }
+    }
+}
+
+/// Whether the aggregates are all `count(*)` without a filter, which the table's row count answers.
+pub(crate) fn counts_rows(bound: &BoundQuery) -> bool {
+    matches!(&bound.output, BoundOutput::Aggregate(aggregates)
+        if bound.predicate.is_none()
+            && aggregates.iter().all(|a| a.func == AggregateFn::Count && a.col.is_none()))
 }

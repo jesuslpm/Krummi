@@ -1,0 +1,280 @@
+//! AC-CU15 and the planner's part of AC-CS1 (CU21 of the single-table queries PRD): the planner considers the primary
+//! key, the indexes, their entries alone, the union of an `or`, the intersection of an `and` and the full scan, avoids a
+//! sort when a path gives the order, chooses the primary key for an equality on all of it with and without statistics,
+//! and every alternative gives an admissible result.
+
+mod support;
+
+use krummi::table::value::{ColumnType, Value};
+use krummi::{
+    Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode,
+};
+use krummi_query::{ExecuteOptions, Statement};
+use support::{rows, s};
+
+/// A store with `p (id i64 key, a i32, b i32, t string)`, indexes on `a` (with `t` included) and on `b`, and 2,000
+/// rows: `a` is `id % 50`, `b` is `id % 7`, `t` is null for every 11th row.
+fn store() -> Store {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("a", ColumnType::I32),
+            Column::new("b", ColumnType::I32),
+            Column::new("t", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..2_000i64 {
+        let t = if id % 11 == 0 {
+            Value::Null
+        } else {
+            s(&format!("t{}", id % 13))
+        };
+        write
+            .insert_row(
+                &table,
+                &[
+                    ("id", Value::I64(id)),
+                    ("a", Value::I32((id % 50) as i32)),
+                    ("b", Value::I32((id % 7) as i32)),
+                    ("t", t),
+                ],
+            )
+            .unwrap();
+    }
+    let ix_a = IndexDefinition::new("ix_a", vec![IndexKey::new("a")]).with_included(&["t"]);
+    write
+        .create_index(&table, &ix_a, IndexMode::CreateNew)
+        .unwrap();
+    let ix_b = IndexDefinition::new("ix_b", vec![IndexKey::new("b")]);
+    write
+        .create_index(&table, &ix_b, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    store
+}
+
+fn query(params: &str, root: &str) -> String {
+    format!(r#"{{"krummi":"query/1","table":"p","params":[{params}],"root":{root}}}"#)
+}
+
+/// The descriptions of what the planner considered for `args`, and the chosen one.
+fn considered(
+    store: &Store,
+    statement: &Statement,
+    args: &krummi_query::Args,
+) -> (Vec<String>, String) {
+    let read = store.read().unwrap();
+    let all = statement.considered(&read, args).unwrap();
+    let chosen = all.iter().find(|c| c.chosen).unwrap().description.clone();
+    (all.into_iter().map(|c| c.description).collect(), chosen)
+}
+
+/// Every alternative's rows equal the full scan's, as multisets, or as sequences when `ordered`.
+fn every_alternative_agrees(
+    store: &Store,
+    statement: &Statement,
+    args: &krummi_query::Args,
+    ordered: bool,
+) -> usize {
+    let read = store.read().unwrap();
+    let n = statement.considered(&read, args).unwrap().len();
+    let run = |i: usize| {
+        let mut cursor = statement
+            .execute_alternative(&read, args, &ExecuteOptions::default(), i)
+            .unwrap();
+        let mut got = rows(&mut cursor);
+        if !ordered {
+            got.sort_by_key(|r| format!("{r:?}"));
+        }
+        got
+    };
+    let reference = run(0);
+    for i in 1..n {
+        assert_eq!(run(i), reference, "alternative {i}");
+    }
+    reference.len()
+}
+
+#[test]
+fn ac_cu15_an_equality_on_the_whole_primary_key_reads_by_it_with_and_without_statistics() {
+    let store = store();
+    let doc = query(
+        r#"{"type":"i64"}"#,
+        r#"{"op":"filter","predicate":{"op":"eq","col":"id","value":{"param":0}},"input":{"op":"scan"}}"#,
+    );
+    for analyzed in [false, true] {
+        if analyzed {
+            store.analyze("p", None).unwrap();
+        }
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut args = statement.args();
+        args.set(0, Value::I64(42)).unwrap();
+        drop(read);
+        let (_, chosen) = considered(&store, &statement, &args);
+        assert_eq!(chosen, "primary key");
+        assert_eq!(
+            every_alternative_agrees(&store, &statement, &args, false),
+            1
+        );
+    }
+}
+
+#[test]
+fn ac_cu15_the_planner_considers_indexes_entries_unions_intersections_and_the_full_scan() {
+    let store = store();
+    let read = store.read().unwrap();
+    // An equality on an index, projecting what its entries hold: the entries alone.
+    let covered = krummi_query::prepare(
+        &read,
+        query(
+            r#"{"type":"i32"}"#,
+            r#"{"op":"project","columns":["id","t"],"input":{"op":"filter","predicate":{"op":"eq","col":"a","value":{"param":0}},"input":{"op":"scan"}}}"#,
+        ),
+    )
+    .unwrap();
+    // Two equalities on two indexes: each index and their intersection.
+    let both = krummi_query::prepare(
+        &read,
+        query(
+            r#"{"type":"i32"},{"type":"i64"}"#,
+            r#"{"op":"filter","predicate":{"op":"and","args":[{"op":"eq","col":"a","value":{"param":0}},{"op":"eq","col":"b","value":{"param":1}}]},"input":{"op":"scan"}}"#,
+        ),
+    )
+    .unwrap();
+    // An `or` of two indexes: their union.
+    let either = krummi_query::prepare(
+        &read,
+        query(
+            r#"{"type":"i32"},{"type":"i32"}"#,
+            r#"{"op":"filter","predicate":{"op":"or","args":[{"op":"eq","col":"a","value":{"param":0}},{"op":"lt","col":"b","value":{"param":1}}]},"input":{"op":"scan"}}"#,
+        ),
+    )
+    .unwrap();
+    drop(read);
+    let mut args = covered.args();
+    args.set(0, Value::I32(7)).unwrap();
+    let (all, chosen) = considered(&store, &covered, &args);
+    assert!(all.contains(&"full scan".to_owned()), "{all:?}");
+    assert!(all.contains(&"index ix_a entries".to_owned()), "{all:?}");
+    assert_eq!(chosen, "index ix_a entries");
+    assert_eq!(every_alternative_agrees(&store, &covered, &args, false), 40);
+
+    let mut args = both.args();
+    args.set(0, Value::I32(7)).unwrap();
+    args.set(1, Value::I64(3)).unwrap();
+    let (all, _) = considered(&store, &both, &args);
+    for path in [
+        "index ix_a",
+        "index ix_b",
+        "intersection of index ix_a and index ix_b",
+    ] {
+        assert!(all.contains(&path.to_owned()), "{path}: {all:?}");
+    }
+    // Rows with id % 50 = 7 and id % 7 = 3: id = 157, 507, 857, ...
+    assert_eq!(every_alternative_agrees(&store, &both, &args, false), 6);
+
+    let mut args = either.args();
+    args.set(0, Value::I32(7)).unwrap();
+    args.set(1, Value::I32(1)).unwrap();
+    let (all, _) = considered(&store, &either, &args);
+    assert!(
+        all.contains(&"union of index ix_a, index ix_b".to_owned()),
+        "{all:?}"
+    );
+    let expected = (0..2_000).filter(|id| id % 50 == 7 || id % 7 < 1).count();
+    assert_eq!(
+        every_alternative_agrees(&store, &either, &args, false),
+        expected
+    );
+}
+
+#[test]
+fn ac_cu15_an_order_that_an_index_gives_needs_no_sort() {
+    let store = store();
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(
+        &read,
+        query(
+            r#"{"type":"u64"}"#,
+            r#"{"op":"limit","count":{"param":0},"input":{"op":"sort","keys":[{"col":"a"},{"col":"id"}],"input":{"op":"scan"}}}"#,
+        ),
+    )
+    .unwrap();
+    drop(read);
+    let mut args = statement.args();
+    args.set(0, Value::U64(5)).unwrap();
+    let read = store.read().unwrap();
+    let all = statement.considered(&read, &args).unwrap();
+    let index = all
+        .iter()
+        .find(|c| c.description == "index ix_a (all)")
+        .unwrap();
+    assert!(index.ordered && index.chosen, "{all:?}");
+    let full = all.iter().find(|c| c.description == "full scan").unwrap();
+    assert!(!full.ordered);
+    drop(read);
+    assert_eq!(every_alternative_agrees(&store, &statement, &args, true), 5);
+}
+
+#[test]
+fn ac_cu15_a_long_text_on_an_indexed_column_gives_the_same_rows_with_every_path() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("t", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    // The rows' texts fit an index entry; the parameter's 4,096 bytes do not fit a bound (IX9).
+    let long = "x".repeat(4_096);
+    for (id, t) in [
+        (1, "x".repeat(1_000)),
+        (2, "x".repeat(2_000)),
+        (3, "y".to_owned()),
+        (4, "x".to_owned()),
+    ] {
+        write
+            .insert_row(&table, &[("id", Value::I64(id)), ("t", s(&t))])
+            .unwrap();
+    }
+    let ix = IndexDefinition::new("ix_t", vec![IndexKey::new("t")]);
+    write
+        .create_index(&table, &ix, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    for op in ["eq", "lt", "le", "gt", "ge"] {
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(
+            &read,
+            query(
+                r#"{"type":"string"}"#,
+                &format!(
+                    r#"{{"op":"filter","predicate":{{"op":"{op}","col":"t","value":{{"param":0}}}},"input":{{"op":"scan"}}}}"#
+                ),
+            ),
+        )
+        .unwrap();
+        drop(read);
+        let mut args = statement.args();
+        args.set(0, s(&long)).unwrap();
+        let n = every_alternative_agrees(&store, &statement, &args, false);
+        let expected = match op {
+            "eq" => 0,
+            "lt" | "le" => 3,
+            _ => 1,
+        };
+        assert_eq!(n, expected, "{op}");
+    }
+}
