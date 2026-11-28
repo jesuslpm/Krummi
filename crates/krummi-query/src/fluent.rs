@@ -354,6 +354,15 @@ pub struct QueryBuilder {
     calls: u32,
 }
 
+/// A call of the fluent API that gave constants.
+#[derive(Clone, Copy)]
+enum Call {
+    /// The filter call at this position among the filter calls.
+    Filter(usize),
+    Count,
+    Offset,
+}
+
 /// The number of the parameter of each constant of a query built with the fluent API: those of the filter, in the
 /// order in which `build` takes them, and those of `count` and `offset`.
 struct Numbering {
@@ -380,7 +389,7 @@ pub fn table(name: impl Into<String>) -> QueryBuilder {
     }
 }
 
-/// The constants of `c`, from left to right.
+/// How many constants `c` has: one for each comparison and each `in`, the parameters `build_with` gives it.
 fn constants_of(c: &Condition) -> usize {
     match c {
         Condition::Cmp(..) | Condition::In(..) => 1,
@@ -451,27 +460,27 @@ impl QueryBuilder {
 
     /// The numbers of the parameters of the constants, in the order in which their calls were made (CU1).
     fn numbering(&self) -> Numbering {
-        // Each call that gave constants: its order, its number of constants, and the filter call it is, if one.
-        let mut calls: Vec<(u32, usize, Option<usize>)> = self
+        // Each call that gave constants: its order, its number of constants, and which call it is.
+        let mut calls: Vec<(u32, usize, Call)> = self
             .filter_calls
             .iter()
             .enumerate()
-            .map(|(k, &(call, n))| (call, n, Some(k)))
+            .map(|(k, &(order, n))| (order, n, Call::Filter(k)))
             .collect();
         if self.count.is_some() {
-            calls.push((self.count_call, 1, None));
+            calls.push((self.count_call, 1, Call::Count));
         }
         if self.offset.is_some() {
-            calls.push((self.offset_call, 1, None));
+            calls.push((self.offset_call, 1, Call::Offset));
         }
         calls.sort_by_key(|c| c.0);
         let mut bases = vec![0; self.filter_calls.len()];
         let (mut count, mut offset, mut next) = (0, 0, 0);
-        for (call, n, filter) in calls {
-            match filter {
-                Some(k) => bases[k] = next,
-                None if self.count.is_some() && call == self.count_call => count = next,
-                None => offset = next,
+        for (_, n, call) in calls {
+            match call {
+                Call::Filter(k) => bases[k] = next,
+                Call::Count => count = next,
+                Call::Offset => offset = next,
             }
             next += n;
         }
@@ -551,6 +560,12 @@ impl QueryBuilder {
         let filter = self.filter.as_ref().map(|c| model::Filter {
             predicate: expr(c, &mut constants, &mut param),
         });
+        drop(param);
+        // `constants_of` counted, call by call, the constants that `expr` just numbered.
+        debug_assert!(
+            filter_numbers.next().is_none(),
+            "a number for each constant"
+        );
         // The limit's constants, also beside an aggregate, where they make the chain invalid.
         let mut limit_ref = |v: Option<u64>, index: usize| {
             v.map(|v| {

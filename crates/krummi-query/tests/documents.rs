@@ -230,3 +230,27 @@ fn ac_cu1_constants_are_numbered_in_the_order_they_are_given_while_building() {
     );
     assert_eq!(got, by_hand);
 }
+
+#[test]
+fn ac_cu1_an_aggregate_built_after_a_limit_keeps_the_numbers_of_its_constants() {
+    // Written as built, above the aggregate: the limit's constant first, the filter's after it.
+    let query = table("t")
+        .limit(5)
+        .filter(col("n").eq(1i32))
+        .aggregate([count_rows()]);
+    let doc = query.document();
+    assert!(
+        doc.contains(r#""params":[{"type":"u64"},{"type":"i32"}]"#),
+        "{doc}"
+    );
+    assert!(doc.contains(r#""op":"limit","count":{"param":0}"#), "{doc}");
+    assert!(doc.contains(r#""input":{"op":"aggregate""#), "{doc}");
+    assert!(doc.contains(r#""value":{"param":1}"#), "{doc}");
+    let store = support::numbers(5);
+    let read = store.read().unwrap();
+    let error = krummi_query::prepare(&read, &doc).err().unwrap();
+    assert_eq!(
+        error.query().unwrap().code,
+        Some(krummi::DocumentCode::InvalidChain)
+    );
+}
