@@ -243,8 +243,15 @@ fn covering(bound: &BoundQuery, schema: &TableSchema, index: usize) -> Option<Ve
     Some(map)
 }
 
-/// The keyed path of `key` from the leaves: the prefix that they fix and the bounds they put on the next column.
-fn keyed(leaves: &[&Pred], key: Vec<(usize, KeyColumn)>, index: Option<usize>) -> Keyed {
+/// The keyed path of the primary key, or of the index `index`, from the leaves: its key columns and index name, the
+/// prefix that they fix and the bounds they put on the next column.
+fn keyed(
+    leaves: &[&Pred],
+    bound: &BoundQuery,
+    schema: &TableSchema,
+    index: Option<usize>,
+) -> Keyed {
+    let key = key_columns(bound, schema, index);
     let mut prefix = Vec::new();
     let mut consumed = Vec::new();
     let (mut lower, mut upper) = (Vec::new(), Vec::new());
@@ -288,7 +295,7 @@ fn keyed(leaves: &[&Pred], key: Vec<(usize, KeyColumn)>, index: Option<usize>) -
     }
     Keyed {
         index,
-        index_name: None,
+        index_name: index.map(|i| schema.indexes()[i].name.clone()),
         key,
         prefix,
         lower,
@@ -373,7 +380,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         .collect();
     let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
     let mut list = Vec::new();
-    let full = keyed(&[], key_columns(bound, schema, None), None);
+    let full = keyed(&[], bound, schema, None);
     let full_order = provided(&full, bound, schema);
     list.push(Candidate {
         access: Access::FullScan { reverse: false },
@@ -388,12 +395,8 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         });
     }
     let mut keyed_paths = Vec::new();
-    let named = |mut k: Keyed| {
-        k.index_name = k.index.map(|i| schema.indexes()[i].name.clone());
-        k
-    };
     for index in std::iter::once(None).chain((0..schema.indexes().len()).map(Some)) {
-        let mut k = named(keyed(&leaves, key_columns(bound, schema, index), index));
+        let mut k = keyed(&leaves, bound, schema, index);
         if let Some(i) = index {
             k.covering = covering(bound, schema, i);
         }
@@ -422,7 +425,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
             let leaves = conjunction(Some(branch));
             let best = std::iter::once(None)
                 .chain((0..schema.indexes().len()).map(Some))
-                .map(|index| named(keyed(&leaves, key_columns(bound, schema, index), index)))
+                .map(|index| keyed(&leaves, bound, schema, index))
                 .filter(|k| !k.consumed.is_empty())
                 .max_by_key(|k| (k.prefix.len(), k.consumed.len()));
             match best {

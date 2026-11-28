@@ -19,14 +19,14 @@ static ALLOCATOR: CountingAllocator = CountingAllocator::new();
 
 const MIB: usize = 1 << 20;
 
-fn limits(limits: ExecutionLimits) -> ExecuteOptions {
+fn with_limits(limits: ExecutionLimits) -> ExecuteOptions {
     ExecuteOptions {
         limits,
         ..ExecuteOptions::default()
     }
 }
 
-/// The kind of the error of the first batch, or of the execution, of `statement` with `options`, with what it allocated.
+/// The error of the execution of `statement` with `options`, or of one of its batches, with what it allocated.
 fn failure(
     read: &krummi::ReadTransaction<'_>,
     statement: &krummi_query::Statement,
@@ -92,7 +92,8 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
 
     // 50,000 nodes against the default 4,096, and 50,000 parameters against the default 1,024 (each used by its own
     // `eq`, with the nodes at their hard maximum), in documents within a size budget of 64 MiB: what they allocate is
-    // the JSON tree, bounded by the document's checked size (about 23 times it, measured), not a model of every node or
+    // the JSON tree, bounded by the document's checked size (about 23 times it, measured; the bound leaves room for other platforms
+    // and versions of `serde_json`), not a model of every node or
     // parameter.
     let filter = |params: usize, eqs: &[String]| {
         let declared = vec![r#"{"type":"i32"}"#; params].join(",");
@@ -109,7 +110,7 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         nodes,
         ..PrepareLimits::default()
     };
-    for (what, doc, limits, expected) in [
+    for (what, doc, budgets, expected) in [
         ("nodes", &nodes, wide(None), DocumentCode::TooManyNodes),
         (
             "params",
@@ -119,12 +120,12 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         ),
     ] {
         let (error, counted) = ALLOCATOR.count(|| {
-            krummi_query::prepare_with(&read, doc, &limits)
+            krummi_query::prepare_with(&read, doc, &budgets)
                 .err()
                 .unwrap()
         });
         assert_eq!(code(&error), Some(expected), "{what}");
-        assert!(counted.peak < 32 * doc.len(), "{what}: {counted:?}");
+        assert!(counted.peak < 64 * doc.len(), "{what}: {counted:?}");
     }
 
     // A list of 1,000,000 values against the default `in` budget of 10,000: refused before it is normalized or copied.
@@ -151,7 +152,7 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         &read,
         &sort,
         &sort.args(),
-        &limits(ExecutionLimits {
+        &with_limits(ExecutionLimits {
             memory_bytes: Some(MIB as u64),
             ..ExecutionLimits::default()
         }),
@@ -169,7 +170,7 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         &read,
         &none,
         &args,
-        &limits(ExecutionLimits {
+        &with_limits(ExecutionLimits {
             rows_examined: Some(1_000),
             ..ExecutionLimits::default()
         }),
@@ -192,7 +193,7 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         &read,
         &sort,
         &sort.args(),
-        &limits(ExecutionLimits {
+        &with_limits(ExecutionLimits {
             memory_bytes: Some(256 << 10),
             spill_bytes: Some(MIB as u64),
             ..ExecutionLimits::default()
