@@ -188,3 +188,26 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
   as the PRD says; the test was wrong. AC-CS4's lost deferred commit: a crash materialized just before the commit
   (`Model::Written`), then the table created again: the document bound to the lost one fails with a different schema,
   the one bound to the kept table runs.
+- **L15** — T13, RDD of the last slice `29d6a0d..2a93616` (4,319 lines): `lens_context_budget_exceeded` (lineage
+  `review-36515207714e4a37`, no authority created), so reviewed as three slices, the first two from a detached
+  checkout, each approved and acknowledged. Advisories fixed in `4ff53c8` and `a28ace6` unless said:
+  - `3bbffdc..2a93616` (perf, overhead example, counting allocator, lost-commit test; 718 lines), four lenses,
+    lineage `review-136b60bbc96dfe9a`: R2 `Keyed`'s index name was filled in a second step (fixed: `keyed` sets it);
+    R2 a misleading doc comment and three meanings of `limits` in the allocation test (fixed); R3 the bound of 32 times
+    the document left little headroom over the measured 23 (fixed: 64); R4/R3 the fault recorder could pick up other
+    tests' I/O (dismissed: it is thread-local, `krummi-pager/src/sys/faults.rs:48`, shared only with the threads the
+    store starts through `adopt`).
+  - `29d6a0d..1911afd` (fluent API advisories, value forms, codes, semantics, -0; 1,814 lines), lenses risk,
+    readability, reliability, lineage `review-091aeb52cb84a5d9`: R1/R2 `read_value` read with every budget at its
+    maximum and an unexplained planning 0 (fixed: the default size budget, the rest commented); R2/R3 the schema's
+    `SCALARS` placeholder was a bare word (fixed: `@SCALARS@`); R2 the `constants!` expect message, and the reference
+    model's catch-all `ge` (fixed: every comparison named, others panic); R3 the reader-version hook could leak across
+    parallel tests (dismissed: thread-local, `krummi-query/src/version.rs:42`).
+  - `1911afd..3bbffdc` (borrow and fuzz tests, guides, bench W33–W35 and the SQLite example; 1,789 lines), four lenses,
+    lineage `review-a05767c968f0b0a2`: R2 `meets` named its reference `voron` (fixed: `reference`); R2 the report's
+    *Krummi / Voron* column holds the direct-operation ratio for query loads (fixed: a note under the table); R2 bare
+    column positions in `query_ranges` (fixed: named, checked at compile time); R3 extra arguments of `sqlite_compare`
+    ignored (fixed: refused with exit 2); R3 the `ts`-descending query has no tiebreaker at the limit (accepted: the PRD
+    defines that query; the data are deterministic, both full runs agreed on the checksum, and a tie would stop the
+    example with a mismatch, never report a wrong figure); R3 trybuild pins rustc's diagnostics (accepted: the
+    toolchain is pinned in `ci.yml`).

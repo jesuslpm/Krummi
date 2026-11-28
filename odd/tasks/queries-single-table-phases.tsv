@@ -31,3 +31,15 @@
 2026-11-28T18:38:30+00:00	bg-end	acceptance	Linux query_overhead and sqlite_compare --completa c2663c9 (retry)
 2026-11-28T18:47:01+00:00	bg-end	acceptance	Windows query_overhead and sqlite_compare --completa c2663c9
 2026-11-28T18:47:10+00:00	mark	implement	T5 T8 AC-CS6 allocator, AC-CS4 lost commit
+2026-11-28T18:49:54+00:00	mark	review	T13 last slice
+2026-11-28T18:49:54+00:00	bg-start	review	RDD 29d6a0d..2a93616
+2026-11-28T18:49:59+00:00	bg-start	checks	cargo test --workspace 2a93616
+2026-11-28T18:50:01+00:00	bg-end	review	RDD 29d6a0d..2a93616
+2026-11-28T18:51:17+00:00	bg-start	review	RDD 3bbffdc..2a93616
+2026-11-28T18:54:19+00:00	bg-end	review	RDD 3bbffdc..2a93616
+2026-11-28T19:04:45+00:00	bg-end	checks	cargo test --workspace 2a93616
+2026-11-28T19:05:40+00:00	bg-start	review	RDD 29d6a0d..1911afd
+2026-11-28T19:06:40+00:00	bg-end	review	RDD 29d6a0d..1911afd
+2026-11-28T19:06:54+00:00	bg-start	review	RDD 1911afd..3bbffdc
+2026-11-28T19:08:01+00:00	bg-end	review	RDD 1911afd..3bbffdc
+2026-11-28T19:08:18+00:00	mark	fix	T13 review advisories
