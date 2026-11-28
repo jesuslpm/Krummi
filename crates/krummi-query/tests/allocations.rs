@@ -2,14 +2,19 @@
 //! not checked): each budget that fails is passed by far, and the allocations of the failing call, counted by a test
 //! allocator, stay far below what the size asked for would take. The document's size is checked before any reading;
 //! its nodes and parameters are counted on the JSON tree that the checked size bounds; an `in` list is checked before
-//! it is copied; and an execution's memory, spill and rows examined fail at their budget, not at the table's size.
+//! it is copied; an execution's memory, spill and rows examined fail at their budget, not at the table's size; and a
+//! sort admits a row, from a table or a covering index, before it copies any of its values.
 //! The intervals of plans are 17.2's. One test, in a binary of its own, so that no other test allocates meanwhile.
 
 mod support;
 
 use krummi::query::{ExecutionLimits, PrepareLimits};
+use krummi::table::Collation;
 use krummi::table::value::{ColumnType, Value};
-use krummi::{Column, DocumentCode, ErrorKind, Schema, Store, StoreOptions, TableMode};
+use krummi::{
+    Column, DocumentCode, ErrorKind, IndexDefinition, IndexKey, IndexMode, Schema, Store,
+    StoreOptions, TableMode,
+};
 use krummi_pager::testing::{Counted, CountingAllocator};
 use krummi_query::ExecuteOptions;
 use support::{numbers, s};
@@ -253,5 +258,70 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
     assert!(
         counted.peak < 256 << 10 && counted.largest < 256 << 10,
         "wide row: {counted:?}"
+    );
+    drop(read);
+
+    // The same through a covering index: a `ci_ai` text of 4 MiB whose folded key is one letter, so that the entry
+    // keeps the text itself in its value, sorted by another column with 1 MiB of memory: measuring the row reads the
+    // text without copying it.
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("n", ColumnType::I32),
+            Column::new("pad", ColumnType::String).with_collation(Collation::CiAi),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    let pad = format!("a{}", "\u{0301}".repeat(2 * MIB));
+    write
+        .insert_row(
+            &table,
+            &[
+                ("id", Value::I64(1)),
+                ("n", Value::I32(42)),
+                ("pad", s(&pad)),
+            ],
+        )
+        .unwrap();
+    let ix = IndexDefinition::new("ix_pad", vec![IndexKey::new("pad")]).with_included(&["n"]);
+    write
+        .create_index(&table, &ix, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let sort = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"project","columns":["pad","id"],"input":{"op":"sort","keys":[{"col":"n"}],"input":{"op":"scan"}}}}"#,
+    )
+    .unwrap();
+    let args = sort.args();
+    let entries = sort
+        .considered(&read, &args)
+        .unwrap()
+        .iter()
+        .position(|c| c.description == "index ix_pad entries (all)")
+        .expect("the covering index among the alternatives");
+    let options = with_limits(ExecutionLimits {
+        memory_bytes: Some(MIB as u64),
+        ..ExecutionLimits::default()
+    });
+    let (error, counted) = ALLOCATOR.count(|| {
+        let mut cursor = sort.execute_alternative(&read, &args, &options, entries)?;
+        cursor.next_batch().map(|_| ())
+    });
+    let error = error.expect_err("the budget fails");
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        error.query().unwrap().found,
+        Some(krummi::Detail::text("memory_bytes"))
+    );
+    assert!(
+        counted.peak < 256 << 10 && counted.largest < 256 << 10,
+        "covering index: {counted:?}"
     );
 }

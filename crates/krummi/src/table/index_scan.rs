@@ -219,25 +219,49 @@ impl<'t> IndexEntry<'t> {
     ///
     /// For a value of a malformed entry that does not decode (IX12, L2).
     pub fn value(&self, position: usize) -> Option<Value<'t>> {
-        Some(match *self.columns.places.get(position)? {
-            Place::Key(i) => self.element(i),
-            Place::Primary(i) => self.element(self.columns.layout.key.len() + i),
-            Place::Included(i) => (self.columns.layout.included.as_ref())
-                .expect("an index with included columns")
-                .row(self.included)
-                .unwrap_or_else(|_| panic!("{MALFORMED}"))
-                .read(i),
+        Some(match self.held(position)? {
+            (true, value) => value.into_owned(),
+            (false, value) => value,
         })
     }
 
-    /// The value of the element at `at` of its key, decoded into a copy; a `ci` or `ci_ai` text as the row holds
-    /// it, from the entry's value, never its folded form, also in a copy (IC5 of the collation PRD, IX8).
-    fn element(&self, at: usize) -> Value<'t> {
+    /// The value of its column at `position` as [`value`](Self::value) gives it, except that a `ci` or `ci_ai` key
+    /// text is the one the entry's value holds, borrowing the page instead of copied: what a query measures before it
+    /// admits the copy (CS8 of the queries PRD). The other key columns' values are decoded copies, which the key's size
+    /// bounds.
+    pub(crate) fn value_held(&self, position: usize) -> Option<Value<'t>> {
+        self.held(position).map(|(_, value)| value)
+    }
+
+    /// The value of its column at `position`, and whether [`value`](Self::value) copies it: a `ci` or `ci_ai` key text,
+    /// which the entry's value holds.
+    fn held(&self, position: usize) -> Option<(bool, Value<'t>)> {
+        Some(match *self.columns.places.get(position)? {
+            Place::Key(i) => self.element(i),
+            Place::Primary(i) => self.element(self.columns.layout.key.len() + i),
+            Place::Included(i) => (
+                false,
+                (self.columns.layout.included.as_ref())
+                    .expect("an index with included columns")
+                    .row(self.included)
+                    .unwrap_or_else(|_| panic!("{MALFORMED}"))
+                    .read(i),
+            ),
+        })
+    }
+
+    /// The value of the element at `at` of its key, decoded into a copy, or, for a `ci` or `ci_ai` text, the text as
+    /// the row holds it, borrowed from the entry's value, never its folded form (IC5 of the collation PRD, IX8); and
+    /// whether [`value`](Self::value) copies it.
+    fn element(&self, at: usize) -> (bool, Value<'t>) {
         match self.columns.layout.original(at, self.included) {
-            Some(Some(original)) => original.into_owned(),
+            Some(Some(original)) => (true, original),
             Some(None) => panic!("{MALFORMED}"),
-            None => decode_entry_value(&self.columns.elements, self.key, at)
-                .unwrap_or_else(|| panic!("{MALFORMED}")),
+            None => (
+                false,
+                decode_entry_value(&self.columns.elements, self.key, at)
+                    .unwrap_or_else(|| panic!("{MALFORMED}")),
+            ),
         }
     }
 

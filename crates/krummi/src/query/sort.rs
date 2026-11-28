@@ -48,7 +48,8 @@ const _: () = assert!(MIN_MERGE_WAYS <= MERGE_WAYS);
 /// whole execution makes it spill: a run smaller than that would not be worth its file.
 const RUN_FRACTION: u64 = 4;
 const RUN_FLOOR_CAP: u64 = 1 << 20;
-/// The rows that ordering the rows in memory sorts at once, in place, before it merges them one row at a time.
+/// The rows that ordering the rows in memory sorts at once, in place, before it merges them one row at a time: no more
+/// than the units of work between two checks of the cancellation and the deadline (CU16).
 const SORT_RUN: usize = 1_024;
 
 /// A row a sort keeps in memory: its encoded sort key, the row as the source gave it, and what it costs.
@@ -175,7 +176,7 @@ impl<'t> Sorter<'t> {
     ) -> Result<(usize, usize)> {
         let mut key_len = 0;
         for (at, column) in &self.keys {
-            let value = columns.value(row, *at);
+            let value = columns.held(row, *at);
             if let Value::String(text) = &value
                 && column.collation != Collation::Binary
                 && text.len() as u64 > self.budgets.memory_bytes
@@ -192,7 +193,7 @@ impl<'t> Sorter<'t> {
         let values: usize = self
             .project
             .iter()
-            .map(|&at| value_bytes(&columns.value(row, at)))
+            .map(|&at| value_bytes(&columns.held(row, at)))
             .sum();
         Ok((key_len, ROW_OVERHEAD + SCRATCH_SLOT + key_len + values))
     }
@@ -320,13 +321,14 @@ impl<'t> Sorter<'t> {
 /// Sorts `rows` by their keys in place: runs of [`SORT_RUN`] rows sorted where they are, then merged bottom-up back and
 /// forth between the rows and one scratch buffer of their length, whose slots the rows' costs already hold
 /// ([`SCRATCH_SLOT`]). Each row a step moves is a unit of work, so that ordering them notices the cancellation and the
-/// deadline as it goes (CU16).
+/// deadline as it goes, within [`SORT_RUN`] rows (CU16): a run's rows count once it is sorted, with a check before it
+/// when they would pass the next periodic one.
 fn sort_kept(rows: &mut Vec<Kept<'_>>, control: &mut Control) -> Result<()> {
     for run in rows.chunks_mut(SORT_RUN) {
-        for _ in run.iter() {
-            control.sorted()?;
-        }
+        let moved = run.len() as u32;
+        control.ahead(moved)?;
         run.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        control.sorted(moved)?;
     }
     let len = rows.len();
     if len <= SORT_RUN {
@@ -371,7 +373,7 @@ fn merge_kept<'t>(
     let (left, right) = from.split_at_mut(mid);
     let (mut i, mut j) = (0, 0);
     for slot in to.iter_mut() {
-        control.sorted()?;
+        control.sorted(1)?;
         let next = if j < right.len() && (i == left.len() || right[j].key < left[i].key) {
             j += 1;
             &mut right[j - 1]

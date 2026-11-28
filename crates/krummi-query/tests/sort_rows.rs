@@ -201,12 +201,14 @@ fn ac_cu8_a_sort_that_spills_gives_the_rows_of_its_projection() {
     assert!(!spilled(tmp.path()));
 }
 
-#[test]
-fn ac_cu12_a_cancellation_while_the_sort_orders_its_rows_fails_the_call() {
-    // 5,120 rows examined and pushed are 10 checks exactly, so that only the sort's own checks can notice a
-    // cancellation between the end of the scan and the first batch's 256 rows.
-    let rows = 5_120;
-    let store = numbers(rows);
+/// The rows of the scan of [`sort_5120`]: examined and pushed, they are 10 checks exactly, so that only the sort's own
+/// checks can notice a cancellation between the end of the scan and the first batch's 256 rows.
+const SCANNED: i64 = 5_120;
+
+/// The first batch of a sort of `SCANNED` rows, with a token cancelled when the sort has moved `cancel_at` rows: its
+/// error, if any, and the rows examined.
+fn sort_5120(cancel_at: Option<u64>) -> (Option<ErrorKind>, u64) {
+    let store = numbers(SCANNED);
     let read = store.read().unwrap();
     let statement = krummi_query::prepare(
         &read,
@@ -220,10 +222,37 @@ fn ac_cu12_a_cancellation_while_the_sort_orders_its_rows_fails_the_call() {
         ..ExecuteOptions::default()
     };
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    let error =
+        krummi::query::testing::with_cancel_at_sorted(cancel_at.unwrap_or(0), cancel, || {
+            cursor.next_batch().err().map(|e| e.kind())
+        });
+    (error, cursor.rows_examined())
+}
+
+#[test]
+fn ac_cu12_a_cancellation_while_the_sort_orders_its_rows_fails_the_call() {
     // Cancelled when the sort moves its first row, after the scan examined every row.
-    let error = krummi::query::testing::with_cancel_at_sorted(1, cancel, || {
-        cursor.next_batch().err().map(|e| e.kind())
-    });
-    assert_eq!(error, Some(ErrorKind::Cancelled));
-    assert_eq!(cursor.rows_examined(), rows as u64);
+    assert_eq!(
+        sort_5120(Some(1)),
+        (Some(ErrorKind::Cancelled), SCANNED as u64)
+    );
+}
+
+#[test]
+fn ac_cu12_a_cancellation_after_the_sort_of_its_runs_is_noticed_before_it_merges_them() {
+    // Cancelled once the five runs of 1,024 rows are sorted, before their merge moves a row: noticed there.
+    assert_eq!(
+        sort_5120(Some(SCANNED as u64)),
+        (Some(ErrorKind::Cancelled), SCANNED as u64)
+    );
+    assert_eq!(krummi::query::testing::rows_sorted(), SCANNED as u64);
+}
+
+#[test]
+fn ac_cu12_the_sort_checks_its_cancellation_every_1024_rows_it_moves() {
+    assert_eq!(sort_5120(None), (None, SCANNED as u64));
+    // The runs, then their merges.
+    assert!(krummi::query::testing::rows_sorted() > SCANNED as u64);
+    let longest = krummi::query::testing::longest_unchecked_sort();
+    assert!(longest <= 1_024, "{longest} rows moved between two checks");
 }

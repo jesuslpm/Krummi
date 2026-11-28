@@ -44,7 +44,7 @@ pub(crate) struct Control {
     pub(crate) budgets: ExecutionBudgets,
     /// The memory the execution keeps for its sort, union or intersection (CU16).
     memory: u64,
-    /// The rows its sort moved, for the test hook.
+    /// The rows its sort moved, for the test hooks.
     #[cfg(feature = "test-hooks")]
     sorted: u64,
 }
@@ -69,7 +69,7 @@ impl Control {
             budgets,
             memory: 0,
             #[cfg(feature = "test-hooks")]
-            sorted: 0,
+            sorted: testing::started(),
         }
     }
 
@@ -113,6 +113,8 @@ impl Control {
 
     /// The cancellation, then the deadline (CU16).
     pub(crate) fn check(&self) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        testing::checked();
         if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(cancelled());
         }
@@ -139,21 +141,39 @@ impl Control {
         self.tick()
     }
 
-    /// One row moved by the sort: a unit of work (CU16).
+    /// `rows` rows, at most [`CHECK_EVERY`], moved by the sort: as many units of work (CU16).
     #[inline]
-    pub(crate) fn sorted(&mut self) -> Result<()> {
+    pub(crate) fn sorted(&mut self, rows: u32) -> Result<()> {
         #[cfg(feature = "test-hooks")]
         {
-            self.sorted += 1;
-            testing::sorted(self.sorted);
+            let from = self.sorted;
+            self.sorted += u64::from(rows);
+            testing::sorted(from, self.sorted);
         }
-        self.tick()
+        self.work(rows)
+    }
+
+    /// Before `units` units of work, at most [`CHECK_EVERY`], that are counted only once they are done, such as
+    /// sorting a run of rows in place: the cancellation and the deadline now when they would pass the next periodic
+    /// check, so that no more than [`CHECK_EVERY`] units go between two checks.
+    pub(crate) fn ahead(&mut self, units: u32) -> Result<()> {
+        if self.since_check + units > CHECK_EVERY {
+            self.since_check = 0;
+            self.check()?;
+        }
+        Ok(())
     }
 
     /// One unit of work: every [`CHECK_EVERY`], the cancellation and the deadline.
     #[inline]
     pub(crate) fn tick(&mut self) -> Result<()> {
-        self.since_check += 1;
+        self.work(1)
+    }
+
+    /// `units` units of work, at most [`CHECK_EVERY`]: past every [`CHECK_EVERY`], the cancellation and the deadline.
+    #[inline]
+    fn work(&mut self, units: u32) -> Result<()> {
+        self.since_check += units;
         if self.since_check >= CHECK_EVERY {
             self.since_check = 0;
             self.check()?;
@@ -222,6 +242,18 @@ impl Columns {
             }
             (_, RawRow::Owned(values) | RawRow::Aggregate(values)) => values[at].reborrow(),
             (Columns::Table, RawRow::Entry(_)) => unreachable!("entries come with their map"),
+        }
+    }
+
+    /// The value of the column at `at` as [`value`](Self::value) gives it, without the copy an index entry makes of a
+    /// `ci` or `ci_ai` key text: for measuring a row before admitting it (CS8).
+    #[inline]
+    pub(crate) fn held<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
+        match (self, row) {
+            (Columns::Entry(map), RawRow::Entry(entry)) => {
+                entry.value_held(map[at]).expect("a column of the entry")
+            }
+            _ => self.value(row, at),
         }
     }
 }
@@ -458,11 +490,12 @@ pub(crate) fn value_bytes(value: &Value<'_>) -> usize {
 }
 
 /// A test hook, not part of the interface (AC-CU12): cancels a token when this thread's execution has examined a number
-/// of rows, or its sort has moved them, so that a test sees where the execution notices it.
+/// of rows, or its sort has moved them, so that a test sees where the execution notices it; and tells the rows the sort
+/// of this thread's last execution moved, and the most it moved between two checks.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod testing {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::CancelToken;
 
@@ -471,6 +504,21 @@ pub mod testing {
     thread_local! {
         static AT: At = const { RefCell::new(None) };
         static SORTED_AT: At = const { RefCell::new(None) };
+        /// The rows the sort of the last execution moved, those since its last check, and the most between two.
+        static SORTED: Cell<u64> = const { Cell::new(0) };
+        static UNCHECKED: Cell<u64> = const { Cell::new(0) };
+        static LONGEST: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The rows the sort of this thread's last execution moved.
+    pub fn rows_sorted() -> u64 {
+        SORTED.get()
+    }
+
+    /// The most rows the sort of this thread's last execution moved between two checks of its cancellation and its
+    /// deadline (CU16).
+    pub fn longest_unchecked_sort() -> u64 {
+        LONGEST.get()
     }
 
     /// Runs `f`, cancelling `token` when an execution of this thread examines its row number `rows`.
@@ -509,7 +557,29 @@ pub mod testing {
         reached(&AT, n);
     }
 
-    pub(super) fn sorted(n: u64) {
-        reached(&SORTED_AT, n);
+    /// A new execution: no rows sorted yet.
+    pub(super) fn started() -> u64 {
+        SORTED.set(0);
+        UNCHECKED.set(0);
+        LONGEST.set(0);
+        0
+    }
+
+    pub(super) fn checked() {
+        UNCHECKED.set(0);
+    }
+
+    /// The sort moved its rows after `from` up to `to`.
+    pub(super) fn sorted(from: u64, to: u64) {
+        SORTED.set(to);
+        UNCHECKED.set(UNCHECKED.get() + (to - from));
+        LONGEST.set(LONGEST.get().max(UNCHECKED.get()));
+        SORTED_AT.with(|at| {
+            if let Some((rows, token)) = &*at.borrow()
+                && (from + 1..=to).contains(rows)
+            {
+                token.cancel();
+            }
+        });
     }
 }
