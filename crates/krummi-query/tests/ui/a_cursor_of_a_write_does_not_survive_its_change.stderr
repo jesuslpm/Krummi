@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `write` as mutable because it is also borrowed as immutable
+  --> tests/ui/a_cursor_of_a_write_does_not_survive_its_change.rs:16:5
+   |
+15 |     let mut cursor = statement.execute(&write, &args, &Default::default()).unwrap();
+   |                                        ------ immutable borrow occurs here
+16 |     write.insert_row(&table, &[("id", Value::I64(1))]).unwrap();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+17 |     let _ = cursor.next_batch();
+   |             ------ immutable borrow later used here

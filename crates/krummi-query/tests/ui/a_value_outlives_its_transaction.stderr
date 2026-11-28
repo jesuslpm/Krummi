@@ -1,0 +1,26 @@
+error[E0597]: `read` does not live long enough
+  --> tests/ui/a_value_outlives_its_transaction.rs:17:44
+   |
+10 |         let read = store.read().unwrap();
+   |             ---- binding `read` declared here
+...
+17 |         let mut cursor = statement.execute(&read, &args, &Default::default()).unwrap();
+   |                                            ^^^^^ borrowed value does not live long enough
+...
+20 |     }
+   |     - `read` dropped here while still borrowed
+21 |     drop(kept);
+   |          ---- borrow later used here
+
+error[E0597]: `cursor` does not live long enough
+  --> tests/ui/a_value_outlives_its_transaction.rs:18:21
+   |
+17 |         let mut cursor = statement.execute(&read, &args, &Default::default()).unwrap();
+   |             ---------- binding `cursor` declared here
+18 |         let batch = cursor.next_batch().unwrap();
+   |                     ^^^^^^ borrowed value does not live long enough
+19 |         kept = batch.row(0).unwrap().value(0).unwrap();
+20 |     }
+   |     - `cursor` dropped here while still borrowed
+21 |     drop(kept);
+   |          ---- borrow later used here
