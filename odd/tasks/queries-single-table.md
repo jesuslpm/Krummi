@@ -211,3 +211,9 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
     defines that query; the data are deterministic, both full runs agreed on the checksum, and a tie would stop the
     example with a mismatch, never report a wrong figure); R3 trybuild pins rustc's diagnostics (accepted: the
     toolchain is pinned in `ci.yml`).
+  - `2a93616..42085b7` (the fixes above and the log; 168 lines, `under_budget`, reviewed as the closing rule asks),
+    lenses readability, reliability, lineage `review-131dfbf6cce5fe80`: approved and acknowledged. Fixed in `59844704`:
+    R2 a raw line break in the report's note, one doc comment for two constants; R3 `read_value`'s size budget
+    untested (test added: 1 MiB is read, one byte more is not); R3 the refusal of extra arguments of `sqlite_compare`
+    unproved (run by hand: `sqlite_compare work/sq-x --completa extra` prints `Opción no válida: extra`, exits 2 and
+    creates no folder).
