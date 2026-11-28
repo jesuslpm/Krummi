@@ -291,7 +291,9 @@ fn time_text(micros: i64) -> String {
     format!("{:02}:{:02}:{:02}.{f:06}", s / 3600, s / 60 % 60, s % 60)
 }
 
+/// A float as Krummi writes it: `-0` as `+0` (Krummi never writes `-0`, N4), NaN and the infinities as their texts.
 fn float_text(v: f64, single: bool) -> String {
+    let v = v + 0.0;
     if v.is_nan() {
         string("NaN")
     } else if v.is_infinite() {
