@@ -1,8 +1,8 @@
 # Consultas de una tabla (17.1) terminadas: verificadas, en su rama sin fusionar
 
 Informe de cierre de `queries-single-table` (2026-11-28). Enfoque de ejecución: ODD.
-Fuente de producto: [queries-single-table.prd.md](../../docs/prd/krummi/queries/queries-single-table.prd.md) (padre:
-[queries.prd.md](../../docs/prd/krummi/queries/queries.prd.md); raíz: [krummi.prd.md](../../docs/prd/krummi/krummi.prd.md)).
+Fuente de producto: [queries-single-table.prd.md](../../../docs/prd/krummi/queries/queries-single-table.prd.md) (padre:
+[queries.prd.md](../../../docs/prd/krummi/queries/queries.prd.md); raíz: [krummi.prd.md](../../../docs/prd/krummi/krummi.prd.md)).
 Documento de ejecución: [queries-single-table.md](queries-single-table.md).
 
 Rama `feat/queries-single-table` del worktree `C:\wt\krummi-queries-single-table`, sin fusionar en `main` y sin subir.
@@ -23,13 +23,13 @@ informe.
   da las filas del recorrido completo. AC-CS3: 100.000 documentos mutados, ninguno entra en pánico. Banco completo
   con `--solo-krummi-voron` en Windows y Linux, y la comparación con SQLite (sección Medición).
 - **Revisiones:** RDD en cada tramo (tabla RDD). Revisión cruzada de Codex del rango completo, tres rondas:
-  [2026-11-28-code.md](../../docs/reviews/queries-single-table/2026-11-28-code.md) pidió cambios (R1–R7, dos
-  bloqueantes); [2026-11-28-code-02.md](../../docs/reviews/queries-single-table/2026-11-28-code-02.md) dio por
+  [2026-11-28-code.md](../../../docs/reviews/queries-single-table/2026-11-28-code.md) pidió cambios (R1–R7, dos
+  bloqueantes); [2026-11-28-code-02.md](../../../docs/reviews/queries-single-table/2026-11-28-code-02.md) dio por
   resueltos R1, R3, R4, R5 y R7, mantuvo R2 y R6 y añadió R8;
-  [2026-11-28-code-03.md](../../docs/reviews/queries-single-table/2026-11-28-code-03.md): «Approved for the requested
+  [2026-11-28-code-03.md](../../../docs/reviews/queries-single-table/2026-11-28-code-03.md): «Approved for the requested
   follow-up scope». Esa ronda terminó con estado `violation` del wrapper por una marca del registro de fases que
   escribió Claude durante la revisión; el usuario aceptó la aprobación («acepta», L20). Resoluciones en
-  [2026-11-28-code-resolutions.md](../../docs/reviews/queries-single-table/2026-11-28-code-resolutions.md).
+  [2026-11-28-code-resolutions.md](../../../docs/reviews/queries-single-table/2026-11-28-code-resolutions.md).
 - **Hallazgos corregidos por el camino:**
   - De las pruebas: un nodo roto daba un `unused_param` falso (L9); la comprobación tras planificar fallaba con un
     tiempo límite ya vencido sin haber esperado una muestra (L9); `-0` se escribía `-0.0` (`1911afd`, encontrado por la
@@ -66,10 +66,10 @@ informe.
 ## Medición
 
 - **Banco completo con `--solo-krummi-voron`** (AC-CS17, AC-CU16):
-  - Linux, `4d2b255`: [2026-11-28-linux-queries.md](../../docs/benchmark/2026-11-28-linux-queries.md). Krummi cumple
+  - Linux, `4d2b255`: [2026-11-28-linux-queries.md](../../../docs/benchmark/2026-11-28-linux-queries.md). Krummi cumple
     33 de 35 umbrales. W33 `consulta-lecturas` 0,46 y W34 `consulta-intervalos` 0,25 incumplen; W35
     `consulta-intervalos-de-indice` 0,80 cumple.
-  - Windows, `30a65b1` (el mismo código): [2026-11-28-windows-queries.md](../../docs/benchmark/2026-11-28-windows-queries.md).
+  - Windows, `30a65b1` (el mismo código): [2026-11-28-windows-queries.md](../../../docs/benchmark/2026-11-28-windows-queries.md).
     28 de 35. W33 0,33, W34 0,21 y W35 0,79 incumplen; también `carga-al-azar`, `carga-masiva`, `reutilizacion` (0,74)
     y `multivalor-carga` (0,65). Frente al informe de Windows del 2026-11-18, las cifras de Krummi en esas cuatro son
     iguales con un margen del 5 % salvo `multivalor-carga` (−17 %), mientras que las de Voron subieron entre un 41 % y

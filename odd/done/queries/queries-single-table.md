@@ -224,8 +224,8 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
     pending in the closing report).
 - **L16** — Final checks at `0bff4e8`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D
   warnings` clean; `cargo test --workspace` 1,478 passed, 0 failed, 38 ignored (`work/test-ws-final.txt`).
-- **L17** — Codex code review, round 1 ([report](../../docs/reviews/queries-single-table/2026-11-28-code.md),
-  [resolutions](../../docs/reviews/queries-single-table/2026-11-28-code-resolutions.md)): changes requested, R1–R7
+- **L17** — Codex code review, round 1 ([report](../../../docs/reviews/queries-single-table/2026-11-28-code.md),
+  [resolutions](../../../docs/reviews/queries-single-table/2026-11-28-code-resolutions.md)): changes requested, R1–R7
   (two blockers, four major, one minor), all verified and fixed test first: R1 and R5 in `5fdc04f`, R4 in `5c843fa`,
   R7 in `f5a8645` (L11's numbering superseded: constants in the order of their calls), R2, R3 and R6 in `06860d6` (one
   ODD Worker, opus, high; writer reason: a parallel unit in the sort while the parent fixed the others inline). RDD of
@@ -244,7 +244,7 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
   sorts near their budget spill or fail sooner, and the spill test's budget went from 256 KiB to 512 KiB; R2/R3 the
   AC-CS10 borrow tests of the sort accept a majority of borrowed rows, because of the unexplained copies of the scan
   path (L17), which stays to investigate.
-- **L19** — Codex round 2 ([report](../../docs/reviews/queries-single-table/2026-11-28-code-02.md)): R1, R3, R4, R5
+- **L19** — Codex round 2 ([report](../../../docs/reviews/queries-single-table/2026-11-28-code-02.md)): R1, R3, R4, R5
   and R7 verified resolved; R2 and R6 still open, R8 new (a regression of `5fdc04f`). Fixed test first: R8 in
   `1af3283` (a statement checks the identities pinned when prepared), R2 and R6 in `50edf03` (the ODD Worker:
   `IndexEntry::value_held` for measuring, a check before each run a sort orders). `cargo test --workspace` at
@@ -253,14 +253,14 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
   remote download had not been authorized, and asked where. Answer, verbatim: «En los dos.» RavenDB 7.2.7 cloned into
   `work/ravendb-7.2.7` (Windows) and `~/krummi-runner/deps/ravendb-7.2.7` (Linux, run
   `work/runner/20261128T211641.592Z-4d2b2559010e-run`, 331 MB). Codex round 3
-  ([report](../../docs/reviews/queries-single-table/2026-11-28-code-03.md)): R2, R6, R8 verified resolved, «Approved
+  ([report](../../../docs/reviews/queries-single-table/2026-11-28-code-03.md)): R2, R6, R8 verified resolved, «Approved
   for the requested follow-up scope», but the wrapper said `violation`: the parent wrote a phase mark to the phase log
   during the review. Asked whether to repeat the round; answer, verbatim: «acepta». The Codex chain ends with three
   rounds.
 - **L21** — T11, AC-CS17 and AC-CU16: full benchmark with `--solo-krummi-voron`. Linux at `4d2b255` (run
-  `work/runner/20261128T211704.517Z-4d2b2559010e-bench`, [report](../../docs/benchmark/2026-11-28-linux-queries.md)):
+  `work/runner/20261128T211704.517Z-4d2b2559010e-bench`, [report](../../../docs/benchmark/2026-11-28-linux-queries.md)):
   Krummi meets 33 of 35 thresholds; W33 0.46, W34 0.25 miss, W35 0.80 meets; every other load meets. Windows at
-  `30a65b1`, same code (16 of 32 cores pinned, 21:24 UTC, [report](../../docs/benchmark/2026-11-28-windows-queries.md)):
+  `30a65b1`, same code (16 of 32 cores pinned, 21:24 UTC, [report](../../../docs/benchmark/2026-11-28-windows-queries.md)):
   28 of 35; W33 0.33, W34 0.21, W35 0.79 miss; `carga-al-azar`, `carga-masiva`, `reutilizacion` 0.74 and
   `multivalor-carga` 0.65 also miss. Against the Windows report of 2026-11-18 Krummi's figures of those four loads are
   the same within 5 % except `multivalor-carga` (134,958 → 112,286, −17 %), while Voron's rose 41 %–55 %; the range

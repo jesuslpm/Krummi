@@ -167,7 +167,7 @@ and R8 named above pass.
 ## 2026-11-28 (verification)
 
 Review record: [2026-11-28-code-03.md](2026-11-28-code-03.md), wrapper status `violation` (`unexpectedChanges`:
-`odd/tasks/queries-single-table-phases.tsv`), thread `01a22400-3140-73f0-bbdf-4ada7ce03a1c`. Telemetry: coordinator
+`odd/done/queries/queries-single-table-phases.tsv`), thread `01a22400-3140-73f0-bbdf-4ada7ce03a1c`. Telemetry: coordinator
 `gpt-6.1-sol` / `high`; reviewer `krummi-review-critical` (Darwin) `gpt-6-astra` / `xhigh`. Verdict quoted: «Approved
 for the requested follow-up scope.» Per ID: R2 «Verified resolved», R6 «Verified resolved», R8 «Verified resolved»; no
 open findings or product questions. The violation is the parent's: while the review ran, the parent appended the phase
