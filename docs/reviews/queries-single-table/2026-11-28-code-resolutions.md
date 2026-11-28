@@ -99,3 +99,16 @@ fix's test failed before it (RED) and passes after it (GREEN).
 
 Checks after the fixes: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
 `cargo test -p krummi-query` and `cargo test -p krummi --lib` pass, 0 failed.
+
+Later commits of the same fixes, after the RDD review of `5107813..341a975` (lineage `review-830f1fc443727a5b`):
+`afb010d` (R7: the numbered calls tagged with an enum, a debug assertion that every filter constant got its number, and
+a test of an aggregate built after a limit), `45c100b` (R2, R3, R6: the kept rows sorted in place with one scratch
+buffer, whose slot each row's admitted cost includes, so a spill or a top-k cut never passes the budget; owned rows
+always at schema positions and the row of aggregates in a variant of its own) and `a7a6688` (R4: the bench test of W35
+counts each `ix_ts` entry with its row). The R3 borrow tests require more than half of the rows to share the address of
+`get_row`: a plain scan of a temporary store was observed to hand out whole leaves at other addresses while other tests
+run, outside the sort, which stays to investigate (ODD L17, L18).
+
+Checks before the follow-up, at `a7a6688`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets --
+-D warnings` clean; `cargo test --workspace --no-fail-fast` 1,488 passed, 0 failed, 38 ignored; the tests of R1–R7
+named above pass.
