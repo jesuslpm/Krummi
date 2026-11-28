@@ -257,3 +257,13 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
   for the requested follow-up scope», but the wrapper said `violation`: the parent wrote a phase mark to the phase log
   during the review. Asked whether to repeat the round; answer, verbatim: «acepta». The Codex chain ends with three
   rounds.
+- **L21** — T11, AC-CS17 and AC-CU16: full benchmark with `--solo-krummi-voron`. Linux at `4d2b255` (run
+  `work/runner/20261128T211704.517Z-4d2b2559010e-bench`, [report](../../docs/benchmark/2026-11-28-linux-queries.md)):
+  Krummi meets 33 of 35 thresholds; W33 0.46, W34 0.25 miss, W35 0.80 meets; every other load meets. Windows at
+  `30a65b1`, same code (16 of 32 cores pinned, 21:24 UTC, [report](../../docs/benchmark/2026-11-28-windows-queries.md)):
+  28 of 35; W33 0.33, W34 0.21, W35 0.79 miss; `carga-al-azar`, `carga-masiva`, `reutilizacion` 0.74 and
+  `multivalor-carga` 0.65 also miss. Against the Windows report of 2026-11-18 Krummi's figures of those four loads are
+  the same within 5 % except `multivalor-carga` (134,958 → 112,286, −17 %), while Voron's rose 41 %–55 %; the range
+  does not change `krummi-tree` or `krummi-tx` (`git diff --stat 403a3e5 HEAD` on them is empty) and they meet on
+  Linux, so the misses are the reference's variation, not this change; `multivalor-carga` stays to recheck. Both
+  commands end with 1, as K13 says when a threshold is missed.

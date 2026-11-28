@@ -65,3 +65,6 @@
 2026-11-28T21:11:59+00:00	bg-start	review	codex-R3 (retry)
 2026-11-28T21:17:01+00:00	bg-start	acceptance	Linux bench full --solo-krummi-voron 4d2b255
 2026-11-28T21:18:00+00:00	bg-end	review	codex-R3 (retry)
+2026-11-28T21:23:58+00:00	bg-start	acceptance	Windows bench full --solo-krummi-voron 30a65b1
+2026-11-28T21:28:53+00:00	bg-end	acceptance	Linux bench full --solo-krummi-voron 4d2b255
+2026-11-28T21:46:53+00:00	bg-end	acceptance	Windows bench full --solo-krummi-voron 30a65b1
