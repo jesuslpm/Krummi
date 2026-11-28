@@ -169,6 +169,11 @@ no contiene un almacén de Krummi (D10, decisión R6).*
   `not_found`, `io`, etc., CU19).*
 - *G6: un desbordamiento a disco de una consulta dañado o corto falla con entrada y salida, como el de crear un índice
   (IX2); no es un daño del almacén (CU17).*
+- *D12: la lista de crates de CS11 de las consultas, solo en el crate `krummi-query`: `serde` 1.0.229 y `serde_core`
+  1.0.229, sin funciones por defecto; `serde_derive` 1.0.229, que `serde` trae, con los crates que usa al compilar
+  (`proc-macro2` 1.0.107, `quote` 1.0.47, `syn` 2.0.119 y `unicode-ident` 1.0.27); y `serde_json` 1.0.154 con `std` y
+  `float_roundtrip`, sin `arbitrary_precision`, `raw_value` ni `unbounded_depth`, con `itoa` 1.0.18, `memchr` 2.8.3 y
+  `zmij` 1.0.23. La comprueba `crates/krummi-query/tests/dependencies.rs` (AC-CS9). Lo añadió la ejecución de 17.1.*
 
 ### Estado de partida
 

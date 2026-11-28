@@ -174,6 +174,12 @@ authoritative):*
   `io`, etc., CU19).*
 - *G6: a damaged or short spill to disk of a query fails with input/output, as that of creating an index (IX2); it is
   not damage of the store (CU17).*
+- *D12: the list of crates of CS11 of the queries, only in the crate `krummi-query`: `serde` 1.0.229 and `serde_core`
+  1.0.229, without default features; `serde_derive` 1.0.229, which `serde` brings, with the crates it uses to compile
+  (`proc-macro2` 1.0.107, `quote` 1.0.47, `syn` 2.0.119 and `unicode-ident` 1.0.27); and `serde_json` 1.0.154 with
+  `std` and `float_roundtrip`, without `arbitrary_precision`, `raw_value` or `unbounded_depth`, with `itoa` 1.0.18,
+  `memchr` 2.8.3 and `zmij` 1.0.23. `crates/krummi-query/tests/dependencies.rs` checks it (AC-CS9). The execution of
+  17.1 added it.*
 
 ### Starting state
 

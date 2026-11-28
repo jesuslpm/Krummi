@@ -193,7 +193,7 @@ impl<'b> Reader<'b> {
                     DocumentCode::MissingMember,
                     path,
                     text(name),
-                    None,
+                    text(&format!("no member {name}")),
                     format!("the member {name} is missing at {path}"),
                 );
             }
@@ -370,7 +370,7 @@ impl Reader<'_> {
                 node.order,
                 DocumentCode::RemovedConstruct,
                 path,
-                None,
+                text("a construct of the reader's version"),
                 text(&format!("{construct} (removed in {version})")),
                 format!("{construct} was removed in {version}"),
             );
@@ -789,7 +789,7 @@ impl Reader<'_> {
                             DocumentCode::MissingMember,
                             &at,
                             text("count or offset"),
-                            None,
+                            text("neither"),
                             format!("the limit at {at} has neither count nor offset"),
                         );
                     }
@@ -1058,7 +1058,7 @@ impl Reader<'_> {
                     DocumentCode::MissingMember,
                     &at,
                     text("col"),
-                    None,
+                    text("no member col"),
                     format!("the aggregate at {at} needs a column"),
                 );
             }
