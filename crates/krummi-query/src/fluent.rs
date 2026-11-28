@@ -1,8 +1,8 @@
 //! The fluent API (CU1 of the single-table queries PRD): a query built in Rust writes the `query/1` document Krummi
 //! writes for the same query in JSON, without `bind`, byte for byte. Each constant it receives is a parameter of its
 //! own, without a name, of the type of the Rust constant (an `i32` gives an `i32`, a text a `string`), numbered in the
-//! order in which the query takes them: the filter's from left to right as it was built, then the limit's `count` and
-//! `offset`. The document is the query as it was built, not normalized: `ne` is written as `not` of `eq` and
+//! order in which they appear while it is built: each call's constants after those of the calls before it, a filter's
+//! from left to right. The document is the query as it was built, not normalized: `ne` is written as `not` of `eq` and
 //! `between` as `and` of `ge` and `le`.
 //!
 //! ```
@@ -346,6 +346,21 @@ pub struct QueryBuilder {
     offset: Option<u64>,
     project: Option<Vec<String>>,
     aggregates: Option<Vec<Aggregate>>,
+    /// The order of the calls that gave constants, for their numbers (CU1): each filter's call and its number of
+    /// constants, and the calls of the latest `limit` and `offset`.
+    filter_calls: Vec<(u32, usize)>,
+    count_call: u32,
+    offset_call: u32,
+    calls: u32,
+}
+
+/// The number of the parameter of each constant of a query built with the fluent API: those of the filter, in the
+/// order in which `build` takes them, and those of `count` and `offset`.
+struct Numbering {
+    filter: Vec<usize>,
+    count: usize,
+    offset: usize,
+    total: usize,
 }
 
 /// A query of the table `name`.
@@ -358,18 +373,35 @@ pub fn table(name: impl Into<String>) -> QueryBuilder {
         offset: None,
         project: None,
         aggregates: None,
+        filter_calls: Vec::new(),
+        count_call: 0,
+        offset_call: 0,
+        calls: 0,
+    }
+}
+
+/// The constants of `c`, from left to right.
+fn constants_of(c: &Condition) -> usize {
+    match c {
+        Condition::Cmp(..) | Condition::In(..) => 1,
+        Condition::IsNull(_) => 0,
+        Condition::And(args) | Condition::Or(args) => args.iter().map(constants_of).sum(),
+        Condition::Not(arg) => constants_of(arg),
     }
 }
 
 impl QueryBuilder {
     /// Keeps the rows that `condition` makes true; a second filter keeps those both make true, with `and`.
-    pub fn filter(self, condition: Condition) -> QueryBuilder {
+    pub fn filter(mut self, condition: Condition) -> QueryBuilder {
+        self.filter_calls
+            .push((self.calls, constants_of(&condition)));
         let filter = match self.filter {
             Some(first) => first.and(condition),
             None => condition,
         };
         QueryBuilder {
             filter: Some(filter),
+            calls: self.calls + 1,
             ..self
         }
     }
@@ -385,6 +417,8 @@ impl QueryBuilder {
     pub fn limit(self, count: u64) -> QueryBuilder {
         QueryBuilder {
             count: Some(count),
+            count_call: self.calls,
+            calls: self.calls + 1,
             ..self
         }
     }
@@ -393,6 +427,8 @@ impl QueryBuilder {
     pub fn offset(self, offset: u64) -> QueryBuilder {
         QueryBuilder {
             offset: Some(offset),
+            offset_call: self.calls,
+            calls: self.calls + 1,
             ..self
         }
     }
@@ -413,16 +449,62 @@ impl QueryBuilder {
         }
     }
 
+    /// The numbers of the parameters of the constants, in the order in which their calls were made (CU1).
+    fn numbering(&self) -> Numbering {
+        // Each call that gave constants: its order, its number of constants, and the filter call it is, if one.
+        let mut calls: Vec<(u32, usize, Option<usize>)> = self
+            .filter_calls
+            .iter()
+            .enumerate()
+            .map(|(k, &(call, n))| (call, n, Some(k)))
+            .collect();
+        if self.count.is_some() {
+            calls.push((self.count_call, 1, None));
+        }
+        if self.offset.is_some() {
+            calls.push((self.offset_call, 1, None));
+        }
+        calls.sort_by_key(|c| c.0);
+        let mut bases = vec![0; self.filter_calls.len()];
+        let (mut count, mut offset, mut next) = (0, 0, 0);
+        for (call, n, filter) in calls {
+            match filter {
+                Some(k) => bases[k] = next,
+                None if self.count.is_some() && call == self.count_call => count = next,
+                None => offset = next,
+            }
+            next += n;
+        }
+        let filter = self
+            .filter_calls
+            .iter()
+            .zip(&bases)
+            .flat_map(|(&(_, n), &base)| base..base + n)
+            .collect();
+        Numbering {
+            filter,
+            count,
+            offset,
+            total: next,
+        }
+    }
+
     /// The typed query and its constants, in the order of their parameters.
     fn build(&self) -> (model::Query, Vec<Constant>) {
-        let mut constants = Vec::new();
+        let (query, constants) = self.build_with(&self.numbering());
+        (query, constants.into_iter().flatten().collect())
+    }
+
+    /// The typed query with the parameters of `numbering`, and its constants at their numbers; a number that none of
+    /// its constants takes, when the numbering is that of a larger query, holds `None`.
+    fn build_with(&self, numbering: &Numbering) -> (model::Query, Vec<Option<Constant>>) {
+        let mut constants: Vec<Option<Constant>> = vec![None; numbering.total];
         let place = Place::default;
-        let mut param = |c: &Constant, constants: &mut Vec<Constant>| {
-            constants.push(c.clone());
-            ParamRef {
-                index: constants.len() - 1,
-                at: place(),
-            }
+        let mut filter_numbers = numbering.filter.iter().copied();
+        let mut param = |c: &Constant, constants: &mut Vec<Option<Constant>>| {
+            let index = filter_numbers.next().expect("a number for each constant");
+            constants[index] = Some(c.clone());
+            ParamRef { index, at: place() }
         };
         fn column(name: &str) -> ColumnRef {
             ColumnRef {
@@ -432,8 +514,8 @@ impl QueryBuilder {
         }
         fn expr(
             c: &Condition,
-            constants: &mut Vec<Constant>,
-            param: &mut dyn FnMut(&Constant, &mut Vec<Constant>) -> ParamRef,
+            constants: &mut Vec<Option<Constant>>,
+            param: &mut dyn FnMut(&Constant, &mut Vec<Option<Constant>>) -> ParamRef,
         ) -> model::Expr {
             let at = Place::default();
             match c {
@@ -469,12 +551,15 @@ impl QueryBuilder {
         let filter = self.filter.as_ref().map(|c| model::Filter {
             predicate: expr(c, &mut constants, &mut param),
         });
-        // The limit's constants come after the filter's, also beside an aggregate, where they make the chain invalid.
-        let limit_ref = |v: Option<u64>, constants: &mut Vec<Constant>| {
-            v.map(|v| param(&Constant::from(v), constants))
+        // The limit's constants, also beside an aggregate, where they make the chain invalid.
+        let mut limit_ref = |v: Option<u64>, index: usize| {
+            v.map(|v| {
+                constants[index] = Some(Constant::from(v));
+                ParamRef { index, at: place() }
+            })
         };
-        let count = limit_ref(self.count, &mut constants);
-        let offset = limit_ref(self.offset, &mut constants);
+        let count = limit_ref(self.count, numbering.count);
+        let offset = limit_ref(self.offset, numbering.offset);
         let rows = model::Output::Rows {
             sort: self.sort.as_ref().map(|keys| {
                 keys.iter()
@@ -508,6 +593,7 @@ impl QueryBuilder {
         };
         let params = constants
             .iter()
+            .flatten()
             .map(|c| model::Param {
                 ty: c.ty,
                 name: None,
@@ -545,13 +631,16 @@ impl QueryBuilder {
             aggregates: None,
             ..self.clone()
         };
+        // The filter's chain alone, with the numbers its constants have in the whole query.
         let below = QueryBuilder {
             table: self.table.clone(),
             filter: self.filter.clone(),
+            filter_calls: self.filter_calls.clone(),
             ..table(self.table.clone())
         };
+        let below_doc = crate::write::query(&below.build_with(&self.numbering()).0);
         let (rows_root, below_root, aggregate_root) =
-            (root(&rows.document()), root(&below.document()), root(&doc));
+            (root(&rows.document()), root(&below_doc), root(&doc));
         let at = rows_root.rfind(&below_root).expect("the filter's chain");
         let chained = format!(
             "{}{aggregate_root}{}",

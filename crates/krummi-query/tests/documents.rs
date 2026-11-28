@@ -196,3 +196,37 @@ fn the_fluent_api_combines_two_filters_and_refuses_constants_without_a_type() {
     assert_eq!(error.kind(), krummi::ErrorKind::InvalidValue);
     assert!(Constant::typed(ScalarType::Date, Value::Null).is_ok());
 }
+
+#[test]
+fn ac_cu1_constants_are_numbered_in_the_order_they_are_given_while_building() {
+    // The limit's constant comes first, then the filter's, then the offset's.
+    let query = table("t").limit(5).filter(col("n").eq(1i32)).offset(2);
+    assert_eq!(
+        query.document(),
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"u64"},{"type":"i32"},{"type":"u64"}],"root":{"op":"limit","count":{"param":0},"offset":{"param":2},"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":1}},"input":{"op":"scan"}}}}"#
+    );
+    // Two filters with the limit between them; the same values run.
+    let query = table("t")
+        .filter(col("n").eq(1i32))
+        .limit(3)
+        .filter(col("id").ge(7i64));
+    let doc = query.document();
+    assert!(
+        doc.contains(r#""params":[{"type":"i32"},{"type":"u64"},{"type":"i64"}]"#),
+        "{doc}"
+    );
+    let store = support::numbers(20);
+    let read = store.read().unwrap();
+    let got = rows(&mut query.run(&read, &ExecuteOptions::default()).unwrap());
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I32(1)).unwrap();
+    args.set(1, Value::U64(3)).unwrap();
+    args.set(2, Value::I64(7)).unwrap();
+    let by_hand = rows(
+        &mut statement
+            .execute(&read, &args, &ExecuteOptions::default())
+            .unwrap(),
+    );
+    assert_eq!(got, by_hand);
+}
