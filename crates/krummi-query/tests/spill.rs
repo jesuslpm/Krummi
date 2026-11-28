@@ -1,0 +1,256 @@
+//! AC-CU8 and AC-CU13 (CU17 and CU18 of the single-table queries PRD): a sort past its memory budget spills to files
+//! of its own in `krummi.sort` and gives the right rows; each execution removes only its files, and the folder goes
+//! when none is left, also when the cursor is cancelled or dropped halfway, with another execution and an index
+//! creation spilling at once, and after a crash; an altered spill fails with input and output and, in a write, the
+//! write still commits its other changes; a temporary store fails with limit exceeded and creates no files.
+
+mod support;
+
+use std::path::Path;
+
+use krummi::query::ExecutionLimits;
+use krummi::table::value::{ColumnType, Value};
+use krummi::{
+    Column, ErrorKind, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode,
+};
+use krummi_query::{CancelToken, ExecuteOptions};
+use support::{rows, s};
+
+const ROWS: i64 = 6_000;
+
+/// A store on disk in `folder` with `t (id i64 key, k i64, pad string)`: `k` is a permutation of the ids, and each row
+/// has 200 bytes of padding, so that sorting it all takes more than 1 MiB.
+fn store(folder: &Path) -> Store {
+    let store = Store::open(folder, &StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("k", ColumnType::I64),
+            Column::new("pad", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..ROWS {
+        let k = (id * 7_919) % ROWS;
+        write
+            .insert_row(
+                &table,
+                &[
+                    ("id", Value::I64(id)),
+                    ("k", Value::I64(k)),
+                    ("pad", s(&format!("{id:0200}"))),
+                ],
+            )
+            .unwrap();
+    }
+    write.commit().unwrap();
+    store
+}
+
+const BY_K: &str = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"sort","keys":[{"col":"k","desc":true}],"input":{"op":"scan"}}}"#;
+
+/// Options with a memory budget of 256 KiB, so that the sort spills.
+fn small() -> ExecuteOptions {
+    ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(256 << 10),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    }
+}
+
+/// The names of the files in `krummi.sort`, or `None` when the folder is not there.
+fn sort_files(folder: &Path) -> Option<Vec<String>> {
+    let entries = std::fs::read_dir(folder.join("krummi.sort")).ok()?;
+    Some(
+        entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
+fn ks(rows: &[Vec<Value<'static>>]) -> Vec<i64> {
+    rows.iter()
+        .map(|r| match r[1] {
+            Value::I64(k) => k,
+            _ => panic!("k"),
+        })
+        .collect()
+}
+
+#[test]
+fn ac_cu8_a_sort_past_its_memory_spills_and_removes_its_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store(tmp.path());
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, BY_K).unwrap();
+    let args = statement.args();
+    let mut cursor = statement.execute(&read, &args, &small()).unwrap();
+    assert_eq!(cursor.next_batch().unwrap().len(), 256);
+    let files = sort_files(tmp.path()).expect("the sort spilled");
+    assert!(
+        !files.is_empty() && files.iter().all(|f| f.starts_with("query.")),
+        "{files:?}"
+    );
+    let mut all = rows(&mut cursor);
+    assert_eq!(all.len() as i64, ROWS - 256);
+    drop(cursor);
+    assert_eq!(sort_files(tmp.path()), None);
+    all.truncate(3);
+    assert_eq!(ks(&all), [ROWS - 257, ROWS - 258, ROWS - 259]);
+    // With enough memory, no file.
+    let mut cursor = statement
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    let got = rows(&mut cursor);
+    assert_eq!(ks(&got), (0..ROWS).rev().collect::<Vec<_>>());
+    assert_eq!(sort_files(tmp.path()), None);
+}
+
+#[test]
+fn ac_cu8_cancelling_or_dropping_a_spilled_cursor_removes_its_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store(tmp.path());
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, BY_K).unwrap();
+    let args = statement.args();
+    let cancel = CancelToken::new();
+    let options = ExecuteOptions {
+        cancel: Some(cancel.clone()),
+        ..small()
+    };
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    assert!(!cursor.next_batch().unwrap().is_empty());
+    assert!(sort_files(tmp.path()).is_some());
+    cancel.cancel();
+    assert_eq!(
+        cursor.next_batch().err().unwrap().kind(),
+        ErrorKind::Cancelled
+    );
+    assert_eq!(cursor.next_batch().err().unwrap().kind(), ErrorKind::Misuse);
+    drop(cursor);
+    assert_eq!(sort_files(tmp.path()), None);
+    let mut cursor = statement.execute(&read, &args, &small()).unwrap();
+    assert!(!cursor.next_batch().unwrap().is_empty());
+    drop(cursor);
+    assert_eq!(sort_files(tmp.path()), None);
+}
+
+#[test]
+fn ac_cu8_two_executions_and_an_index_creation_spill_at_once_each_removing_only_its_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store(tmp.path());
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, BY_K).unwrap();
+    let args = statement.args();
+    let mut a = statement.execute(&read, &args, &small()).unwrap();
+    let mut b = statement.execute(&read, &args, &small()).unwrap();
+    assert!(!a.next_batch().unwrap().is_empty());
+    assert!(!b.next_batch().unwrap().is_empty());
+    let both = sort_files(tmp.path()).unwrap();
+    // An index created meanwhile, with its own sort, removes only its own files.
+    krummi::table::testing::with_sort_memory(64 << 10, || {
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        let ix = IndexDefinition::new("ix_pad", vec![IndexKey::new("pad")]);
+        write
+            .create_index(&table, &ix, IndexMode::CreateNew)
+            .unwrap();
+        write.commit().unwrap();
+    });
+    assert_eq!(sort_files(tmp.path()).unwrap(), both);
+    let a_rows = rows(&mut a);
+    drop(a);
+    let left = sort_files(tmp.path()).unwrap();
+    assert!(
+        !left.is_empty() && left.len() < both.len(),
+        "{left:?} of {both:?}"
+    );
+    let b_rows = rows(&mut b);
+    drop(b);
+    assert_eq!(a_rows, b_rows);
+    assert_eq!(sort_files(tmp.path()), None);
+}
+
+#[test]
+fn ac_cu8_opening_after_a_crash_removes_what_spills_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    drop(store(tmp.path()));
+    // What a crash in the middle of a spill leaves.
+    std::fs::create_dir(tmp.path().join("krummi.sort")).unwrap();
+    std::fs::write(
+        tmp.path().join("krummi.sort").join("query.7.0000000001"),
+        b"x",
+    )
+    .unwrap();
+    let store = Store::open(tmp.path(), &StoreOptions::default()).unwrap();
+    assert_eq!(sort_files(tmp.path()), None);
+    drop(store);
+}
+
+#[test]
+fn ac_cu8_ac_cu13_an_altered_spill_fails_with_io_and_the_write_still_commits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store(tmp.path());
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    write
+        .insert_row(&table, &[("id", Value::I64(ROWS)), ("k", Value::I64(-1))])
+        .unwrap();
+    let error = krummi_pager::testing::with_altered_sort_files(|| {
+        let statement = krummi_query::prepare(&write, BY_K).unwrap();
+        let args = statement.args();
+        let mut cursor = statement.execute(&write, &args, &small()).unwrap();
+        cursor.next_batch().err().unwrap()
+    });
+    assert_eq!(error.kind(), ErrorKind::Io);
+    assert_eq!(error.query().unwrap().path.as_deref(), Some("/root"));
+    assert_eq!(sort_files(tmp.path()), None);
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let table = read.open_table("t").unwrap();
+    assert!(read.get_row(&table, &[Value::I64(ROWS)]).unwrap().is_some());
+}
+
+#[test]
+fn ac_cu8_a_temporary_store_fails_past_its_memory_without_files() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("pad", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..2_000i64 {
+        write
+            .insert_row(
+                &table,
+                &[("id", Value::I64(id)), ("pad", s(&format!("{id:0200}")))],
+            )
+            .unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"sort","keys":[{"col":"pad","desc":true}],"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let args = statement.args();
+    let mut cursor = statement.execute(&read, &args, &small()).unwrap();
+    let error = cursor.next_batch().err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    let q = error.query().unwrap();
+    assert_eq!(q.path.as_deref(), Some("/root"));
+    assert_eq!(q.found, Some(krummi::Detail::text("memory_bytes")));
+}

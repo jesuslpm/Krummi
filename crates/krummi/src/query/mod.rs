@@ -16,6 +16,7 @@ pub mod model;
 mod normalize;
 mod plan;
 mod sort;
+mod spill;
 mod statement;
 
 pub use access::{QueryTx, TableAccess};

@@ -1,26 +1,31 @@
-//! The temporary files of the sort that creates an index (IX2 of the secondary indexes PRD): the sorted runs that do
-//! not fit in the memory the sort reserves, in the subfolder `krummi.sort` of the store's folder.
+//! The temporary files of the sorts that spill to disk: the sort that creates an index (IX2 of the secondary indexes
+//! PRD) and the sort of an execution of a query (CU17 of the single-table queries PRD), in the subfolder `krummi.sort`
+//! of the store's folder.
 //!
 //! `krummi.sort` follows the rules of `krummi.temp` (J2, J8 and J14 of the Journal PRD): it is a reserved name (P3), so
-//! what it holds belongs to the store; it is created only when the first file is, and [`SortFiles`] removes it when
-//! dropped, also when a panic unwinds through the sort, leaving it behind only when it cannot be removed; the close
-//! of the store removes one left so, and the next open removes one a crash left, in its step 8, also when it is a
-//! file (`recovery`). Its files never count for the maximum size (P10) nor in the store's information (P12), and are
-//! never read for recovery. A temporary store has no folder and so no files: its sort stays in memory (G9).
+//! what it holds belongs to the store; it is created when a sort creates its first file. Each sort has its own files,
+//! named after it, and removes only them when it is dropped, also when a panic unwinds through it, and then the folder
+//! when it holds no more files; the close of the store removes the folder with whatever is left, and the next open
+//! removes one a crash left, in its step 8, also when it is a file (`recovery`). Its files never count for the maximum
+//! size (P10) nor in the store's information (P12), and are never read for recovery. A temporary store has no folder
+//! and so no files: its sorts stay in memory (G9).
 //!
-//! A failure creating a file or the folder is the access class for a missing permission and otherwise the class of
-//! a failed write (disk full, out of memory or I/O); one writing a file, the same, and an I/O failure then makes the
-//! store refuse writes until it is reopened (T12, as for the temporary area, J7); one reading a file is the access
-//! class for a missing permission, out of memory, or I/O. A run knows how many bytes were written into its file, and is
-//! read up to exactly that many: a file that ends before them, a read that would pass them, and a record whose header
-//! names more bytes than the run has left ([`SortReader::malformed`]) are the I/O class, so that a short or damaged file
-//! never reads as a run that ended early.
+//! A failure creating a file or the folder is the access class for a missing permission and otherwise the class of a
+//! failed write (disk full, out of memory or I/O); one writing a file, the same; for the sort of an index, an I/O
+//! failure then makes the store refuse writes until it is reopened (T12, as for the temporary area, J7), while one of a
+//! query fails only its execution (CS9). One reading a file is the access class for a missing permission, out of
+//! memory, or I/O. A file is written in blocks, each with its length and its xxh3-64, which reading checks; and a run
+//! knows how many bytes were written into it, and is read up to exactly that many: a block whose checksum or length
+//! does not match, a file that ends before its run, a read that would pass it, and a record whose header names more
+//! bytes than the run has left ([`SortReader::malformed`]) are the I/O class, so that a short or damaged file never
+//! reads as a run that ended early or with other bytes.
 
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::format::xxh3_64;
 use crate::pager::Pager;
 use crate::sys;
 
@@ -30,43 +35,109 @@ pub const SORT_DIR: &str = "krummi.sort";
 /// Bytes a file of the sort is written and read in.
 const BUFFER: usize = 64 << 10;
 
-/// The files of one sort, in `krummi.sort` of a store on disk. Dropping it removes the folder, as best effort, when
-/// it created it.
+/// Who owns a sort's files: the store's pager, for the sort of an index, or the folder of the store, for the sort of
+/// a query, whose failures are its execution's only.
+#[derive(Clone)]
+enum Owner<'p> {
+    Index(&'p Pager),
+    Query(std::sync::Arc<Path>),
+}
+
+impl Owner<'_> {
+    fn folder(&self) -> &Path {
+        match self {
+            Owner::Index(pager) => folder(pager),
+            Owner::Query(folder) => folder,
+        }
+    }
+
+    /// The access class for a missing permission, or `source` back.
+    fn access(&self, source: io::Error) -> std::result::Result<Error, io::Error> {
+        access(self.folder(), source)
+    }
+
+    /// The class of a failed write of `bytes`; for an index, an I/O failure makes the store refuse writes (T12).
+    fn write_error(&self, source: io::Error, bytes: u64) -> Error {
+        match self.access(source) {
+            Ok(error) => error,
+            Err(source) => match self {
+                Owner::Index(pager) => pager.fail_write(source, bytes),
+                Owner::Query(folder) => Error::from_write(folder, source, bytes),
+            },
+        }
+    }
+
+    fn create_error(&self, source: io::Error) -> Error {
+        match self.access(source) {
+            Ok(error) => error,
+            Err(source) => Error::from_write(self.folder(), source, BUFFER as u64),
+        }
+    }
+}
+
+/// The number of the next sort of this process, which names its files.
+static NEXT_SORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The files of one sort, in `krummi.sort` of a store on disk. Dropping it removes its files and then the folder when
+/// it is left empty, as best effort.
 pub struct SortFiles<'p> {
-    pager: &'p Pager,
+    owner: Owner<'p>,
     dir: PathBuf,
+    /// What names its files: `index.<n>` or `query.<n>`, unique in the process.
+    name: String,
     /// Files created; they name the next one.
     files: u64,
-    /// Whether this sort created the folder, which it then removes.
-    created: bool,
+    /// Its files that are still there.
+    live: Vec<PathBuf>,
 }
 
 impl<'p> SortFiles<'p> {
-    /// The files of a sort of the store `pager`, or `None` for a temporary store, which sorts in memory only (G9). It
-    /// creates nothing until the first file.
+    /// The files of the sort of an index of the store `pager`, or `None` for a temporary store, which sorts in memory
+    /// only (G9). It creates nothing until the first file.
     pub fn new(pager: &'p Pager) -> Option<SortFiles<'p>> {
-        let dir = pager.folder()?.join(SORT_DIR);
-        Some(SortFiles {
-            pager,
-            dir,
-            files: 0,
-            created: false,
-        })
+        let folder = pager.folder()?;
+        Some(SortFiles::with(Owner::Index(pager), folder, "index"))
     }
 
-    /// Creates a new file to write a run into, creating `krummi.sort` before the first one, after removing one an
-    /// earlier sort could not remove.
-    pub fn create(&mut self) -> Result<SortWriter<'p>> {
-        if !self.created {
-            sys::remove_sort(&self.dir).map_err(|e| self.create_error(e))?;
-            sys::create_sort_dir(&self.dir).map_err(|e| self.create_error(e))?;
-            self.created = true;
+    /// The files of the sort of an execution of a query of the store in `folder` (CU17): a failure fails only the
+    /// execution, never the store's writes.
+    pub fn for_query(folder: &Path) -> SortFiles<'static> {
+        SortFiles::with(Owner::Query(folder.into()), folder, "query")
+    }
+
+    fn with(owner: Owner<'p>, folder: &Path, kind: &str) -> SortFiles<'p> {
+        let n = NEXT_SORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SortFiles {
+            owner,
+            dir: folder.join(SORT_DIR),
+            name: format!("{kind}.{n}"),
+            files: 0,
+            live: Vec::new(),
         }
+    }
+
+    /// Creates a new file to write a run into, creating `krummi.sort` when it is not there.
+    pub fn create(&mut self) -> Result<SortWriter<'p>> {
         self.files += 1;
-        let path = self.dir.join(format!("run.{:010}", self.files));
-        let file = sys::create_sort_file(&path).map_err(|e| self.create_error(e))?;
+        let path = self.dir.join(format!("{}.{:010}", self.name, self.files));
+        // Another sort may remove the folder, empty, between creating it and creating the file: then again.
+        let mut tries = 0;
+        let file = loop {
+            match sys::create_sort_dir(&self.dir) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(self.owner.create_error(e));
+                }
+                _ => {}
+            }
+            match sys::create_sort_file(&path) {
+                Ok(file) => break file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && tries < 8 => tries += 1,
+                Err(e) => return Err(self.owner.create_error(e)),
+            }
+        };
+        self.live.push(path.clone());
         Ok(SortWriter {
-            pager: self.pager,
+            owner: self.owner.clone(),
             file,
             path,
             buf: buffer()?,
@@ -76,45 +147,45 @@ impl<'p> SortFiles<'p> {
 
     /// Opens the file of `run` to read it from its start.
     pub fn open(&self, run: &SortRun) -> Result<SortReader> {
-        let file = sys::open_sort(&run.path).map_err(|e| read_error(self.pager, e))?;
+        let folder = self.owner.folder().to_path_buf();
+        let file = sys::open_sort(&run.path).map_err(|e| classify_read(&folder, e))?;
         Ok(SortReader {
             file,
             path: run.path.clone(),
-            folder: self
-                .pager
-                .folder()
-                .map(Path::to_path_buf)
-                .unwrap_or_default(),
+            folder,
             buf: buffer()?,
             at: 0,
             left: run.len,
         })
     }
 
-    /// Removes the file of `run`, which the sort no longer needs, as best effort: one left behind goes with the folder.
-    pub fn remove(&self, run: SortRun) {
-        let _ = std::fs::remove_file(run.path);
-    }
-
-    fn create_error(&self, source: io::Error) -> Error {
-        match access(self.pager, source) {
-            Ok(error) => error,
-            Err(source) => Error::from_write(folder(self.pager), source, BUFFER as u64),
+    /// Removes the file of `run`, which the sort no longer needs, as best effort: one left behind goes when the sort
+    /// is dropped.
+    pub fn remove(&mut self, run: SortRun) {
+        if sys::remove_sort(&run.path).is_ok() {
+            self.live.retain(|p| *p != run.path);
         }
     }
 }
 
 impl Drop for SortFiles<'_> {
     fn drop(&mut self) {
-        if self.created {
-            let _ = sys::remove_sort(&self.dir);
+        for path in self.live.drain(..) {
+            let _ = sys::remove_sort(&path);
+        }
+        if self.files > 0 {
+            // Only when it is empty: other sorts may still have files in it.
+            let _ = sys::remove_empty_sort_dir(&self.dir);
         }
     }
 }
 
+/// The bytes before each block of a file of the sort: the length of its data and their xxh3-64.
+const BLOCK_HEADER: usize = 12;
+
 /// A file of the sort being written.
 pub struct SortWriter<'p> {
-    pager: &'p Pager,
+    owner: Owner<'p>,
     file: File,
     path: PathBuf,
     buf: Vec<u8>,
@@ -124,16 +195,18 @@ pub struct SortWriter<'p> {
 
 impl SortWriter<'_> {
     /// Appends `bytes` to the file.
-    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.buf.len() + bytes.len() > self.buf.capacity() {
-            self.flush()?;
-        }
-        if bytes.len() > self.buf.capacity() {
-            write_out(self.pager, &mut self.file, &self.path, bytes)?;
-        } else {
-            self.buf.extend_from_slice(bytes);
-        }
+    pub fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
         self.len += bytes.len() as u64;
+        while !bytes.is_empty() {
+            let room = self.buf.capacity() - self.buf.len();
+            if room == 0 {
+                self.flush()?;
+                continue;
+            }
+            let take = room.min(bytes.len());
+            self.buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
         Ok(())
     }
 
@@ -146,20 +219,21 @@ impl SortWriter<'_> {
         })
     }
 
+    /// Writes the buffered bytes as one block.
     fn flush(&mut self) -> Result<()> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let written = write_out(self.pager, &mut self.file, &self.path, &self.buf);
+        let mut block = Vec::with_capacity(BLOCK_HEADER + self.buf.len());
+        block.extend_from_slice(&(self.buf.len() as u32).to_le_bytes());
+        block.extend_from_slice(&xxh3_64(&self.buf).to_le_bytes());
+        block.extend_from_slice(&self.buf);
+        #[cfg(any(test, feature = "test-hooks"))]
+        testing::alter(&mut block);
         self.buf.clear();
-        written
+        sys::write_sort(&mut self.file, &self.path, &block)
+            .map_err(|e| self.owner.write_error(e, block.len() as u64))
     }
-}
-
-/// Writes `bytes` at the end of `file`, a file of the sort at `path`, classifying a failure (T12 for I/O).
-fn write_out(pager: &Pager, file: &mut File, path: &Path, bytes: &[u8]) -> Result<()> {
-    sys::write_sort(file, path, bytes)
-        .map_err(|e| access(pager, e).unwrap_or_else(|e| pager.fail_write(e, bytes.len() as u64)))
 }
 
 /// A file of the sort that was written whole, with the number of bytes written into it.
@@ -173,7 +247,7 @@ pub struct SortReader {
     file: File,
     path: PathBuf,
     folder: PathBuf,
-    /// What was read from the file and not taken yet: `buf[at..]`.
+    /// The data of the block being read not taken yet: `buf[at..]`.
     buf: Vec<u8>,
     at: usize,
     /// Bytes of the run not taken yet.
@@ -182,7 +256,8 @@ pub struct SortReader {
 
 impl SortReader {
     /// Fills `out` with the next bytes of the run and returns `true`, or returns `false` when the run ended before
-    /// them. A run that ends inside them, or a file that ends before its run, fails with the I/O class.
+    /// them. A run that ends inside them, or a file that ends before its run or whose blocks do not check, fails with
+    /// the I/O class.
     pub fn read(&mut self, out: &mut [u8]) -> Result<bool> {
         if self.left == 0 && !out.is_empty() {
             return Ok(false);
@@ -193,17 +268,7 @@ impl SortReader {
         let mut filled = 0;
         while filled < out.len() {
             if self.at == self.buf.len() {
-                self.buf.resize(self.buf.capacity(), 0);
-                let read = sys::read_sort(&mut self.file, &self.path, &mut self.buf);
-                let read = read.map_err(|e| self.read_error(e))?;
-                self.buf.truncate(read);
-                self.at = 0;
-                if read == 0 {
-                    return Err(self.read_error(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "a file of the sort ended before its run",
-                    )));
-                }
+                self.next_block()?;
             }
             let take = (out.len() - filled).min(self.buf.len() - self.at);
             out[filled..filled + take].copy_from_slice(&self.buf[self.at..self.at + take]);
@@ -212,6 +277,40 @@ impl SortReader {
         }
         self.left -= out.len() as u64;
         Ok(true)
+    }
+
+    /// Reads the next block whole and checks it.
+    fn next_block(&mut self) -> Result<()> {
+        let mut header = [0u8; BLOCK_HEADER];
+        self.fill(&mut header)?;
+        let len = u32::from_le_bytes(header[..4].try_into().expect("4 bytes")) as usize;
+        let sum = u64::from_le_bytes(header[4..].try_into().expect("8 bytes"));
+        if len == 0 || len > BUFFER {
+            return Err(self.malformed());
+        }
+        self.buf.resize(len, 0);
+        let mut data = std::mem::take(&mut self.buf);
+        let filled = self.fill(&mut data);
+        self.buf = data;
+        filled?;
+        if xxh3_64(&self.buf) != sum {
+            return Err(self.malformed());
+        }
+        self.at = 0;
+        Ok(())
+    }
+
+    /// Fills `out` from the file, which must have its bytes.
+    fn fill(&mut self, out: &mut [u8]) -> Result<()> {
+        let read =
+            sys::read_sort(&mut self.file, &self.path, out).map_err(|e| self.read_error(e))?;
+        if read < out.len() {
+            return Err(self.read_error(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "a file of the sort ended before its run",
+            )));
+        }
+        Ok(())
     }
 
     /// Fills `out` with the next bytes of the run, which must have them: a run that ends before fails with the I/O
@@ -228,8 +327,8 @@ impl SortReader {
         self.left
     }
 
-    /// The I/O class for a run whose content does not read as written: a record that passes the run's end, or whose
-    /// header names parts that do not fit together.
+    /// The I/O class for a run whose content does not read as written: a block that does not check, a record that
+    /// passes the run's end, or whose header names parts that do not fit together.
     pub fn malformed(&self) -> Error {
         self.read_error(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -262,18 +361,14 @@ fn folder(pager: &Pager) -> &Path {
 }
 
 /// The access class for a missing permission, or `source` back.
-fn access(pager: &Pager, source: io::Error) -> std::result::Result<Error, io::Error> {
+fn access(folder: &Path, source: io::Error) -> std::result::Result<Error, io::Error> {
     match source.kind() {
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Ok(Error::Access {
-            folder: folder(pager).to_path_buf(),
+            folder: folder.to_path_buf(),
             source,
         }),
         _ => Err(source),
     }
-}
-
-fn read_error(pager: &Pager, source: io::Error) -> Error {
-    classify_read(folder(pager), source)
 }
 
 /// Classifies a failed read of a file of the sort: access for a missing permission, out of memory, or I/O.
@@ -290,5 +385,32 @@ fn classify_read(folder: &Path, source: io::Error) -> Error {
             folder: folder.to_path_buf(),
             source,
         },
+    }
+}
+
+/// A test hook, not part of the interface (CU23 of the single-table queries PRD): alters what this thread's sorts write
+/// to their files, so that reading them back finds the damage.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod testing {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALTER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs `f` with every block written by this thread's sorts altered by one bit of its data.
+    pub fn with_altered_sort_files<R>(f: impl FnOnce() -> R) -> R {
+        let previous = ALTER.with(|a| a.replace(true));
+        let result = f();
+        ALTER.with(|a| a.set(previous));
+        result
+    }
+
+    pub(super) fn alter(block: &mut [u8]) {
+        if ALTER.with(Cell::get)
+            && let Some(last) = block.last_mut()
+        {
+            *last ^= 1;
+        }
     }
 }

@@ -19,4 +19,6 @@ workspace = true
 
 [dev-dependencies]
 krummi = { path = "../krummi", features = ["test-hooks"] }
+# The fault injection and the altered spills of the tests of CU17 and CU23.
+krummi-pager = { path = "../krummi-pager", features = ["test-hooks"] }
 tempfile = "3.27.0"

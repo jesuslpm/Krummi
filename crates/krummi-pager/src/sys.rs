@@ -489,8 +489,14 @@ pub(crate) fn read_sort(file: &mut File, path: &Path, buf: &mut [u8]) -> io::Res
     Ok(filled)
 }
 
-/// Removes `path`, the folder of the sort, with everything in it, also when it is a file; a missing one is not an
-/// error and is no fault point.
+/// Removes the folder of the sorts when it holds no file: one that still holds another sort's files stays.
+pub(crate) fn remove_empty_sort_dir(path: &Path) -> io::Result<()> {
+    before(Op::SortRemove, path)?;
+    fs::remove_dir(path)
+}
+
+/// Removes `path`, the folder of the sort with everything in it or one of its files, also when the folder is a file;
+/// a missing one is not an error and is no fault point.
 pub(crate) fn remove_sort(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,

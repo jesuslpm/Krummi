@@ -44,6 +44,7 @@ pub mod testing {
     pub use crate::checked::with_checked_slots;
     pub use crate::journal::entry_sizes;
     pub use crate::remembered::with_remembered_commits_failing;
+    pub use crate::sort::testing::with_altered_sort_files;
     pub use crate::sys::Op;
     pub use crate::sys::faults::{
         Action, Context, Model, Recorded, abort_at, adopt, context, count, inject, materialize,

@@ -121,6 +121,18 @@ fn kept(store: &Store) -> (u64, TableSchema) {
     (info.page_count - info.free_pages, schema)
 }
 
+/// The first file a sort created in `dir`, named after its sort: `index.<n>.0000000001`.
+fn first_run(dir: &Path) -> PathBuf {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with(".0000000001"))
+        .expect("a first run")
+}
+
+/// The bytes before the data of each block of a file of the sort: its length and its checksum.
+const BLOCK_HEADER: usize = 12;
+
 fn sort_dir(folder: &Path) -> PathBuf {
     folder.join(SORT_DIR)
 }
@@ -270,13 +282,13 @@ fn ac_ix14_records_across_the_buffers_of_the_files_give_the_same_index() {
         commit_long_rows(&store);
         let mut write = store.write().unwrap();
         let table = write.open_table("t").unwrap();
-        let first = sort_dir(dir.path()).join("run.0000000001");
+        let sort = sort_dir(dir.path());
         let len = Rc::new(Cell::new(0));
         let seen = Rc::clone(&len);
         testing::reset();
         with_sort_memory(budget, || {
             with_sort_pause(
-                move || seen.set(fs::metadata(&first).unwrap().len()),
+                move || seen.set(fs::metadata(first_run(&sort)).unwrap().len()),
                 || create(&mut write, &table, &by_n()).unwrap(),
             )
         });
@@ -420,7 +432,7 @@ fn crashed_during_a_sort() -> tempfile::TempDir {
 #[test]
 fn ac_ix14_the_open_after_a_crash_removes_the_files_of_the_sort() {
     let folder = crashed_during_a_sort();
-    assert!(sort_dir(folder.path()).join("run.0000000001").is_file());
+    assert!(first_run(&sort_dir(folder.path())).is_file());
     let store = open(folder.path());
     assert!(!sort_dir(folder.path()).exists());
     assert_eq!(
@@ -539,11 +551,14 @@ fn ac_ix14_files_the_creation_cannot_remove_go_with_the_close_or_a_drop() {
         let mut write = store.write().unwrap();
         let table = write.open_table("t").unwrap();
         testing::reset();
-        testing::inject(
-            Op::SortRemove,
-            0,
-            Action::Fail(io::ErrorKind::PermissionDenied),
-        );
+        // Every removal fails: of each of its files, and of the folder.
+        for nth in 0..100_000 {
+            testing::inject(
+                Op::SortRemove,
+                nth,
+                Action::Fail(io::ErrorKind::PermissionDenied),
+            );
+        }
         let (created, pauses) = spilled(Some(dir.path()), || create(&mut write, &table, &by_n()));
         testing::reset();
         created.unwrap();
@@ -639,9 +654,11 @@ fn read_u32(path: &Path, at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-/// The length of the first record of the run file `run`: its 12-byte header, its key and its value.
+/// The length of the first block's header and the first record of the run file `run`: the record's 12-byte header,
+/// its key and its value.
 fn first_record(run: &Path) -> u64 {
-    12 + u64::from(read_u32(run, 0)) + u64::from(read_u32(run, 4))
+    let at = BLOCK_HEADER;
+    (at + 12) as u64 + u64::from(read_u32(run, at)) + u64::from(read_u32(run, at + 4))
 }
 
 /// Cuts the file `path` to `len` bytes.
@@ -664,10 +681,10 @@ fn ac_ix14_a_damaged_run_file_fails_the_creation_with_the_io_class() {
             cut(run, first_record(run))
         }),
         ("a key past the run's end", |run| {
-            patch_u32(run, 0, u32::MAX - 1)
+            patch_u32(run, BLOCK_HEADER, u32::MAX - 1)
         }),
         ("a prefix longer than the key", |run| {
-            patch_u32(run, 8, read_u32(run, 0) + 1)
+            patch_u32(run, BLOCK_HEADER + 8, read_u32(run, BLOCK_HEADER) + 1)
         }),
     ];
     for memory in [SMALL, 4 * SMALL] {
@@ -675,12 +692,13 @@ fn ac_ix14_a_damaged_run_file_fails_the_creation_with_the_io_class() {
             for (damage, apply) in damages {
                 let case = format!("{} memory {memory}: {damage}", definition.name);
                 let (dir, store, before) = committed();
-                let damaged = sort_dir(dir.path()).join("run.0000000001");
+                let sort = sort_dir(dir.path());
                 let mut write = store.write().unwrap();
                 let table = write.open_table("t").unwrap();
                 let created = with_sort_memory(memory, || {
                     with_sort_pause(
                         move || {
+                            let damaged = first_run(&sort);
                             assert!(first_record(&damaged) < fs::metadata(&damaged).unwrap().len());
                             apply(&damaged);
                         },
