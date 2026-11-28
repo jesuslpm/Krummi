@@ -359,6 +359,20 @@ pub fn value_text(value: &Value<'_>) -> String {
     values::write(value)
 }
 
+/// The value of type `ty` that the JSON text `json` holds, in an accepted form of the table of value forms (CU6), or
+/// `None` when it holds none: the reading of a value of `args`, for tests and tools.
+pub fn read_value(ty: krummi::query::ScalarType, json: &str) -> Option<Value<'static>> {
+    let budgets = DocumentBudgets {
+        document_bytes: u64::MAX,
+        depth: u64::MAX,
+        nodes: u64::MAX,
+        params: u64::MAX,
+        planning: 0,
+    };
+    let node = read::parse(json.as_bytes(), &budgets).ok()?;
+    values::read(ty, &node)
+}
+
 /// Writes a query in Krummi's form.
 pub fn write_query(query: &Query) -> String {
     write::query(query)
