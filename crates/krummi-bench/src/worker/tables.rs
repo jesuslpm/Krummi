@@ -1127,7 +1127,8 @@ mod tests {
             table_data::expected_index_ranges(n, 20, 50)
         );
         let range = [Value::Timestamp(ts_starts[0]), Value::U64(50)];
-        assert!(examined(&store, &index_ranges, &range) <= 51);
+        // `ix_ts` does not cover the query: each row is its entry and its row, two examined (CU16).
+        assert!(examined(&store, &index_ranges, &range) <= 2 * 51);
         let before = table_data::TS_MIN - 1;
         assert_eq!(
             query_index_ranges(&store, &index_ranges, &[before], 50).unwrap_err(),
