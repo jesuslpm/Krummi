@@ -14,3 +14,8 @@
 2026-11-28T17:31:48+00:00	bg-start	review	RDD 83a3700..9730523
 2026-11-28T17:33:28+00:00	bg-end	review	RDD 83a3700..9730523
 2026-11-28T17:39:39+00:00	bg-start	acceptance	AC-CS12 every f32 and 1e8 f64 (release)
+2026-11-28T17:54:38+00:00	bg-end	acceptance	AC-CS12 every f32 and 1e8 f64 (release)
+2026-11-28T17:55:21+00:00	bg-start	acceptance	AC-CS12 every f32 (release, after the -0 fix)
+2026-11-28T17:57:02+00:00	bg-start	review	RDD 29d6a0d..8a2589c
+2026-11-28T17:57:08+00:00	mark	docs	T12
+2026-11-28T17:57:14+00:00	bg-end	review	RDD 29d6a0d..8a2589c

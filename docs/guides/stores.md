@@ -141,11 +141,13 @@ There is no other way to open a store: `open` and `open_temporary` are the two.
 
 ## Options
 
-`StoreOptions` has one field. `StoreOptions::default()` leaves it unset.
+`StoreOptions` has two fields. `StoreOptions::default()` leaves them unset; set one and leave the other with
+`..StoreOptions::default()`.
 
 | Field | Type | Default | What it does |
 |---|---|---|---|
 | `max_size` | `Option<u64>` | `None` | The maximum size of the store in bytes while it stays open. |
+| `queries` | `QueryLimits` | every budget unset | The store's budgets of its queries' documents, planning, executions and plan cache; each one unset takes its default, and one above its hard maximum fails the opening with `ErrorKind::InvalidOptions`. See [Queries](queries.md#budgets-and-cancellation). |
 
 Rules of `max_size`:
 
@@ -233,7 +235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `krummi.data` | The data file: the header (in two copies), the pages of every tree and table, and the free-space map. | Always. |
 | `krummi.journal.<number>` | The journal: one or more files, the number of 19 decimal digits, such as `krummi.journal.0000000000000000001`. | While the store is open and has commits; after a crash, until the next opening recovers them. |
 | `krummi.temp` | A subfolder with the committed page versions not yet moved into `krummi.data`. | While the store is open and has commits; after a crash. |
-| `krummi.sort` | A subfolder with the temporary sort files of an index being created. | While an index is created; after a crash. |
+| `krummi.sort` | A subfolder with the temporary sort files of an index being created and of the queries whose sort spills, each sort's files named after it. | While a sort has files; after a crash. |
 | `krummi.data.new` | A store being created, before it becomes `krummi.data`. | During the creation; it may stay after an interrupted one. |
 
 These names belong to the store, which creates and deletes them. Any other file or folder in a store's folder is
@@ -303,8 +305,11 @@ opening has nothing to recover.
 
 - `close` takes the store by value, and every transaction borrows the store, so closing while a transaction is open
   does not compile. End every transaction first (drop the reads; commit, abort or drop the write).
+- While a statement or an argument set of its queries lives, `close` fails with `ErrorKind::Misuse` and changes
+  nothing: the `CloseError` gives the store back, still open, with `into_store`. See [Queries](queries.md).
 - If writing fails while closing, `close` returns the error (`ErrorKind::Io`, for example) and still releases the
-  lock. The journal stays, and the next opening recovers every commit.
+  lock. The journal stays, and the next opening recovers every commit. `close` returns a `CloseError`, which converts
+  into `krummi::Error`, so `store.close()?` works in a function that returns `krummi::Result`.
 - Dropping a `Store` does the same as `close`, but cannot report a failure. Prefer `close` when you want to know.
 - Background statistics work in progress, such as a sample, is dropped; see [Statistics](statistics.md).
 

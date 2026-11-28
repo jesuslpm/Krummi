@@ -54,7 +54,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## The `Error` type
 
 - `error.kind()` gives its `ErrorKind`. Each `Error` variant has the kind of the same name, except
-  `Error::DifferentIndex`, which is of kind `ErrorKind::DifferentSchema`.
+  `Error::DifferentIndex`, which is of kind `ErrorKind::DifferentSchema`, and `Error::Query`, the error of a query, whose
+  kind is its class and whose data are the error object of the queries (`code`, `path`, `expected`, `found`, `message`
+  and, for a failure of the store while it reads, the error under it).
 - `Error` implements `std::error::Error` and `Display`, so `?` turns it into `Box<dyn std::error::Error>`.
   `source()` gives the operating system's `std::io::Error` for `Access` and `Io`, and `None` for the others.
 - `error.duplicate()` makes a copy of the same kind and data (an operating-system cause is copied as its kind and
@@ -73,11 +75,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `DifferentFormat` | The store was written with another format version (`found`, `expected`). | Open it with the version of Krummi that wrote it; stores are not migrated before 1.0. | [Stores](stores.md) |
 | `DiskFull` | No space left on the disk. The transaction applies nothing; the store stays open and readable. | Free space and retry; no reopening is needed. | [Stores](stores.md#size-and-growth) |
 | `Io` | The operating system failed to read or write. After a failed write or flush the store refuses writes until it is reopened; reads keep working. | Close the store and open it again: the opening recovers every commit. | [Stores](stores.md#when-the-system-fails) |
-| `InvalidOptions` | The options given to open the store are not valid (`reason`): a `max_size` under 1 MiB. | Fix the options. | [Stores](stores.md#options) |
+| `InvalidOptions` | The options given to open the store are not valid (`reason`): a `max_size` under 1 MiB; or a budget of the queries above its hard maximum, or a batch size outside 1 to 65,536 (an `Error::Query` naming the budget and its maximum). | Fix the options. | [Stores](stores.md#options), [Queries](queries.md#budgets-and-cancellation) |
 | `MaxSize` | Growing would pass the maximum size set when opening (`max_size`, `needed`, in bytes). The store stays usable. | Free space in the store, or open it with a larger `max_size`. | [Stores](stores.md#options) |
 | `OutOfMemory` | The system did not give the memory the store needs (`requested` bytes). An open store stays usable. | Free memory and retry. | [Stores](stores.md) |
-| `Timeout` | A request for the write transaction waited its whole `limit`. It had no effect. | Retry, or wait longer. | [Transactions](transactions.md#waiting-with-a-limit) |
-| `Misuse` | The engine was called in an order or with values it does not accept (`reason`): a second write transaction on the same thread, a wait limit too large to count, a tree, table or sequence handle used in another transaction. | A programming error: fix the code. | [Transactions](transactions.md) |
+| `Timeout` | A request for the write transaction waited its whole `limit`. It had no effect. Or an execution of a query reached its deadline. | Retry, or wait longer. | [Transactions](transactions.md#waiting-with-a-limit), [Queries](queries.md#budgets-and-cancellation) |
+| `Misuse` | The engine was called in an order or with values it does not accept (`reason`): a second write transaction on the same thread, a wait limit too large to count, a tree, table or sequence handle used in another transaction; a statement run in another store's transaction or without a value for each parameter, a cursor read after it failed, or closing a store while statements or argument sets live. | A programming error: fix the code. | [Transactions](transactions.md), [Queries](queries.md) |
 | `InvalidSize` | A name, key, value, prefix, row or index entry is outside its allowed sizes. | Check the size against the table of `SizeSubject` below. | [Trees](trees.md), [Tables](tables.md) |
 | `DifferentTreeType` | The name exists with another kind (`found`) than the one requested (`requested`): a normal tree opened as a multi-value tree, a fixed-size tree with another value length, a table opened as a tree, and so on. | Use the opening of its kind; `tree_kind` tells it. | [Trees](trees.md) |
 | `TreeNotFound` | The tree, table or sequence does not exist, or a handle refers to one its write transaction deleted. | Create it, or open it with a mode that creates it. | [Trees](trees.md) |
@@ -86,6 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `DuplicateKey` | A row with that primary key already exists, or a row repeats the values of a unique index (`index`, `index_key`). | Use `update_row` or `upsert_row`, or another key. | [Rows](rows.md), [Indexes](indexes.md) |
 | `DifferentSchema` | A schema or index definition given to open or create does not match what the table has, or a row names a column the table does not have (`difference`, `expected`, `found`). | Compare with `describe_table`, and change the schema with its operations. | [Tables](tables.md) |
 | `InvalidSchema` | A schema, a change to it, or an index definition breaks a rule (`rule`, a `SchemaRule`). | Fix the schema; see `SchemaRule` below. | [Tables](tables.md), [Indexes](indexes.md) |
+| `InvalidDocument` | A query document is not well-formed JSON, or breaks the grammar, the members, the types or the invariants of its kind and version (an `Error::Query` with its `code` and `path`). | Fix the document at its path. | [Queries](queries.md#errors) |
+| `LimitExceeded` | An execution of a query used up a budget: its memory, its spill, its rows examined or the elements of an `in` list. Only that execution fails; a write it runs in can still commit. | Raise the budget for that execution, or narrow the query. | [Queries](queries.md#budgets-and-cancellation) |
+| `Cancelled` | An execution of a query was cancelled with its `CancelToken`. | Nothing: it is what was asked. | [Queries](queries.md#budgets-and-cancellation) |
 
 ## Errors when opening a store
 

@@ -1,4 +1,5 @@
-//! Every usage guide with Rust examples is registered in the doctest module of `src/lib.rs`, so its examples run.
+//! Every usage guide with Rust examples is registered in the doctest module of `src/lib.rs`, or of
+//! `crates/krummi-query/src/lib.rs` for the queries, so its examples run.
 
 use std::fs;
 use std::path::Path;
@@ -6,7 +7,10 @@ use std::path::Path;
 #[test]
 fn every_guide_with_rust_examples_runs_as_a_doctest() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lib = fs::read_to_string(crate_dir.join("src/lib.rs")).expect("lib.rs");
+    // The guides of the engine run as doctests of `krummi`, the queries' as doctests of `krummi-query`.
+    let lib = fs::read_to_string(crate_dir.join("src/lib.rs")).expect("lib.rs")
+        + &fs::read_to_string(crate_dir.join("../krummi-query/src/lib.rs"))
+            .expect("krummi-query's lib.rs");
     let registered: Vec<&str> = lib
         .lines()
         .map(str::trim_start)

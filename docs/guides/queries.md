@@ -1,0 +1,295 @@
+# Queries
+
+A **query** says which rows of one table you want: filtered, sorted, limited, with some of their columns or with
+aggregates over all the filtered rows. You write it as a JSON document or build it with a fluent Rust API; Krummi
+validates it, plans it by cost over the primary key, the indexes or the whole table, and returns the rows through a
+cursor. Queries live in the crate `krummi-query`, next to `krummi`. This guide covers the documents, preparing and
+executing them, the cursor, the planner, the budgets and the cancellation, the errors, and the functions for tools and
+agents. Queries of several tables, writes, grouping and explicit plans come in later versions.
+
+## Quick path
+
+1. Build a query with `krummi_query::fluent` (or write its `query/1` document).
+2. Run it in a read or a write transaction with `query.run(&tx, &options)`, or prepare it once with
+   `krummi_query::prepare(&tx, document)` and execute the statement many times with new values.
+3. Read the cursor's batches with `next_batch()` until one is empty.
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode};
+use krummi_query::fluent::{col, desc, table};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("country", ColumnType::String),
+            Column::new("total", ColumnType::I32),
+        ],
+        &["id"],
+    );
+    let customers = write.open_table_with("customers", TableMode::CreateNew(&schema))?;
+    for (id, country, total) in [(1, "ES", 40), (2, "PT", 10), (3, "ES", 75), (4, "ES", 5)] {
+        let row = [("id", Value::I64(id)), ("country", Value::String(country.into())), ("total", Value::I32(total))];
+        write.insert_row(&customers, &row)?;
+    }
+    let by_country = IndexDefinition::new("by_country", vec![IndexKey::new("country")]);
+    write.create_index(&customers, &by_country, IndexMode::CreateNew)?;
+    write.commit()?;
+
+    // The two largest totals of Spain.
+    let query = table("customers")
+        .filter(col("country").eq("ES"))
+        .sort([desc("total")])
+        .limit(2)
+        .project(["id", "total"]);
+    let read = store.read()?;
+    let mut cursor = query.run(&read, &Default::default())?;
+    let mut found = Vec::new();
+    loop {
+        let batch = cursor.next_batch()?;
+        if batch.is_empty() {
+            break;
+        }
+        for row in batch.iter() {
+            found.push((row.value(0).unwrap().into_owned(), row.value(1).unwrap().into_owned()));
+        }
+    }
+    assert_eq!(found, [(Value::I64(3), Value::I32(75)), (Value::I64(1), Value::I32(40))]);
+    Ok(())
+}
+```
+
+## Documents
+
+A `query/1` document names its table, declares its parameters and gives a chain of nodes from the root down to a
+`scan`. Every constant is a parameter: a document holds no values. This is the same query as above, as Krummi writes
+it (without the spaces):
+
+```json
+{ "krummi": "query/1", "table": "customers",
+  "params": [ { "type": "string" }, { "type": "u64" } ],
+  "root": { "op": "project", "columns": [ "id", "total" ],
+    "input": { "op": "limit", "count": { "param": 1 },
+      "input": { "op": "sort", "keys": [ { "col": "total", "desc": true, "nulls": "first" } ],
+        "input": { "op": "filter",
+          "predicate": { "op": "eq", "col": "country", "value": { "param": 0 } },
+          "input": { "op": "scan" } } } } } }
+```
+
+| Node | Members | Notes |
+|---|---|---|
+| `scan` | — | The table's rows; the chain ends with it. |
+| `filter` | `predicate` | Optional, right above the `scan`. |
+| `aggregate` | `aggregates`: `{"fn", "col", "as"}` | `count`, `min`, `max`, `sum`, `avg`; ends the chain, so no sort, limit or projection with it. One row. |
+| `sort` | `keys`: `{"col", "desc", "nulls"}` | `desc` false and `nulls` `"first"` when left out. Ties come in any order. |
+| `limit` | `count`, `offset` | Parameters of type `u64`, at least one of the two. |
+| `project` | `columns` | The result's columns, in that order; without it, all the table's columns. |
+
+The nodes go, from the scan up, in the order `filter`, then `aggregate`, or `sort`, `limit`, `project`, each at most
+once; another order is an invalid document (`invalid_chain`).
+
+The expressions of a `filter` compare a column with a parameter: `eq`, `lt`, `le`, `gt`, `ge` (with `value`), `in`
+(with `values`, a parameter of type list), `is_null`, and the combinations `and`, `or` (two or more `args`) and `not`
+(`arg`). There is no `ne` or `between`: the fluent API writes them as `not` of `eq` and as `and` of `ge` and `le`.
+Comparisons use the order of the column's type (N5): `-0` equals `+0`, every NaN is equal to NaN and above `+∞`, text
+of a `ci` or `ci_ai` column compares by its folded form, and a `uuid` column by its order. A null on either side makes a
+comparison unknown, and a filter keeps only the rows its predicate makes true (three-valued logic, as in SQL).
+
+A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
+`string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`) or a list of one for `in`. It matches a
+column of its own type and, between numbers, any column of its family, comparing exact values: an integer parameter
+with any integer column, a float with any float column, a decimal with any decimal. `300` against a `u8` column is
+greater than every row's value.
+
+An `execution/1` document carries a query with the values of one run and optional budgets, for tests and tools:
+
+```json
+{ "krummi": "execution/1", "statement": { "krummi": "query/1", "...": "the query above" },
+  "args": [ "ES", "2" ], "limits": { "memory_bytes": "67108864" } }
+```
+
+Each value has one form that Krummi writes and a fixed set it reads: integers up to 32 bits as JSON numbers, `i64`,
+`u64` and `duration` as decimal texts, floats as any JSON number or `"NaN"`, `"Infinity"`, `"-Infinity"`, a
+`decimal(p, s)` as a text with exactly `s` decimals, `bytes` in base64, dates as `"2026-11-10"`, times with six
+decimals, timestamps as `"2026-11-10T13:45:07.123456Z"`, a `uuid` in lowercase and a `ulid` in uppercase. A value in
+another form fails with invalid value at `/args/i`.
+
+## Preparing and executing
+
+`krummi_query::prepare(&tx, document)` reads a document, validates it against the catalog the transaction sees,
+normalizes it and returns a `Statement`. A statement belongs to the store: it runs in any of its transactions, read or
+write, also from several threads at once. `statement.args()` gives an argument set; set each parameter with
+`args.set(i, value)` (a list with `args.set_list`), then `statement.execute(&tx, &args, &options)` returns a cursor.
+A cursor borrows its transaction: its rows' text, bytes, vectors and JSON values point into the transaction's pages,
+and a cursor of a write transaction ends at the write's next change.
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, ErrorKind, Schema, Store, StoreOptions, TableMode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![Column::new("id", ColumnType::I64).not_null(), Column::new("n", ColumnType::I32)],
+        &["id"],
+    );
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    for id in 0..100i64 {
+        write.insert_row(&t, &[("id", Value::I64(id)), ("n", Value::I32((id % 10) as i32))])?;
+    }
+    write.commit()?;
+
+    let read = store.read()?;
+    let statement = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"}],
+            "root":{"op":"aggregate","aggregates":[{"fn":"count","as":"rows"},{"fn":"sum","col":"id","as":"ids"}],
+            "input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}"#,
+    )?;
+    let mut args = statement.args();
+    for n in [3, 7] {
+        args.set(0, Value::I32(n))?;
+        let mut cursor = statement.execute(&read, &args, &Default::default())?;
+        let batch = cursor.next_batch()?;
+        let row = batch.row(0).unwrap();
+        assert_eq!(row.value(0), Some(Value::U64(10)));
+        assert_eq!(row.value(1), Some(Value::I64((0..10).map(|k| 10 * k + i64::from(n)).sum())));
+    }
+    drop(read);
+
+    // The store cannot close while a statement or an argument set lives: closing gives it back, still open.
+    let error = store.close().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Misuse);
+    let store = error.into_store().unwrap();
+    drop((args, statement));
+    store.close()?;
+    Ok(())
+}
+```
+
+Executing checks, in this order: that the statement is of the transaction's store and every parameter has a value
+(misuse), the options (invalid options), the catalog the transaction sees (a statement binds again after a schema
+change, or fails with different schema when a column it uses was renamed, dropped or replaced), the values of `count`
+and `offset` (a null is an invalid value) and the size of the `in` lists (limit exceeded). A query in a write
+transaction sees the changes the write made before it.
+
+## The cursor
+
+`next_batch()` returns up to 256 rows (or the `batch_rows` of the options, 1 to 65,536); a batch may have fewer rows
+without being the last, and an empty batch is the end. The errors of the execution come with the reads: a read that
+fails returns none of its batch's rows, the earlier batches' rows were valid, and every read after a failure or a
+cancellation fails with misuse. `cursor.columns()` describes the result's columns: name, type, whether they may be null
+and, for text, the collation. Dropping a cursor ends its execution.
+
+## The planner
+
+The planner chooses by cost, with the estimates of the statistics, between reading by the primary key, by an index
+(also by its entries alone, when they hold every column the query needs), the union of the paths of an `or`, the
+intersection of two indexes, or the whole table; it avoids the sort when a path already gives the order asked for. An
+equality on the whole primary key always reads by it. Every path gives the same result, as the query's semantics fix
+it. A table without statistics is sampled the first time an execution needs an estimate, and that execution waits for
+the sample.
+
+## Budgets and cancellation
+
+Each execution has budgets of memory (64 MiB by default), spill to disk (1 GiB), rows examined and time (no limit by
+default), and of the elements of an `in` list (10,000); documents have budgets of size, depth, nodes and parameters.
+Set them for the store in `StoreOptions::queries`, for one document with `prepare_with`, and for one execution in
+`ExecuteOptions::limits`; a budget above its hard maximum fails with invalid options naming it and its maximum. A sort
+past its memory spills to files of its own in the store's `krummi.sort` folder, which it removes when it ends; a
+temporary store, which cannot spill, fails with limit exceeded. An execution notices its budgets, its deadline and its
+cancellation at each batch and every 1,024 rows; cancel it from any thread with a `CancelToken`:
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, ErrorKind, Schema, Store, StoreOptions, TableMode};
+use krummi_query::{CancelToken, ExecuteOptions, ExecutionLimits};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    for id in 0..5_000i64 {
+        write.insert_row(&t, &[("id", Value::I64(id))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let statement = krummi_query::prepare(&read, r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#)?;
+    let args = statement.args();
+
+    // At most 1,000 rows examined.
+    let options = ExecuteOptions {
+        limits: ExecutionLimits { rows_examined: Some(1_000), ..Default::default() },
+        ..Default::default()
+    };
+    let mut cursor = statement.execute(&read, &args, &options)?;
+    let error = loop {
+        match cursor.next_batch() {
+            Ok(batch) => assert!(!batch.is_empty()),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+
+    // A cancellation, which the same token gives every execution it was given to.
+    let cancel = CancelToken::new();
+    let options = ExecuteOptions { cancel: Some(cancel.clone()), ..Default::default() };
+    let mut cursor = statement.execute(&read, &args, &options)?;
+    cursor.next_batch()?;
+    cancel.cancel();
+    assert_eq!(cursor.next_batch().unwrap_err().kind(), ErrorKind::Cancelled);
+    Ok(())
+}
+```
+
+## Errors
+
+An invalid document fails with the class invalid document and a code (`malformed_json`, `unknown_member`,
+`unknown_op`, `invalid_chain`, `unknown_column`, `type_mismatch` and the rest of the table of codes of the queries
+PRD), the JSON Pointer of the failure in the document as sent, what was expected and what was found; a document that
+is not JSON has a line and a column instead. The first failure wins, by phase (syntax, structure, binding, types) and,
+within one, by the order in which the document is read. An execution's failure has the path of the node whose work
+failed: the `scan` for the rows examined and a failure reading the store, the `sort` for its memory and its spill, the
+`in` expression for its list. `krummi_query::error_object(&error)` writes the error as the JSON object of the queries:
+
+```rust
+use krummi::table::value::ColumnType;
+use krummi::{Column, Schema, Store, StoreOptions, TableMode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
+    write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    write.commit()?;
+    let read = store.read()?;
+    let error = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"project","columns":["idd"],"input":{"op":"scan"}}}"#,
+    )
+    .unwrap_err();
+    assert_eq!(
+        krummi_query::error_object(&error),
+        r#"{"class":"invalid_document","code":"unknown_column","path":"/root/columns/0","expected":"a column of table t","found":"idd","message":"unknown column idd in table t"}"#
+    );
+    Ok(())
+}
+```
+
+## Functions for tools and agents
+
+| Function | Gives |
+|---|---|
+| `krummi_query::describe_store(&tx)` | The `store/1` description: each table with its identity, schema version and state, columns, primary key, indexes and vector indexes. |
+| `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or its error, without executing it. |
+| `krummi_query::rewrite(document)` | A `query/1` or `execution/1` document in Krummi's form, not normalized. |
+| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of `query/1`, `execution/1` or `store/1`. |
+| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document. |
+
+A document with a `bind` pins the identities of its table and columns: if one no longer matches, also after the
+table was dropped, it fails with different schema instead of binding to other columns. `validate` writes the `bind`.

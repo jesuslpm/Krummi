@@ -4,7 +4,8 @@ Step-by-step guides to using Krummi from a Rust application: how to open a store
 store data in trees and tables, with every operation and data type explained. Start with
 [Getting started](getting-started.md), then read the guide for the structure you need.
 
-Every Rust example in these guides is a complete program. Each one runs as a doctest of the `krummi` crate, so
+Every Rust example in these guides is a complete program. Each one runs as a doctest of the `krummi` crate (of
+`krummi-query` for the queries), so
 `cargo test --workspace` checks that it still compiles and gives the results it shows.
 
 ## Reading order
@@ -36,6 +37,7 @@ Every Rust example in these guides is a complete program. Each one runs as a doc
 | [Sequences and identifiers](sequences-and-ids.md) | you generate keys: sequences, `ulid` and `uuid` values |
 | [Statistics and estimates](statistics.md) | you need to know how many rows a key range or condition covers |
 | [Vector search and vector indexes](vector-indexes.md) | you find the rows nearest to a vector, with filters, exactly or through an approximate index |
+| [Queries](queries.md) | you describe in a JSON document or with a fluent API which rows of a table you want, and Krummi plans and runs it (crate `krummi-query`) |
 
 ## Where to go next
 

@@ -8,6 +8,19 @@
 
 pub mod fluent;
 mod json;
+
+/// The usage guide of the queries, `docs/guides/queries.md`: every Rust example in it runs as a doctest of this crate.
+#[cfg(doctest)]
+mod guides {
+    macro_rules! guide {
+        ($name:ident, $file:literal) => {
+            #[doc = include_str!(concat!("../../../docs/guides/", $file))]
+            struct $name;
+        };
+    }
+
+    guide!(Queries, "queries.md");
+}
 mod read;
 mod schema;
 mod store;

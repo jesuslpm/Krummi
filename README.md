@@ -166,6 +166,7 @@ values, which its catalog entry keeps.
 | Path | Contents |
 |---|---|
 | `crates/krummi/` | Public API of the engine |
+| `crates/krummi-query/` | Queries of one table (module 17): the `query/1` and `execution/1` documents, the fluent API, the description of the store and the JSON Schemas; the only crate that depends on `serde` (`krummi::query` holds the engine's side: binding, planning and execution) |
 | `crates/krummi-pager/` | The Pager: paged data file, memory mapping, locking, growth, scratch area and snapshots, journal and recovery; the only crate with `unsafe` |
 | `crates/krummi-tx/` | Transactions: the write turn and its queue, read and write transactions, the internal page API, free space |
 | `crates/krummi-tree/` | B+ trees over the page API: slotted nodes, splits and merges, multi-value trees, fixed-size trees with dense nodes of their own, and the catalog of named trees |
