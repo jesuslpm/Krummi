@@ -1,0 +1,22 @@
+[package]
+name = "krummi-query"
+version = "0.1.0"
+description = "Queries of Krummi: the JSON documents, the fluent API and the functions for agents"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+krummi = { version = "0.1.0", path = "../krummi" }
+# CS11 of the queries PRD: only this crate depends on serde and serde_json. `float_roundtrip` gives the exact reading
+# of floats of CU6; neither `arbitrary_precision`, `raw_value` nor `unbounded_depth`, so the 128 nesting ceiling holds.
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std", "float_roundtrip"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+krummi = { path = "../krummi", features = ["test-hooks"] }
+tempfile = "3.27.0"

@@ -1,0 +1,1115 @@
+//! The structure phase of `query/1` and `execution/1` documents (CU2–CU5 and CU19 of the single-table queries PRD):
+//! the kind and version, the members and operations, arity, the chain of nodes, the declarations, the references to
+//! parameters, names, `bind` and the budgets of nodes, depth and parameters. The first failure in reading order wins.
+
+use krummi::query::{
+    Aggregate, AggregateFn, Bind, Chain, CmpOp, ColumnRef, DocumentBudgets, Expr, Filter, Limit,
+    Output, Param, ParamRef, ParamType, Place, Query, ScalarType, SortKey,
+};
+use krummi::table::Nulls;
+use krummi::{Detail, DocumentCode, Error, QueryError};
+
+use crate::json::{self, Json, Node, SyntaxError};
+use crate::version::{self, Kind};
+
+/// The most bytes of a table name in UTF-8 (B4), and of a column name (E18).
+const MAX_NAME: usize = 1024;
+
+/// An error of the document at `path`, with the place in the reading order that decides which wins.
+struct Fault {
+    order: u32,
+    error: QueryError,
+}
+
+/// What reading a document collects: its first failure so far.
+pub(crate) struct Reader<'b> {
+    first: Option<Fault>,
+    budgets: &'b DocumentBudgets,
+    nodes: u64,
+    /// Where a node or expression first passed the `nodes` budget.
+    too_many: bool,
+}
+
+/// The syntax error of a document as an invalid document error.
+pub(crate) fn syntax_error(error: SyntaxError) -> Error {
+    match error {
+        SyntaxError::Malformed {
+            line,
+            column,
+            message,
+        } => QueryError {
+            code: Some(DocumentCode::MalformedJson),
+            position: Some((line, column)),
+            ..QueryError::new(
+                krummi::ErrorKind::InvalidDocument,
+                format!("the document is not well-formed JSON: {message}"),
+            )
+        }
+        .into(),
+        SyntaxError::TooDeep { path } => QueryError::document(
+            DocumentCode::TooDeep,
+            path,
+            Some(Detail::text("at most 128 levels of JSON nesting")),
+            Some(Detail::text("json nesting")),
+            "the document nests JSON values deeper than 128 levels",
+        )
+        .into(),
+        SyntaxError::Duplicate { path, name } => QueryError::document(
+            DocumentCode::DuplicateMember,
+            path,
+            Some(Detail::text("members with different names")),
+            Some(Detail::Text(name.as_str().into())),
+            format!("the member {name} is repeated"),
+        )
+        .into(),
+    }
+}
+
+/// The syntax phase: the size budget, then the JSON tree.
+pub(crate) fn parse(text: &[u8], budgets: &DocumentBudgets) -> Result<Node, Error> {
+    if text.len() as u64 > budgets.document_bytes {
+        return Err(QueryError::document(
+            DocumentCode::TooLarge,
+            "",
+            Some(Detail::text(format!(
+                "at most {} bytes",
+                budgets.document_bytes
+            ))),
+            Some(Detail::text(format!("{} bytes", text.len()))),
+            format!(
+                "the document has {} bytes, more than its budget of {}",
+                text.len(),
+                budgets.document_bytes
+            ),
+        )
+        .into());
+    }
+    json::parse(text).map_err(syntax_error)
+}
+
+fn text(t: &str) -> Option<Detail> {
+    Some(Detail::Text(t.into()))
+}
+
+/// The members of an object, by name.
+struct Members<'n> {
+    path: String,
+    members: &'n [(String, Node)],
+}
+
+impl<'n> Members<'n> {
+    fn get(&self, name: &str) -> Option<&'n Node> {
+        self.members.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    fn at(&self, name: &str) -> String {
+        format!("{}/{}", self.path, json::escape(name))
+    }
+}
+
+impl<'b> Reader<'b> {
+    pub(crate) fn new(budgets: &'b DocumentBudgets) -> Reader<'b> {
+        Reader {
+            first: None,
+            budgets,
+            nodes: 0,
+            too_many: false,
+        }
+    }
+
+    /// Notes a failure at `order`; the first in reading order wins.
+    fn fail(&mut self, order: u32, error: QueryError) {
+        if self.first.as_ref().is_none_or(|f| order < f.order) {
+            self.first = Some(Fault { order, error });
+        }
+    }
+
+    fn fault(
+        &mut self,
+        order: u32,
+        code: DocumentCode,
+        path: &str,
+        expected: Option<Detail>,
+        found: Option<Detail>,
+        message: impl Into<Box<str>>,
+    ) {
+        self.fail(
+            order,
+            QueryError::document(code, path, expected, found, message),
+        );
+    }
+
+    /// The first failure, if any.
+    pub(crate) fn result<T>(self, value: Option<T>) -> Result<T, Error> {
+        match self.first {
+            Some(fault) => Err(fault.error.into()),
+            None => Ok(value.expect("a value when nothing failed")),
+        }
+    }
+
+    fn wrong_kind(&mut self, node: &Node, path: &str, expected: &str) {
+        self.fault(
+            node.order,
+            DocumentCode::WrongKind,
+            path,
+            text(expected),
+            text(node.value.kind()),
+            format!("expected {expected} at {path}, found {}", node.value.kind()),
+        );
+    }
+
+    /// `node` as an object with exactly `allowed` members, of which `required` must be there.
+    fn object<'n>(
+        &mut self,
+        node: &'n Node,
+        path: &str,
+        allowed: &[&str],
+        required: &[&str],
+    ) -> Option<Members<'n>> {
+        let Json::Object(members) = &node.value else {
+            self.wrong_kind(node, path, "an object");
+            return None;
+        };
+        let object = Members {
+            path: path.to_owned(),
+            members,
+        };
+        for (name, value) in members {
+            if !allowed.contains(&name.as_str()) {
+                let at = object.at(name);
+                self.fault(
+                    value.order,
+                    DocumentCode::UnknownMember,
+                    &at,
+                    text(&format!("one of {}", allowed.join(", "))),
+                    Some(Detail::Text(name.as_str().into())),
+                    format!("unknown member {name} at {path}"),
+                );
+            }
+        }
+        for name in required {
+            if object.get(name).is_none() {
+                // A missing member is noted where its object ends: after everything inside it.
+                let end = members.last().map_or(node.order, |(_, v)| last_order(v));
+                self.fault(
+                    end,
+                    DocumentCode::MissingMember,
+                    path,
+                    text(name),
+                    None,
+                    format!("the member {name} is missing at {path}"),
+                );
+            }
+        }
+        Some(object)
+    }
+
+    fn string<'n>(&mut self, node: &'n Node, path: &str) -> Option<&'n str> {
+        match &node.value {
+            Json::String(s) => Some(s),
+            _ => {
+                self.wrong_kind(node, path, "a string");
+                None
+            }
+        }
+    }
+
+    fn array<'n>(&mut self, node: &'n Node, path: &str) -> Option<&'n [Node]> {
+        match &node.value {
+            Json::Array(items) => Some(items),
+            _ => {
+                self.wrong_kind(node, path, "an array");
+                None
+            }
+        }
+    }
+
+    /// A non-empty array, else `invalid_arity`.
+    fn list<'n>(&mut self, node: &'n Node, path: &str, what: &str) -> Option<&'n [Node]> {
+        let items = self.array(node, path)?;
+        if items.is_empty() {
+            self.fault(
+                node.order,
+                DocumentCode::InvalidArity,
+                path,
+                text(&format!("at least one {what}")),
+                text("an empty array"),
+                format!("{path} has no {what}"),
+            );
+        }
+        Some(items)
+    }
+
+    fn count_node(&mut self, node: &Node) {
+        self.nodes += 1;
+        if self.nodes > self.budgets.nodes && !self.too_many {
+            self.too_many = true;
+            self.fault(
+                node.order,
+                DocumentCode::TooManyNodes,
+                "",
+                text(&format!(
+                    "at most {} nodes and expressions",
+                    self.budgets.nodes
+                )),
+                text(&format!("more than {}", self.budgets.nodes)),
+                format!(
+                    "the document has more than {} nodes and expressions",
+                    self.budgets.nodes
+                ),
+            );
+        }
+    }
+
+    fn depth(&mut self, node: &Node, path: &str, depth: u64) -> bool {
+        if depth > self.budgets.depth {
+            self.fault(
+                node.order,
+                DocumentCode::TooDeep,
+                path,
+                text(&format!(
+                    "at most {} levels of nodes and expressions",
+                    self.budgets.depth
+                )),
+                text("depth"),
+                format!(
+                    "{path} is deeper than the depth budget of {}",
+                    self.budgets.depth
+                ),
+            );
+            return false;
+        }
+        true
+    }
+}
+
+/// The last place in the reading order inside `node`.
+fn last_order(node: &Node) -> u32 {
+    match &node.value {
+        Json::Array(items) => items.last().map_or(node.order, last_order),
+        Json::Object(members) => members.last().map_or(node.order, |(_, v)| last_order(v)),
+        _ => node.order,
+    }
+}
+
+/// What the structure phase reads of a query before its parameters are known.
+struct Refs {
+    params: Vec<ParamRef>,
+    columns: Vec<ColumnRef>,
+}
+
+impl Reader<'_> {
+    /// Checks the members of a document's top object.
+    pub(crate) fn top_object(&mut self, node: &Node, allowed: &[&str], required: &[&str]) {
+        self.object(node, "", allowed, required);
+    }
+
+    /// The `krummi` member of the top object `node`.
+    pub(crate) fn kind_of(&mut self, node: &Node, accepted: Kind) -> bool {
+        let Json::Object(members) = &node.value else {
+            return false;
+        };
+        let top = Members {
+            path: String::new(),
+            members,
+        };
+        self.kind(&top, accepted)
+    }
+
+    pub(crate) fn wrong_kind_at(&mut self, node: &Node, path: &str, expected: &str) {
+        self.wrong_kind(node, path, expected);
+    }
+
+    /// The members of an execution's `limits`: an object of the budgets of an execution, by name.
+    pub(crate) fn limits_structure(&mut self, node: &Node) {
+        self.object(
+            node,
+            "/limits",
+            &[
+                "memory_bytes",
+                "spill_bytes",
+                "rows_examined",
+                "deadline_ms",
+                "in_list",
+            ],
+            &[],
+        );
+    }
+
+    /// `args` of another length than `params`.
+    pub(crate) fn invalid_args(&mut self, node: &Node, found: usize, expected: usize) {
+        self.fault(
+            node.order,
+            DocumentCode::InvalidArgs,
+            "/args",
+            text(&format!("{expected} values, one per declaration")),
+            text(&format!("{found} values")),
+            format!("args has {found} values for {expected} parameters"),
+        );
+    }
+
+    /// The `krummi` member of a document: its kind, accepted here, and a version the reader knows.
+    fn kind(&mut self, top: &Members<'_>, accepted: Kind) -> bool {
+        let Some(node) = top.get("krummi") else {
+            return false;
+        };
+        let path = top.at("krummi");
+        let Some(t) = self.string(node, &path) else {
+            return false;
+        };
+        match version::check(t, accepted) {
+            Ok(()) => true,
+            Err(why) => {
+                self.fault(
+                    node.order,
+                    DocumentCode::UnsupportedVersion,
+                    &path,
+                    text(&version::expected(accepted)),
+                    Some(Detail::Text(t.into())),
+                    format!("unsupported document kind or version {t}: {why}"),
+                );
+                false
+            }
+        }
+    }
+
+    /// A construct that a version of the reader removed (CU23's hook).
+    fn removed(&mut self, node: &Node, path: &str, construct: &str) {
+        if let Some(version) = version::removed(construct) {
+            self.fault(
+                node.order,
+                DocumentCode::RemovedConstruct,
+                path,
+                None,
+                text(&format!("{construct} (removed in {version})")),
+                format!("{construct} was removed in {version}"),
+            );
+        }
+    }
+
+    /// Reads a `query/1` document's object at `path` (`""` or `/statement`).
+    pub(crate) fn query(&mut self, node: &Node, path: &str) -> Option<Query> {
+        let top = self.object(
+            node,
+            path,
+            &["krummi", "table", "bind", "params", "root"],
+            &["krummi", "table", "params", "root"],
+        )?;
+        let kind_ok = self.kind(&top, Kind::Query);
+        let table = top.get("table").and_then(|n| {
+            let at = top.at("table");
+            let t = self.string(n, &at)?;
+            if t.is_empty() || t.len() > MAX_NAME {
+                self.fault(
+                    n.order,
+                    DocumentCode::InvalidName,
+                    &at,
+                    text("a table name of 1 to 1,024 bytes"),
+                    Some(Detail::Text(t.into())),
+                    "the table name is empty or longer than 1,024 bytes",
+                );
+            }
+            Some(t.to_owned())
+        });
+        let params = top
+            .get("params")
+            .and_then(|n| self.params(n, &top.at("params")));
+        let mut refs = Refs {
+            params: Vec::new(),
+            columns: Vec::new(),
+        };
+        let chain = top
+            .get("root")
+            .and_then(|n| self.chain(n, &top.at("root"), &mut refs));
+        let bind = top.get("bind").and_then(|n| self.bind(n, &top.at("bind")));
+        let params = params?;
+        // References and parameters, now that both are known.
+        let mut used = vec![false; params.len()];
+        for r in &refs.params {
+            match used.get_mut(r.index) {
+                Some(u) => *u = true,
+                None => self.fault(
+                    r.at.order,
+                    DocumentCode::InvalidParamRef,
+                    &r.at.path,
+                    text(&format!("a parameter below {}", params.len())),
+                    text(&r.index.to_string()),
+                    format!("parameter {} is not declared", r.index),
+                ),
+            }
+        }
+        for (i, p) in params.iter().enumerate() {
+            if !used[i] {
+                self.fault(
+                    p.at.order,
+                    DocumentCode::UnusedParam,
+                    &p.at.path,
+                    text("a parameter that the query uses"),
+                    text(&format!("parameter {i}")),
+                    format!("parameter {i} is declared and not used"),
+                );
+            }
+        }
+        if let (Some(bind), Some(chain_cols)) = (&bind, Some(&refs.columns)) {
+            let mut used: Vec<&str> = chain_cols.iter().map(|c| c.name.as_str()).collect();
+            used.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            used.dedup();
+            let pinned: Vec<&str> = bind.columns.iter().map(|(n, _)| n.as_str()).collect();
+            if used != pinned {
+                self.fault(
+                    bind.at.order,
+                    DocumentCode::InvalidBind,
+                    &format!("{}/columns", bind.at.path),
+                    text(&format!("exactly the columns {}", used.join(", "))),
+                    text(&pinned.join(", ")),
+                    "bind does not have exactly the columns the query uses",
+                );
+            }
+        }
+        if !kind_ok {
+            return None;
+        }
+        Some(Query {
+            table: table?,
+            bind,
+            params,
+            chain: chain?,
+        })
+    }
+
+    fn params(&mut self, node: &Node, path: &str) -> Option<Vec<Param>> {
+        let items = self.array(node, path)?;
+        if items.len() as u64 > self.budgets.params {
+            let over = &items[self.budgets.params as usize];
+            self.fault(
+                over.order,
+                DocumentCode::TooManyParams,
+                path,
+                text(&format!("at most {} parameters", self.budgets.params)),
+                text(&format!("{} parameters", items.len())),
+                format!(
+                    "the document declares {} parameters, more than its budget of {}",
+                    items.len(),
+                    self.budgets.params
+                ),
+            );
+        }
+        let mut out = Vec::with_capacity(items.len());
+        let mut names: Vec<String> = Vec::new();
+        let mut ok = true;
+        for (i, item) in items.iter().enumerate() {
+            let at = format!("{path}/{i}");
+            let decl = self.declaration(item, &at, true);
+            let name = match &item.value {
+                Json::Object(m) => m.iter().find(|(n, _)| n == "name").map(|(_, v)| v),
+                _ => None,
+            };
+            let name = name.and_then(|n| {
+                let name_at = format!("{at}/name");
+                let s = self.string(n, &name_at)?;
+                if names.iter().any(|x| x == s) {
+                    self.fault(
+                        n.order,
+                        DocumentCode::DuplicateName,
+                        &name_at,
+                        text("a name no other parameter has"),
+                        Some(Detail::Text(s.into())),
+                        format!("the parameter name {s} is repeated"),
+                    );
+                }
+                names.push(s.to_owned());
+                Some(s.to_owned())
+            });
+            match decl {
+                Some(ty) => out.push(Param {
+                    ty,
+                    name,
+                    at: Place::new(at, item.order),
+                }),
+                None => ok = false,
+            }
+        }
+        ok.then_some(out)
+    }
+
+    /// A type descriptor; `name` allows the `name` member of a declaration.
+    fn declaration(&mut self, node: &Node, path: &str, named: bool) -> Option<ParamType> {
+        let Json::Object(members) = &node.value else {
+            self.wrong_kind(node, path, "a type descriptor");
+            return None;
+        };
+        let ty_name = members.iter().find(|(n, _)| n == "type").map(|(_, v)| v);
+        let ty_name = match ty_name {
+            Some(n) => self.string(n, &format!("{path}/type"))?,
+            None => {
+                self.object(node, path, &["type"], &["type"]);
+                return None;
+            }
+        };
+        let with = |extra: &[&'static str]| {
+            let mut allowed = vec!["type"];
+            allowed.extend_from_slice(extra);
+            if named {
+                allowed.push("name");
+            }
+            allowed
+        };
+        let invalid = |this: &mut Self, why: &str| {
+            this.fault(
+                node.order,
+                DocumentCode::InvalidType,
+                path,
+                text("a type of a parameter: those of the columns but vectors and JSON, or a list of them"),
+                text(why),
+                format!("invalid type descriptor at {path}: {why}"),
+            );
+            None
+        };
+        match ty_name {
+            "decimal" => {
+                let o = self.object(
+                    node,
+                    path,
+                    &with(&["precision", "scale"]),
+                    &["precision", "scale"],
+                )?;
+                let p = self.integer(o.get("precision")?, &o.at("precision"))?;
+                let s = self.integer(o.get("scale")?, &o.at("scale"))?;
+                if !(1..=38).contains(&p) || s > p {
+                    return invalid(self, &format!("decimal({p}, {s})"));
+                }
+                Some(ParamType::Scalar(ScalarType::Decimal {
+                    precision: p as u8,
+                    scale: s as u8,
+                }))
+            }
+            "list" if named => {
+                let o = self.object(node, path, &with(&["element"]), &["element"])?;
+                let element_at = o.at("element");
+                let element = o.get("element")?;
+                if let Json::Object(m) = &element.value
+                    && m.iter()
+                        .any(|(n, v)| n == "type" && v.value == Json::String("list".into()))
+                {
+                    return invalid(self, "a list of lists");
+                }
+                match self.declaration(element, &element_at, false)? {
+                    ParamType::Scalar(ty) => Some(ParamType::List(ty)),
+                    ParamType::List(_) => invalid(self, "a list of lists"),
+                }
+            }
+            name => {
+                let Some(ty) = ScalarType::simple(name) else {
+                    let why = match name {
+                        "vector" | "json" => format!("{name} parameters do not exist"),
+                        "list" => "a list of lists".to_owned(),
+                        other => format!("unknown type {other}"),
+                    };
+                    return invalid(self, &why);
+                };
+                self.object(node, path, &with(&[]), &[])?;
+                Some(ParamType::Scalar(ty))
+            }
+        }
+    }
+
+    fn integer(&mut self, node: &Node, path: &str) -> Option<u64> {
+        match &node.value {
+            Json::Number(t) if !t.contains(['.', 'e', 'E', '-']) => match t.parse() {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    self.wrong_kind(node, path, "a small non-negative integer");
+                    None
+                }
+            },
+            _ => {
+                self.wrong_kind(node, path, "a non-negative integer");
+                None
+            }
+        }
+    }
+
+    fn param_ref(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<ParamRef> {
+        let o = self.object(node, path, &["param"], &["param"])?;
+        let index = self.integer(o.get("param")?, &o.at("param"))?;
+        let r = ParamRef {
+            index: usize::try_from(index).unwrap_or(usize::MAX),
+            at: Place::new(path, node.order),
+        };
+        refs.params.push(r.clone());
+        Some(r)
+    }
+
+    fn column(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<ColumnRef> {
+        let name = self.string(node, path)?;
+        let col = ColumnRef {
+            name: name.to_owned(),
+            at: Place::new(path, node.order),
+        };
+        refs.columns.push(col.clone());
+        Some(col)
+    }
+
+    fn bind(&mut self, node: &Node, path: &str) -> Option<Bind> {
+        let o = self.object(node, path, &["table", "columns"], &["table", "columns"])?;
+        let table = self.identity(o.get("table")?, &o.at("table"));
+        let columns_node = o.get("columns")?;
+        let columns_at = o.at("columns");
+        let Json::Object(members) = &columns_node.value else {
+            self.wrong_kind(columns_node, &columns_at, "an object");
+            return None;
+        };
+        let mut columns = Vec::new();
+        for (name, value) in members {
+            if let Some(id) = self.identity(value, &format!("{columns_at}/{}", json::escape(name)))
+            {
+                columns.push((name.clone(), id));
+            }
+        }
+        columns.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        Some(Bind {
+            table: table?,
+            columns,
+            at: Place::new(path, node.order),
+        })
+    }
+
+    fn identity(&mut self, node: &Node, path: &str) -> Option<u64> {
+        let s = self.string(node, path)?;
+        let ok = s.len() == 16
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !ok {
+            self.fault(
+                node.order,
+                DocumentCode::InvalidBind,
+                path,
+                text("16 lowercase hexadecimal digits"),
+                Some(Detail::Text(s.into())),
+                format!("{s} is not an identity of 16 lowercase hexadecimal digits"),
+            );
+            return None;
+        }
+        u64::from_str_radix(s, 16).ok()
+    }
+
+    /// The chain of nodes from the root (CU2): `invalid_chain` at the first node, from the root, out of its place.
+    fn chain(&mut self, root: &Node, path: &str, refs: &mut Refs) -> Option<Chain> {
+        // The ranks of CU2 from the top: project 5, limit 4, sort 3, aggregate 3, filter 2, scan 1.
+        let mut rank = u8::MAX;
+        let mut aggregate_seen = false;
+        let (mut filter, mut sort, mut limit, mut project, mut aggregates) =
+            (None, None, None, None, None);
+        let mut node = root;
+        let mut at = path.to_owned();
+        let mut depth = 1u64;
+        let mut ok = true;
+        loop {
+            self.count_node(node);
+            if !self.depth(node, &at, depth) {
+                return None;
+            }
+            let Json::Object(members) = &node.value else {
+                self.wrong_kind(node, &at, "a node");
+                return None;
+            };
+            let Some(op_node) = members.iter().find(|(n, _)| n == "op").map(|(_, v)| v) else {
+                self.object(node, &at, &["op"], &["op"]);
+                return None;
+            };
+            let op_at = format!("{at}/op");
+            let op = self.string(op_node, &op_at)?;
+            let (this_rank, allowed, required): (u8, &[&str], &[&str]) = match op {
+                "scan" => (1, &["op"], &["op"]),
+                "filter" => (
+                    2,
+                    &["op", "predicate", "input"],
+                    &["op", "predicate", "input"],
+                ),
+                "aggregate" => (
+                    3,
+                    &["op", "aggregates", "input"],
+                    &["op", "aggregates", "input"],
+                ),
+                "sort" => (3, &["op", "keys", "input"], &["op", "keys", "input"]),
+                "limit" => (4, &["op", "count", "offset", "input"], &["op", "input"]),
+                "project" => (5, &["op", "columns", "input"], &["op", "columns", "input"]),
+                other => {
+                    self.fault(
+                        op_node.order,
+                        DocumentCode::UnknownOp,
+                        &op_at,
+                        text("scan, filter, aggregate, sort, limit or project"),
+                        Some(Detail::Text(other.into())),
+                        format!("unknown operation {other}"),
+                    );
+                    return None;
+                }
+            };
+            self.removed(op_node, &op_at, op);
+            // Out of place: not below the node above it, a repeated rank, or sort, limit or project with an aggregate.
+            let misplaced = this_rank >= rank
+                || (aggregate_seen && this_rank >= 3)
+                || (op == "aggregate" && rank <= 5 && rank != u8::MAX);
+            if misplaced {
+                self.fault(
+                    node.order,
+                    DocumentCode::InvalidChain,
+                    &at,
+                    text("project, limit, sort or aggregate, filter and scan, in this order, each at most once"),
+                    Some(Detail::Text(op.into())),
+                    format!("the node {op} at {at} is out of the order of the chain"),
+                );
+                return None;
+            }
+            rank = this_rank;
+            aggregate_seen |= op == "aggregate";
+            let o = self.object(node, &at, allowed, required)?;
+            match op {
+                "scan" => break,
+                "filter" => {
+                    let p = o.get("predicate");
+                    filter = p.and_then(|p| self.expr(p, &o.at("predicate"), depth + 1, refs));
+                    ok &= filter.is_some();
+                }
+                "aggregate" => {
+                    aggregates = o
+                        .get("aggregates")
+                        .and_then(|a| self.aggregates(a, &o.at("aggregates"), refs));
+                    ok &= aggregates.is_some();
+                }
+                "sort" => {
+                    sort = o
+                        .get("keys")
+                        .and_then(|k| self.keys(k, &o.at("keys"), refs));
+                    ok &= sort.is_some();
+                }
+                "limit" => {
+                    let count = o
+                        .get("count")
+                        .and_then(|c| self.param_ref(c, &o.at("count"), refs));
+                    let offset = o
+                        .get("offset")
+                        .and_then(|c| self.param_ref(c, &o.at("offset"), refs));
+                    if o.get("count").is_none() && o.get("offset").is_none() {
+                        self.fault(
+                            last_order(node),
+                            DocumentCode::MissingMember,
+                            &at,
+                            text("count or offset"),
+                            None,
+                            format!("the limit at {at} has neither count nor offset"),
+                        );
+                    }
+                    ok &= o.get("count").is_none_or(|_| count.is_some())
+                        && o.get("offset").is_none_or(|_| offset.is_some());
+                    limit = Some(Limit { count, offset });
+                }
+                "project" => {
+                    project = o
+                        .get("columns")
+                        .and_then(|c| self.columns(c, &o.at("columns"), refs));
+                    ok &= project.is_some();
+                }
+                _ => unreachable!("a known operation"),
+            }
+            let input = o.get("input")?;
+            at = o.at("input");
+            node = input;
+            depth += 1;
+        }
+        if !ok {
+            return None;
+        }
+        let output = match aggregates {
+            Some(aggregates) => Output::Aggregate(aggregates),
+            None => Output::Rows {
+                sort,
+                limit,
+                project,
+            },
+        };
+        Some(Chain {
+            filter: filter.map(|predicate| Filter { predicate }),
+            output,
+        })
+    }
+
+    fn expr(&mut self, node: &Node, path: &str, depth: u64, refs: &mut Refs) -> Option<Expr> {
+        self.count_node(node);
+        if !self.depth(node, path, depth) {
+            return None;
+        }
+        let Json::Object(members) = &node.value else {
+            self.wrong_kind(node, path, "an expression");
+            return None;
+        };
+        let Some(op_node) = members.iter().find(|(n, _)| n == "op").map(|(_, v)| v) else {
+            self.object(node, path, &["op"], &["op"]);
+            return None;
+        };
+        let op_at = format!("{path}/op");
+        let op = self.string(op_node, &op_at)?;
+        let at = Place::new(path, node.order);
+        let cmp = CmpOp::from_name(op);
+        let (allowed, required): (&[&str], &[&str]) = match op {
+            _ if cmp.is_some() => (&["op", "col", "value"], &["op", "col", "value"]),
+            "in" => (&["op", "col", "values"], &["op", "col", "values"]),
+            "is_null" => (&["op", "col"], &["op", "col"]),
+            "and" | "or" => (&["op", "args"], &["op", "args"]),
+            "not" => (&["op", "arg"], &["op", "arg"]),
+            other => {
+                self.fault(
+                    op_node.order,
+                    DocumentCode::UnknownOp,
+                    &op_at,
+                    text("eq, lt, le, gt, ge, in, is_null, and, or or not"),
+                    Some(Detail::Text(other.into())),
+                    format!("unknown operation {other}"),
+                );
+                return None;
+            }
+        };
+        self.removed(op_node, &op_at, op);
+        let o = self.object(node, path, allowed, required)?;
+        Some(match op {
+            "and" | "or" => {
+                let args_at = o.at("args");
+                let args_node = o.get("args")?;
+                let items = self.array(args_node, &args_at)?;
+                if items.len() < 2 {
+                    self.fault(
+                        args_node.order,
+                        DocumentCode::InvalidArity,
+                        &args_at,
+                        text("at least two expressions"),
+                        text(&format!("{} expressions", items.len())),
+                        format!("{op} needs at least two arguments"),
+                    );
+                }
+                let mut args = Vec::with_capacity(items.len());
+                let mut ok = true;
+                for (i, item) in items.iter().enumerate() {
+                    match self.expr(item, &format!("{args_at}/{i}"), depth + 1, refs) {
+                        Some(e) => args.push(e),
+                        None => ok = false,
+                    }
+                }
+                if !ok {
+                    return None;
+                }
+                if op == "and" {
+                    Expr::And { args, at }
+                } else {
+                    Expr::Or { args, at }
+                }
+            }
+            "not" => {
+                let arg = self.expr(o.get("arg")?, &o.at("arg"), depth + 1, refs)?;
+                Expr::Not {
+                    arg: Box::new(arg),
+                    at,
+                }
+            }
+            _ => {
+                let col = o
+                    .get("col")
+                    .and_then(|c| self.column(c, &o.at("col"), refs));
+                match op {
+                    "is_null" => Expr::IsNull { col: col?, at },
+                    "in" => {
+                        let values = o
+                            .get("values")
+                            .and_then(|v| self.param_ref(v, &o.at("values"), refs));
+                        Expr::In {
+                            col: col?,
+                            values: values?,
+                            at,
+                        }
+                    }
+                    _ => {
+                        let value = o
+                            .get("value")
+                            .and_then(|v| self.param_ref(v, &o.at("value"), refs));
+                        Expr::Cmp {
+                            op: cmp.expect("a comparison"),
+                            col: col?,
+                            value: value?,
+                            at,
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn keys(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<SortKey>> {
+        let items = self.list(node, path, "sort key")?;
+        let mut out = Vec::new();
+        let mut ok = true;
+        for (i, item) in items.iter().enumerate() {
+            let at = format!("{path}/{i}");
+            let Some(o) = self.object(item, &at, &["col", "desc", "nulls"], &["col"]) else {
+                ok = false;
+                continue;
+            };
+            let col = o
+                .get("col")
+                .and_then(|c| self.column(c, &o.at("col"), refs));
+            let desc = match o.get("desc") {
+                None => Some(false),
+                Some(Node {
+                    value: Json::Bool(b),
+                    ..
+                }) => Some(*b),
+                Some(other) => {
+                    self.wrong_kind(other, &o.at("desc"), "a boolean");
+                    None
+                }
+            };
+            let nulls = match o.get("nulls") {
+                None => Some(Nulls::First),
+                Some(n) => match self.string(n, &o.at("nulls")) {
+                    Some("first") => Some(Nulls::First),
+                    Some("last") => Some(Nulls::Last),
+                    Some(other) => {
+                        self.fault(
+                            n.order,
+                            DocumentCode::InvalidOption,
+                            &o.at("nulls"),
+                            text("first or last"),
+                            Some(Detail::Text(other.into())),
+                            format!("nulls cannot be {other}"),
+                        );
+                        None
+                    }
+                    None => None,
+                },
+            };
+            match (col, desc, nulls) {
+                (Some(col), Some(desc), Some(nulls)) => {
+                    if out.iter().any(|k: &SortKey| k.col.name == col.name) {
+                        self.fault(
+                            col.at.order,
+                            DocumentCode::DuplicateName,
+                            &col.at.path,
+                            text("a column that no other sort key has"),
+                            Some(Detail::Text(col.name.as_str().into())),
+                            format!("the sort key column {} is repeated", col.name),
+                        );
+                    }
+                    out.push(SortKey { col, desc, nulls });
+                }
+                _ => ok = false,
+            }
+        }
+        ok.then_some(out)
+    }
+
+    fn columns(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<ColumnRef>> {
+        let items = self.list(node, path, "column")?;
+        let mut out: Vec<ColumnRef> = Vec::new();
+        let mut ok = true;
+        for (i, item) in items.iter().enumerate() {
+            match self.column(item, &format!("{path}/{i}"), refs) {
+                Some(col) => {
+                    if out.iter().any(|c| c.name == col.name) {
+                        self.fault(
+                            col.at.order,
+                            DocumentCode::DuplicateName,
+                            &col.at.path,
+                            text("a column not projected before"),
+                            Some(Detail::Text(col.name.as_str().into())),
+                            format!("the column {} is projected twice", col.name),
+                        );
+                    }
+                    out.push(col);
+                }
+                None => ok = false,
+            }
+        }
+        ok.then_some(out)
+    }
+
+    fn aggregates(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<Aggregate>> {
+        let items = self.list(node, path, "aggregate")?;
+        let mut out: Vec<Aggregate> = Vec::new();
+        let mut ok = true;
+        for (i, item) in items.iter().enumerate() {
+            let at = format!("{path}/{i}");
+            let Some(o) = self.object(item, &at, &["fn", "col", "as"], &["fn", "as"]) else {
+                ok = false;
+                continue;
+            };
+            let func = o.get("fn").and_then(|f| {
+                let f_at = o.at("fn");
+                let name = self.string(f, &f_at)?;
+                let func = AggregateFn::from_name(name);
+                if func.is_none() {
+                    self.fault(
+                        f.order,
+                        DocumentCode::InvalidOption,
+                        &f_at,
+                        text("count, min, max, sum or avg"),
+                        Some(Detail::Text(name.into())),
+                        format!("unknown aggregate function {name}"),
+                    );
+                }
+                func
+            });
+            let col = o
+                .get("col")
+                .and_then(|c| self.column(c, &o.at("col"), refs));
+            if func.is_some_and(|f| f != AggregateFn::Count) && o.get("col").is_none() {
+                self.fault(
+                    last_order(item),
+                    DocumentCode::MissingMember,
+                    &at,
+                    text("col"),
+                    None,
+                    format!("the aggregate at {at} needs a column"),
+                );
+            }
+            let name_node = o.get("as");
+            let name = name_node.and_then(|n| {
+                let as_at = o.at("as");
+                let s = self.string(n, &as_at)?;
+                if s.is_empty() || s.len() > MAX_NAME {
+                    self.fault(
+                        n.order,
+                        DocumentCode::InvalidName,
+                        &as_at,
+                        text("a column name of 1 to 1,024 bytes"),
+                        Some(Detail::Text(s.into())),
+                        "the name of an aggregate is empty or longer than 1,024 bytes",
+                    );
+                } else if out.iter().any(|a| a.name == s) {
+                    self.fault(
+                        n.order,
+                        DocumentCode::DuplicateName,
+                        &as_at,
+                        text("a name no other aggregate has"),
+                        Some(Detail::Text(s.into())),
+                        format!("the aggregate name {s} is repeated"),
+                    );
+                }
+                Some((s.to_owned(), Place::new(as_at, n.order)))
+            });
+            match (func, name) {
+                (Some(func), Some((name, name_at)))
+                    if o.get("col").is_none_or(|_| col.is_some()) =>
+                {
+                    out.push(Aggregate {
+                        func,
+                        col,
+                        name,
+                        at: Place::new(at, item.order),
+                        name_at,
+                    })
+                }
+                _ => ok = false,
+            }
+        }
+        ok.then_some(out)
+    }
+}

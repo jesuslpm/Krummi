@@ -1107,6 +1107,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "krummi-query"
+version = "0.1.0"
+dependencies = [
+ "krummi",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "krummi-tree"
 version = "0.1.0"
 dependencies = [
