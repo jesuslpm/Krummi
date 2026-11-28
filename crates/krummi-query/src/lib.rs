@@ -6,8 +6,11 @@
 //! Only this crate depends on `serde` and `serde_json` (CS11 of the queries PRD); the engine's side of the queries is
 //! `krummi::query`.
 
+pub mod fluent;
 mod json;
 mod read;
+mod schema;
+mod store;
 mod values;
 mod version;
 mod write;
@@ -20,6 +23,8 @@ pub use krummi::query::{
     Args, Batch, CancelToken, Cursor, ExecuteOptions, ExecutionLimits, PrepareLimits, Query,
     QueryLimits, ResultColumn, Row, Statement,
 };
+pub use schema::{DocumentKind, json_schema};
+pub use store::describe_store;
 pub use version::with_reader_version;
 
 use json::{Json, Node};
@@ -346,6 +351,12 @@ pub fn validate(tx: &dyn QueryTx, document: impl AsRef<[u8]>) -> Result<String> 
         at: krummi::query::Place::default(),
     });
     Ok(write::query(&query))
+}
+
+/// A value in the form Krummi writes it in documents (the table of value forms of the single-table queries PRD):
+/// the canonical output to compare results, for tests and tools.
+pub fn value_text(value: &Value<'_>) -> String {
+    values::write(value)
 }
 
 /// Writes a query in Krummi's form.

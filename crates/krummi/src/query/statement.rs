@@ -370,8 +370,9 @@ impl Statement {
                 forced,
             )
             .map_err(|e| control.store_error(e))?;
-            // Planning that waited for a sample fails the call when its deadline passed or its token was cancelled in
-            // the wait (CU14); otherwise they show at the first read.
+            // Planning that may have waited for a sample (the store read one while it planned, this call's or another's)
+            // fails the call when its deadline passed or its token was cancelled (CU14); otherwise they show at the first
+            // read.
             if tx.samples() != samples {
                 control.check()?;
             }

@@ -22,12 +22,17 @@ pub trait QueryTx {
     fn store_id(&self) -> u64;
     /// The store's query state.
     fn queries(&self) -> &super::QueryShared;
-    /// How many samples of statistics the store read so far: one taken while planning is a wait (CU14).
+    /// How many samples of statistics the store read so far, by any transaction: one read while an execution plans may
+    /// have been a wait of that execution (CU14).
     fn samples(&self) -> u64;
     /// The table `name`, with the failures of opening it.
     fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>>;
     /// The folder of the store, `None` for a temporary one: whether an execution can spill (CU17).
     fn folder(&self) -> Option<&std::path::Path>;
+    /// The names of the tables the transaction sees, for the description of the store (CU20).
+    fn table_names(&self) -> Result<Vec<String>>;
+    /// The schema of the table `name`, with the failures of opening it.
+    fn table_schema(&self, name: &str) -> Result<TableSchema>;
 }
 
 /// A table opened for a query. Not part of the interface.
@@ -181,6 +186,17 @@ impl QueryTx for ReadTransaction<'_> {
     fn folder(&self) -> Option<&std::path::Path> {
         self.folder.0
     }
+    fn table_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .list_trees()?
+            .into_iter()
+            .filter(|(_, kind)| *kind == crate::TreeKind::Table)
+            .map(|(name, _)| name)
+            .collect())
+    }
+    fn table_schema(&self, name: &str) -> Result<TableSchema> {
+        self.describe_table(name)
+    }
 }
 
 struct WriteAccess<'t, 's> {
@@ -258,5 +274,16 @@ impl QueryTx for WriteTransaction<'_> {
     }
     fn folder(&self) -> Option<&std::path::Path> {
         self.folder.0
+    }
+    fn table_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .list_trees()?
+            .into_iter()
+            .filter(|(_, kind)| *kind == crate::TreeKind::Table)
+            .map(|(name, _)| name)
+            .collect())
+    }
+    fn table_schema(&self, name: &str) -> Result<TableSchema> {
+        self.describe_table(name)
     }
 }

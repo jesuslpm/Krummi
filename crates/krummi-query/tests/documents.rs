@@ -1,0 +1,141 @@
+//! AC-CU1 and AC-CS2 (CU1–CU5 and CU20 of the single-table queries PRD): the reference documents of each node,
+//! expression and type of value, in Krummi's form, give their rows when executed and the same bytes when rewritten; a
+//! document with `query/1.0`, another order of members or spaces is accepted and rewritten in Krummi's form; and the
+//! fluent API writes the same document for each of them.
+
+mod support;
+
+use std::borrow::Cow;
+
+use krummi::ids::{Ulid, Uuid};
+use krummi::query::ScalarType;
+use krummi::table::value::{Decimal, Value};
+use krummi_query::fluent::{Constant, avg, col, count, count_rows, desc, max, min, sum, table};
+use krummi_query::{ExecuteOptions, fluent::QueryBuilder};
+use support::documents::{QUERIES, ULID_1, UUID_1, fixture};
+use support::{rows, rows_text};
+
+/// The fluent query of each reference document, in their order.
+fn fluent() -> Vec<QueryBuilder> {
+    let eq = |c: &str, v: Constant| table("f").filter(col(c).eq(v)).project(["id"]);
+    let text = |s: &str| Value::String(Cow::Owned(s.to_owned()));
+    vec![
+        table("f").project(["id", "s"]),
+        eq("b", true.into()),
+        eq("i8", (-1i8).into()),
+        eq("i16", 7i16.into()),
+        eq("i32", 70_000i32.into()),
+        eq("u8", 200u8.into()),
+        eq("u16", 2u16.into()),
+        eq("u32", 4_000_000_000u32.into()),
+        eq("u64", u64::MAX.into()),
+        eq("i32", (-5i64).into()),
+        eq("f32", (-0.5f32).into()),
+        eq("f64", 1e300f64.into()),
+        eq(
+            "dec",
+            Constant::typed(
+                ScalarType::Decimal {
+                    precision: 12,
+                    scale: 2,
+                },
+                Value::Decimal(Decimal {
+                    mantissa: 1234,
+                    scale: 2,
+                }),
+            ),
+        ),
+        eq("s", "Bea".into()),
+        eq("bin", Value::Bytes(Cow::Owned(vec![1, 2])).into()),
+        eq("d", Value::Date(-719_162).into()),
+        eq("tm", Value::Time(49_507_123_456).into()),
+        eq("ts", Value::Timestamp(0).into()),
+        eq("du", Value::Duration(-1).into()),
+        eq("u", UUID_1.parse::<Uuid>().unwrap().into()),
+        eq("l", ULID_1.parse::<Ulid>().unwrap().into()),
+        table("f")
+            .filter(col("i32").lt(0i32).or(col("i32").ge(70_000i32)))
+            .project(["id"]),
+        table("f")
+            .filter(col("i32").le(70_000i32).and(col("i32").gt(-5i32)))
+            .project(["id"]),
+        table("f")
+            .filter(col("s").is_in(Constant::list(
+                ScalarType::String,
+                vec![text("Bea"), text("Zoe")],
+            )))
+            .project(["id"]),
+        table("f").filter(col("s").is_null().not()).project(["id"]),
+        table("f")
+            .sort([desc("i32").nulls_last()])
+            .limit(2)
+            .offset(1)
+            .project(["id"]),
+        table("f").aggregate([
+            count_rows().named("n"),
+            count("s").named("named"),
+            min("i32").named("low"),
+            max("s").named("last"),
+            sum("dec").named("total"),
+            avg("f32").named("mean"),
+        ]),
+    ]
+}
+
+#[test]
+fn ac_cu1_reference_documents_give_their_rows_and_their_bytes() {
+    let store = fixture();
+    let read = store.read().unwrap();
+    for doc in QUERIES {
+        assert_eq!(krummi_query::rewrite(doc.query).unwrap(), doc.query);
+        let execution = doc.execution();
+        assert_eq!(krummi_query::rewrite(&execution).unwrap(), execution);
+        let mut cursor = krummi_query::execute(&read, &execution, &ExecuteOptions::default())
+            .unwrap_or_else(|e| panic!("{e}: {execution}"));
+        assert_eq!(rows_text(&rows(&mut cursor)), doc.rows, "{}", doc.query);
+    }
+}
+
+#[test]
+fn ac_cu1_other_spellings_are_read_and_rewritten_in_krummis_form() {
+    let doc = QUERIES.last().unwrap().query;
+    // query/1.0, spaces, and the members in another order.
+    let spaced = doc
+        .replace(r#""krummi":"query/1""#, r#""krummi" : "query/1.0""#)
+        .replace(",", " ,\n  ");
+    assert_eq!(krummi_query::rewrite(&spaced).unwrap(), doc);
+    let reordered = r#"{"root":{"input":{"op":"scan"},"columns":["id","s"],"op":"project"},"params":[],"table":"f","krummi":"query/1"}"#;
+    assert_eq!(krummi_query::rewrite(reordered).unwrap(), QUERIES[0].query);
+    // Values in accepted forms other than Krummi's: floats as any JSON number.
+    let execution = format!(
+        r#"{{"krummi":"execution/1","statement":{},"args":[ -5E-1 ]}}"#,
+        QUERIES[10].query
+    );
+    assert_eq!(
+        krummi_query::rewrite(execution).unwrap(),
+        QUERIES[10].execution()
+    );
+}
+
+#[test]
+fn ac_cu1_ac_cs2_the_fluent_api_writes_the_same_documents() {
+    let store = fixture();
+    let read = store.read().unwrap();
+    let built = fluent();
+    assert_eq!(built.len(), QUERIES.len());
+    for (query, doc) in built.iter().zip(QUERIES) {
+        assert_eq!(query.document(), doc.query);
+        // And its constants are the values of the reference execution.
+        let mut cursor = query.run(&read, &ExecuteOptions::default()).unwrap();
+        assert_eq!(rows_text(&rows(&mut cursor)), doc.rows, "{}", doc.query);
+    }
+    // `ne` and `between` have no operation of their own.
+    assert_eq!(
+        table("f").filter(col("i32").ne(1i32)).document(),
+        r#"{"krummi":"query/1","table":"f","params":[{"type":"i32"}],"root":{"op":"filter","predicate":{"op":"not","arg":{"op":"eq","col":"i32","value":{"param":0}}},"input":{"op":"scan"}}}"#
+    );
+    assert_eq!(
+        table("f").filter(col("i32").between(1i32, 5i32)).document(),
+        r#"{"krummi":"query/1","table":"f","params":[{"type":"i32"},{"type":"i32"}],"root":{"op":"filter","predicate":{"op":"and","args":[{"op":"ge","col":"i32","value":{"param":0}},{"op":"le","col":"i32","value":{"param":1}}]},"input":{"op":"scan"}}}"#
+    );
+}

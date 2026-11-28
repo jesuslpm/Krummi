@@ -65,7 +65,7 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
 | T6 | S1: spill (CU17, CU18, P3, IX2), AC-CU8, AC-CU13 | inline | done | `503d308` |
 | T7 | S1: planner, plan cache, re-planning (CU21, CS5), AC-CU15, AC-CU17, AC-CS1, AC-CS4, AC-CS5 | inline | planner, cache, AC-CU15 and AC-CS1 done; AC-CU17, AC-CS4, AC-CS5 pending | `5850284` |
 | T8 | S1: statements across transactions and stores, invalidation (CU13, CU14), AC-CU10, AC-CS4, AC-CS11, AC-CS13 | inline | done (AC-CS4's lost commit pending) | next commits |
-| T9 | S1: fluent API, `store/1`, validate without executing, JSON Schemas (CU1, CU20), AC-CU3, AC-CU14, AC-CS14 | inline | pending | |
+| T9 | S1: fluent API, `store/1`, validate without executing, JSON Schemas (CU1, CU20), AC-CU1, AC-CU3, AC-CU14, AC-CS2, AC-CS14 | inline | done | next commit |
 | T10 | S1: fuzzing as a property test (AC-CS3, CU23) | inline | pending | |
 | T11 | S1, S2: W33â€“W35, the SQLite comparison, measurements on Windows and Linux (CU22), AC-CU16 | inline | pending | |
 | T12 | S1: guides and reference docs, PRD annotation of D12 | inline | pending | |
@@ -136,3 +136,14 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
   `unused_param` (its references were not all read), and the planning check after the estimates failed the call with
   an expired deadline although no sample was waited for; it now runs only when the store read a sample while planning
   (CU14), and cancellation alone is checked before each estimate.
+- **L10** â€” `503d308..83a3700` (fixes `c2ba013` and tests `83a3700`, 1,296 lines), lenses resilience, readability,
+  reliability, run `r9`: approved and acknowledged. Advisories, fixed in the T9 commit: R4/R3 a sort above an operator
+  that keeps memory may not spill (fixed: it spills on its own memory or, once its rows make a worthwhile run of a
+  quarter of the budget or 1 MiB, on the execution's); R4 small budgets merged two ways (fixed: at least eight); R2 a
+  misplaced doc comment in `estimate.rs` and comments that overstated the store-wide sample counter (fixed); R2/R3 test
+  cleanups (fixed). R3 the post-planning check can see another thread's sample (accepted: the result is still a
+  timeout of this execution, only earlier).
+- **L11** â€” T9: the JSON Schemas are checked with a small validator in the tests (`tests/support/schema.rs`) of the
+  keywords they use, not with a JSON Schema crate, so that no dependency is added. `serde_json` writes `1e300` as
+  `1e+300`: that is Krummi's form of the number (the writer of numbers is `serde_json`'s, CU6). The fluent API numbers
+  its constants in the filter's order as built, then `count` and `offset`; chained `and` or `or` make one operation.

@@ -88,6 +88,11 @@ impl Control {
         Ok(())
     }
 
+    /// The memory the execution keeps now, of every operator.
+    pub(crate) fn memory(&self) -> u64 {
+        self.memory
+    }
+
     /// Gives back `bytes` of the memory kept.
     pub(crate) fn release(&mut self, bytes: u64) {
         self.memory = self.memory.saturating_sub(bytes);

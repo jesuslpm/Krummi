@@ -6,10 +6,10 @@ mod support;
 use krummi::table::value::{ColumnType, Value};
 use krummi::{
     Column, Detail, DocumentCode, ErrorKind, IndexDefinition, IndexKey, IndexMode, Schema, Store,
-    StoreOptions, TableMode,
+    TableMode,
 };
 use krummi_query::{ExecuteOptions, Statement};
-use support::{numbers, rows, s};
+use support::{numbers, rows};
 
 const BY_N: &str = r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"}],"root":{"op":"project","columns":["id","n"],"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}"#;
 
@@ -60,8 +60,9 @@ fn ac_cu10_a_missing_table_a_tree_name_and_unknown_columns() {
         Some(DocumentCode::UnknownColumn)
     );
     let validated = krummi_query::validate(&read, BY_N).unwrap();
-    let at = validated.find(r#""bind":{"table":""#).unwrap() + 17;
-    let table_id = &validated[at..at + 16];
+    let before = r#""bind":{"table":""#;
+    let at = validated.find(before).unwrap() + before.len();
+    let table_id = &validated[at..at + "0123456789abcdef".len()];
     let bound = format!(
         r#"{{"krummi":"query/1","table":"t","bind":{{"table":"{table_id}","columns":{{"m":"0000000000000001"}}}},"params":[],"root":{{"op":"project","columns":["m"],"input":{{"op":"scan"}}}}}}"#
     );
@@ -338,8 +339,11 @@ fn ac_cs4_a_statement_prepared_in_a_write_follows_its_changes_commit_and_abort()
                 r#"{{"krummi":"query/1","table":"t","params":[{{"type":"i32"}}],"root":{{"op":"filter","predicate":{{"op":"is_null","col":"{x}"}},"input":{{"op":"filter","predicate":{{"op":"eq","col":"n","value":{{"param":0}}}},"input":{{"op":"scan"}}}}}}}}"#
             ),
         );
-        // A chain with two filters is not a document: the structure phase says so.
-        assert!(statement.is_err());
+        // A chain with two filters is not a document: the structure phase says so, at the second filter.
+        let error = statement.err().unwrap();
+        let q = error.query().unwrap();
+        assert_eq!(q.code, Some(DocumentCode::InvalidChain));
+        assert_eq!(q.path.as_deref(), Some("/root/input"));
         let statement = krummi_query::prepare(
             &write,
             format!(r#"{{"krummi":"query/1","table":"t","params":[{{"type":"i32"}}],"root":{{"op":"project","columns":["id","{x}"],"input":{{"op":"filter","predicate":{{"op":"eq","col":"n","value":{{"param":0}}}},"input":{{"op":"scan"}}}}}}}}"#),
@@ -361,6 +365,4 @@ fn ac_cs4_a_statement_prepared_in_a_write_follows_its_changes_commit_and_abort()
             assert_eq!(error.kind(), ErrorKind::DifferentSchema);
         }
     }
-    let _ = s("unused");
-    let _ = Store::open_temporary(&StoreOptions::default()).unwrap();
 }

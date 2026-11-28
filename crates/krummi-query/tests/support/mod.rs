@@ -2,6 +2,9 @@
 
 #![allow(dead_code)]
 
+pub mod documents;
+pub mod schema;
+
 use std::borrow::Cow;
 
 use krummi::table::value::{ColumnType, Value};
@@ -74,4 +77,16 @@ pub fn run(
         .execute(&read, args, &ExecuteOptions::default())
         .unwrap();
     rows(&mut cursor)
+}
+
+/// Rows in Krummi's form: an array of arrays of values.
+pub fn rows_text(rows: &[Vec<Value<'static>>]) -> String {
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let values: Vec<String> = r.iter().map(krummi_query::value_text).collect();
+            format!("[{}]", values.join(","))
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
 }

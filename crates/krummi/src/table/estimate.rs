@@ -124,12 +124,12 @@ impl StatsMemory {
         self.pages.fetch_add(pages, Ordering::Relaxed);
     }
 
-    /// Counts a sample read.
     /// How many samples the store read so far.
     pub(crate) fn samples(&self) -> u64 {
         self.samples.load(Ordering::Relaxed)
     }
 
+    /// Counts a sample read.
     pub(crate) fn sampled(&self) {
         self.samples.fetch_add(1, Ordering::Relaxed);
     }

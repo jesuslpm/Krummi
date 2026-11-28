@@ -96,10 +96,15 @@ impl Sorter {
             .map(|&at| columns.value(row, at).into_owned())
             .collect();
         let bytes = cost(&key, &values);
-        // A sort that can spill does so before its own memory reaches the budget (CS8).
+        // A sort that can spill does so before its memory, or the execution's, passes the budget (CS8); for the
+        // execution's, only once its own rows make a run worth a file, so that other operators' memory does not turn
+        // every row into a run.
+        let budget = self.budgets.memory_bytes;
+        let own = (self.memory + bytes) as u64;
+        let total = control.memory().saturating_add(bytes as u64);
         if self.spill.is_some()
             && !self.rows.is_empty()
-            && (self.memory + bytes) as u64 > self.budgets.memory_bytes
+            && (own > budget || (total > budget && self.memory as u64 >= (budget / 4).min(1 << 20)))
         {
             self.spill_run(control)?;
         }
@@ -191,10 +196,11 @@ impl Sorter {
         if !self.rows.is_empty() {
             self.spill_run(control)?;
         }
-        // The files a merge reads at once: as many buffers as fit in the memory budget, at least two.
+        // The files a merge reads at once: as many buffers as fit in the memory budget, at least eight, so that a small
+        // budget does not rewrite its rows in many passes.
         let ways = usize::try_from(self.budgets.memory_bytes / (2 * FILE_BUFFER))
             .unwrap_or(MERGE_WAYS)
-            .clamp(2, MERGE_WAYS);
+            .clamp(8, MERGE_WAYS);
         let mut files = self.files.take().expect("files of the runs");
         let mut runs = std::mem::take(&mut self.runs);
         // Merges of at most `ways` runs until one merge reads them all.
