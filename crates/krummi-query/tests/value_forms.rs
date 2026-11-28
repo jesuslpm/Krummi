@@ -434,3 +434,12 @@ fn ac_cs12_a_hundred_million_random_f64_written_by_krummi_read_back_the_same() {
         t.join().unwrap();
     }
 }
+
+#[test]
+fn read_value_reads_a_value_within_the_default_document_size_and_refuses_a_larger_one() {
+    // A JSON string of `len` bytes, quotes included.
+    let text = |len: usize| format!("\"{}\"", "a".repeat(len - 2));
+    let limit = 1 << 20;
+    assert!(read_value(T::String, &text(limit)).is_some());
+    assert_eq!(read_value(T::String, &text(limit + 1)), None);
+}
