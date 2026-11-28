@@ -353,7 +353,7 @@ fn id_of(row: &TableRow<'_>) -> Option<[u8; ID_LEN]> {
 }
 
 /// The sum of the checksums of the rows of `keys`, each read by its key (W26), with a projection or by position.
-fn read_by_key(store: &krummi::Store, keys: &[[u8; ID_LEN]], projected: bool) -> Result<u64> {
+pub fn read_by_key(store: &krummi::Store, keys: &[[u8; ID_LEN]], projected: bool) -> Result<u64> {
     let tx = store.read().map_err(cause)?;
     let table = tx.open_table(TABLE).map_err(cause)?;
     let columns = Columns::prepare(&tx, &table, projected)?;
@@ -368,7 +368,7 @@ fn read_by_key(store: &krummi::Store, keys: &[[u8; ID_LEN]], projected: bool) ->
 
 /// The number of rows read and the sum of their checksums of a range of up to `range_len` rows from each of `starts`
 /// (W27), with a projection or by position.
-fn read_ranges(
+pub fn read_ranges(
     store: &krummi::Store,
     starts: &[[u8; ID_LEN]],
     range_len: u64,
@@ -428,7 +428,7 @@ fn look_up(store: &krummi::Store, lookups: &[i64], projected: bool) -> Result<u6
 
 /// The number of rows read and the sum of their checksums of an interval of `ix_ts` from each of `starts` (values of
 /// `ts` in microseconds), included, of up to `range_len` rows (W32), with a projection or by position.
-fn read_index_ranges(
+pub fn read_index_ranges(
     store: &krummi::Store,
     starts: &[i64],
     range_len: u64,
