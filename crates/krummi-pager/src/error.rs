@@ -9,6 +9,8 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::query_error::QueryError;
+
 /// The class of an [`Error`], for callers that only need to branch on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -34,7 +36,8 @@ pub enum ErrorKind {
     MaxSize,
     /// The system did not provide the memory the store needs.
     OutOfMemory,
-    /// A request for a write transaction waited for its whole limit without getting its turn (T4).
+    /// A request for a write transaction waited for its whole limit without getting its turn (T4), or an execution of
+    /// a query reached its deadline (CU19 of the single-table queries PRD).
     Timeout,
     /// The engine was called in an order or with values it does not accept, such as a second write transaction
     /// on the same thread (T5) or a tree handle used in a transaction other than its own (B1 of the trees PRD).
@@ -59,6 +62,14 @@ pub enum ErrorKind {
     DifferentSchema,
     /// A table schema, or a change to it, breaks a rule (E5).
     InvalidSchema,
+    /// A query document is not well-formed JSON or breaks the grammar, the members, the types or the invariants of its
+    /// kind and version, or uses a removed construct (CS10 of the queries PRD).
+    InvalidDocument,
+    /// An execution of a query used up one of its budgets: memory, spill, rows examined or the elements of an `in`
+    /// list (CU19 of the single-table queries PRD).
+    LimitExceeded,
+    /// An execution of a query was cancelled (CU19 of the single-table queries PRD).
+    Cancelled,
 }
 
 /// The kind of a tree (B2 of the trees PRD). Opening an existing tree with another kind fails with
@@ -419,6 +430,9 @@ pub enum Error {
         rule: SchemaRule,
         index: Option<Box<str>>,
     },
+    /// An error of a query: of its document, its statement or its execution, with the data of the error object of
+    /// the queries (CS10 of the queries PRD); its class is [`QueryError::class`].
+    Query(Box<QueryError>),
 }
 
 impl Error {
@@ -447,6 +461,15 @@ impl Error {
                 ErrorKind::DifferentSchema
             }
             Error::InvalidSchema { .. } => ErrorKind::InvalidSchema,
+            Error::Query(query) => query.class,
+        }
+    }
+
+    /// The data of a query error, if this is one.
+    pub fn query(&self) -> Option<&QueryError> {
+        match self {
+            Error::Query(query) => Some(query),
+            _ => None,
         }
     }
 
@@ -613,6 +636,7 @@ impl Error {
                 rule: *rule,
                 index: index.clone(),
             },
+            Error::Query(query) => Error::Query(Box::new(query.duplicate())),
         }
     }
 
@@ -842,6 +866,7 @@ impl fmt::Display for Error {
                 };
                 write!(f, " of {}: {text}", store_name(folder))
             }
+            Error::Query(query) => fmt::Display::fmt(query, f),
         }
     }
 }
@@ -1002,6 +1027,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Access { source, .. } | Error::Io { source, .. } => Some(source),
+            Error::Query(query) => query.cause.as_deref().map(|c| c as _),
             _ => None,
         }
     }

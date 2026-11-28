@@ -8,6 +8,7 @@ mod error;
 pub mod format;
 mod journal;
 mod pager;
+mod query_error;
 mod random;
 mod recovery;
 mod remembered;
@@ -27,6 +28,7 @@ pub use pager::{
     DATA_FILE, INITIAL_SIZE, Info, Integrity, MAX_GROWTH_STEP, MIN_MAX_SIZE, NEW_DATA_FILE,
     OpenOptions, Pager, TEMPORARY_RESERVATION, growth_target,
 };
+pub use query_error::{Detail, DocumentCode, QueryError};
 pub use random::fill_random;
 pub use scratch::{
     Memory, Origin, PageChange, PayloadBuf, RunBuf, Scratch, ScratchWriter, Snapshot, Staged,
