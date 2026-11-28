@@ -30,6 +30,7 @@ fn a_store_is_created_inspected_closed_and_reopened() {
 fn a_temporary_store_reports_itself_as_temporary() {
     let store = Store::open_temporary(&StoreOptions {
         max_size: Some(2 << 20),
+        ..StoreOptions::default()
     })
     .unwrap();
     let info = store.info();

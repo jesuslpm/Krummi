@@ -101,6 +101,11 @@ impl<'a> TableMode<'a> {
 }
 
 impl ReadTable<'_> {
+    /// Its schema as the snapshot has it, without copying it (for the queries).
+    pub(crate) fn schema_ref(&self) -> &TableSchema {
+        &self.schema
+    }
+
     /// Where its rows are.
     pub(super) fn at(&self) -> At<'_> {
         At {
@@ -671,6 +676,17 @@ impl<'s> WriteTransaction<'s> {
     /// The state of the table of `table`. Fails with misuse for a handle of another transaction and with not found
     /// once the table was deleted, without reading anything (A7, E17).
     /// Fails with misuse for a handle of another transaction, without looking at the table (E17).
+    /// Runs `f` on the current schema of `table`, without copying it (for the queries), with the failures of
+    /// [`table_schema`](Self::table_schema).
+    pub(crate) fn with_table_schema<R>(
+        &self,
+        table: &WriteTable<'_>,
+        f: impl FnOnce(&TableSchema) -> R,
+    ) -> Result<R> {
+        let state = self.live_table(table)?;
+        Ok(f(&state.schema))
+    }
+
     pub(super) fn check_write_table(&self, table: &WriteTable<'_>) -> Result<()> {
         if table.serial == self.serial {
             Ok(())

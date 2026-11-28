@@ -1,0 +1,254 @@
+//! What an execution reads of a table, the same for a read and a write transaction: the table's schema, its rows by
+//! key, its ranges, its indexes' rows and entries, its row count and its estimates.
+
+use std::borrow::Cow;
+use std::ops::Bound;
+use std::sync::Arc;
+
+use crate::table::value::Value;
+use crate::table::{Condition, Estimate, IndexEntry, ReadTable, TableRow, TableSchema, WriteTable};
+use crate::{ReadTransaction, Result, WriteTransaction};
+
+/// Rows of a scan.
+pub type Rows<'t> = Box<dyn Iterator<Item = Result<TableRow<'t>>> + 't>;
+/// Entries of an index scan.
+pub type Entries<'t> = Box<dyn Iterator<Item = Result<IndexEntry<'t>>> + 't>;
+
+/// A transaction a query runs in. Not part of the interface: implemented by [`ReadTransaction`] and
+/// [`WriteTransaction`] only.
+#[doc(hidden)]
+pub trait QueryTx {
+    /// The identity of the store, for the misuse of a statement in another store's transaction (CU13).
+    fn store_id(&self) -> u64;
+    /// The store's query state.
+    fn queries(&self) -> &super::QueryShared;
+    /// The table `name`, with the failures of opening it.
+    fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>>;
+    /// The folder of the store, `None` for a temporary one: whether an execution can spill (CU17).
+    fn folder(&self) -> Option<&std::path::Path>;
+}
+
+/// A table opened for a query. Not part of the interface.
+#[doc(hidden)]
+pub trait TableAccess<'t> {
+    fn schema(&self) -> Result<Cow<'_, TableSchema>>;
+    fn row_count(&self) -> Result<u64>;
+    fn get(&self, key: &[Value<'_>]) -> Result<Option<TableRow<'t>>>;
+    fn range(
+        &self,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Rows<'t>>;
+    fn index_rows(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Rows<'t>>;
+    fn index_entries(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Entries<'t>>;
+    fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate>;
+}
+
+/// Bounds as the scans take them.
+struct Bounds<'a, 'v>(Bound<&'a Value<'v>>, Bound<&'a Value<'v>>);
+
+impl<'v> std::ops::RangeBounds<Value<'v>> for Bounds<'_, 'v> {
+    fn start_bound(&self) -> Bound<&Value<'v>> {
+        self.0
+    }
+    fn end_bound(&self) -> Bound<&Value<'v>> {
+        self.1
+    }
+}
+
+fn rows<'t, I>(scan: I, reverse: bool) -> Rows<'t>
+where
+    I: DoubleEndedIterator<Item = Result<TableRow<'t>>> + 't,
+{
+    if reverse {
+        Box::new(scan.rev())
+    } else {
+        Box::new(scan)
+    }
+}
+
+fn entries<'t, I>(scan: I, reverse: bool) -> Entries<'t>
+where
+    I: DoubleEndedIterator<Item = Result<IndexEntry<'t>>> + 't,
+{
+    if reverse {
+        Box::new(scan.rev())
+    } else {
+        Box::new(scan)
+    }
+}
+
+struct ReadAccess<'t, 's> {
+    tx: &'t ReadTransaction<'s>,
+    table: Arc<ReadTable<'s>>,
+}
+
+impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
+    fn schema(&self) -> Result<Cow<'_, TableSchema>> {
+        Ok(Cow::Borrowed(self.table.schema_ref()))
+    }
+    fn row_count(&self) -> Result<u64> {
+        self.tx.row_count(&self.table)
+    }
+    fn get(&self, key: &[Value<'_>]) -> Result<Option<TableRow<'t>>> {
+        self.tx.get_row(&self.table, key)
+    }
+    fn range(
+        &self,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Rows<'t>> {
+        let scan = self
+            .tx
+            .range_rows(&self.table, prefix, Bounds(lower, upper))?;
+        Ok(rows(scan, reverse))
+    }
+    fn index_rows(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Rows<'t>> {
+        let scan = self
+            .tx
+            .index_rows(&self.table, index, prefix, Bounds(lower, upper))?;
+        Ok(rows(scan, reverse))
+    }
+    fn index_entries(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Entries<'t>> {
+        let scan = self
+            .tx
+            .index_entries(&self.table, index, prefix, Bounds(lower, upper))?;
+        Ok(entries(scan, reverse))
+    }
+    fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
+        self.tx.estimate(&self.table, condition)
+    }
+}
+
+impl QueryTx for ReadTransaction<'_> {
+    fn store_id(&self) -> u64 {
+        self.store.queries.id
+    }
+    fn queries(&self) -> &super::QueryShared {
+        &self.store.queries
+    }
+    fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>> {
+        let table = {
+            let mut tables = self.query_tables.lock().expect("not poisoned");
+            match tables.iter().find(|(n, _)| n == name) {
+                Some((_, table)) => Arc::clone(table),
+                None => {
+                    let table = Arc::new(self.open_table(name)?);
+                    tables.push((name.to_owned(), Arc::clone(&table)));
+                    table
+                }
+            }
+        };
+        Ok(Box::new(ReadAccess { tx: self, table }))
+    }
+    fn folder(&self) -> Option<&std::path::Path> {
+        self.folder.0
+    }
+}
+
+struct WriteAccess<'t, 's> {
+    tx: &'t WriteTransaction<'s>,
+    table: WriteTable<'s>,
+}
+
+impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
+    fn schema(&self) -> Result<Cow<'_, TableSchema>> {
+        self.tx
+            .with_table_schema(&self.table, |schema| Cow::Owned(schema.clone()))
+    }
+    fn row_count(&self) -> Result<u64> {
+        self.tx.row_count(&self.table)
+    }
+    fn get(&self, key: &[Value<'_>]) -> Result<Option<TableRow<'t>>> {
+        self.tx.get_row(&self.table, key)
+    }
+    fn range(
+        &self,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Rows<'t>> {
+        let scan = self
+            .tx
+            .range_rows(&self.table, prefix, Bounds(lower, upper))?;
+        Ok(rows(scan, reverse))
+    }
+    fn index_rows(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Rows<'t>> {
+        let scan = self
+            .tx
+            .index_rows(&self.table, index, prefix, Bounds(lower, upper))?;
+        Ok(rows(scan, reverse))
+    }
+    fn index_entries(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+    ) -> Result<Entries<'t>> {
+        let scan = self
+            .tx
+            .index_entries(&self.table, index, prefix, Bounds(lower, upper))?;
+        Ok(entries(scan, reverse))
+    }
+    fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
+        self.tx.estimate(&self.table, condition)
+    }
+}
+
+impl QueryTx for WriteTransaction<'_> {
+    fn store_id(&self) -> u64 {
+        self.store.queries.id
+    }
+    fn queries(&self) -> &super::QueryShared {
+        &self.store.queries
+    }
+    fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>> {
+        let table = self.open_table(name)?;
+        Ok(Box::new(WriteAccess { tx: self, table }))
+    }
+    fn folder(&self) -> Option<&std::path::Path> {
+        self.folder.0
+    }
+}

@@ -972,6 +972,7 @@ fn ac_b5_a_max_size_failure_wins_over_invalid_sizes() {
     let tmp = tempfile::tempdir().unwrap();
     let options = StoreOptions {
         max_size: Some(1 << 20),
+        ..StoreOptions::default()
     };
     let on_disk = Store::open(tmp.path(), &options).unwrap();
     let in_memory = Store::open_temporary(&options).unwrap();

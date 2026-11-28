@@ -154,6 +154,7 @@ fn every_other_change_forgets_the_last_leaf() {
 fn a_failed_set_forgets_the_last_leaf() {
     let small = StoreOptions {
         max_size: Some(krummi_pager::MIN_MAX_SIZE),
+        ..StoreOptions::default()
     };
     let store = Store::open_temporary(&small).unwrap();
     let mut write = store.write().unwrap();

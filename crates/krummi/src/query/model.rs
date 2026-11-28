@@ -1,0 +1,416 @@
+//! The typed query of a `query/1` document (CU2, CU3 and CU5 of the single-table queries PRD).
+//!
+//! The documents crate reads a document into a [`Query`] after its syntax and structure phases, and writes one back in
+//! Krummi's form; the engine binds, checks the types of, normalizes, plans and executes it. Every reference keeps the
+//! JSON Pointer of the document it came from and its place in the document's reading order, so that the binding and
+//! type phases report the first failure as the document was written (CU19), also after normalization reorders the
+//! predicate.
+
+use crate::table::Nulls;
+
+/// A query of one table: `query/1` without its kind and version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Query {
+    /// The table's name.
+    pub table: String,
+    /// The identities the query pins, when it has a `bind` (CU5).
+    pub bind: Option<Bind>,
+    /// The declarations of its parameters, in order.
+    pub params: Vec<Param>,
+    /// The chain of nodes below the root.
+    pub chain: Chain,
+}
+
+/// The `bind` of a query: the identity of its table and of each column it uses, by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bind {
+    pub table: u64,
+    /// The columns, in the order of their names' bytes.
+    pub columns: Vec<(String, u64)>,
+    /// Where the `bind` member is, for errors.
+    pub at: Place,
+}
+
+/// Where a value is in the document a query came from: its JSON Pointer and its place in the reading order (a
+/// pre-order count of the document's values, in the order of their text).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Place {
+    pub path: Box<str>,
+    pub order: u32,
+}
+
+impl Place {
+    pub fn new(path: impl Into<Box<str>>, order: u32) -> Place {
+        Place {
+            path: path.into(),
+            order,
+        }
+    }
+}
+
+/// The declaration of a parameter (CU5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub ty: ParamType,
+    /// A name used only in errors.
+    pub name: Option<String>,
+    /// Where the declaration is.
+    pub at: Place,
+}
+
+/// The type of a parameter: a value of a scalar type, or a list of them for `in` (CU5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ParamType {
+    Scalar(ScalarType),
+    List(ScalarType),
+}
+
+/// The types of the values of parameters: those of N4 but vectors and JSON, with no ordering or collation of their
+/// own (CU5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScalarType {
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+    Decimal { precision: u8, scale: u8 },
+    String,
+    Bytes,
+    Date,
+    Time,
+    Timestamp,
+    Duration,
+    Uuid,
+    Ulid,
+}
+
+impl ScalarType {
+    /// The type's name in a type descriptor, such as `"decimal"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ScalarType::Bool => "bool",
+            ScalarType::I8 => "i8",
+            ScalarType::I16 => "i16",
+            ScalarType::I32 => "i32",
+            ScalarType::I64 => "i64",
+            ScalarType::U8 => "u8",
+            ScalarType::U16 => "u16",
+            ScalarType::U32 => "u32",
+            ScalarType::U64 => "u64",
+            ScalarType::F32 => "f32",
+            ScalarType::F64 => "f64",
+            ScalarType::Decimal { .. } => "decimal",
+            ScalarType::String => "string",
+            ScalarType::Bytes => "bytes",
+            ScalarType::Date => "date",
+            ScalarType::Time => "time",
+            ScalarType::Timestamp => "timestamp",
+            ScalarType::Duration => "duration",
+            ScalarType::Uuid => "uuid",
+            ScalarType::Ulid => "ulid",
+        }
+    }
+
+    /// The scalar type of `name` in a type descriptor, other than `decimal`, which has more members.
+    pub fn simple(name: &str) -> Option<ScalarType> {
+        Some(match name {
+            "bool" => ScalarType::Bool,
+            "i8" => ScalarType::I8,
+            "i16" => ScalarType::I16,
+            "i32" => ScalarType::I32,
+            "i64" => ScalarType::I64,
+            "u8" => ScalarType::U8,
+            "u16" => ScalarType::U16,
+            "u32" => ScalarType::U32,
+            "u64" => ScalarType::U64,
+            "f32" => ScalarType::F32,
+            "f64" => ScalarType::F64,
+            "string" => ScalarType::String,
+            "bytes" => ScalarType::Bytes,
+            "date" => ScalarType::Date,
+            "time" => ScalarType::Time,
+            "timestamp" => ScalarType::Timestamp,
+            "duration" => ScalarType::Duration,
+            "uuid" => ScalarType::Uuid,
+            "ulid" => ScalarType::Ulid,
+            _ => return None,
+        })
+    }
+}
+
+impl std::fmt::Display for ScalarType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScalarType::Decimal { precision, scale } => write!(f, "decimal({precision}, {scale})"),
+            other => f.write_str(other.name()),
+        }
+    }
+}
+
+impl std::fmt::Display for ParamType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParamType::Scalar(ty) => ty.fmt(f),
+            ParamType::List(ty) => write!(f, "list of {ty}"),
+        }
+    }
+}
+
+/// The chain of nodes of CU2 above the `scan`: an optional filter, then either aggregates or the optional sort, limit
+/// and projection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chain {
+    pub filter: Option<Filter>,
+    pub output: Output,
+}
+
+/// A `filter` node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Filter {
+    pub predicate: Expr,
+}
+
+/// What the chain gives after its filter.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+    /// Rows: the optional `sort`, `limit` and `project` nodes, in this order.
+    Rows {
+        sort: Option<Vec<SortKey>>,
+        limit: Option<Limit>,
+        project: Option<Vec<ColumnRef>>,
+    },
+    /// An `aggregate` node, which ends the chain.
+    Aggregate(Vec<Aggregate>),
+}
+
+/// A reference to a column by its name, where the document has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRef {
+    pub name: String,
+    pub at: Place,
+}
+
+/// A reference to a parameter by its number, where the document has it (`{"param": i}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamRef {
+    pub index: usize,
+    pub at: Place,
+}
+
+/// A sort key (CU10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortKey {
+    pub col: ColumnRef,
+    pub desc: bool,
+    pub nulls: Nulls,
+}
+
+/// A `limit` node (CU11): at least one of the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limit {
+    pub count: Option<ParamRef>,
+    pub offset: Option<ParamRef>,
+}
+
+/// An aggregate (CU12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aggregate {
+    pub func: AggregateFn,
+    /// The column; `None` only for `count`, which then counts the rows.
+    pub col: Option<ColumnRef>,
+    /// The name of the result column.
+    pub name: String,
+    /// Where the aggregate is (its entry of `aggregates`).
+    pub at: Place,
+    /// Where its `as` is.
+    pub name_at: Place,
+}
+
+/// The function of an aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AggregateFn {
+    Count,
+    Min,
+    Max,
+    Sum,
+    Avg,
+}
+
+impl AggregateFn {
+    pub fn name(self) -> &'static str {
+        match self {
+            AggregateFn::Count => "count",
+            AggregateFn::Min => "min",
+            AggregateFn::Max => "max",
+            AggregateFn::Sum => "sum",
+            AggregateFn::Avg => "avg",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<AggregateFn> {
+        Some(match name {
+            "count" => AggregateFn::Count,
+            "min" => AggregateFn::Min,
+            "max" => AggregateFn::Max,
+            "sum" => AggregateFn::Sum,
+            "avg" => AggregateFn::Avg,
+            _ => return None,
+        })
+    }
+}
+
+/// A comparison of a column with a parameter (CU3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CmpOp {
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "eq",
+            CmpOp::Lt => "lt",
+            CmpOp::Le => "le",
+            CmpOp::Gt => "gt",
+            CmpOp::Ge => "ge",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<CmpOp> {
+        Some(match name {
+            "eq" => CmpOp::Eq,
+            "lt" => CmpOp::Lt,
+            "le" => CmpOp::Le,
+            "gt" => CmpOp::Gt,
+            "ge" => CmpOp::Ge,
+            _ => return None,
+        })
+    }
+
+    /// The comparison that `not` of this one is, for the order comparisons (CU7): `not lt` is `ge`, and so on.
+    pub fn negated(self) -> Option<CmpOp> {
+        Some(match self {
+            CmpOp::Eq => return None,
+            CmpOp::Lt => CmpOp::Ge,
+            CmpOp::Le => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Le,
+            CmpOp::Ge => CmpOp::Lt,
+        })
+    }
+}
+
+/// An expression of a predicate (CU3). Each has where its node is in the document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Cmp {
+        op: CmpOp,
+        col: ColumnRef,
+        value: ParamRef,
+        at: Place,
+    },
+    In {
+        col: ColumnRef,
+        values: ParamRef,
+        at: Place,
+    },
+    IsNull {
+        col: ColumnRef,
+        at: Place,
+    },
+    And {
+        args: Vec<Expr>,
+        at: Place,
+    },
+    Or {
+        args: Vec<Expr>,
+        at: Place,
+    },
+    Not {
+        arg: Box<Expr>,
+        at: Place,
+    },
+}
+
+impl Expr {
+    /// Where the expression is.
+    pub fn at(&self) -> &Place {
+        match self {
+            Expr::Cmp { at, .. }
+            | Expr::In { at, .. }
+            | Expr::IsNull { at, .. }
+            | Expr::And { at, .. }
+            | Expr::Or { at, .. }
+            | Expr::Not { at, .. } => at,
+        }
+    }
+
+    /// The expression's operation name.
+    pub fn op(&self) -> &'static str {
+        match self {
+            Expr::Cmp { op, .. } => op.name(),
+            Expr::In { .. } => "in",
+            Expr::IsNull { .. } => "is_null",
+            Expr::And { .. } => "and",
+            Expr::Or { .. } => "or",
+            Expr::Not { .. } => "not",
+        }
+    }
+}
+
+/// The JSON Pointers of the nodes of a chain, root first: the root is `/root` and each `input` goes one level down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodePaths {
+    pub scan: String,
+    pub filter: Option<String>,
+    pub aggregate: Option<String>,
+    pub sort: Option<String>,
+    pub limit: Option<String>,
+    pub project: Option<String>,
+}
+
+impl Chain {
+    /// The paths of its nodes in a document in the order of CU2.
+    pub fn paths(&self) -> NodePaths {
+        let mut path = String::from("/root");
+        let mut next = |present: bool| {
+            present.then(|| {
+                let at = path.clone();
+                path.push_str("/input");
+                at
+            })
+        };
+        let (project, limit, sort, aggregate) = match &self.output {
+            Output::Rows {
+                sort,
+                limit,
+                project,
+            } => {
+                let project = next(project.is_some());
+                let limit = next(limit.is_some());
+                let sort = next(sort.is_some());
+                (project, limit, sort, None)
+            }
+            Output::Aggregate(_) => (None, None, None, next(true)),
+        };
+        let filter = next(self.filter.is_some());
+        NodePaths {
+            scan: path,
+            filter,
+            aggregate,
+            sort,
+            limit,
+            project,
+        }
+    }
+}

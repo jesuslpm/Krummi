@@ -168,11 +168,11 @@ use krummi::{ErrorKind, OpenMode, Store, StoreOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Less than 1 MiB is not accepted.
-    let error = Store::open_temporary(&StoreOptions { max_size: Some(1000) }).err().unwrap();
+    let error = Store::open_temporary(&StoreOptions { max_size: Some(1000), ..StoreOptions::default() }).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::InvalidOptions);
 
     // Rounded down to a multiple of 8,192 bytes.
-    let store = Store::open_temporary(&StoreOptions { max_size: Some((1 << 20) + 100) })?;
+    let store = Store::open_temporary(&StoreOptions { max_size: Some((1 << 20) + 100), ..StoreOptions::default() })?;
     assert_eq!(store.info().max_size, Some(1 << 20));
 
     // A value that does not fit fails with MaxSize, and so does the commit of its transaction.

@@ -1,0 +1,597 @@
+//! The binding and type phases of a query (CU5, CU8–CU13 and CU19 of the single-table queries PRD): its column names
+//! resolved against the schema that a transaction sees, the identities of a `bind` checked, and the types of its
+//! parameters, comparisons, sort keys and aggregates checked; then the predicate normalized (CU7) and compiled with the
+//! columns' positions.
+
+use krummi_pager::{Detail, DocumentCode, QueryError};
+
+use crate::table::value::ColumnType;
+use crate::table::{Collation, Nulls, TableSchema};
+use crate::{Error, Result};
+
+use super::compare::{ColumnKind, matches};
+use super::model::{
+    AggregateFn, Chain, CmpOp, ColumnRef, Expr, NodePaths, Output, Param, ParamRef, ParamType,
+    Place, Query, ScalarType,
+};
+use super::normalize::normalize;
+
+/// A column of a bound query's table.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundColumn {
+    pub name: String,
+    pub id: u64,
+    pub kind: ColumnKind,
+    pub nullable: bool,
+}
+
+/// A compiled predicate: normalized, with the columns by their positions in the schema.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Pred {
+    Cmp {
+        op: CmpOp,
+        col: usize,
+        param: usize,
+    },
+    /// An `in`, with the path of its expression for the error of its list's budget.
+    In {
+        col: usize,
+        param: usize,
+        path: Box<str>,
+    },
+    IsNull {
+        col: usize,
+    },
+    Not(Box<Pred>),
+    And(Vec<Pred>),
+    Or(Vec<Pred>),
+}
+
+/// A sort key of a bound query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoundKey {
+    pub col: usize,
+    pub desc: bool,
+    pub nulls: Nulls,
+}
+
+/// An aggregate of a bound query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoundAggregate {
+    pub func: AggregateFn,
+    pub col: Option<usize>,
+    /// Its entry of `aggregates`, for the error of an overflowing sum.
+    pub path: Box<str>,
+    pub name: String,
+}
+
+/// What a bound query gives.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BoundOutput {
+    Rows {
+        sort: Vec<BoundKey>,
+        count: Option<usize>,
+        offset: Option<usize>,
+        /// The positions of the result's columns.
+        project: Vec<usize>,
+    },
+    Aggregate(Vec<BoundAggregate>),
+}
+
+/// A column of a query's result (CU9): its name, its type, whether it may be null and, for text, its collation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultColumn {
+    pub name: String,
+    pub ty: ColumnType,
+    pub nullable: bool,
+    pub collation: Option<Collation>,
+}
+
+/// A query bound to a schema.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Bound {
+    pub table_id: u64,
+    pub schema_state: u64,
+    pub index_state: u64,
+    pub columns: Vec<BoundColumn>,
+    pub predicate: Option<Pred>,
+    pub output: BoundOutput,
+    pub params: Vec<ParamType>,
+    pub result: Vec<ResultColumn>,
+    /// The columns the query uses, by their names' bytes, with their identities: the `bind` of the query.
+    pub used: Vec<(String, u64)>,
+    pub paths: NodePaths,
+}
+
+/// An invalid document error of `code` at `at`.
+fn invalid(
+    code: DocumentCode,
+    at: &Place,
+    prefix: &str,
+    expected: impl Into<Box<str>>,
+    found: impl Into<Box<str>>,
+    message: String,
+) -> Error {
+    QueryError::document(
+        code,
+        format!("{prefix}{}", at.path),
+        Some(Detail::Text(expected.into())),
+        Some(Detail::Text(found.into())),
+        message,
+    )
+    .into()
+}
+
+/// The first failure of a phase, by the reading order of the value that fails.
+struct First(Option<(u32, Error)>);
+
+impl First {
+    fn note(&mut self, order: u32, error: impl FnOnce() -> Error) {
+        if self.0.as_ref().is_none_or(|(o, _)| order < *o) {
+            self.0 = Some((order, error()));
+        }
+    }
+
+    fn result(self) -> Result<()> {
+        match self.0 {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Every column reference of a chain, in no particular order.
+fn column_refs(chain: &Chain) -> Vec<&ColumnRef> {
+    fn expr<'q>(e: &'q Expr, out: &mut Vec<&'q ColumnRef>) {
+        match e {
+            Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. } => {
+                out.push(col)
+            }
+            Expr::And { args, .. } | Expr::Or { args, .. } => {
+                args.iter().for_each(|a| expr(a, out))
+            }
+            Expr::Not { arg, .. } => expr(arg, out),
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(filter) = &chain.filter {
+        expr(&filter.predicate, &mut out);
+    }
+    match &chain.output {
+        Output::Rows { sort, project, .. } => {
+            out.extend(sort.iter().flatten().map(|key| &key.col));
+            out.extend(project.iter().flatten());
+        }
+        Output::Aggregate(aggregates) => {
+            out.extend(aggregates.iter().filter_map(|a| a.col.as_ref()))
+        }
+    }
+    out
+}
+
+/// The identity of a table or column in a document: 16 lowercase hexadecimal digits.
+pub(crate) fn identity(id: u64) -> String {
+    format!("{id:016x}")
+}
+
+/// Checks the `bind` of `query` against `schema` (CU13): the table's identity, then each column's, in the order of
+/// their names; a name that no longer resolves, or resolves to another identity, fails with different schema.
+pub(crate) fn check_bind(
+    table: &str,
+    pinned_table: u64,
+    columns: &[(String, u64)],
+    schema: Option<&TableSchema>,
+) -> Result<()> {
+    let different = |what: String, expected: u64, found: Option<u64>| -> Error {
+        QueryError::new(
+            krummi_pager::ErrorKind::DifferentSchema,
+            format!(
+                "{what} has identity {} instead of {}",
+                found.map_or_else(|| "none".to_owned(), identity),
+                identity(expected)
+            ),
+        )
+        .expected(Detail::text(identity(expected)))
+        .found(found.map_or(Detail::Null, |id| Detail::text(identity(id))))
+        .into()
+    };
+    let Some(schema) = schema else {
+        return Err(different(format!("table {table:?}"), pinned_table, None));
+    };
+    if schema.table_id() != pinned_table {
+        return Err(different(
+            format!("table {table:?}"),
+            pinned_table,
+            Some(schema.table_id()),
+        ));
+    }
+    for (name, id) in columns {
+        let found = schema.column(name).map(|c| c.id);
+        if found != Some(*id) {
+            return Err(different(
+                format!("column {name:?} of table {table:?}"),
+                *id,
+                found,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Binds `query` to `schema`, the schema of its table as the transaction sees it; `prefix` goes before every path
+/// (`/statement` in an execution document). A query with a `bind` has its identities checked first.
+pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<Bound> {
+    if let Some(pinned) = &query.bind {
+        check_bind(&query.table, pinned.table, &pinned.columns, Some(schema))?;
+    }
+    let refs = column_refs(&query.chain);
+    // The binding phase: every name resolves (CU13).
+    let mut first = First(None);
+    for col in &refs {
+        if schema.column(&col.name).is_none() {
+            first.note(col.at.order, || {
+                invalid(
+                    DocumentCode::UnknownColumn,
+                    &col.at,
+                    prefix,
+                    format!("a column of table {}", query.table),
+                    col.name.as_str(),
+                    format!("unknown column {} in table {}", col.name, query.table),
+                )
+            });
+        }
+    }
+    first.result()?;
+    let position = |col: &ColumnRef| {
+        schema
+            .columns()
+            .iter()
+            .position(|c| c.name == col.name)
+            .expect("a resolved column")
+    };
+    let columns: Vec<BoundColumn> = schema
+        .columns()
+        .iter()
+        .map(|c| BoundColumn {
+            name: c.name.clone(),
+            id: c.id,
+            kind: ColumnKind::of(c),
+            nullable: c.nullable,
+        })
+        .collect();
+    let paths = query.chain.paths();
+    check_types(query, &columns, &position, prefix, &paths)?;
+    let mut used: Vec<(String, u64)> = refs
+        .iter()
+        .map(|col| (col.name.clone(), columns[position(col)].id))
+        .collect();
+    used.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    used.dedup();
+    let predicate = query
+        .chain
+        .filter
+        .as_ref()
+        .map(|f| compile(&normalize(&f.predicate), &position, prefix));
+    let (output, result) = bind_output(query, &columns, &position, prefix);
+    Ok(Bound {
+        table_id: schema.table_id(),
+        schema_state: schema.schema_state(),
+        index_state: schema.index_state(),
+        columns,
+        predicate,
+        output,
+        params: query.params.iter().map(|p| p.ty).collect(),
+        result,
+        used,
+        paths: prefixed(paths, prefix),
+    })
+}
+
+fn prefixed(paths: NodePaths, prefix: &str) -> NodePaths {
+    let p = |s: String| format!("{prefix}{s}");
+    NodePaths {
+        scan: p(paths.scan),
+        filter: paths.filter.map(p),
+        aggregate: paths.aggregate.map(p),
+        sort: paths.sort.map(p),
+        limit: paths.limit.map(p),
+        project: paths.project.map(p),
+    }
+}
+
+/// The parameter a reference names; the structure phase checked that it exists.
+fn param<'q>(params: &'q [Param], r: &ParamRef) -> &'q Param {
+    &params[r.index]
+}
+
+/// The type phase (CU5, CU8, CU11, CU12): the first failure in reading order.
+fn check_types(
+    query: &Query,
+    columns: &[BoundColumn],
+    position: &dyn Fn(&ColumnRef) -> usize,
+    prefix: &str,
+    paths: &NodePaths,
+) -> Result<()> {
+    let mut first = First(None);
+    let column = |col: &ColumnRef| &columns[position(col)];
+    let mismatch = |at: &Place, expected: String, found: String, message: String| {
+        invalid(
+            DocumentCode::TypeMismatch,
+            at,
+            prefix,
+            expected,
+            found,
+            message,
+        )
+    };
+    fn walk<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
+        match e {
+            Expr::And { args, .. } | Expr::Or { args, .. } => {
+                args.iter().for_each(|a| walk(a, out))
+            }
+            Expr::Not { arg, .. } => walk(arg, out),
+            leaf => out.push(leaf),
+        }
+    }
+    let mut leaves = Vec::new();
+    if let Some(filter) = &query.chain.filter {
+        walk(&filter.predicate, &mut leaves);
+    }
+    for leaf in leaves {
+        let (col, value, list) = match leaf {
+            Expr::Cmp { col, value, .. } => (col, Some(value), false),
+            Expr::In { col, values, .. } => (col, Some(values), true),
+            Expr::IsNull { .. } => continue,
+            _ => unreachable!("a leaf"),
+        };
+        let c = column(col);
+        let ty = param(&query.params, value.expect("a parameter")).ty;
+        let ok = c.kind.ty.is_orderable()
+            && match (ty, list) {
+                (ParamType::Scalar(s), false) | (ParamType::List(s), true) => {
+                    matches(s, &c.kind.ty)
+                }
+                _ => false,
+            };
+        if !ok {
+            let at = leaf.at();
+            first.note(at.order, || {
+                let expected = if c.kind.ty.is_orderable() {
+                    format!(
+                        "a {}parameter that matches a {} column",
+                        if list { "list " } else { "" },
+                        c.kind.ty
+                    )
+                } else {
+                    format!("is_null on a {} column", c.kind.ty)
+                };
+                mismatch(
+                    at,
+                    expected,
+                    format!("{} with a {ty} parameter", leaf.op()),
+                    format!(
+                        "{} on column {} of type {} with a parameter of type {ty}",
+                        leaf.op(),
+                        c.name,
+                        c.kind.ty
+                    ),
+                )
+            });
+        }
+    }
+    match &query.chain.output {
+        Output::Rows { sort, limit, .. } => {
+            let sort_at = paths.sort.clone().unwrap_or_default();
+            for key in sort.iter().flatten() {
+                let c = column(&key.col);
+                if !c.kind.ty.is_orderable() {
+                    first.note(key.col.at.order, || {
+                        mismatch(
+                            &Place::new(sort_at.as_str(), key.col.at.order),
+                            "a column with an order".to_owned(),
+                            format!("a {} column", c.kind.ty),
+                            format!("column {} of type {} has no order", c.name, c.kind.ty),
+                        )
+                    });
+                }
+            }
+            if let Some(limit) = limit {
+                let limit_at = paths.limit.clone().unwrap_or_default();
+                for r in [&limit.count, &limit.offset].into_iter().flatten() {
+                    let ty = param(&query.params, r).ty;
+                    if ty != ParamType::Scalar(ScalarType::U64) {
+                        first.note(r.at.order, || {
+                            mismatch(
+                                &Place::new(limit_at.as_str(), r.at.order),
+                                "a u64 parameter".to_owned(),
+                                format!("a {ty} parameter"),
+                                format!("count and offset take u64 parameters, not {ty}"),
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        Output::Aggregate(aggregates) => {
+            let node = paths.aggregate.clone().unwrap_or_default();
+            for a in aggregates {
+                let Some(col) = &a.col else { continue };
+                let c = column(col);
+                let ty = c.kind.ty;
+                let ok = match a.func {
+                    AggregateFn::Count => true,
+                    AggregateFn::Min | AggregateFn::Max => ty.is_orderable(),
+                    AggregateFn::Sum | AggregateFn::Avg => summable(&ty),
+                };
+                if !ok {
+                    first.note(col.at.order, || {
+                        mismatch(
+                            &Place::new(node.as_str(), col.at.order),
+                            format!("a column that {} admits", a.func.name()),
+                            format!("a {ty} column"),
+                            format!(
+                                "{} does not admit column {} of type {ty}",
+                                a.func.name(),
+                                c.name
+                            ),
+                        )
+                    });
+                }
+            }
+        }
+    }
+    first.result()
+}
+
+/// Whether `sum` and `avg` admit a column of `ty`: the integers, the floats and `decimal` (CU12).
+fn summable(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::I8
+            | ColumnType::I16
+            | ColumnType::I32
+            | ColumnType::I64
+            | ColumnType::U8
+            | ColumnType::U16
+            | ColumnType::U32
+            | ColumnType::U64
+            | ColumnType::F32
+            | ColumnType::F64
+            | ColumnType::Decimal { .. }
+    )
+}
+
+/// A normalized expression compiled with its columns' positions.
+fn compile(expr: &Expr, position: &dyn Fn(&ColumnRef) -> usize, prefix: &str) -> Pred {
+    match expr {
+        Expr::Cmp { op, col, value, .. } => Pred::Cmp {
+            op: *op,
+            col: position(col),
+            param: value.index,
+        },
+        Expr::In { col, values, at } => Pred::In {
+            col: position(col),
+            param: values.index,
+            path: format!("{prefix}{}", at.path).into(),
+        },
+        Expr::IsNull { col, .. } => Pred::IsNull { col: position(col) },
+        Expr::Not { arg, .. } => Pred::Not(Box::new(compile(arg, position, prefix))),
+        Expr::And { args, .. } => {
+            Pred::And(args.iter().map(|a| compile(a, position, prefix)).collect())
+        }
+        Expr::Or { args, .. } => {
+            Pred::Or(args.iter().map(|a| compile(a, position, prefix)).collect())
+        }
+    }
+}
+
+/// The type of the result of an aggregate over a column of `ty` (CU12).
+fn aggregate_type(func: AggregateFn, ty: Option<ColumnType>) -> ColumnType {
+    match (func, ty) {
+        (AggregateFn::Count, _) => ColumnType::U64,
+        (AggregateFn::Min | AggregateFn::Max, Some(ty)) => ty,
+        (AggregateFn::Sum, Some(ColumnType::Decimal { scale, .. }))
+        | (AggregateFn::Avg, Some(ColumnType::Decimal { scale, .. })) => ColumnType::Decimal {
+            precision: 38,
+            scale,
+        },
+        (
+            AggregateFn::Sum,
+            Some(ColumnType::I8 | ColumnType::I16 | ColumnType::I32 | ColumnType::I64),
+        ) => ColumnType::I64,
+        (
+            AggregateFn::Sum,
+            Some(ColumnType::U8 | ColumnType::U16 | ColumnType::U32 | ColumnType::U64),
+        ) => ColumnType::U64,
+        _ => ColumnType::F64,
+    }
+}
+
+fn bind_output(
+    query: &Query,
+    columns: &[BoundColumn],
+    position: &dyn Fn(&ColumnRef) -> usize,
+    prefix: &str,
+) -> (BoundOutput, Vec<ResultColumn>) {
+    let result_of = |at: usize| {
+        let c = &columns[at];
+        ResultColumn {
+            name: c.name.clone(),
+            ty: c.kind.ty,
+            nullable: c.nullable,
+            collation: matches!(c.kind.ty, ColumnType::String).then_some(c.kind.collation),
+        }
+    };
+    match &query.chain.output {
+        Output::Rows {
+            sort,
+            limit,
+            project,
+        } => {
+            let project: Vec<usize> = match project {
+                Some(cols) => cols.iter().map(position).collect(),
+                None => (0..columns.len()).collect(),
+            };
+            let result = project.iter().map(|&at| result_of(at)).collect();
+            let sort = sort
+                .iter()
+                .flatten()
+                .map(|key| BoundKey {
+                    col: position(&key.col),
+                    desc: key.desc,
+                    nulls: key.nulls,
+                })
+                .collect();
+            let (count, offset) = limit.as_ref().map_or((None, None), |l| {
+                (
+                    l.count.as_ref().map(|r| r.index),
+                    l.offset.as_ref().map(|r| r.index),
+                )
+            });
+            (
+                BoundOutput::Rows {
+                    sort,
+                    count,
+                    offset,
+                    project,
+                },
+                result,
+            )
+        }
+        Output::Aggregate(aggregates) => {
+            let mut result = Vec::new();
+            let bound = aggregates
+                .iter()
+                .map(|a| {
+                    let col = a.col.as_ref().map(position);
+                    let ty = col.map(|at| columns[at].kind.ty);
+                    let out = aggregate_type(a.func, ty);
+                    result.push(ResultColumn {
+                        name: a.name.clone(),
+                        ty: out,
+                        nullable: a.func != AggregateFn::Count,
+                        collation: col
+                            .filter(|_| matches!(out, ColumnType::String))
+                            .map(|at| columns[at].kind.collation),
+                    });
+                    BoundAggregate {
+                        func: a.func,
+                        col,
+                        path: format!("{prefix}{}", a.at.path).into(),
+                        name: a.name.clone(),
+                    }
+                })
+                .collect();
+            (BoundOutput::Aggregate(bound), result)
+        }
+    }
+}
+
+/// `query` with its predicate normalized (CU7): the form that validating without executing returns.
+pub fn normalized(query: &Query) -> Query {
+    let mut out = query.clone();
+    if let Some(filter) = &mut out.chain.filter {
+        filter.predicate = normalize(&filter.predicate);
+    }
+    out
+}

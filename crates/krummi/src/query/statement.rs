@@ -1,0 +1,523 @@
+//! Statements and argument sets (CU13–CU16 of the single-table queries PRD): a query prepared against the catalog a
+//! transaction sees, its parameters' values, and its executions.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use krummi_pager::{Detail, DocumentCode, ErrorKind, QueryError};
+
+use crate::table::TableSchema;
+use crate::table::value::{
+    DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIME_MAX, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
+};
+use crate::{Error, Result};
+
+use super::access::{QueryTx, TableAccess};
+use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
+use super::cursor::{Cursor, Execution};
+use super::exec::{Arg, Columns, Control, cancelled, normalize_list};
+use super::limits::{ExecuteOptions, PrepareLimits, QueryLimits, exceeded, names};
+use super::model::{Expr, Output, ParamType, Query, ScalarType};
+use super::plan::{Access, source};
+use super::sort::SpillPlace;
+
+/// What a store keeps for its queries: its identity, the count of its live statements and argument sets, and its
+/// budgets.
+pub struct QueryShared {
+    pub(crate) id: u64,
+    live: Arc<AtomicUsize>,
+    pub(crate) limits: QueryLimits,
+}
+
+impl QueryShared {
+    pub(crate) fn new(id: u64, limits: QueryLimits) -> QueryShared {
+        QueryShared {
+            id,
+            live: Arc::default(),
+            limits,
+        }
+    }
+
+    /// How many statements and argument sets of the store are alive: closing fails while there is one (CU13).
+    pub(crate) fn live(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+
+    /// The store's query budgets.
+    pub fn limits(&self) -> &QueryLimits {
+        &self.limits
+    }
+}
+
+/// A guard of the count of a store's live statements and argument sets.
+struct Live(Arc<AtomicUsize>);
+
+impl Live {
+    fn new(shared: &QueryShared) -> Live {
+        Live::join(&shared.live)
+    }
+
+    fn join(count: &Arc<AtomicUsize>) -> Live {
+        count.fetch_add(1, Ordering::AcqRel);
+        Live(Arc::clone(count))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Live")
+    }
+}
+
+/// A bound query with its plan, for one catalog state of its table.
+#[derive(Debug)]
+pub(crate) struct Compiled {
+    pub bound: Arc<Bound>,
+    pub access: Access,
+}
+
+/// A prepared query (CS5): it belongs to its store and can be executed in any of its transactions, also from several
+/// threads at once. The store cannot close while it lives.
+#[derive(Debug)]
+pub struct Statement {
+    store: u64,
+    query: Query,
+    prefix: Box<str>,
+    params: Arc<[ParamType]>,
+    compiled: Mutex<Arc<Compiled>>,
+    _live: Live,
+}
+
+fn misuse(tx: &dyn QueryTx, reason: &'static str) -> Error {
+    Error::Misuse {
+        folder: tx.folder().map(Into::into),
+        reason,
+    }
+}
+
+/// The table of a statement, opened for an execution: a name that no longer resolves fails with different schema when
+/// the statement pins the table's identity.
+fn open<'t>(
+    tx: &'t dyn QueryTx,
+    query: &Query,
+    pinned: Option<u64>,
+) -> Result<Box<dyn TableAccess<'t> + 't>> {
+    match tx.table(&query.table) {
+        Err(error) if error.kind() == ErrorKind::TreeNotFound => match pinned {
+            Some(id) => Err(check_bind(&query.table, id, &[], None).expect_err("no table")),
+            None => Err(error),
+        },
+        other => other,
+    }
+}
+
+/// Checks that every reference of a parameter names a declared one: the structure phase of the documents does, so this
+/// only keeps a hand-built query from reaching an execution.
+fn check_refs(query: &Query, prefix: &str) -> Result<()> {
+    let n = query.params.len();
+    let bad = |at: &super::model::Place| -> Error {
+        QueryError::document(
+            DocumentCode::InvalidParamRef,
+            format!("{prefix}{}", at.path),
+            Some(Detail::text(format!("a parameter below {n}"))),
+            None,
+            "a reference to a parameter that does not exist",
+        )
+        .into()
+    };
+    fn walk(e: &Expr, n: usize, bad: &dyn Fn(&super::model::Place) -> Error) -> Result<()> {
+        match e {
+            Expr::Cmp { value: r, .. } | Expr::In { values: r, .. } if r.index >= n => {
+                Err(bad(&r.at))
+            }
+            Expr::And { args, .. } | Expr::Or { args, .. } => {
+                args.iter().try_for_each(|a| walk(a, n, bad))
+            }
+            Expr::Not { arg, .. } => walk(arg, n, bad),
+            _ => Ok(()),
+        }
+    }
+    if let Some(filter) = &query.chain.filter {
+        walk(&filter.predicate, n, &bad)?;
+    }
+    if let Output::Rows {
+        limit: Some(limit), ..
+    } = &query.chain.output
+    {
+        for r in [&limit.count, &limit.offset].into_iter().flatten() {
+            if r.index >= n {
+                return Err(bad(&r.at));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Statement {
+    /// Prepares `query` in `tx` (CU13, CU21): binds it to the catalog that `tx` sees now, checks its types, normalizes
+    /// it and plans it. `prefix` goes before every path of its errors (`/statement` for the query of an execution
+    /// document). Fails with not found for a table that does not exist, with different type for a name of a tree or a
+    /// sequence, with different schema for a `bind` whose identities do not match, and with invalid document for a
+    /// column the table does not have or a type that does not match.
+    pub fn prepare(
+        tx: &dyn QueryTx,
+        query: Query,
+        prefix: &str,
+        limits: &PrepareLimits,
+    ) -> Result<Statement> {
+        let shared = tx.queries();
+        shared.limits.document(limits)?;
+        check_refs(&query, prefix)?;
+        let pinned = query.bind.as_ref().map(|b| b.table);
+        let table = open(tx, &query, pinned)?;
+        let compiled = compile(&query, &*table.schema()?, prefix)?;
+        drop(table);
+        Ok(Statement {
+            store: shared.id,
+            params: query.params.iter().map(|p| p.ty).collect(),
+            query,
+            prefix: prefix.into(),
+            compiled: Mutex::new(Arc::new(compiled)),
+            _live: Live::new(shared),
+        })
+    }
+
+    /// The query it was prepared from, as given.
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+
+    /// The columns of its result (CU9), for the catalog it was prepared against.
+    pub fn columns(&self) -> Vec<ResultColumn> {
+        self.compiled
+            .lock()
+            .expect("not poisoned")
+            .bound
+            .result
+            .clone()
+    }
+
+    /// The identities it bound, by the names of its columns (its `bind`) and the table's identity.
+    pub fn bound_identities(&self) -> (u64, Vec<(String, u64)>) {
+        let compiled = self.compiled.lock().expect("not poisoned");
+        (compiled.bound.table_id, compiled.bound.used.clone())
+    }
+
+    /// A set of values for its parameters, all unset.
+    pub fn args(&self) -> Args {
+        Args {
+            store: self.store,
+            types: Arc::clone(&self.params),
+            values: vec![None; self.params.len()],
+            _live: Live::join(&self._live.0),
+        }
+    }
+
+    /// Executes the statement in `tx` with `args` (CU14). The call checks, in this order: that the statement is of the
+    /// store of `tx` and that every parameter has a value (misuse), the options (invalid options), the catalog `tx`
+    /// sees (it binds again, or fails with different schema), the values of `count` and `offset` (invalid value) and
+    /// the budget of the `in` lists (limit exceeded); then a token already cancelled fails with cancelled. On the first
+    /// failure it returns no cursor. A query in a write transaction sees the changes that write made before.
+    pub fn execute<'t>(
+        &self,
+        tx: &'t dyn QueryTx,
+        args: &Args,
+        options: &ExecuteOptions,
+    ) -> Result<Cursor<'t>> {
+        let start = Instant::now();
+        if tx.store_id() != self.store || args.store != self.store {
+            return Err(misuse(
+                tx,
+                "the statement or its values are of another store",
+            ));
+        }
+        if args.types != self.params || args.values.iter().any(Option::is_none) {
+            return Err(misuse(tx, "a parameter of the statement has no value"));
+        }
+        let batch_rows = options.batch()?;
+        let budgets = tx.queries().limits.execution(&options.limits)?;
+        let compiled = self.compiled_for(tx)?;
+        let (table, compiled) = compiled;
+        let bound = &compiled.bound;
+        let values: Vec<&Arg> = args
+            .values
+            .iter()
+            .map(|v| v.as_ref().expect("set"))
+            .collect();
+        if let BoundOutput::Rows { count, offset, .. } = &bound.output {
+            for p in [count, offset].into_iter().flatten() {
+                if matches!(values[*p], Arg::Scalar(Value::Null)) {
+                    return Err(QueryError::new(
+                        ErrorKind::InvalidValue,
+                        "count and offset cannot be null",
+                    )
+                    .at(bound.paths.limit.clone().unwrap_or_default())
+                    .found(Detail::Null)
+                    .into());
+                }
+            }
+        }
+        let mut lists = Vec::new();
+        if let Some(pred) = &bound.predicate {
+            in_lists(pred, &mut lists);
+        }
+        for (col, param, path) in &lists {
+            if let Arg::List(Some(list)) = values[*param]
+                && list.len() as u64 > budgets.in_list
+            {
+                let _ = col;
+                return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
+            }
+        }
+        if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(cancelled());
+        }
+        // The values the execution keeps: lists normalized for the column of their first `in` (CU7).
+        let mut kept: Vec<Arg> = values.into_iter().cloned().collect();
+        for (col, param, _) in &lists {
+            if let Arg::List(Some(list)) = &mut kept[*param] {
+                *list = normalize_list(&bound.columns[*col].kind, std::mem::take(list));
+            }
+        }
+        let control = Control::new(
+            start,
+            budgets,
+            options.cancel.clone(),
+            bound.paths.scan.clone().into(),
+        );
+        let table: std::rc::Rc<dyn TableAccess<'t> + 't> = table.into();
+        let row_count = match &bound.output {
+            BoundOutput::Aggregate(aggregates)
+                if bound.predicate.is_none()
+                    && aggregates
+                        .iter()
+                        .all(|a| a.func == super::model::AggregateFn::Count && a.col.is_none()) =>
+            {
+                Some(table.row_count().map_err(|e| control.store_error(e))?)
+            }
+            _ => None,
+        };
+        let exec = Execution {
+            bound: Arc::clone(bound),
+            args: kept,
+            source: source(&compiled.access, std::rc::Rc::clone(&table)),
+            columns: Columns::Table,
+            ordered: false,
+            row_count,
+            control,
+            batch_rows: batch_rows as usize,
+            spill: tx.folder().map(|folder| SpillPlace {
+                folder: folder.to_path_buf(),
+            }),
+        };
+        Ok(Cursor::new(exec, table))
+    }
+
+    /// The table and the compiled statement for the catalog that `tx` sees: the one it has when the table's state is
+    /// the same, else the query bound again, requiring the identities it bound (CS5).
+    #[allow(clippy::type_complexity)]
+    fn compiled_for<'t>(
+        &self,
+        tx: &'t dyn QueryTx,
+    ) -> Result<(Box<dyn TableAccess<'t> + 't>, Arc<Compiled>)> {
+        let current = Arc::clone(&self.compiled.lock().expect("not poisoned"));
+        let table = open(tx, &self.query, Some(current.bound.table_id))?;
+        let schema = table.schema()?;
+        if same_state(&current.bound, &schema) {
+            drop(schema);
+            return Ok((table, current));
+        }
+        check_bind(
+            &self.query.table,
+            current.bound.table_id,
+            &current.bound.used,
+            Some(&schema),
+        )?;
+        let compiled = Arc::new(compile(&self.query, &schema, &self.prefix)?);
+        drop(schema);
+        *self.compiled.lock().expect("not poisoned") = Arc::clone(&compiled);
+        Ok((table, compiled))
+    }
+}
+
+/// Whether `schema` is the catalog state `bound` was bound to.
+fn same_state(bound: &Bound, schema: &TableSchema) -> bool {
+    bound.table_id == schema.table_id()
+        && bound.schema_state == schema.schema_state()
+        && bound.index_state == schema.index_state()
+}
+
+/// `query` bound to `schema` and planned.
+fn compile(query: &Query, schema: &TableSchema, prefix: &str) -> Result<Compiled> {
+    let bound = bind(query, schema, prefix)?;
+    Ok(Compiled {
+        bound: Arc::new(bound),
+        access: Access::FullScan,
+    })
+}
+
+/// The `in` expressions of a predicate: their column, their parameter and their path.
+fn in_lists(pred: &Pred, out: &mut Vec<(usize, usize, Box<str>)>) {
+    match pred {
+        Pred::In { col, param, path } => {
+            if !out.iter().any(|(_, p, _)| p == param) {
+                out.push((*col, *param, path.clone()));
+            }
+        }
+        Pred::Not(arg) => in_lists(arg, out),
+        Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_lists(a, out)),
+        Pred::Cmp { .. } | Pred::IsNull { .. } => {}
+    }
+}
+
+/// The values of a statement's parameters (CS5): used by one thread at a time; the store cannot close while it lives.
+#[derive(Debug)]
+pub struct Args {
+    store: u64,
+    types: Arc<[ParamType]>,
+    values: Vec<Option<Arg>>,
+    _live: Live,
+}
+
+impl Args {
+    /// The number of parameters.
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+
+    /// The declared type of the parameter `at`.
+    pub fn param_type(&self, at: usize) -> Option<ParamType> {
+        self.types.get(at).copied()
+    }
+
+    /// Sets the parameter `at`, of a scalar type, to `value`, which must be a value of its declared type, or null
+    /// (CU5, CU6). Fails with misuse for a parameter that does not exist or is a list, and with invalid value for a
+    /// value of another type or out of its domain.
+    pub fn set(&mut self, at: usize, value: Value<'_>) -> Result<()> {
+        let ty = match self.types.get(at) {
+            Some(ParamType::Scalar(ty)) => *ty,
+            _ => return Err(arg_misuse("the parameter does not exist or is a list")),
+        };
+        let value = check_value(ty, value).map_err(|found| invalid_arg(at, ty, found))?;
+        self.values[at] = Some(Arg::Scalar(value));
+        Ok(())
+    }
+
+    /// Sets the parameter `at`, a list for `in`, to `values`, or to null with `None` (CU5). Its elements are values of
+    /// its element type and never null.
+    pub fn set_list(&mut self, at: usize, values: Option<Vec<Value<'_>>>) -> Result<()> {
+        let ty = match self.types.get(at) {
+            Some(ParamType::List(ty)) => *ty,
+            _ => return Err(arg_misuse("the parameter does not exist or is not a list")),
+        };
+        let list = match values {
+            None => None,
+            Some(values) => Some(
+                values
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::Null => Err("null".to_owned()),
+                        v => check_value(ty, v),
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|found| invalid_arg(at, ty, found))?,
+            ),
+        };
+        self.values[at] = Some(Arg::List(list));
+        Ok(())
+    }
+
+    /// Unsets every value.
+    pub fn clear(&mut self) {
+        self.values.iter_mut().for_each(|v| *v = None);
+    }
+}
+
+fn arg_misuse(reason: &'static str) -> Error {
+    Error::Misuse {
+        folder: None,
+        reason,
+    }
+}
+
+fn invalid_arg(at: usize, ty: ScalarType, found: String) -> Error {
+    QueryError::new(
+        ErrorKind::InvalidValue,
+        format!("the value of parameter {at} is not a valid {ty}: {found}"),
+    )
+    .expected(Detail::text(ty.to_string()))
+    .found(Detail::text(found))
+    .into()
+}
+
+/// `value` as the value of a parameter of `ty` (CU5, CU6): its type's variant, within the domain of E8, a decimal
+/// exact at its scale and within its precision; floats with `-0` as `+0` and the one NaN. Else the text of what was
+/// found.
+pub fn check_value(
+    ty: ScalarType,
+    value: Value<'_>,
+) -> std::result::Result<Value<'static>, String> {
+    let bad = |v: &Value<'_>| Err(format!("{v:?}"));
+    let in_domain = |v: i64, min: i64, max: i64| (min..=max).contains(&v);
+    Ok(match (ty, value) {
+        (_, Value::Null) => Value::Null,
+        (ScalarType::Bool, v @ Value::Bool(_))
+        | (ScalarType::I8, v @ Value::I8(_))
+        | (ScalarType::I16, v @ Value::I16(_))
+        | (ScalarType::I32, v @ Value::I32(_))
+        | (ScalarType::I64, v @ Value::I64(_))
+        | (ScalarType::U8, v @ Value::U8(_))
+        | (ScalarType::U16, v @ Value::U16(_))
+        | (ScalarType::U32, v @ Value::U32(_))
+        | (ScalarType::U64, v @ Value::U64(_))
+        | (ScalarType::String, v @ Value::String(_))
+        | (ScalarType::Bytes, v @ Value::Bytes(_))
+        | (ScalarType::Uuid, v @ Value::Uuid(_))
+        | (ScalarType::Ulid, v @ Value::Ulid(_)) => v.into_owned(),
+        (ScalarType::F32, Value::F32(v)) => Value::F32(if v.is_nan() { f32::NAN } else { v + 0.0 }),
+        (ScalarType::F64, Value::F64(v)) => Value::F64(if v.is_nan() { f64::NAN } else { v + 0.0 }),
+        (ScalarType::Date, Value::Date(d)) if (DATE_MIN..=DATE_MAX).contains(&d) => Value::Date(d),
+        (ScalarType::Time, Value::Time(t)) if in_domain(t, 0, TIME_MAX) => Value::Time(t),
+        (ScalarType::Timestamp, Value::Timestamp(t))
+            if in_domain(t, TIMESTAMP_MIN, TIMESTAMP_MAX) =>
+        {
+            Value::Timestamp(t)
+        }
+        (ScalarType::Duration, Value::Duration(t)) if in_domain(t, -DURATION_MAX, DURATION_MAX) => {
+            Value::Duration(t)
+        }
+        (ScalarType::Decimal { precision, scale }, Value::Decimal(d)) => {
+            let Some(mantissa) = exact_scale(d, scale) else {
+                return bad(&Value::Decimal(d));
+            };
+            if !crate::table::value::fits_precision(mantissa, precision) {
+                return bad(&Value::Decimal(d));
+            }
+            Value::Decimal(Decimal { mantissa, scale })
+        }
+        (_, v) => return bad(&v),
+    })
+}
+
+/// The mantissa of `d` at `scale`, when it is exact there.
+fn exact_scale(d: Decimal, scale: u8) -> Option<i128> {
+    if d.scale <= scale {
+        10i128
+            .checked_pow(u32::from(scale - d.scale))?
+            .checked_mul(d.mantissa)
+    } else {
+        let factor = 10i128.checked_pow(u32::from(d.scale - scale))?;
+        (d.mantissa % factor == 0).then(|| d.mantissa / factor)
+    }
+}

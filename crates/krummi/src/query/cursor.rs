@@ -1,0 +1,418 @@
+//! The cursor of an execution (CU15 of the single-table queries PRD): the stages that a read advances, and the
+//! batches and rows it hands out.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::table::Direction;
+use crate::table::key::KeyColumn;
+use crate::table::value::Value;
+use crate::{Error, Result};
+
+use super::access::TableAccess;
+use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
+use super::compare::ColumnKind;
+use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow};
+use super::plan::Source;
+use super::sort::{Sorter, SpillPlace};
+
+/// Rows out of a sort, in its order, each projected.
+pub(crate) type SortedRows<'t> = Box<dyn Iterator<Item = Result<Vec<Value<'static>>>> + 't>;
+
+/// What a cursor does at its next read.
+enum Stage<'t> {
+    /// Rows from the source, filtered, skipped and counted as they come, in the source's order.
+    Stream {
+        source: Box<dyn Source<'t> + 't>,
+        skip: u64,
+        remaining: u64,
+    },
+    /// The source, to be sorted at the first read.
+    ToSort {
+        source: Box<dyn Source<'t> + 't>,
+        sorter: Box<Sorter>,
+        skip: u64,
+        remaining: u64,
+    },
+    /// Rows out of the sort, already projected.
+    Sorted {
+        rows: SortedRows<'t>,
+        skip: u64,
+        remaining: u64,
+    },
+    /// The source, to be aggregated at the first read; or the table's row count for `count(*)` alone.
+    ToAggregate {
+        source: Box<dyn Source<'t> + 't>,
+        row_count: Option<u64>,
+    },
+    /// The one row of the aggregates, until it is read.
+    Aggregated(Option<Vec<Value<'static>>>),
+    Done,
+    Failed,
+}
+
+/// A cursor over the rows of an execution (CU15): it borrows its transaction and returns its rows in batches of up to
+/// the size the execution asked for. A batch may have fewer rows without being the last; an empty batch is the end,
+/// and every read after the end is empty again. A failed read returns no row of its batch, and every read after a
+/// failure or a cancellation fails with misuse. Dropping the cursor ends the execution and removes what it spilled.
+pub struct Cursor<'t> {
+    result: Arc<[ResultColumn]>,
+    batch_rows: usize,
+    control: Control,
+    stage: Stage<'t>,
+    bound: Arc<Bound>,
+    args: Vec<Arg>,
+    kinds: Vec<ColumnKind>,
+    /// How the source's rows hold the table's columns.
+    columns: Columns,
+    rows: Vec<RawRow<'t>>,
+    /// The position of each result column in the rows of the current stage.
+    map: Vec<usize>,
+    /// The table, which the source's lookups use; dropped after the stages, which borrow it.
+    _table: Rc<dyn TableAccess<'t> + 't>,
+}
+
+/// The execution of a bound query: what the statement gives the cursor.
+pub(crate) struct Execution<'t> {
+    pub bound: Arc<Bound>,
+    pub args: Vec<Arg>,
+    pub source: Box<dyn Source<'t> + 't>,
+    /// How the source's rows hold their columns.
+    pub columns: Columns,
+    /// Whether the source gives the rows in the order of the sort keys, so that no sort is needed.
+    pub ordered: bool,
+    /// For aggregates that are all `count(*)` without a filter: the table's row count, examining no rows.
+    pub row_count: Option<u64>,
+    pub control: Control,
+    pub batch_rows: usize,
+    pub spill: Option<SpillPlace>,
+}
+
+/// The sort keys as key columns, with the positions of their columns.
+fn sort_keys(keys: &[BoundKey], bound: &Bound) -> Vec<(usize, KeyColumn)> {
+    keys.iter()
+        .map(|key| {
+            let column = &bound.columns[key.col];
+            (
+                key.col,
+                KeyColumn {
+                    ty: column.kind.ty,
+                    direction: if key.desc {
+                        Direction::Descending
+                    } else {
+                        Direction::Ascending
+                    },
+                    nulls: key.nulls,
+                    nullable: true,
+                    collation: column.kind.collation,
+                },
+            )
+        })
+        .collect()
+}
+
+impl<'t> Cursor<'t> {
+    pub(crate) fn new(exec: Execution<'t>, table: Rc<dyn TableAccess<'t> + 't>) -> Cursor<'t> {
+        let bound = exec.bound;
+        let kinds = bound.columns.iter().map(|c| c.kind).collect();
+        let (stage, map) = match &bound.output {
+            BoundOutput::Aggregate(aggregates) => (
+                Stage::ToAggregate {
+                    source: exec.source,
+                    row_count: exec.row_count,
+                },
+                (0..aggregates.len()).collect(),
+            ),
+            BoundOutput::Rows {
+                sort,
+                count,
+                offset,
+                project,
+            } => {
+                let value = |param: &Option<usize>| match param.map(|p| &exec.args[p]) {
+                    Some(Arg::Scalar(Value::U64(v))) => Some(*v),
+                    _ => None,
+                };
+                let skip = value(offset).unwrap_or(0);
+                let remaining = value(count).unwrap_or(u64::MAX);
+                if sort.is_empty() || exec.ordered {
+                    (
+                        Stage::Stream {
+                            source: exec.source,
+                            skip,
+                            remaining,
+                        },
+                        project.clone(),
+                    )
+                } else {
+                    let sorter = Sorter::new(
+                        sort_keys(sort, &bound),
+                        project.clone(),
+                        skip.saturating_add(remaining),
+                        exec.control.budgets,
+                        exec.spill,
+                        bound.paths.sort.clone().unwrap_or_default().into(),
+                    );
+                    (
+                        Stage::ToSort {
+                            source: exec.source,
+                            sorter: Box::new(sorter),
+                            skip,
+                            remaining,
+                        },
+                        (0..project.len()).collect(),
+                    )
+                }
+            }
+        };
+        Cursor {
+            result: bound.result.clone().into(),
+            batch_rows: exec.batch_rows,
+            control: exec.control,
+            stage,
+            bound,
+            args: exec.args,
+            kinds,
+            columns: exec.columns,
+            rows: Vec::new(),
+            map,
+            _table: table,
+        }
+    }
+
+    /// The columns of the result (CU9): their names, types and whether they may be null.
+    pub fn columns(&self) -> &[ResultColumn] {
+        &self.result
+    }
+
+    /// The rows examined so far (CU16): the rows and index entries the execution decoded from the store.
+    pub fn rows_examined(&self) -> u64 {
+        self.control.examined
+    }
+
+    /// The next batch of rows; an empty one at the end.
+    pub fn next_batch(&mut self) -> Result<Batch<'_, 't>> {
+        self.rows.clear();
+        match self.stage {
+            Stage::Failed => {
+                return Err(Error::Misuse {
+                    folder: None,
+                    reason: "the cursor failed or was cancelled",
+                });
+            }
+            Stage::Done => return Ok(self.batch()),
+            _ => {}
+        }
+        if let Err(error) = self.fill() {
+            self.rows.clear();
+            self.stage = Stage::Failed;
+            return Err(error);
+        }
+        Ok(self.batch())
+    }
+
+    fn batch(&self) -> Batch<'_, 't> {
+        Batch {
+            rows: &self.rows,
+            map: &self.map,
+            columns: &self.columns,
+        }
+    }
+
+    /// Fills `rows` with the next batch.
+    fn fill(&mut self) -> Result<()> {
+        self.control.check()?;
+        let predicate = self.bound.predicate.as_ref().map(|pred| Predicate {
+            pred,
+            kinds: &self.kinds,
+            args: &self.args,
+        });
+        let passes = |columns: &Columns, row: &RawRow<'_>| {
+            predicate.as_ref().is_none_or(|p| p.passes(columns, row))
+        };
+        loop {
+            match &mut self.stage {
+                Stage::Stream {
+                    source,
+                    skip,
+                    remaining,
+                } => {
+                    while self.rows.len() < self.batch_rows {
+                        if *remaining == 0 {
+                            self.stage = Stage::Done;
+                            return Ok(());
+                        }
+                        let Some(row) = source.next(&mut self.control)? else {
+                            self.stage = Stage::Done;
+                            return Ok(());
+                        };
+                        if !passes(&self.columns, &row) {
+                            continue;
+                        }
+                        if *skip > 0 {
+                            *skip -= 1;
+                            continue;
+                        }
+                        *remaining -= 1;
+                        self.rows.push(row);
+                    }
+                    return Ok(());
+                }
+                Stage::ToSort { .. } => {
+                    let Stage::ToSort {
+                        mut source,
+                        mut sorter,
+                        skip,
+                        remaining,
+                    } = std::mem::replace(&mut self.stage, Stage::Failed)
+                    else {
+                        unreachable!("the stage just matched")
+                    };
+                    while let Some(row) = source.next(&mut self.control)? {
+                        if passes(&self.columns, &row) {
+                            sorter.push(&self.columns, &row, &mut self.control)?;
+                        }
+                    }
+                    drop(source);
+                    let rows = sorter.finish(&mut self.control)?;
+                    self.stage = Stage::Sorted {
+                        rows,
+                        skip,
+                        remaining,
+                    };
+                }
+                Stage::Sorted {
+                    rows,
+                    skip,
+                    remaining,
+                } => {
+                    while self.rows.len() < self.batch_rows {
+                        if *remaining == 0 {
+                            self.stage = Stage::Done;
+                            return Ok(());
+                        }
+                        let Some(row) = rows.next().transpose()? else {
+                            self.stage = Stage::Done;
+                            return Ok(());
+                        };
+                        self.control.tick()?;
+                        if *skip > 0 {
+                            *skip -= 1;
+                            continue;
+                        }
+                        *remaining -= 1;
+                        self.rows.push(RawRow::Owned(row));
+                    }
+                    return Ok(());
+                }
+                Stage::ToAggregate { .. } => {
+                    let Stage::ToAggregate {
+                        mut source,
+                        row_count,
+                    } = std::mem::replace(&mut self.stage, Stage::Failed)
+                    else {
+                        unreachable!("the stage just matched")
+                    };
+                    let BoundOutput::Aggregate(aggregates) = &self.bound.output else {
+                        unreachable!("an aggregate stage has aggregates")
+                    };
+                    let row = match row_count {
+                        Some(rows) => aggregates.iter().map(|_| Value::U64(rows)).collect(),
+                        None => {
+                            let mut accumulators: Vec<Accumulator> = aggregates
+                                .iter()
+                                .map(|a| Accumulator::new(a, &self.kinds))
+                                .collect();
+                            while let Some(row) = source.next(&mut self.control)? {
+                                if !passes(&self.columns, &row) {
+                                    continue;
+                                }
+                                for (acc, a) in accumulators.iter_mut().zip(aggregates) {
+                                    let value = a.col.map(|at| self.columns.value(&row, at));
+                                    acc.add(a, a.col.map(|at| &self.kinds[at]), value);
+                                }
+                            }
+                            accumulators
+                                .into_iter()
+                                .zip(aggregates)
+                                .zip(self.result.iter())
+                                .map(|((acc, a), result)| acc.finish(a, result))
+                                .collect::<Result<Vec<_>>>()?
+                        }
+                    };
+                    self.stage = Stage::Aggregated(Some(row));
+                }
+                Stage::Aggregated(row) => {
+                    match row.take() {
+                        Some(row) => self.rows.push(RawRow::Owned(row)),
+                        None => self.stage = Stage::Done,
+                    }
+                    return Ok(());
+                }
+                Stage::Done | Stage::Failed => return Ok(()),
+            }
+        }
+    }
+}
+
+/// A batch of rows of a cursor: up to the batch size the execution asked for; empty at the end.
+pub struct Batch<'c, 't> {
+    rows: &'c [RawRow<'t>],
+    map: &'c [usize],
+    columns: &'c Columns,
+}
+
+impl<'c, 't> Batch<'c, 't> {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The row at `at`.
+    pub fn row(&self, at: usize) -> Option<Row<'c, 't>> {
+        self.rows.get(at).map(|raw| Row {
+            raw,
+            map: self.map,
+            columns: self.columns,
+        })
+    }
+
+    /// Its rows, in order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Row<'c, 't>> + '_ {
+        (0..self.rows.len()).map(|at| self.row(at).expect("in the batch"))
+    }
+}
+
+/// A row of a batch: its values in the order of the result's columns.
+pub struct Row<'c, 't> {
+    raw: &'c RawRow<'t>,
+    map: &'c [usize],
+    columns: &'c Columns,
+}
+
+impl<'c> Row<'c, '_> {
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// The value of the result column at `at`. A text, bytes, vector or JSON value read from a table row borrows the
+    /// transaction's page; one from an index entry's key, an aggregate or a sort is a copy that the cursor owns.
+    pub fn value(&self, at: usize) -> Option<Value<'c>> {
+        let at = *self.map.get(at)?;
+        Some(self.columns.value(self.raw, at))
+    }
+
+    /// Every value, in the order of the result's columns.
+    pub fn values(&self) -> Vec<Value<'c>> {
+        (0..self.len())
+            .map(|at| self.value(at).expect("a column"))
+            .collect()
+    }
+}

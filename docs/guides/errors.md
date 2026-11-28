@@ -111,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(_) => panic!("a store opens once"),
     }
 
-    let error = Store::open_temporary(&StoreOptions { max_size: Some(4096) }).err().unwrap();
+    let error = Store::open_temporary(&StoreOptions { max_size: Some(4096), ..StoreOptions::default() }).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::InvalidOptions);
     assert_eq!(error.to_string(), "invalid options: the maximum size must be at least 1 MiB");
 

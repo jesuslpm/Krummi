@@ -553,6 +553,7 @@ fn ac_v10_writes_that_change_nothing_with_large_values() {
     // A maximum size of 1 MiB leaves no room for 256 MiB; the value is never read.
     let options = StoreOptions {
         max_size: Some(1 << 20),
+        ..StoreOptions::default()
     };
     let store = Store::open(tmp.path(), &options).unwrap();
     let max = vec![0u8; MAX_VALUE];

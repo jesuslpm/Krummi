@@ -1,0 +1,395 @@
+//! The execution of a bound query and its cursor (CU8–CU12, CU14–CU16 of the single-table queries PRD).
+//!
+//! An execution pulls rows from its access path (`plan.rs`), keeps those its whole predicate makes true under the
+//! three-valued logic (CS7), and then either aggregates them into one row, or sorts them (in memory, or spilling to
+//! disk), skips its offset, keeps its count and projects them. The cursor hands them out in batches; values read from
+//! rows borrow the transaction's pages, the rest are copies.
+
+use std::cmp::Ordering;
+use std::time::Instant;
+
+use krummi_pager::{Detail, ErrorKind, QueryError};
+
+use crate::table::value::{ColumnType, Decimal, Value};
+use crate::table::{IndexEntry, TableRow};
+use crate::{Error, Result};
+
+use super::bind::{BoundAggregate, Pred, ResultColumn};
+use super::compare::{ColumnKind, compare, float, integer};
+use super::exact::{DecimalSum, ExactSum};
+use super::limits::{CancelToken, ExecutionBudgets, exceeded, names};
+use super::model::{AggregateFn, CmpOp};
+
+/// The value of a parameter in an execution: a scalar, or the list of an `in` (`None` when the list is null), sorted
+/// and without repeated values (CU7).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Arg {
+    Scalar(Value<'static>),
+    List(Option<Vec<Value<'static>>>),
+}
+
+/// How often an execution checks its cancellation, its deadline and its budgets: at every batch and every this many
+/// rows examined or moved by its sort (CU16).
+const CHECK_EVERY: u32 = 1_024;
+
+/// What an execution checks as it goes: its cancellation, its deadline and its rows examined (CU16).
+pub(crate) struct Control {
+    cancel: Option<CancelToken>,
+    deadline: Option<Instant>,
+    rows_limit: Option<u64>,
+    pub(crate) examined: u64,
+    since_check: u32,
+    /// The path of the scan, which the budget of rows examined and a failure of reading the store name.
+    pub(crate) scan_path: Box<str>,
+    pub(crate) budgets: ExecutionBudgets,
+}
+
+impl Control {
+    pub(crate) fn new(
+        start: Instant,
+        budgets: ExecutionBudgets,
+        cancel: Option<CancelToken>,
+        scan_path: Box<str>,
+    ) -> Control {
+        Control {
+            cancel,
+            // A deadline the clock cannot hold counts as none (CU16).
+            deadline: budgets
+                .deadline_ms
+                .and_then(|ms| start.checked_add(std::time::Duration::from_millis(ms))),
+            rows_limit: budgets.rows_examined,
+            examined: 0,
+            since_check: 0,
+            scan_path,
+            budgets,
+        }
+    }
+
+    /// The cancellation, then the deadline (CU16).
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(cancelled());
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(timed_out(self.budgets.deadline_ms.unwrap_or_default()));
+        }
+        Ok(())
+    }
+
+    /// One row or entry examined: past the budget fails, after the cancellation and the deadline.
+    #[inline]
+    pub(crate) fn examine(&mut self) -> Result<()> {
+        self.examined += 1;
+        if self.rows_limit.is_some_and(|limit| self.examined > limit) {
+            self.check()?;
+            return Err(exceeded(
+                names::ROWS_EXAMINED,
+                self.rows_limit.unwrap_or_default(),
+                Some(&self.scan_path),
+            ));
+        }
+        self.tick()
+    }
+
+    /// One unit of work: every [`CHECK_EVERY`], the cancellation and the deadline.
+    #[inline]
+    pub(crate) fn tick(&mut self) -> Result<()> {
+        self.since_check += 1;
+        if self.since_check >= CHECK_EVERY {
+            self.since_check = 0;
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    /// An error of the store while reading it, at the scan's path.
+    pub(crate) fn store_error(&self, error: Error) -> Error {
+        match error {
+            Error::Query(_) => error,
+            error => QueryError::engine(error, Some(self.scan_path.clone())).into(),
+        }
+    }
+}
+
+pub(crate) fn cancelled() -> Error {
+    QueryError::new(ErrorKind::Cancelled, "the execution was cancelled").into()
+}
+
+pub(crate) fn timed_out(ms: u64) -> Error {
+    QueryError::new(
+        ErrorKind::Timeout,
+        format!("the execution reached its deadline of {ms} ms"),
+    )
+    .into()
+}
+
+/// A row as the execution has it: a table row, an index entry, or owned values.
+#[allow(
+    dead_code,
+    reason = "index entries come with the index paths of the planner (T7)"
+)]
+pub(crate) enum RawRow<'t> {
+    Table(TableRow<'t>),
+    Entry(IndexEntry<'t>),
+    /// Values in the order of the result's columns, after a sort or an aggregation.
+    Owned(Vec<Value<'static>>),
+}
+
+/// How the execution finds the value of a column of the table, by its position in the schema, in a raw row.
+#[derive(Debug, Clone)]
+#[allow(
+    dead_code,
+    reason = "index entries come with the index paths of the planner (T7)"
+)]
+pub(crate) enum Columns {
+    /// Table rows: the schema position is the row's.
+    Table,
+    /// Index entries: the entry's position of each schema position, `usize::MAX` for one the entry lacks.
+    Entry(Vec<usize>),
+}
+
+impl Columns {
+    #[inline]
+    pub(crate) fn value<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
+        match (self, row) {
+            (_, RawRow::Table(row)) => row.value(at).expect("a live column"),
+            (Columns::Entry(map), RawRow::Entry(entry)) => {
+                entry.value(map[at]).expect("a column of the entry")
+            }
+            (_, RawRow::Owned(values)) => values[at].reborrow(),
+            (Columns::Table, RawRow::Entry(_)) => unreachable!("entries come with their map"),
+        }
+    }
+}
+
+/// The predicate of an execution, with its parameters' values (CU8).
+pub(crate) struct Predicate<'a> {
+    pub pred: &'a Pred,
+    pub kinds: &'a [ColumnKind],
+    pub args: &'a [Arg],
+}
+
+impl Predicate<'_> {
+    /// Whether the predicate is true for `row`; unknown is not true.
+    #[inline]
+    pub(crate) fn passes(&self, columns: &Columns, row: &RawRow<'_>) -> bool {
+        self.eval(self.pred, columns, row) == Some(true)
+    }
+
+    fn eval(&self, pred: &Pred, columns: &Columns, row: &RawRow<'_>) -> Option<bool> {
+        match pred {
+            Pred::Cmp { op, col, param } => {
+                let Arg::Scalar(p) = &self.args[*param] else {
+                    unreachable!("a scalar parameter")
+                };
+                let v = columns.value(row, *col);
+                let ord = compare(&self.kinds[*col], &v, p)?;
+                Some(match op {
+                    CmpOp::Eq => ord == Ordering::Equal,
+                    CmpOp::Lt => ord == Ordering::Less,
+                    CmpOp::Le => ord != Ordering::Greater,
+                    CmpOp::Gt => ord == Ordering::Greater,
+                    CmpOp::Ge => ord != Ordering::Less,
+                })
+            }
+            Pred::In { col, param, .. } => {
+                let Arg::List(list) = &self.args[*param] else {
+                    unreachable!("a list parameter")
+                };
+                // A null list is unknown for every row; an empty one false, also for a null (CU8).
+                let list = list.as_ref()?;
+                if list.is_empty() {
+                    return Some(false);
+                }
+                let v = columns.value(row, *col);
+                if v == Value::Null {
+                    return None;
+                }
+                let kind = &self.kinds[*col];
+                Some(
+                    list.binary_search_by(|e| compare(kind, e, &v).expect("not null"))
+                        .is_ok(),
+                )
+            }
+            Pred::IsNull { col } => Some(columns.value(row, *col) == Value::Null),
+            Pred::Not(arg) => self.eval(arg, columns, row).map(|b| !b),
+            Pred::And(args) => {
+                let mut unknown = false;
+                for arg in args {
+                    match self.eval(arg, columns, row) {
+                        Some(false) => return Some(false),
+                        None => unknown = true,
+                        Some(true) => {}
+                    }
+                }
+                (!unknown).then_some(true)
+            }
+            Pred::Or(args) => {
+                let mut unknown = false;
+                for arg in args {
+                    match self.eval(arg, columns, row) {
+                        Some(true) => return Some(true),
+                        None => unknown = true,
+                        Some(false) => {}
+                    }
+                }
+                (!unknown).then_some(false)
+            }
+        }
+    }
+}
+
+/// An in-list as an execution uses it (CU7): `-0` as `+0` and NaN as the one NaN, sorted in the column's order and
+/// without repeated values, text of a `ci` or `ci_ai` column by its folded form.
+pub(crate) fn normalize_list(
+    kind: &ColumnKind,
+    mut list: Vec<Value<'static>>,
+) -> Vec<Value<'static>> {
+    list.sort_by(|a, b| compare(kind, a, b).expect("no nulls in a list"));
+    list.dedup_by(|a, b| compare(kind, a, b) == Some(Ordering::Equal));
+    list
+}
+
+/// The state of one aggregate (CU12).
+pub(crate) enum Accumulator {
+    Count(u64),
+    /// The best value so far, a copy.
+    Best(Option<Value<'static>>),
+    Sum {
+        exact: ExactSum,
+        count: u64,
+    },
+    Decimal {
+        sum: DecimalSum,
+        count: u64,
+        scale: u8,
+    },
+}
+
+impl Accumulator {
+    pub(crate) fn new(aggregate: &BoundAggregate, columns: &[ColumnKind]) -> Accumulator {
+        match aggregate.func {
+            AggregateFn::Count => Accumulator::Count(0),
+            AggregateFn::Min | AggregateFn::Max => Accumulator::Best(None),
+            AggregateFn::Sum | AggregateFn::Avg => {
+                match columns[aggregate.col.expect("a column")].ty {
+                    ColumnType::Decimal { scale, .. } => Accumulator::Decimal {
+                        sum: DecimalSum::default(),
+                        count: 0,
+                        scale,
+                    },
+                    _ => Accumulator::Sum {
+                        exact: ExactSum::default(),
+                        count: 0,
+                    },
+                }
+            }
+        }
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        aggregate: &BoundAggregate,
+        kind: Option<&ColumnKind>,
+        v: Option<Value<'_>>,
+    ) {
+        match (self, v) {
+            (Accumulator::Count(n), None) => *n += 1,
+            (_, Some(Value::Null)) => {}
+            (Accumulator::Count(n), Some(_)) => *n += 1,
+            (Accumulator::Best(best), Some(v)) => {
+                let kind = kind.expect("a column");
+                let better = match best {
+                    None => true,
+                    Some(b) => {
+                        let ord = compare(kind, &v, b).expect("not null");
+                        match aggregate.func {
+                            AggregateFn::Min => ord == Ordering::Less,
+                            _ => ord == Ordering::Greater,
+                        }
+                    }
+                };
+                if better {
+                    *best = Some(v.into_owned());
+                }
+            }
+            (Accumulator::Sum { exact, count }, Some(v)) => {
+                *count += 1;
+                match integer(&v) {
+                    Some(i) => exact.add_int(i),
+                    None => exact.add_float(float(&v).expect("a number")),
+                }
+            }
+            (Accumulator::Decimal { sum, count, .. }, Some(Value::Decimal(d))) => {
+                *count += 1;
+                sum.add(d.mantissa);
+            }
+            (Accumulator::Decimal { .. }, Some(_)) => unreachable!("a decimal column"),
+            (_, None) => unreachable!("only count(*) has no column"),
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        aggregate: &BoundAggregate,
+        result: &ResultColumn,
+    ) -> Result<Value<'static>> {
+        let overflow = || -> Error {
+            QueryError::new(
+                ErrorKind::InvalidValue,
+                format!(
+                    "the sum {} does not fit its type {}",
+                    aggregate.name, result.ty
+                ),
+            )
+            .at(aggregate.path.clone())
+            .found(Detail::text(aggregate.name.as_str()))
+            .into()
+        };
+        Ok(match self {
+            Accumulator::Count(n) => Value::U64(n),
+            Accumulator::Best(best) => best.unwrap_or(Value::Null),
+            Accumulator::Sum { count: 0, .. } | Accumulator::Decimal { count: 0, .. } => {
+                Value::Null
+            }
+            Accumulator::Sum { exact, count } => match (aggregate.func, result.ty) {
+                // `-0` as `+0` and NaN as the one NaN, as every float a query gives (N4).
+                (AggregateFn::Avg, _) => Value::F64(canonical(exact.float_average(count))),
+                (_, ColumnType::F64) => Value::F64(canonical(exact.float_total())),
+                (_, ColumnType::I64) => {
+                    let total = exact.int_total().ok_or_else(overflow)?;
+                    Value::I64(i64::try_from(total).map_err(|_| overflow())?)
+                }
+                (_, ColumnType::U64) => {
+                    let total = exact.int_total().ok_or_else(overflow)?;
+                    Value::U64(u64::try_from(total).map_err(|_| overflow())?)
+                }
+                _ => unreachable!("the type of a sum"),
+            },
+            Accumulator::Decimal { sum, count, scale } => {
+                let mantissa = match aggregate.func {
+                    AggregateFn::Avg => sum.average(count),
+                    _ => sum.total().ok_or_else(overflow)?,
+                };
+                Value::Decimal(Decimal { mantissa, scale })
+            }
+        })
+    }
+}
+
+/// `-0` as `+0` and every NaN as the one NaN (N4).
+fn canonical(v: f64) -> f64 {
+    if v.is_nan() { f64::NAN } else { v + 0.0 }
+}
+
+/// What a value takes in memory, roughly: its size and the bytes of its text, bytes, vector or JSON (for the memory
+/// budget).
+pub(crate) fn value_bytes(value: &Value<'_>) -> usize {
+    std::mem::size_of::<Value<'static>>()
+        + match value {
+            Value::String(s) => s.len(),
+            Value::Bytes(b) | Value::Vector(b) => b.len(),
+            Value::Json(j) => j.as_bytes().len(),
+            _ => 0,
+        }
+}

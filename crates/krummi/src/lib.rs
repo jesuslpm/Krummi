@@ -74,8 +74,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub use krummi_pager::{
-    Error, ErrorKind, Info as StoreInfo, JsonCause, JsonFault, Result, SchemaDifference,
-    SchemaRule, SizeSubject, TreeKind, ValueRule,
+    Detail, DocumentCode, Error, ErrorKind, Info as StoreInfo, JsonCause, JsonFault, QueryError,
+    Result, SchemaDifference, SchemaRule, SizeSubject, TreeKind, ValueRule,
 };
 use krummi_tree::catalog::{self, Entry};
 use krummi_tree::fixed::{self, FixedRange};
@@ -84,6 +84,7 @@ use krummi_tree::{Interval, PageSource, RangeUpdate, multi};
 use sealed::{AsReadTree, AsWriteTree, Token};
 
 pub mod ids;
+pub mod query;
 pub mod table;
 
 pub use table::{
@@ -159,6 +160,9 @@ pub struct StoreOptions {
     /// counts the data file and the committed page versions that are not in it yet (in the `krummi.temp`
     /// subfolder), not the journal. Recovery after a crash restores the store even beyond it.
     pub max_size: Option<u64>,
+    /// The budgets of the queries of the store (CU16 of the single-table queries PRD); each one left `None` takes its
+    /// default.
+    pub queries: query::QueryLimits,
 }
 
 /// An open store. Only one can be open per folder at a time, in any process. It can be used from several threads
@@ -179,6 +183,8 @@ pub(crate) struct Shared {
     work: table::Work,
     /// Its vector indexes' worker (VI3 of the vector indexes PRD).
     vectors: table::VectorWork,
+    /// What its queries share: their identity of the store, the count of live statements, their budgets.
+    pub(crate) queries: query::QueryShared,
     /// Itself, for the statistics thread it starts.
     this: std::sync::Weak<Shared>,
 }
@@ -192,8 +198,9 @@ impl Store {
     /// Opening starts the vector index worker, which reads the catalog in the background and goes on with the work a
     /// vector index had when the store closed.
     pub fn open(folder: impl AsRef<Path>, options: &StoreOptions) -> Result<Store> {
+        options.queries.check()?;
         let engine = krummi_tx::Engine::open(folder, &engine_options(options))?;
-        let store = Store::with(engine);
+        let store = Store::with(engine, options);
         // The vector index worker goes on with the work the store had when it closed (VI12).
         store.shared().vectors.resume(store.shared());
         Ok(store)
@@ -201,11 +208,12 @@ impl Store {
 
     /// Opens a store that lives only in memory and keeps nothing when it closes.
     pub fn open_temporary(options: &StoreOptions) -> Result<Store> {
+        options.queries.check()?;
         let engine = krummi_tx::Engine::open_temporary(&engine_options(options))?;
-        Ok(Store::with(engine))
+        Ok(Store::with(engine, options))
     }
 
-    fn with(engine: krummi_tx::Engine) -> Store {
+    fn with(engine: krummi_tx::Engine, options: &StoreOptions) -> Store {
         Store {
             shared: Some(Arc::new_cyclic(|this| Shared {
                 engine,
@@ -213,6 +221,7 @@ impl Store {
                 statistics: table::StatsMemory::default(),
                 work: table::Work::default(),
                 vectors: table::VectorWork::default(),
+                queries: query::QueryShared::new(next_serial(), options.queries),
                 this: this.clone(),
             })),
         }
@@ -288,8 +297,24 @@ impl Store {
     /// that has the write turn commits; ST10 of the statistics PRD), moves what was committed into `krummi.data`,
     /// removes the journal and the temporary files, and releases its lock, even if writing fails; then the journal
     /// stays and the next opening recovers every commit. Dropping a `Store` does the same, but does not report a
-    /// failure.
-    pub fn close(mut self) -> Result<()> {
+    /// failure. While a statement or an argument set of its queries lives, it fails with [`ErrorKind::Misuse`] and
+    /// gives the store back, still open, in the [`CloseError`] (CU13 of the single-table queries PRD).
+    pub fn close(mut self) -> std::result::Result<(), CloseError> {
+        if self.shared().queries.live() > 0 {
+            let error = Error::Misuse {
+                folder: self.shared().engine.folder().map(Path::to_path_buf),
+                reason: "statements or argument sets of its queries are alive",
+            };
+            return Err(CloseError(Box::new(Closing {
+                store: Some(self),
+                error,
+            })));
+        }
+        self.finish_close()
+            .map_err(|error| CloseError(Box::new(Closing { store: None, error })))
+    }
+
+    fn finish_close(&mut self) -> Result<()> {
         let shared = self.shared.take().expect("a store closes once");
         shared.work.stop();
         shared.vectors.stop();
@@ -297,6 +322,64 @@ impl Store {
             .ok()
             .expect("the statistics thread ended and no transaction is open");
         shared.engine.close()
+    }
+}
+
+/// Why [`Store::close`] failed: the error and, when the store could not start closing because statements of its queries
+/// live, the store itself, still open.
+pub struct CloseError(Box<Closing>);
+
+struct Closing {
+    store: Option<Store>,
+    error: Error,
+}
+
+impl CloseError {
+    /// The error.
+    pub fn error(&self) -> &Error {
+        &self.0.error
+    }
+
+    /// The class of the error.
+    pub fn kind(&self) -> ErrorKind {
+        self.0.error.kind()
+    }
+
+    /// The store, still open, when closing failed before it started (misuse).
+    pub fn into_store(self) -> Option<Store> {
+        self.0.store
+    }
+
+    /// The error, dropping the store if there is one, which closes it as dropping a store does.
+    pub fn into_error(self) -> Error {
+        self.0.error
+    }
+}
+
+impl From<CloseError> for Error {
+    fn from(error: CloseError) -> Error {
+        error.0.error
+    }
+}
+
+impl std::fmt::Debug for CloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloseError")
+            .field("error", &self.0.error)
+            .field("store", &self.0.store.is_some())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for CloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.error.fmt(f)
+    }
+}
+
+impl std::error::Error for CloseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.0.error)
     }
 }
 
@@ -318,6 +401,7 @@ impl Shared {
             readers: table::Readers::default(),
             projections: &self.projections,
             store: self,
+            query_tables: std::sync::Mutex::default(),
         })
     }
 
@@ -365,6 +449,8 @@ pub struct ReadTransaction<'s> {
     projections: &'s table::Projections,
     /// The store, for the statistics it keeps in memory and its snapshots (ST1, ST3 of the statistics PRD).
     store: &'s Shared,
+    /// The tables its queries opened, which every later execution in it reuses: its catalog never changes.
+    query_tables: std::sync::Mutex<Vec<(String, Arc<ReadTable<'s>>)>>,
 }
 
 /// The write transaction of a store. It stays on the thread that opened it. Dropping it without committing

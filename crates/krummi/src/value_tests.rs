@@ -377,6 +377,7 @@ fn ac_v9_a_value_without_a_contiguous_hole_goes_to_the_frontier() {
     store.close().unwrap();
     let options = |size: u64| StoreOptions {
         max_size: Some(size + slack),
+        ..StoreOptions::default()
     };
     let on_disk = crate::check_tests::open_settled(tmp.path(), &options(size)).unwrap();
     // A temporary store cannot reopen: the same preparation, which is deterministic, reaches the same size.

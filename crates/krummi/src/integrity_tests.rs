@@ -811,6 +811,7 @@ fn ac_i11_no_memory_for_the_remembered_pages() {
 
     let small = StoreOptions {
         max_size: Some(krummi_pager::MIN_MAX_SIZE),
+        ..StoreOptions::default()
     };
     let store = Store::open_temporary(&small).unwrap();
     let fill = |from: usize| {
