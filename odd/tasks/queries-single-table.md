@@ -57,9 +57,9 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
 
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
-| T1 | S1: CU19 error classes and the `Query` error variant, class names; CU13 close with live objects | inline | pending | |
-| T2 | S1: typed query model, binding, types, normalization (CU2, CU3, CU5, CU7–CU10, CU12, CU13) | inline | pending | |
-| T3 | S1: `krummi-query` crate, dependency check (CS11, AC-CS9), D12 annotation; JSON reading and writing, codes and paths, value forms, rewrite (CU2–CU6, CU19, CU20), AC-CU1, AC-CU2, AC-CU9, AC-CS2, AC-CS7, AC-CS12 | inline | pending | |
+| T1 | S1: CU19 error classes and the `Query` error variant, class names; CU13 close with live objects | inline | done (close in T2's commit) | `930efe2` |
+| T2 | S1: typed query model, binding, types, normalization (CU2, CU3, CU5, CU7–CU10, CU12, CU13) | inline; the exact sums of CU12 delegated (writer reason: parallel unit, L4) | code done, ACs pending in T4–T9 | `98d2e68` |
+| T3 | S1: `krummi-query` crate, dependency check (CS11, AC-CS9), D12 annotation; JSON reading and writing, codes and paths, value forms, rewrite (CU2–CU6, CU19, CU20), AC-CU1, AC-CU2, AC-CU9, AC-CS2, AC-CS7, AC-CS12 | inline | code done, ACs and the dependency check pending | `f38bf0e` |
 | T4 | S1: executor and cursor without the planner (full scan, filter, sort in memory, top-k, limit, project, aggregates with exact sums), AC-CU4–AC-CU7, AC-CU11, AC-CS8, AC-CS10 | inline | pending | |
 | T5 | S1: limits, cancellation, deadlines, rows examined, `in` budget, options at open, prepare and execute (CU14, CU16), AC-CU12, AC-CS6 | inline | pending | |
 | T6 | S1: spill (CU17, CU18, P3, IX2), AC-CU8, AC-CU13 | inline | pending | |
@@ -83,3 +83,28 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
   `krummi.sort` and exist only in writes, with length checks only; a spill I/O failure makes the store refuse writes;
   `Store::close` consumes the store; `Error::InvalidOptions` carries only a static reason; the bench compares only with
   Voron; no SQLite in the workspace. Each is handled by the task that needs it.
+- **L4** — T2's exact sums (`query/exact.rs`, CU12) went to one ODD Worker (opus, high) in parallel with the executor,
+  written and tested in a scratch crate outside the repository and copied in: 25 tests, all passing in the scratch
+  project and in the crate (`cargo test -p krummi --lib query::`). Default taken: an exact-zero sum or average is
+  `+0.0`, and the executor canonicalizes `-0` and NaN of float aggregates.
+- **L5** — Measured: `serde_json`'s nesting ceiling of 128 counts the innermost value, so 127 nested arrays or objects
+  read and 128 fail with `too_deep` (`json::tests::the_nesting_ceiling_names_the_first_value_too_deep`). Taken as the
+  PRD's ceiling of 128 (*Límites*: the ceiling of `serde_json`).
+- **L6** — Smoke tests pass (filter, sort, limit, project, aggregates, an execution document, the error object). RDD:
+  the slice `403a3e5..f38bf0e` (7,604 lines) was `high_risk` but exceeded the reviewer's context budget
+  (`lens_context_budget_exceeded`); reviewed commit by commit instead, each approved and acknowledged:
+  - `403a3e5..930efe2` (T1), lenses risk, readability, reliability, lineage `review-bc0d6f2a7de5500f`: approved;
+    advisories R2-001 (`QueryError::engine` copies the error it owns), R2-002 and R3 (no constructor for
+    `malformed_json` without a path), R3 (tests check one code name and no cause in `duplicate`). Fixed in the next
+    commit.
+  - `930efe2..98d2e68` (engine), four lenses, lineage `review-2a388c4a1d420579`: approved; advisories: R3 an `in` list
+    used by two columns of different collations is normalized once (fixed next); R2 a doc comment of `catalog.rs`
+    misattached, one message for two misuses, a dead binding, budget names duplicated, prepare budgets resolved and
+    dropped (fixed next); R4/R2/R3 no spill yet (T6); R3 engine and close untested (T4–T8); R4 `Store::close`
+    returns `CloseError` (accepted: `?`, `unwrap` and `From` keep working; documented); R3 ties of a sort unstable
+    across cuts (dismissed: CU10 and CS7 leave tied rows unspecified, each result stays admissible).
+  - `98d2e68..f38bf0e` (documents), four lenses, lineage `review-8a999f0af0015936`: approved; advisories: R1/R3/R4 the
+    duplicate-member check is quadratic in an object's members (fixed next with a hash set); R1/R3 `execute` drops
+    the caller's limits (fixed next: per budget, the document's, else the caller's, else the store's); R2 budget names
+    in three places, argument validation in two, magic budgets of `set_args`, two misleading doc comments (fixed
+    next); R3 value forms and API untested (T3's ACs).

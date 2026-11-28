@@ -224,14 +224,27 @@ pub(crate) fn exceeded(name: &'static str, limit: u64, path: Option<&str>) -> Er
     error.into()
 }
 
-/// The names of the budgets of executions, for errors and documents.
+/// The names of the budgets of executions, for errors: those of their [`Budget`]s.
 pub(crate) mod names {
-    pub const MEMORY_BYTES: &str = "memory_bytes";
+    pub const MEMORY_BYTES: &str = super::MEMORY_BYTES.name;
     #[allow(dead_code, reason = "the spill budget comes with the spill (T6)")]
-    pub const SPILL_BYTES: &str = "spill_bytes";
-    pub const ROWS_EXAMINED: &str = "rows_examined";
-    pub const IN_LIST: &str = "in_list";
+    pub const SPILL_BYTES: &str = super::SPILL_BYTES.name;
+    pub const ROWS_EXAMINED: &str = super::ROWS_EXAMINED.name;
+    pub const IN_LIST: &str = super::IN_LIST.name;
 }
+
+/// What sets one budget of [`ExecutionLimits`].
+pub type BudgetSlot = fn(&mut ExecutionLimits) -> &mut Option<u64>;
+
+/// The budgets of an execution by their names in documents, with what sets each one: one table for the members of
+/// `limits` in `execution/1`, their reading and their writing.
+pub const EXECUTION_BUDGETS: [(&str, BudgetSlot); 5] = [
+    (MEMORY_BYTES.name, |l| &mut l.memory_bytes),
+    (SPILL_BYTES.name, |l| &mut l.spill_bytes),
+    (ROWS_EXAMINED.name, |l| &mut l.rows_examined),
+    (DEADLINE_MS.name, |l| &mut l.deadline_ms),
+    (IN_LIST.name, |l| &mut l.in_list),
+];
 
 /// A token that cancels the executions it was given to, from any thread (CU16). Cloning it gives the same token.
 #[derive(Debug, Clone, Default)]

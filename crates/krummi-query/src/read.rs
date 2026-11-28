@@ -15,7 +15,7 @@ use crate::version::{self, Kind};
 /// The most bytes of a table name in UTF-8 (B4), and of a column name (E18).
 const MAX_NAME: usize = 1024;
 
-/// An error of the document at `path`, with the place in the reading order that decides which wins.
+/// An error of the document, with the place in the reading order of the value it is about, which decides which wins.
 struct Fault {
     order: u32,
     error: QueryError,
@@ -26,7 +26,7 @@ pub(crate) struct Reader<'b> {
     first: Option<Fault>,
     budgets: &'b DocumentBudgets,
     nodes: u64,
-    /// Where a node or expression first passed the `nodes` budget.
+    /// Whether a node or expression passed the `nodes` budget already, so that it is reported once.
     too_many: bool,
 }
 
@@ -37,14 +37,11 @@ pub(crate) fn syntax_error(error: SyntaxError) -> Error {
             line,
             column,
             message,
-        } => QueryError {
-            code: Some(DocumentCode::MalformedJson),
-            position: Some((line, column)),
-            ..QueryError::new(
-                krummi::ErrorKind::InvalidDocument,
-                format!("the document is not well-formed JSON: {message}"),
-            )
-        }
+        } => QueryError::malformed(
+            line,
+            column,
+            format!("the document is not well-formed JSON: {message}"),
+        )
         .into(),
         SyntaxError::TooDeep { path } => QueryError::document(
             DocumentCode::TooDeep,
@@ -322,18 +319,11 @@ impl Reader<'_> {
 
     /// The members of an execution's `limits`: an object of the budgets of an execution, by name.
     pub(crate) fn limits_structure(&mut self, node: &Node) {
-        self.object(
-            node,
-            "/limits",
-            &[
-                "memory_bytes",
-                "spill_bytes",
-                "rows_examined",
-                "deadline_ms",
-                "in_list",
-            ],
-            &[],
-        );
+        let names: Vec<&str> = krummi::query::EXECUTION_BUDGETS
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        self.object(node, "/limits", &names, &[]);
     }
 
     /// `args` of another length than `params`.

@@ -162,11 +162,12 @@ impl Columns {
     }
 }
 
-/// The predicate of an execution, with its parameters' values (CU8).
+/// The predicate of an execution, with its parameters' values and the list of each `in` (CU8).
 pub(crate) struct Predicate<'a> {
     pub pred: &'a Pred,
     pub kinds: &'a [ColumnKind],
     pub args: &'a [Arg],
+    pub lists: &'a [Option<Vec<Value<'static>>>],
 }
 
 impl Predicate<'_> {
@@ -192,10 +193,8 @@ impl Predicate<'_> {
                     CmpOp::Ge => ord != Ordering::Less,
                 })
             }
-            Pred::In { col, param, .. } => {
-                let Arg::List(list) = &self.args[*param] else {
-                    unreachable!("a list parameter")
-                };
+            Pred::In { col, list, .. } => {
+                let list = &self.lists[*list];
                 // A null list is unknown for every row; an empty one false, also for a null (CU8).
                 let list = list.as_ref()?;
                 if list.is_empty() {

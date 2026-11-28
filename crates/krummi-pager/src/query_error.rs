@@ -165,7 +165,8 @@ impl QueryError {
         }
     }
 
-    /// An invalid document error with `code` at `path`.
+    /// An invalid document error with `code` at `path`: every code but [`DocumentCode::MalformedJson`], which has a
+    /// line and a column instead of a path ([`QueryError::malformed`]).
     pub fn document(
         code: DocumentCode,
         path: impl Into<Box<str>>,
@@ -178,6 +179,16 @@ impl QueryError {
             path: Some(path.into()),
             expected,
             found,
+            ..QueryError::new(ErrorKind::InvalidDocument, message)
+        }
+    }
+
+    /// The [`DocumentCode::MalformedJson`] error of a document that is not well-formed JSON or not UTF-8, at `line` and
+    /// `column`, with no path, `expected` or `found`.
+    pub fn malformed(line: u64, column: u64, message: impl Into<Box<str>>) -> QueryError {
+        QueryError {
+            code: Some(DocumentCode::MalformedJson),
+            position: Some((line, column)),
             ..QueryError::new(ErrorKind::InvalidDocument, message)
         }
     }
@@ -202,10 +213,11 @@ impl QueryError {
 
     /// `error` of the engine at the node `path` of an execution, keeping its class.
     pub fn engine(error: Error, path: Option<Box<str>>) -> QueryError {
+        let (class, message) = (error.kind(), error.to_string());
         QueryError {
             path,
-            cause: Some(Box::new(error.duplicate())),
-            ..QueryError::new(error.kind(), error.to_string())
+            cause: Some(Box::new(error)),
+            ..QueryError::new(class, message)
         }
     }
 
@@ -310,7 +322,52 @@ mod tests {
         }
     }
 
-    /// A query error is an engine error of its class, with its message, and a duplicate keeps every datum.
+    /// Every code has the name of the table of codes of the single-table queries PRD.
+    #[test]
+    fn code_names_follow_the_table_of_codes() {
+        use DocumentCode as C;
+        let names = [
+            (C::MalformedJson, "malformed_json"),
+            (C::TooLarge, "too_large"),
+            (C::TooDeep, "too_deep"),
+            (C::DuplicateMember, "duplicate_member"),
+            (C::UnsupportedVersion, "unsupported_version"),
+            (C::RemovedConstruct, "removed_construct"),
+            (C::UnknownMember, "unknown_member"),
+            (C::MissingMember, "missing_member"),
+            (C::UnknownOp, "unknown_op"),
+            (C::WrongKind, "wrong_kind"),
+            (C::InvalidOption, "invalid_option"),
+            (C::InvalidType, "invalid_type"),
+            (C::InvalidArity, "invalid_arity"),
+            (C::InvalidChain, "invalid_chain"),
+            (C::TooManyNodes, "too_many_nodes"),
+            (C::TooManyParams, "too_many_params"),
+            (C::InvalidParamRef, "invalid_param_ref"),
+            (C::UnusedParam, "unused_param"),
+            (C::DuplicateName, "duplicate_name"),
+            (C::InvalidArgs, "invalid_args"),
+            (C::InvalidName, "invalid_name"),
+            (C::InvalidBind, "invalid_bind"),
+            (C::UnknownColumn, "unknown_column"),
+            (C::TypeMismatch, "type_mismatch"),
+        ];
+        for (code, name) in names {
+            assert_eq!(code.name(), name);
+        }
+    }
+
+    /// A malformed document has a line and a column and no path.
+    #[test]
+    fn a_malformed_document_has_a_position_and_no_path() {
+        let error = QueryError::malformed(2, 11, "not JSON");
+        assert_eq!(error.code, Some(DocumentCode::MalformedJson));
+        assert_eq!(error.class, ErrorKind::InvalidDocument);
+        assert_eq!((error.path, error.position), (None, Some((2, 11))));
+    }
+
+    /// A query error is an engine error of its class, with its message, and a duplicate keeps every datum, its cause
+    /// included.
     #[test]
     fn a_query_error_keeps_its_class_and_data() {
         let error: Error = QueryError::document(
@@ -329,18 +386,22 @@ mod tests {
         let copy = error.duplicate();
         let query = copy.query().unwrap();
         assert_eq!(query.code, Some(DocumentCode::UnknownColumn));
-        assert_eq!(query.code.unwrap().name(), "unknown_column");
         assert_eq!(query.path.as_deref(), Some("/root/input/predicate/col"));
         assert_eq!(query.found, Some(Detail::text("creatd")));
-        let cause = QueryError::engine(
+        let error = QueryError::engine(
             Error::Damaged {
                 folder: None,
                 page: Some(7),
             },
             Some("/root/input".into()),
-        );
-        assert_eq!(cause.class, ErrorKind::Damaged);
-        let error = cause.into_error();
-        assert!(std::error::Error::source(&error).is_some());
+        )
+        .into_error();
+        assert_eq!(error.kind(), ErrorKind::Damaged);
+        for error in [error.duplicate(), error] {
+            let cause = std::error::Error::source(&error).unwrap();
+            let cause = cause.downcast_ref::<Error>().unwrap();
+            assert!(matches!(cause, Error::Damaged { page: Some(7), .. }));
+            assert_eq!(error.query().unwrap().path.as_deref(), Some("/root/input"));
+        }
     }
 }

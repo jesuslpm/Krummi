@@ -167,8 +167,10 @@ impl<'de> Visitor<'de> for ValueVisitor<'_, '_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
         let mut members: Vec<(String, Node)> = Vec::new();
+        // A set of the names, so that finding a repeated one is linear in the object's members.
+        let mut names = std::collections::HashSet::new();
         while let Some(name) = map.next_key::<String>()? {
-            if members.iter().any(|(n, _)| *n == name) {
+            if !names.insert(name.clone()) {
                 let mut duplicate = self.0.duplicate.borrow_mut();
                 if duplicate.is_none() {
                     *duplicate = Some(SyntaxError::Duplicate {

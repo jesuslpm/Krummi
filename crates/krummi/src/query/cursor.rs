@@ -62,6 +62,7 @@ pub struct Cursor<'t> {
     stage: Stage<'t>,
     bound: Arc<Bound>,
     args: Vec<Arg>,
+    lists: Vec<Option<Vec<Value<'static>>>>,
     kinds: Vec<ColumnKind>,
     /// How the source's rows hold the table's columns.
     columns: Columns,
@@ -76,6 +77,8 @@ pub struct Cursor<'t> {
 pub(crate) struct Execution<'t> {
     pub bound: Arc<Bound>,
     pub args: Vec<Arg>,
+    /// The list of each `in` of the predicate, normalized for its column (CU7); `None` for a null list.
+    pub lists: Vec<Option<Vec<Value<'static>>>>,
     pub source: Box<dyn Source<'t> + 't>,
     /// How the source's rows hold their columns.
     pub columns: Columns,
@@ -172,6 +175,7 @@ impl<'t> Cursor<'t> {
             stage,
             bound,
             args: exec.args,
+            lists: exec.lists,
             kinds,
             columns: exec.columns,
             rows: Vec::new(),
@@ -226,6 +230,7 @@ impl<'t> Cursor<'t> {
             pred,
             kinds: &self.kinds,
             args: &self.args,
+            lists: &self.lists,
         });
         let passes = |columns: &Columns, row: &RawRow<'_>| {
             predicate.as_ref().is_none_or(|p| p.passes(columns, row))

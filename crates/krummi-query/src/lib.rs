@@ -12,7 +12,8 @@ mod values;
 mod version;
 mod write;
 
-use krummi::query::{DocumentBudgets, ParamType, QueryTx};
+use krummi::query::{DocumentBudgets, EXECUTION_BUDGETS, ParamType, QueryTx};
+use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
 pub use krummi::query::{
@@ -108,37 +109,49 @@ fn reader_object_error<T>(reader: &mut Reader<'_>, node: &Node) -> Option<T> {
     None
 }
 
-/// The value of the parameter of `ty` in `node`, at `/args/{at}` (CU4, CU6).
-fn arg_value(args: &mut Args, at: usize, ty: ParamType, node: &Node) -> Result<()> {
-    let invalid = |found: &Node| -> Error {
+/// The value of an argument: a scalar, or the elements of a list (`None` for a null list).
+enum ArgValue {
+    Scalar(Value<'static>),
+    List(Option<Vec<Value<'static>>>),
+}
+
+/// The value of the parameter `at`, of type `ty`, that `node` holds (CU4, CU6): in an accepted form of its type, or
+/// for a list an array of such values without nulls, or a null list; else invalid value at `/args/{at}`.
+fn read_arg(at: usize, ty: ParamType, node: &Node) -> Result<ArgValue> {
+    let invalid = || -> Error {
         QueryError::new(
             ErrorKind::InvalidValue,
             format!("the value of parameter {at} is not a valid {ty}"),
         )
         .at(format!("/args/{at}"))
         .expected(Detail::text(ty.to_string()))
-        .found(Detail::Json(json_text(found).into()))
+        .found(Detail::Json(json_text(node).into()))
         .into()
     };
     match ty {
-        ParamType::Scalar(s) => {
-            let value = values::read(s, node).ok_or_else(|| invalid(node))?;
-            args.set(at, value).map_err(|_| invalid(node))
-        }
+        ParamType::Scalar(s) => values::read(s, node)
+            .map(ArgValue::Scalar)
+            .ok_or_else(invalid),
         ParamType::List(s) => match &node.value {
-            Json::Null => args.set_list(at, None),
-            Json::Array(items) => {
-                let mut list = Vec::with_capacity(items.len());
-                for item in items {
-                    match values::read(s, item) {
-                        Some(v) if v != krummi::table::value::Value::Null => list.push(v),
-                        _ => return Err(invalid(node)),
-                    }
-                }
-                args.set_list(at, Some(list)).map_err(|_| invalid(node))
-            }
-            _ => Err(invalid(node)),
+            Json::Null => Ok(ArgValue::List(None)),
+            Json::Array(items) => items
+                .iter()
+                .map(|item| match values::read(s, item) {
+                    Some(Value::Null) | None => Err(invalid()),
+                    Some(v) => Ok(v),
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(|list| ArgValue::List(Some(list))),
+            _ => Err(invalid()),
         },
+    }
+}
+
+/// Sets the parameter `at` of `args` to the value `node` holds.
+fn arg_value(args: &mut Args, at: usize, ty: ParamType, node: &Node) -> Result<()> {
+    match read_arg(at, ty, node)? {
+        ArgValue::Scalar(v) => args.set(at, v),
+        ArgValue::List(list) => args.set_list(at, list),
     }
 }
 
@@ -163,7 +176,7 @@ fn json_text(node: &Node) -> String {
     }
 }
 
-/// The budgets of an execution document's `limits` (CU4): each one a `u64` in its text form.
+/// The budgets of an execution document's `limits` (CU4): each one a `u64` in its text form, else invalid options.
 fn execution_limits(limits: Option<&Node>) -> Result<ExecutionLimits> {
     let mut out = ExecutionLimits::default();
     let Some(Node {
@@ -174,13 +187,8 @@ fn execution_limits(limits: Option<&Node>) -> Result<ExecutionLimits> {
         return Ok(out);
     };
     for (name, value) in members {
-        let parsed = match &value.value {
-            Json::String(t) => {
-                values::read(krummi::query::ScalarType::U64, value).and_then(|v| match v {
-                    krummi::table::value::Value::U64(v) if !t.is_empty() => Some(v),
-                    _ => None,
-                })
-            }
+        let parsed = match values::read(krummi::query::ScalarType::U64, value) {
+            Some(Value::U64(v)) => Some(v),
             _ => None,
         };
         let Some(v) = parsed else {
@@ -193,23 +201,19 @@ fn execution_limits(limits: Option<&Node>) -> Result<ExecutionLimits> {
             .found(Detail::Json(json_text(value).into()))
             .into());
         };
-        let slot = match name.as_str() {
-            "memory_bytes" => &mut out.memory_bytes,
-            "spill_bytes" => &mut out.spill_bytes,
-            "rows_examined" => &mut out.rows_examined,
-            "deadline_ms" => &mut out.deadline_ms,
-            "in_list" => &mut out.in_list,
-            _ => unreachable!("the structure phase checked the names"),
-        };
-        *slot = Some(v);
+        let (_, slot) = EXECUTION_BUDGETS
+            .iter()
+            .find(|(n, _)| n == name)
+            .expect("the structure phase checked the names");
+        *slot(&mut out) = Some(v);
     }
     Ok(out)
 }
 
 /// Executes the `execution/1` document `document` in `tx` (CU4): its statement is prepared with the paths of its errors
 /// under `/statement`, its `args` are read after the statement is valid (a value in another form fails with invalid
-/// value at `/args/i`), and its `limits` take the store's for the budgets they leave out. `options` gives the batch
-/// size and the cancellation token; its limits are replaced by the document's.
+/// value at `/args/i`), and each budget of its `limits` takes the place of the one `options` gives; a budget that
+/// neither gives takes the store's. `options` also gives the batch size and the cancellation token.
 pub fn execute<'t>(
     tx: &'t dyn QueryTx,
     document: impl AsRef<[u8]>,
@@ -223,22 +227,25 @@ pub fn execute<'t>(
         let ty = args.param_type(at).expect("as many args as params");
         arg_value(&mut args, at, ty, node)?;
     }
-    let limits = execution_limits(doc.limits.as_ref())?;
-    let options = ExecuteOptions {
-        limits,
-        ..options.clone()
-    };
+    let document_limits = execution_limits(doc.limits.as_ref())?;
+    let mut options = options.clone();
+    for (_, slot) in EXECUTION_BUDGETS {
+        let mut given = document_limits;
+        if let Some(v) = *slot(&mut given) {
+            *slot(&mut options.limits) = Some(v);
+        }
+    }
     statement.execute(tx, &args, &options)
 }
 
 /// Sets `args` from a JSON array of values (the form of `args` in `execution/1`), each at `/args/i` in its errors.
 pub fn set_args(args: &mut Args, values: impl AsRef<[u8]>) -> Result<()> {
+    // The values have the default budget of a document's size; the nodes, parameters and planning of a query do not
+    // apply to them, and their nesting has the JSON ceiling.
     let budgets = DocumentBudgets {
-        document_bytes: u64::MAX,
-        depth: 128,
         nodes: u64::MAX,
         params: u64::MAX,
-        planning: 0,
+        ..QueryLimits::default().document(&PrepareLimits::default())?
     };
     let node = read::parse(values.as_ref(), &budgets)?;
     let Json::Array(items) = &node.value else {
@@ -294,17 +301,11 @@ pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
     }
     out.push(']');
     if let Some(limits) = &doc.limits {
-        let parsed = execution_limits(Some(limits))?;
+        let mut parsed = execution_limits(Some(limits))?;
         out.push_str(",\"limits\":{");
         let mut first = true;
-        for (name, value) in [
-            ("memory_bytes", parsed.memory_bytes),
-            ("spill_bytes", parsed.spill_bytes),
-            ("rows_examined", parsed.rows_examined),
-            ("deadline_ms", parsed.deadline_ms),
-            ("in_list", parsed.in_list),
-        ] {
-            if let Some(v) = value {
+        for (name, slot) in EXECUTION_BUDGETS {
+            if let Some(v) = *slot(&mut parsed) {
                 if !first {
                     out.push(',');
                 }
@@ -320,35 +321,14 @@ pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
 
 /// The value of an argument in Krummi's form.
 fn canonical_arg(at: usize, ty: ParamType, node: &Node) -> Result<String> {
-    let invalid = || -> Error {
-        QueryError::new(
-            ErrorKind::InvalidValue,
-            format!("the value of parameter {at} is not a valid {ty}"),
-        )
-        .at(format!("/args/{at}"))
-        .expected(Detail::text(ty.to_string()))
-        .found(Detail::Json(json_text(node).into()))
-        .into()
-    };
-    match ty {
-        ParamType::Scalar(s) => Ok(values::write(&values::read(s, node).ok_or_else(invalid)?)),
-        ParamType::List(s) => match &node.value {
-            Json::Null => Ok("null".to_owned()),
-            Json::Array(items) => {
-                let mut parts = Vec::with_capacity(items.len());
-                for item in items {
-                    match values::read(s, item) {
-                        Some(v) if v != krummi::table::value::Value::Null => {
-                            parts.push(values::write(&v))
-                        }
-                        _ => return Err(invalid()),
-                    }
-                }
-                Ok(format!("[{}]", parts.join(",")))
-            }
-            _ => Err(invalid()),
-        },
-    }
+    Ok(match read_arg(at, ty, node)? {
+        ArgValue::Scalar(v) => values::write(&v),
+        ArgValue::List(None) => "null".to_owned(),
+        ArgValue::List(Some(list)) => {
+            let parts: Vec<String> = list.iter().map(values::write).collect();
+            format!("[{}]", parts.join(","))
+        }
+    })
 }
 
 /// Validates the `query/1` document `document` against the catalog `tx` sees, without executing it, and returns its

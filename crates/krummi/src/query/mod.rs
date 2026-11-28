@@ -22,8 +22,8 @@ pub use access::{QueryTx, TableAccess};
 pub use bind::{ResultColumn, normalized};
 pub use cursor::{Batch, Cursor, Row};
 pub use limits::{
-    CancelToken, DEFAULT_BATCH_ROWS, DocumentBudgets, ExecuteOptions, ExecutionBudgets,
-    ExecutionLimits, JSON_NESTING, MAX_BATCH_ROWS, PrepareLimits, QueryLimits,
+    CancelToken, DEFAULT_BATCH_ROWS, DocumentBudgets, EXECUTION_BUDGETS, ExecuteOptions,
+    ExecutionBudgets, ExecutionLimits, JSON_NESTING, MAX_BATCH_ROWS, PrepareLimits, QueryLimits,
 };
 pub use model::*;
 pub use statement::{Args, QueryShared, Statement, check_value};

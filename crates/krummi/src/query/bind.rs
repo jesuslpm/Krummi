@@ -33,10 +33,12 @@ pub(crate) enum Pred {
         col: usize,
         param: usize,
     },
-    /// An `in`, with the path of its expression for the error of its list's budget.
+    /// An `in`, with its own slot among the execution's lists (each normalized for its column, CU7) and the path of
+    /// its expression for the error of its list's budget.
     In {
         col: usize,
         param: usize,
+        list: usize,
         path: Box<str>,
     },
     IsNull {
@@ -95,6 +97,8 @@ pub(crate) struct Bound {
     pub index_state: u64,
     pub columns: Vec<BoundColumn>,
     pub predicate: Option<Pred>,
+    /// How many `in` expressions the predicate has: each has its slot of lists.
+    pub lists: usize,
     pub output: BoundOutput,
     pub params: Vec<ParamType>,
     pub result: Vec<ResultColumn>,
@@ -267,11 +271,12 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         .collect();
     used.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     used.dedup();
+    let mut lists = 0;
     let predicate = query
         .chain
         .filter
         .as_ref()
-        .map(|f| compile(&normalize(&f.predicate), &position, prefix));
+        .map(|f| compile(&normalize(&f.predicate), &position, prefix, &mut lists));
     let (output, result) = bind_output(query, &columns, &position, prefix);
     Ok(Bound {
         table_id: schema.table_id(),
@@ -279,6 +284,7 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         index_state: schema.index_state(),
         columns,
         predicate,
+        lists,
         output,
         params: query.params.iter().map(|p| p.ty).collect(),
         result,
@@ -461,27 +467,38 @@ fn summable(ty: &ColumnType) -> bool {
     )
 }
 
-/// A normalized expression compiled with its columns' positions.
-fn compile(expr: &Expr, position: &dyn Fn(&ColumnRef) -> usize, prefix: &str) -> Pred {
+/// A normalized expression compiled with its columns' positions; each `in` takes the next slot of `lists`.
+fn compile(
+    expr: &Expr,
+    position: &dyn Fn(&ColumnRef) -> usize,
+    prefix: &str,
+    lists: &mut usize,
+) -> Pred {
+    let all = |args: &[Expr], lists: &mut usize| -> Vec<Pred> {
+        args.iter()
+            .map(|a| compile(a, position, prefix, lists))
+            .collect()
+    };
     match expr {
         Expr::Cmp { op, col, value, .. } => Pred::Cmp {
             op: *op,
             col: position(col),
             param: value.index,
         },
-        Expr::In { col, values, at } => Pred::In {
-            col: position(col),
-            param: values.index,
-            path: format!("{prefix}{}", at.path).into(),
-        },
+        Expr::In { col, values, at } => {
+            let list = *lists;
+            *lists += 1;
+            Pred::In {
+                col: position(col),
+                param: values.index,
+                list,
+                path: format!("{prefix}{}", at.path).into(),
+            }
+        }
         Expr::IsNull { col, .. } => Pred::IsNull { col: position(col) },
-        Expr::Not { arg, .. } => Pred::Not(Box::new(compile(arg, position, prefix))),
-        Expr::And { args, .. } => {
-            Pred::And(args.iter().map(|a| compile(a, position, prefix)).collect())
-        }
-        Expr::Or { args, .. } => {
-            Pred::Or(args.iter().map(|a| compile(a, position, prefix)).collect())
-        }
+        Expr::Not { arg, .. } => Pred::Not(Box::new(compile(arg, position, prefix, lists))),
+        Expr::And { args, .. } => Pred::And(all(args, lists)),
+        Expr::Or { args, .. } => Pred::Or(all(args, lists)),
     }
 }
 

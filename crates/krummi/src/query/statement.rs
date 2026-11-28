@@ -238,7 +238,10 @@ impl Statement {
                 "the statement or its values are of another store",
             ));
         }
-        if args.types != self.params || args.values.iter().any(Option::is_none) {
+        if args.types != self.params {
+            return Err(misuse(tx, "the values are of another statement"));
+        }
+        if args.values.iter().any(Option::is_none) {
             return Err(misuse(tx, "a parameter of the statement has no value"));
         }
         let batch_rows = options.batch()?;
@@ -268,24 +271,24 @@ impl Statement {
         if let Some(pred) = &bound.predicate {
             in_lists(pred, &mut lists);
         }
-        for (col, param, path) in &lists {
+        for (_, param, _, path) in &lists {
             if let Arg::List(Some(list)) = values[*param]
                 && list.len() as u64 > budgets.in_list
             {
-                let _ = col;
                 return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
             }
         }
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }
-        // The values the execution keeps: lists normalized for the column of their first `in` (CU7).
-        let mut kept: Vec<Arg> = values.into_iter().cloned().collect();
-        for (col, param, _) in &lists {
-            if let Arg::List(Some(list)) = &mut kept[*param] {
-                *list = normalize_list(&bound.columns[*col].kind, std::mem::take(list));
+        // The list of each `in`, normalized for its own column (CU7).
+        let mut in_values = vec![None; bound.lists];
+        for (col, param, slot, _) in &lists {
+            if let Arg::List(Some(list)) = values[*param] {
+                in_values[*slot] = Some(normalize_list(&bound.columns[*col].kind, list.clone()));
             }
         }
+        let kept: Vec<Arg> = values.into_iter().cloned().collect();
         let control = Control::new(
             start,
             budgets,
@@ -307,6 +310,7 @@ impl Statement {
         let exec = Execution {
             bound: Arc::clone(bound),
             args: kept,
+            lists: in_values,
             source: source(&compiled.access, std::rc::Rc::clone(&table)),
             columns: Columns::Table,
             ordered: false,
@@ -363,14 +367,15 @@ fn compile(query: &Query, schema: &TableSchema, prefix: &str) -> Result<Compiled
     })
 }
 
-/// The `in` expressions of a predicate: their column, their parameter and their path.
-fn in_lists(pred: &Pred, out: &mut Vec<(usize, usize, Box<str>)>) {
+/// The `in` expressions of a predicate: their column, their parameter, their slot and their path.
+fn in_lists(pred: &Pred, out: &mut Vec<(usize, usize, usize, Box<str>)>) {
     match pred {
-        Pred::In { col, param, path } => {
-            if !out.iter().any(|(_, p, _)| p == param) {
-                out.push((*col, *param, path.clone()));
-            }
-        }
+        Pred::In {
+            col,
+            param,
+            list,
+            path,
+        } => out.push((*col, *param, *list, path.clone())),
         Pred::Not(arg) => in_lists(arg, out),
         Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_lists(a, out)),
         Pred::Cmp { .. } | Pred::IsNull { .. } => {}

@@ -673,9 +673,6 @@ impl<'s> WriteTransaction<'s> {
         })
     }
 
-    /// The state of the table of `table`. Fails with misuse for a handle of another transaction and with not found
-    /// once the table was deleted, without reading anything (A7, E17).
-    /// Fails with misuse for a handle of another transaction, without looking at the table (E17).
     /// Runs `f` on the current schema of `table`, without copying it (for the queries), with the failures of
     /// [`table_schema`](Self::table_schema).
     pub(crate) fn with_table_schema<R>(
@@ -687,6 +684,9 @@ impl<'s> WriteTransaction<'s> {
         Ok(f(&state.schema))
     }
 
+    /// The state of the table of `table`. Fails with misuse for a handle of another transaction and with not found
+    /// once the table was deleted, without reading anything (A7, E17).
+    /// Fails with misuse for a handle of another transaction, without looking at the table (E17).
     pub(super) fn check_write_table(&self, table: &WriteTable<'_>) -> Result<()> {
         if table.serial == self.serial {
             Ok(())
