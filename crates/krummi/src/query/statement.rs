@@ -123,11 +123,19 @@ fn open<'t>(
     query: &Query,
     pinned: Option<u64>,
 ) -> Result<Box<dyn TableAccess<'t> + 't>> {
+    // A pinned table that is gone, also when another kind of object now has its name, is a different schema (CU13).
     match tx.table(&query.table) {
-        Err(error) if error.kind() == ErrorKind::TreeNotFound => match pinned {
-            Some(id) => Err(check_bind(&query.table, id, &[], None).expect_err("no table")),
-            None => Err(error),
-        },
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::TreeNotFound | ErrorKind::DifferentTreeType
+            ) =>
+        {
+            match pinned {
+                Some(id) => Err(check_bind(&query.table, id, &[], None).expect_err("no table")),
+                None => Err(error),
+            }
+        }
         other => other,
     }
 }

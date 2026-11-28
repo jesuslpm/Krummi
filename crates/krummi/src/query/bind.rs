@@ -271,6 +271,10 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         .iter()
         .map(|col| (col.name.clone(), columns[position(col)].id))
         .collect();
+    // Rows without `project` return every column: each is used, and its identity pinned (CS5).
+    if matches!(query.chain.output, Output::Rows { project: None, .. }) {
+        used.extend(columns.iter().map(|c| (c.name.clone(), c.id)));
+    }
     used.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     used.dedup();
     let mut lists = 0;

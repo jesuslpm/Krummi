@@ -447,7 +447,17 @@ impl Reader<'_> {
             used.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             used.dedup();
             let pinned: Vec<&str> = bind.columns.iter().map(|(n, _)| n.as_str()).collect();
-            if used != pinned {
+            // Rows without `project` use every column of the table, which only the catalog knows: the structure phase
+            // requires the columns the document names, and binding checks the identity of every pinned one (CS5).
+            let every = chain
+                .as_ref()
+                .is_some_and(|c| matches!(c.output, Output::Rows { project: None, .. }));
+            let fits = if every {
+                used.iter().all(|u| pinned.contains(u))
+            } else {
+                used == pinned
+            };
+            if !fits {
                 self.fault(
                     bind.at.order,
                     DocumentCode::InvalidBind,

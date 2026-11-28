@@ -438,3 +438,82 @@ fn ac_cs4_a_lost_deferred_commit_and_later_changes_fail_with_different_schema() 
         .unwrap();
     assert!(rows(&mut cursor).is_empty());
 }
+
+#[test]
+fn ac_cs4_a_bound_table_replaced_by_a_tree_fails_with_different_schema() {
+    const SCAN: &str = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
+    let store = numbers(3);
+    let statement = {
+        let read = store.read().unwrap();
+        krummi_query::prepare(&read, SCAN).unwrap()
+    };
+    let bound = krummi_query::validate(&store.read().unwrap(), SCAN).unwrap();
+    change(&store, |w| {
+        w.delete_table("t").unwrap();
+        w.open_tree_with("t", krummi::OpenMode::CreateNew).unwrap();
+    });
+    let read = store.read().unwrap();
+    let error = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+    let error = krummi_query::prepare(&read, &bound).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+    // Unbound, the name is opened as it is: a tree is not a table.
+    let error = krummi_query::prepare(&read, SCAN).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentTreeType);
+}
+
+#[test]
+fn ac_cs4_an_implicit_projection_pins_every_column_it_returns() {
+    const SCAN: &str = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
+    let store = numbers(3);
+    let statement = {
+        let read = store.read().unwrap();
+        krummi_query::prepare(&read, SCAN).unwrap()
+    };
+    let bound = krummi_query::validate(&store.read().unwrap(), SCAN).unwrap();
+    // Every column the scan returns is pinned, with its identity.
+    let doc: serde_json::Value = serde_json::from_str(&bound).unwrap();
+    let pinned = doc["bind"]["columns"].as_object().unwrap();
+    assert_eq!(pinned.len(), 3, "{bound}");
+    change(&store, |w| {
+        let table = w.open_table("t").unwrap();
+        w.drop_column(&table, "n").unwrap();
+        w.add_column(&table, &Column::new("n", ColumnType::String))
+            .unwrap();
+    });
+    let read = store.read().unwrap();
+    let error = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+    let error = krummi_query::prepare(&read, &bound).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+}
+
+#[test]
+fn ac_cs4_a_column_added_after_an_implicit_projection_is_bound_again_and_returned() {
+    const SCAN: &str = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
+    let store = numbers(3);
+    let statement = {
+        let read = store.read().unwrap();
+        krummi_query::prepare(&read, SCAN).unwrap()
+    };
+    let bound = krummi_query::validate(&store.read().unwrap(), SCAN).unwrap();
+    change(&store, |w| {
+        let table = w.open_table("t").unwrap();
+        w.add_column(&table, &Column::new("extra", ColumnType::Bool))
+            .unwrap();
+    });
+    let read = store.read().unwrap();
+    let mut cursor = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .unwrap();
+    assert_eq!(cursor.columns().len(), 4);
+    assert_eq!(rows(&mut cursor).len(), 3);
+    let again = krummi_query::prepare(&read, &bound).unwrap();
+    assert_eq!(again.columns().len(), 4);
+}
