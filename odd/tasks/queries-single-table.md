@@ -63,7 +63,7 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
 | T4 | S1: executor and cursor without the planner (full scan, filter, sort in memory, top-k, limit, project, aggregates with exact sums), AC-CU4â€“AC-CU7, AC-CU11, AC-CS8, AC-CS10 | inline | pending | |
 | T5 | S1: limits, cancellation, deadlines, rows examined, `in` budget, options at open, prepare and execute (CU14, CU16), AC-CU12, AC-CS6 | inline | pending | |
 | T6 | S1: spill (CU17, CU18, P3, IX2), AC-CU8, AC-CU13 | inline | pending | |
-| T7 | S1: planner, plan cache, re-planning (CU21, CS5), AC-CU15, AC-CU17, AC-CS1, AC-CS4, AC-CS5 | inline | pending | |
+| T7 | S1: planner, plan cache, re-planning (CU21, CS5), AC-CU15, AC-CU17, AC-CS1, AC-CS4, AC-CS5 | inline | planner, cache, AC-CU15 and AC-CS1 done; AC-CU17, AC-CS4, AC-CS5 pending | `5850284` |
 | T8 | S1: statements across transactions and stores, invalidation (CU13, CU14), AC-CU10, AC-CS11, AC-CS13 | inline | pending | |
 | T9 | S1: fluent API, `store/1`, validate without executing, JSON Schemas (CU1, CU20), AC-CU3, AC-CU14, AC-CS14 | inline | pending | |
 | T10 | S1: fuzzing as a property test (AC-CS3, CU23) | inline | pending | |
@@ -108,3 +108,16 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h â€
     the caller's limits (fixed next: per budget, the document's, else the caller's, else the store's); R2 budget names
     in three places, argument validation in two, magic budgets of `set_args`, two misleading doc comments (fixed
     next); R3 value forms and API untested (T3's ACs).
+- **L7** â€” `f38bf0e..5850284` (the advisory fixes `692872c` and the planner `5850284`, 2,775 lines), four lenses,
+  lineage of `review.py` run `r7`: approved and acknowledged. AC-CS1 passed at its first run: 10,000 generated queries,
+  every alternative equal to the full scan (4.7 s). Advisories, fixed in the next commit unless said: R4/R3 a union
+  charges memory for repeated rows (fixed: only kept keys); R4/R3/R2 the planning budget was checked only between
+  candidates and did not count the values of `in` lists, nor noticed a cancellation or deadline while estimating (fixed:
+  one unit per estimate, checked with the cancellation and the deadline before each, the rest of an `in` prefix
+  extrapolated); R2 the moved doc comment of `check_write_table` still described `live_table` (fixed); R2 a doc comment
+  of `Candidate` (fixed); R3 `set_args` took the document budgets (fixed: none applies to values); R3 prepare checked
+  its budgets after the references (fixed: options first, CU14's order); R3 untested fixes (tests added in
+  `tests/regressions.rs`); R3 the random test skipped every document error (fixed: only `unused_param`); R3 the limits'
+  forms (dismissed: `values::read` takes a `u64` only from a JSON string without sign or leading zeros; test added);
+  R4 a union or intersection can fail with a tight memory budget where the full scan does not (accepted: what counts as
+  an execution's memory is left to the implementation, CS8; their key sets count, so that memory stays bounded).

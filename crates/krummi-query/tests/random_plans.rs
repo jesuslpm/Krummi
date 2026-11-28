@@ -406,7 +406,13 @@ fn ac_cs1_every_alternative_of_generated_queries_is_admissible() {
         let statement = match krummi_query::prepare(&read, &g.doc) {
             Ok(statement) => statement,
             // A parameter declared and not used, when a limit was dropped, is not a query to compare.
-            Err(error) if error.query().is_some_and(|q| q.code.is_some()) => continue,
+            Err(error)
+                if error
+                    .query()
+                    .is_some_and(|q| q.code == Some(krummi::DocumentCode::UnusedParam)) =>
+            {
+                continue;
+            }
             Err(error) => panic!("{error}: {}", g.doc),
         };
         generated += 1;

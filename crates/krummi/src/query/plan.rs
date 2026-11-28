@@ -116,8 +116,7 @@ impl Access {
     }
 }
 
-/// A candidate of the planner: its path, whether it gives the order of the sort keys, and whether it is certainly the
-/// best when it applies.
+/// A candidate of the planner: its path, and whether it gives the order of the sort keys.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Candidate {
     pub access: Access,
@@ -799,14 +798,35 @@ pub struct Considered {
     pub chosen: bool,
 }
 
-/// The rows a keyed path reads, from the estimates of 7.3, and the estimates it made.
+/// The work of a planning (CU16): estimates made, each one unit, against its budget; and the execution's control, so
+/// that a cancellation or a deadline is noticed between estimates, which may wait for a sample (ST3).
+pub(crate) struct Planning<'c> {
+    pub work: u64,
+    pub budget: u64,
+    pub control: &'c Control,
+}
+
+impl Planning<'_> {
+    /// Counts one estimate: whether the budget allows it, after checking the cancellation and the deadline.
+    fn allow(&mut self) -> Result<bool> {
+        self.control.check()?;
+        if self.work >= self.budget {
+            return Ok(false);
+        }
+        self.work += 1;
+        Ok(true)
+    }
+}
+
+/// The rows a keyed path reads, from the estimates of 7.3. Past the planning budget, the prefixes not estimated count
+/// as the average of those that were.
 fn estimate_rows(
     k: &Keyed,
     ranges: &Ranges,
     table: &dyn TableAccess<'_>,
     names: &[String],
     rows: f64,
-    work: &mut u64,
+    planning: &mut Planning<'_>,
 ) -> Result<f64> {
     if rows == 0.0 {
         return Ok(0.0);
@@ -815,8 +835,12 @@ fn estimate_rows(
     let used = ranges.prefixes.first().map_or(0, Vec::len);
     if used > 0 {
         let mut total = 0.0;
+        let mut estimated = 0usize;
         for prefix in &ranges.prefixes {
-            *work += 1;
+            if !planning.allow()? {
+                break;
+            }
+            estimated += 1;
             let pairs: Vec<(&str, Value<'_>)> = prefix
                 .iter()
                 .enumerate()
@@ -830,12 +854,13 @@ fn estimate_rows(
             };
             total += table.estimate(&condition)?.rows;
         }
-        fraction = (total / rows).min(1.0);
+        let estimated = estimated.max(1) as f64;
+        fraction = (total / estimated * ranges.prefixes.len() as f64 / rows).min(1.0);
     }
     if used < k.key.len()
         && (!matches!(ranges.lower, Bound::Unbounded) || !matches!(ranges.upper, Bound::Unbounded))
+        && planning.allow()?
     {
-        *work += 1;
         let column = names[k.key[used].0].as_str();
         let range = table.estimate(&Condition::Range {
             column,
@@ -865,7 +890,7 @@ pub(crate) fn choose(
     table: &dyn TableAccess<'_>,
     args: &[Arg],
     lists: &[Option<Vec<Value<'static>>>],
-    planning: u64,
+    planning: &mut Planning<'_>,
     forced: Option<usize>,
 ) -> Result<Chosen> {
     let kinds: Vec<ColumnKind> = bound.columns.iter().map(|c| c.kind).collect();
@@ -934,34 +959,33 @@ pub(crate) fn choose(
             None => {
                 // The costs, from the estimates.
                 let rows = table.row_count()? as f64;
-                let mut work = 0u64;
                 let mut best = (0, f64::INFINITY);
                 for (i, c) in candidates.list.iter().enumerate() {
                     let cost = match options[i].0 {
                         Some(cost) => cost,
-                        None if work >= planning && i > 0 => continue,
+                        None if planning.work >= planning.budget && i > 0 => continue,
                         None => {
                             let read = match &c.access {
                                 Access::FullScan { .. } => rows * ROW,
                                 Access::Keyed(k) => {
-                                    keyed_cost(k, &options[i].1[0], table, &names, rows, &mut work)?
+                                    keyed_cost(k, &options[i].1[0], table, &names, rows, planning)?
                                 }
                                 Access::Union(ks) => {
                                     let mut sum = 0.0;
                                     for (k, r) in ks.iter().zip(&options[i].1) {
-                                        sum += keyed_cost(k, r, table, &names, rows, &mut work)?;
+                                        sum += keyed_cost(k, r, table, &names, rows, planning)?;
                                     }
                                     sum
                                 }
                                 Access::Intersect(a, b) => {
-                                    keyed_cost(a, &options[i].1[0], table, &names, rows, &mut work)?
+                                    keyed_cost(a, &options[i].1[0], table, &names, rows, planning)?
                                         + keyed_cost(
                                             b,
                                             &options[i].1[1],
                                             table,
                                             &names,
                                             rows,
-                                            &mut work,
+                                            planning,
                                         )?
                                 }
                             };
@@ -1015,7 +1039,7 @@ fn keyed_cost(
     table: &dyn TableAccess<'_>,
     names: &[String],
     rows: f64,
-    work: &mut u64,
+    planning: &mut Planning<'_>,
 ) -> Result<f64> {
     if r.prefixes.is_empty() {
         return Ok(0.0);
@@ -1023,7 +1047,7 @@ fn keyed_cost(
     if r.points {
         return Ok(r.prefixes.len() as f64 * LOOKUP);
     }
-    let n = estimate_rows(k, r, table, names, rows, work)?;
+    let n = estimate_rows(k, r, table, names, rows, planning)?;
     let per = match (k.index, &k.covering) {
         (None, _) => ROW,
         (Some(_), Some(_)) => ENTRY,
@@ -1159,8 +1183,10 @@ impl<'t> Source<'t> for Union<'t> {
             match source.next(control)? {
                 Some(row) => {
                     let key = primary_key(&row, columns, &self.key);
-                    control.reserve(key.len() as u64 + 32)?;
-                    if self.seen.insert(key) {
+                    // Only the keys it keeps use memory: a row seen before costs nothing more.
+                    if !self.seen.contains(&key) {
+                        control.reserve(key.len() as u64 + 32)?;
+                        self.seen.insert(key);
                         return Ok(Some(owned_row(row, columns)));
                     }
                 }

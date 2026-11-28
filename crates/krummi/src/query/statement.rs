@@ -20,7 +20,9 @@ use super::cursor::{Cursor, Execution};
 use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
 use super::limits::{ExecuteOptions, PrepareLimits, QueryLimits, exceeded, names};
 use super::model::{Expr, Output, ParamType, Query, ScalarType};
-use super::plan::{Candidates, Considered, Source, candidates, choose, counts_rows, source};
+use super::plan::{
+    Candidates, Considered, Planning, Source, candidates, choose, counts_rows, source,
+};
 use super::sort::SpillPlace;
 
 /// What a store keeps for its queries: its identity, the count of its live statements and argument sets, and its
@@ -96,8 +98,9 @@ pub(crate) struct Compiled {
 #[derive(Debug)]
 pub struct Statement {
     store: u64,
-    /// The budget of its planning's work (CU16): estimates, and elements of `in` lists, past which the planner keeps
-    /// the best plan so far. The budgets of the document itself apply where it is read (`krummi-query`).
+    /// The budget of its planning's work (CU16): the estimates it makes, one for each value of an `in` list in a
+    /// path's prefix, past which the planner keeps the best plan so far. The budgets of the document itself apply where
+    /// it is read (`krummi-query`).
     planning: u64,
     query: Query,
     prefix: Box<str>,
@@ -184,10 +187,10 @@ impl Statement {
         limits: &PrepareLimits,
     ) -> Result<Statement> {
         let shared = tx.queries();
+        let budgets = shared.limits.document(limits)?;
         check_refs(&query, prefix)?;
         let pinned = query.bind.as_ref().map(|b| b.table);
         let table = open(tx, &query, pinned)?;
-        let budgets = shared.limits.document(limits)?;
         let compiled = compile(shared, &query, &*table.schema()?, prefix)?;
         drop(table);
         Ok(Statement {
@@ -350,6 +353,11 @@ impl Statement {
         let chosen = if row_count.is_some() {
             None
         } else {
+            let mut planning = Planning {
+                work: 0,
+                budget: self.planning,
+                control: &control,
+            };
             let chosen = choose(
                 &compiled.candidates,
                 bound,
@@ -357,7 +365,7 @@ impl Statement {
                 &*table,
                 &kept,
                 &in_values,
-                self.planning,
+                &mut planning,
                 forced,
             )
             .map_err(|e| control.store_error(e))?;

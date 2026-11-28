@@ -240,12 +240,14 @@ pub fn execute<'t>(
 
 /// Sets `args` from a JSON array of values (the form of `args` in `execution/1`), each at `/args/i` in its errors.
 pub fn set_args(args: &mut Args, values: impl AsRef<[u8]>) -> Result<()> {
-    // The values have the default budget of a document's size; the nodes, parameters and planning of a query do not
-    // apply to them, and their nesting has the JSON ceiling.
+    // The values are no query document: no budget of a document applies to them (a list for `in` may be long), and
+    // their nesting has only the JSON ceiling.
     let budgets = DocumentBudgets {
+        document_bytes: u64::MAX,
+        depth: u64::MAX,
         nodes: u64::MAX,
         params: u64::MAX,
-        ..QueryLimits::default().document(&PrepareLimits::default())?
+        planning: 0,
     };
     let node = read::parse(values.as_ref(), &budgets)?;
     let Json::Array(items) = &node.value else {
