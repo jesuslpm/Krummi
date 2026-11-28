@@ -366,3 +366,75 @@ fn ac_cs4_a_statement_prepared_in_a_write_follows_its_changes_commit_and_abort()
         }
     }
 }
+
+/// The files of `from`, without its subfolders, copied into a new temporary folder.
+fn copy_files(from: &std::path::Path) -> tempfile::TempDir {
+    let to = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), to.path().join(entry.file_name())).unwrap();
+        }
+    }
+    to
+}
+
+#[test]
+fn ac_cs4_a_lost_deferred_commit_and_later_changes_fail_with_different_schema() {
+    use krummi_pager::testing::{self as faults, Model};
+    const U: &str = r#"{"krummi":"query/1","table":"u","params":[],"root":{"op":"scan"}}"#;
+    const T: &str = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
+    let create_u = |w: &mut krummi::WriteTransaction<'_>| {
+        let schema = Schema::new(vec![Column::new("k", ColumnType::I64).not_null()], &["k"]);
+        w.open_table_with("u", TableMode::CreateNew(&schema))
+            .unwrap();
+    };
+    // The starting state: `t`, durable, in a closed store.
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(folder.path(), &krummi::StoreOptions::default()).unwrap();
+    change(&store, |w| {
+        let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
+        w.open_table_with("t", TableMode::CreateNew(&schema))
+            .unwrap();
+    });
+    store.close().unwrap();
+    let start = copy_files(folder.path());
+    // A deferred commit creates `u`; the next write binds a document to it and one to `t`.
+    faults::reset();
+    faults::start_recording();
+    let store = Store::open(folder.path(), &krummi::StoreOptions::default()).unwrap();
+    let cut = faults::recorded_len();
+    let mut write = store.write().unwrap();
+    create_u(&mut write);
+    write.commit_deferred().unwrap();
+    let write = store.write().unwrap();
+    let bound_u = krummi_query::validate(&write, U).unwrap();
+    let bound_t = krummi_query::validate(&write, T).unwrap();
+    write.abort();
+    let ops = faults::take_recording();
+    faults::reset();
+    drop(store);
+    // A crash that loses the deferred commit: what the folder keeps of the operations before it.
+    faults::materialize(&ops, cut, folder.path(), start.path(), Model::Written);
+    let store = Store::open(start.path(), &krummi::StoreOptions::default()).unwrap();
+    assert_eq!(
+        store.read().unwrap().open_table("u").err().unwrap().kind(),
+        ErrorKind::TreeNotFound
+    );
+    // Then other changes: `u` created again, with identities of its own.
+    change(&store, create_u);
+    let read = store.read().unwrap();
+    let error = krummi_query::prepare(&read, &bound_u).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+    let execution = format!(r#"{{"krummi":"execution/1","statement":{bound_u},"args":[]}}"#);
+    let error = krummi_query::execute(&read, &execution, &ExecuteOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::DifferentSchema);
+    // What the crash kept is unchanged: the document bound to `t` still runs.
+    let statement = krummi_query::prepare(&read, &bound_t).unwrap();
+    let mut cursor = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .unwrap();
+    assert!(rows(&mut cursor).is_empty());
+}

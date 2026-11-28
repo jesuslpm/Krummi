@@ -1,0 +1,207 @@
+//! AC-CS6's counting allocator (CS8 of the queries PRD: Krummi does not allocate memory in proportion to a size it has
+//! not checked): each budget that fails is passed by far, and the allocations of the failing call, counted by a test
+//! allocator, stay far below what the size asked for would take. The document's size is checked before any reading;
+//! its nodes and parameters are counted on the JSON tree that the checked size bounds; an `in` list is checked before
+//! it is copied; and an execution's memory, spill and rows examined fail at their budget, not at the table's size.
+//! The intervals of plans are 17.2's. One test, in a binary of its own, so that no other test allocates meanwhile.
+
+mod support;
+
+use krummi::query::{ExecutionLimits, PrepareLimits};
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, DocumentCode, ErrorKind, Schema, Store, StoreOptions, TableMode};
+use krummi_pager::testing::{Counted, CountingAllocator};
+use krummi_query::ExecuteOptions;
+use support::{numbers, s};
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator::new();
+
+const MIB: usize = 1 << 20;
+
+fn limits(limits: ExecutionLimits) -> ExecuteOptions {
+    ExecuteOptions {
+        limits,
+        ..ExecuteOptions::default()
+    }
+}
+
+/// The kind of the error of the first batch, or of the execution, of `statement` with `options`, with what it allocated.
+fn failure(
+    read: &krummi::ReadTransaction<'_>,
+    statement: &krummi_query::Statement,
+    args: &krummi_query::Args,
+    options: &ExecuteOptions,
+) -> (krummi::Error, Counted) {
+    let (error, counted) = ALLOCATOR.count(|| {
+        let mut cursor = statement.execute(read, args, options)?;
+        loop {
+            if cursor.next_batch()?.is_empty() {
+                return Ok(());
+            }
+        }
+    });
+    (error.expect_err("the budget fails"), counted)
+}
+
+/// A store on disk with `rows` rows of `t (id i64 key, k i64, pad string)`, each with 200 bytes of padding.
+fn padded(folder: &std::path::Path, rows: i64) -> Store {
+    let store = Store::open(folder, &StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("k", ColumnType::I64),
+            Column::new("pad", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..rows {
+        write
+            .insert_row(
+                &table,
+                &[
+                    ("id", Value::I64(id)),
+                    ("k", Value::I64((id * 7_919) % rows)),
+                    ("pad", s(&format!("{id:0200}"))),
+                ],
+            )
+            .unwrap();
+    }
+    write.commit().unwrap();
+    store
+}
+
+#[test]
+fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
+    let store = numbers(100_000);
+    let read = store.read().unwrap();
+    let code = |e: &krummi::Error| e.query().and_then(|q| q.code);
+
+    // A document of 32 MiB against the default 1 MiB: refused before it is read.
+    let big = format!(
+        r#"{{"krummi":"query/1","table":"t","params":[],"root":{{"op":"scan"}}}}{}"#,
+        " ".repeat(32 * MIB)
+    );
+    let (error, counted) = ALLOCATOR.count(|| krummi_query::prepare(&read, &big).err().unwrap());
+    assert_eq!(code(&error), Some(DocumentCode::TooLarge));
+    assert!(counted.peak < 64 << 10, "document_bytes: {counted:?}");
+
+    // 50,000 nodes against the default 4,096, and 50,000 parameters against the default 1,024 (each used by its own
+    // `eq`, with the nodes at their hard maximum), in documents within a size budget of 64 MiB: what they allocate is
+    // the JSON tree, bounded by the document's checked size (about 23 times it, measured), not a model of every node or
+    // parameter.
+    let filter = |params: usize, eqs: &[String]| {
+        let declared = vec![r#"{"type":"i32"}"#; params].join(",");
+        let eqs = eqs.join(",");
+        format!(
+            r#"{{"krummi":"query/1","table":"t","params":[{declared}],"root":{{"op":"filter","predicate":{{"op":"or","args":[{eqs}]}},"input":{{"op":"scan"}}}}}}"#
+        )
+    };
+    let eq = |p: usize| format!(r#"{{"op":"eq","col":"n","value":{{"param":{p}}}}}"#);
+    let nodes = filter(1, &vec![eq(0); 50_000]);
+    let params = filter(50_000, &(0..50_000).map(eq).collect::<Vec<_>>());
+    let wide = |nodes| PrepareLimits {
+        document_bytes: Some(64 * MIB as u64),
+        nodes,
+        ..PrepareLimits::default()
+    };
+    for (what, doc, limits, expected) in [
+        ("nodes", &nodes, wide(None), DocumentCode::TooManyNodes),
+        (
+            "params",
+            &params,
+            wide(Some(65_536)),
+            DocumentCode::TooManyParams,
+        ),
+    ] {
+        let (error, counted) = ALLOCATOR.count(|| {
+            krummi_query::prepare_with(&read, doc, &limits)
+                .err()
+                .unwrap()
+        });
+        assert_eq!(code(&error), Some(expected), "{what}");
+        assert!(counted.peak < 32 * doc.len(), "{what}: {counted:?}");
+    }
+
+    // A list of 1,000,000 values against the default `in` budget of 10,000: refused before it is normalized or copied.
+    let statement = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}}],"root":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let mut args = statement.args();
+    args.set_list(0, Some((0..1_000_000).map(Value::I64).collect()))
+        .unwrap();
+    let (error, counted) = failure(&read, &statement, &args, &ExecuteOptions::default());
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert!(counted.peak < 64 << 10, "in_list: {counted:?}");
+
+    // A sort of the 100,000 rows of a temporary store, which cannot spill, with a memory budget of 1 MiB, and a filter
+    // that no row passes with a budget of 1,000 rows examined: each fails near its budget.
+    let sort = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"sort","keys":[{"col":"name","desc":true}],"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let (error, counted) = failure(
+        &read,
+        &sort,
+        &sort.args(),
+        &limits(ExecutionLimits {
+            memory_bytes: Some(MIB as u64),
+            ..ExecutionLimits::default()
+        }),
+    );
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert!(counted.peak < 2 * MIB, "memory_bytes: {counted:?}");
+    let none = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"}],"root":{"op":"filter","predicate":{"op":"lt","col":"n","value":{"param":0}},"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let mut args = none.args();
+    args.set(0, Value::I32(0)).unwrap();
+    let (error, counted) = failure(
+        &read,
+        &none,
+        &args,
+        &limits(ExecutionLimits {
+            rows_examined: Some(1_000),
+            ..ExecutionLimits::default()
+        }),
+    );
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert!(counted.peak < 256 << 10, "rows_examined: {counted:?}");
+    drop(read);
+
+    // A sort of 40,000 rows of 200 bytes on disk, with 256 KiB of memory and 1 MiB of spill: it fails at the spill
+    // budget with its memory near the memory budget.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = padded(tmp.path(), 40_000);
+    let read = store.read().unwrap();
+    let sort = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"sort","keys":[{"col":"k"}],"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let (error, counted) = failure(
+        &read,
+        &sort,
+        &sort.args(),
+        &limits(ExecutionLimits {
+            memory_bytes: Some(256 << 10),
+            spill_bytes: Some(MIB as u64),
+            ..ExecutionLimits::default()
+        }),
+    );
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        error.query().unwrap().found,
+        Some(krummi::Detail::text("spill_bytes"))
+    );
+    assert!(counted.peak < 2 * MIB, "spill_bytes: {counted:?}");
+}

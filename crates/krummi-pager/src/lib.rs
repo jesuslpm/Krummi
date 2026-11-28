@@ -4,6 +4,8 @@
 //! internal to the engine: applications use the `krummi` crate.
 
 mod checked;
+#[cfg(feature = "test-hooks")]
+mod counting;
 mod error;
 pub mod format;
 mod journal;
@@ -42,6 +44,7 @@ pub use temp::TEMP_DIR;
 #[cfg(feature = "test-hooks")]
 pub mod testing {
     pub use crate::checked::with_checked_slots;
+    pub use crate::counting::{Counted, CountingAllocator};
     pub use crate::journal::entry_sizes;
     pub use crate::remembered::with_remembered_commits_failing;
     pub use crate::sort::testing::with_altered_sort_files;
