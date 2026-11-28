@@ -46,3 +46,8 @@
 2026-11-28T19:17:01+00:00	mark	checks	T13 final checks
 2026-11-28T19:17:10+00:00	bg-start	checks	cargo test --workspace 0bff4e8
 2026-11-28T19:32:24+00:00	bg-end	checks	cargo test --workspace 0bff4e8
+2026-11-28T19:32:34+00:00	mark	review	T13 Codex
+2026-11-28T19:32:41+00:00	bg-start	review	codex-R1
+2026-11-28T19:44:43+00:00	bg-end	review	codex-R1
+2026-11-28T20:04:38+00:00	bg-start	review	RDD 5107813..HEAD (Codex R1 fixes)
+2026-11-28T20:07:22+00:00	bg-end	review	RDD 5107813..HEAD (Codex R1 fixes)

@@ -224,3 +224,17 @@ branch, left unmerged). Test runner: `cargo test --workspace`. Estimate: 24 h �
     pending in the closing report).
 - **L16** — Final checks at `0bff4e8`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D
   warnings` clean; `cargo test --workspace` 1,478 passed, 0 failed, 38 ignored (`work/test-ws-final.txt`).
+- **L17** — Codex code review, round 1 ([report](../../docs/reviews/queries-single-table/2026-11-28-code.md),
+  [resolutions](../../docs/reviews/queries-single-table/2026-11-28-code-resolutions.md)): changes requested, R1–R7
+  (two blockers, four major, one minor), all verified and fixed test first: R1 and R5 in `5fdc04f`, R4 in `5c843fa`,
+  R7 in `f5a8645` (L11's numbering superseded: constants in the order of their calls), R2, R3 and R6 in `06860d6` (one
+  ODD Worker, opus, high; writer reason: a parallel unit in the sort while the parent fixed the others inline). RDD of
+  `5107813..341a975` (1,189 lines, `under_budget`, reviewed for the closing rule), four lenses, lineage
+  `review-830f1fc443727a5b`: approved and acknowledged; fixed in `afb010d` (fluent API's numbered calls tagged, an
+  aggregate built after a limit tested) and `45c100b` (the sort in place with one scratch buffer, whose slot each row's
+  admitted cost includes, so a spill or top-k cut never passes the budget; an aggregate row has its own `RawRow`
+  variant); dismissed: the sorter's accounting after a failed `cut` (a failed cursor is `Stage::Failed` and never
+  resumes, `cursor.rs` `next_batch`). Observed and left open: a plain scan of a temporary store sometimes hands out
+  whole leaves (37 rows each) at other addresses than `get_row` while other tests run, likely a page served from an
+  engine buffer; the R3 tests require more than half the rows to share the page's address, which the old sort (0)
+  fails.
