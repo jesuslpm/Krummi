@@ -176,6 +176,14 @@ their name and their type; and the **type** of a tree is normal, multi-value or 
 - *B3: sequences share the catalog like tables; the list of tree types does not change (E14).*
 - *B7: the precedence of E17 of 7.1 applies to table and sequence operations.*
 
+*Annotations of 2026-11-28 from the leaf split after the new entry
+([trees-split-after-new-entry.prd.en.md](trees-split-after-new-entry.prd.en.md)):*
+
+- *B2: that change is not one of the child PRDs of the partition and does not count for the closing of the module.*
+- *Left to the implementation: the split policy of the leaves of normal trees stays left to the implementation,
+  except the cut after the new entry of an ascending series, which its decisions Z1 and Z2 fix once it is
+  implemented. That PRD is parked as a possible future improvement and changes nothing until then.*
+
 ### Starting state
 
 Verified on 2026-10-24 in the code and in the Voron reference collected by the parent:

@@ -179,6 +179,14 @@ En este documento, un **árbol** es una colección con nombre de entradas ordena
 - *B3: las secuencias comparten el catálogo como las tablas; la lista de tipos de árbol no cambia (E14).*
 - *B7: la precedencia de E17 de 7.1 vale para las operaciones de tablas y secuencias.*
 
+*Anotaciones del 2026-11-28 desde la división de hojas después de la entrada nueva
+([trees-split-after-new-entry.prd.md](trees-split-after-new-entry.prd.md)):*
+
+- *B2: ese cambio no es uno de los PRD hijos del reparto ni cuenta para el cierre del módulo.*
+- *Dejado a la implementación: la política de división de las hojas de los árboles normales sigue dejada a la
+  implementación salvo el corte después de la entrada nueva de una serie ascendente, que fijan sus decisiones Z1 y
+  Z2 cuando se implemente. Ese PRD está aparcado como posible mejora futura y hasta entonces no cambia nada.*
+
 ### Estado de partida
 
 Verificado el 2026-10-24 en el código y en la referencia de Voron que recoge el padre:
