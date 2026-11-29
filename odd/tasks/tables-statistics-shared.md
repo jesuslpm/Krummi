@@ -164,3 +164,13 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
 - **L19** — Codex follow-up R5 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-05.md)):
   `approved`, R3 verified resolved, no open findings and no product questions. The loop ends after five rounds, with R1
   to R4 verified resolved.
+- **L20** — Last-slice RDD review of `e941738..5df733c` (lineage `review-e5b9826978bf6d42`), risk medium, consent
+  granted, lenses resilience and reliability: approved and acknowledged. Findings, all advisory:
+  - R3-room-leak-on-write-row-count-error (WARNING) and R4-write-room-not-released-on-row-count-error (SUGGESTION),
+    the same point from both lenses: a write's row count failed after its room was reserved and left the room
+    counted. Fixed in `251c4e6`: the row count comes first.
+  - R3-write-reservation-oom-untested (WARNING): fixed in `251c4e6` by
+    `ac_ec6_a_write_without_room_to_keep_a_sample_fails` (out of memory, no sample, the commit fails).
+  - R3-concurrent-room-untested (SUGGESTION): left as a follow-up. The accounting of two rooms at once is pinned by
+    `ac_ec6_a_sample_keeps_its_room_before_sharing`, and the race between two threads by Codex's probe in
+    [round 5](../../docs/reviews/tables-statistics-shared/2026-11-29-code-05.md).
