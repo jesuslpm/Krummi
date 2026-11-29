@@ -275,7 +275,7 @@ fn a_read_that_unwinds_leaves_no_read_in_progress() {
 }
 
 /// Codex R1 (EC2): what a durable commit saved, shared once it is durable, brings back nothing that a later commit
-/// removed in between, and does not replace newer statistics a later commit saved.
+/// removed or emptied in between, and does not replace newer statistics a later commit saved.
 #[test]
 fn a_durable_commit_shares_late_behind_later_commits() {
     use std::sync::Arc;
@@ -318,6 +318,20 @@ fn a_durable_commit_shares_late_behind_later_commits() {
     assert!(
         !memory.state().slots.contains_key(&(table, target)),
         "removed"
+    );
+
+    let memory = StatsMemory::default();
+    let durable = saved(40);
+    memory.commit(&durable, 9, false);
+    let emptied = Retired {
+        tables: vec![(table, 50)],
+        ..Retired::default()
+    };
+    memory.commit(&emptied, 10, true);
+    memory.share_saved(&durable);
+    assert!(
+        !memory.state().slots.contains_key(&(table, target)),
+        "emptied"
     );
 }
 
