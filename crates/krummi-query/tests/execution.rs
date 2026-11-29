@@ -135,8 +135,9 @@ fn ac_cu11_ac_cu16_after_an_error_or_a_cancellation_every_read_is_misuse_and_a_l
 
 #[test]
 fn a_far_deadline_does_not_end_the_execution() {
-    // CU16: a deadline of `u64::MAX` milliseconds reads every row; the clocks of Windows and Linux hold it, so the case of
-    // one they cannot hold, which counts as none, does not arise with them.
+    // CU16: a deadline of `u64::MAX` milliseconds does not end the execution early. It only checks that: the clocks of
+    // Windows and Linux hold such a deadline, so it does not reach the branch where one the clock cannot hold counts as
+    // none, which no test covers.
     let store = numbers(100);
     let statement = prepare(&store, SCAN);
     let args = statement.args();
