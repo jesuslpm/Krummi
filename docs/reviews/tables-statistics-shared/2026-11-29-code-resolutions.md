@@ -154,3 +154,54 @@ Status: claimed, unverified until a follow-up review.
 
 - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - `cargo test --workspace` at `4bccad6`: 1520 passed, 0 failed, 38 ignored.
+
+## 2026-11-29 (verification, round 4)
+
+Follow-up [2026-11-29-code-04.md](2026-11-29-code-04.md), wrapper status `findings` (R3), `threadId`
+`01a22981-3322-7720-bd9f-4de6f9431385`. Per-ID outcome, quoted: R3 «A failed early reservation still discards the
+successful sample». The report confirms that the previous case is fixed: «This confirms the partial fix independently
+of the synthetic hooks».
+
+## 2026-11-29 (round 4)
+
+Artifact versions: reviewed fix range `8b056f1..2cf7b9d`; fix `877f36e`.
+
+### R3 — major: a failed early reservation still discards the successful sample
+
+Disposition: fixed. The report shows three paths:
+
+1. The early reservation and then the sharing fail.
+2. A write whose early reservation fails alone. It is a regression of `4bccad6`: its `if room` skipped keeping a sample
+   that was shared but too small for the write.
+3. Another estimate of the same read transaction takes the reserved room.
+
+All three are now closed.
+
+- **Before the sample.** The room is reserved before sampling, for the most statistics a sample of the table builds:
+  one per column and one per prefix of an index key (`most_statistics`). The reservation adds to the room of the
+  transaction's other samples in progress. `OwnStatistics` keeps that room next to the own map, under the same lock,
+  so no other sample can take it.
+- **When the room cannot be reserved.** The reservation is memory the sample needs. Without it, the estimate fails
+  with `ErrorKind::OutOfMemory` before sampling, and a write fails as for any failed sample (T11). This is the failure
+  the parent PRD gives a sample that runs out of memory (ST3). There is no sample to lose, and no path skips keeping a
+  sample once it was built.
+- **After sharing.** `keep_own` inserts the build's `Arc`s into the reserved room and allocates nothing, whether
+  sharing succeeded, failed or stayed too small.
+
+Tests:
+
+- `ac_ec6_a_sample_without_room_to_keep_it_runs_out_of_memory`: no room means out of memory and no sample. The next
+  estimate shares into failure and is kept: one sample for two estimates.
+- `ac_ec6_a_sample_keeps_its_room_before_sharing`: two reservations at once both fit, and keeping one does not change
+  the map's capacity.
+- `ac_ec3_a_shared_sample_too_small_for_a_write_is_its_own`: case 2 with the room reserved.
+
+Default taken, recorded in the execution log: an estimate that cannot reserve that room fails with out of memory
+instead of answering without keeping its sample.
+
+Status: claimed, unverified until a follow-up review.
+
+### Checks before the follow-up
+
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo test --workspace` at `877f36e`: 1521 passed, 0 failed, 38 ignored.

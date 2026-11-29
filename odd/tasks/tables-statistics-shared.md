@@ -154,3 +154,10 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   the sample was lost. Fixed in `4bccad6`: the room for the own statistics is reserved before sharing, so a sharing that
   runs out of memory keeps the sample with no allocation. Checks at `4bccad6`: fmt and clippy clean, `cargo test
   --workspace` 1520/0/38.
+- **L18** — Codex follow-up R4 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-04.md)):
+  `findings`. R3 was still open: an early reservation that failed lost the sample, and a write skipped keeping a shared
+  sample that was too small for it, a regression of `4bccad6`. Fixed in `877f36e`: the room for the own statistics is
+  reserved before the sample and counted with the other samples in progress (`OwnStatistics`), so keeping a sample
+  never allocates. Default taken (EC6, ST3): an estimate that cannot reserve that room fails with out of memory before
+  sampling, the failure the parent PRD gives a sample without memory, and in a write it is the write's failure (T11).
+  Checks at `877f36e`: fmt and clippy clean, `cargo test --workspace` 1521/0/38.
