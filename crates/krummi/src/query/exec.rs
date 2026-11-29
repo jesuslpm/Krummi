@@ -52,18 +52,17 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    /// The control of an execution with `budgets` that starts now, which reads the clock only for a deadline; one the
-    /// clock cannot hold counts as none (CU16).
+    /// The control of an execution with `budgets`, which ends at `deadline`, the one [`ExecutionBudgets::deadline`]
+    /// gave when the execution started.
     pub(crate) fn new(
+        deadline: Option<Instant>,
         budgets: ExecutionBudgets,
         cancel: Option<CancelToken>,
         scan_path: Arc<str>,
     ) -> Control {
         Control {
             cancel,
-            deadline: budgets
-                .deadline_ms
-                .and_then(|ms| Instant::now().checked_add(std::time::Duration::from_millis(ms))),
+            deadline,
             rows_limit: budgets.rows_examined,
             examined: 0,
             since_check: 0,

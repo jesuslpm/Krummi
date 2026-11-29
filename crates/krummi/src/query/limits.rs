@@ -161,6 +161,16 @@ pub struct ExecutionBudgets {
     pub in_list: u64,
 }
 
+impl ExecutionBudgets {
+    /// The deadline of an execution with these budgets that starts now, read from the clock only when they have one;
+    /// one the clock cannot hold counts as none (CU16).
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        self.deadline_ms.and_then(|ms| {
+            std::time::Instant::now().checked_add(std::time::Duration::from_millis(ms))
+        })
+    }
+}
+
 impl QueryLimits {
     /// Checks every budget against its maximum, when the store opens.
     pub fn check(&self) -> Result<()> {

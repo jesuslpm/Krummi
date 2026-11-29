@@ -211,4 +211,11 @@ code of one engine and depends on the previous one's measurement, so there are n
   the test requires one such path for every type, and fails when `exact_order` is always false, a mutation, reverted);
   R2-keyed-threshold-unexplained (the threshold replaced by a keyed path for every statement); R2-deadline-shadows-fn
   (`Control::new` computes the deadline from its budgets, so the two cannot drift); R2-case-doc-stale-field (fixed).
+- **L22** — RDD of `3633da1..6aa2b31` (71 changed lines; lenses readability, reliability): approved, lineage `review-0297eb13d52c037c`,
+  acknowledged and burned. R2-001 and R3-deadline-start-shifted (WARNING): folding the
+  deadline into `Control::new` had moved its start after `compiled_for`, which may bind the statement again and read the
+  catalog; it now starts right after the budgets resolve (`ExecutionBudgets::deadline`), before the binding, with only
+  in-memory checks of the call before it, in AC-CU10's order (store, values, options, then catalog). Fixed in the next
+  commit. R2-002 and R3-filtered-first-range-only (SUGGESTION): the execution and `Considered.filtered` now share
+  `needs_filter` over a path's ranges, a keyed path's single one.
 

@@ -1065,7 +1065,7 @@ pub(crate) fn choose(
         if take {
             return Ok(Chosen {
                 at,
-                filter: needs_filter(candidates, at, &r),
+                filter: needs_filter(candidates, at, std::slice::from_ref(&r)),
                 ranges: vec![r],
                 ordered: c.ordered,
                 considered: Vec::new(),
@@ -1197,10 +1197,7 @@ pub(crate) fn choose(
                 description: candidates.descriptions[i].clone(),
                 cost: options[i].0.unwrap_or(f64::NAN),
                 ordered: c.ordered,
-                filtered: options[i]
-                    .1
-                    .first()
-                    .is_none_or(|r| needs_filter(candidates, i, r)),
+                filtered: needs_filter(candidates, i, &options[i].1),
                 chosen: i == chosen,
             })
             .collect()
@@ -1210,20 +1207,19 @@ pub(crate) fn choose(
     let (_, ranges, ordered, _) = options.swap_remove(chosen);
     Ok(Chosen {
         at: chosen,
-        filter: ranges
-            .first()
-            .is_none_or(|r| needs_filter(candidates, chosen, r)),
+        filter: needs_filter(candidates, chosen, &ranges),
         ranges,
         ordered,
         considered,
     })
 }
 
-/// Whether an execution of the candidate at `at`, whose first ranges are `r`, filters its rows: unless it is keyed, it
-/// consumes every leaf of the predicate's top-level conjunction and `r` is exact.
-fn needs_filter(candidates: &Candidates, at: usize, r: &Ranges) -> bool {
-    match &candidates.list[at].access {
-        Access::Keyed(k) => !(k.consumed.len() == candidates.leaves && r.exact),
+/// Whether an execution of the candidate at `at`, with `ranges`, filters its rows: unless it is keyed, it consumes every
+/// leaf of the predicate's top-level conjunction and its ranges, the only ones a keyed path has, are exact. The
+/// execution and the test hook's list both answer with it.
+fn needs_filter(candidates: &Candidates, at: usize, ranges: &[Ranges]) -> bool {
+    match (&candidates.list[at].access, ranges) {
+        (Access::Keyed(k), [r]) => !(k.consumed.len() == candidates.leaves && r.exact),
         _ => true,
     }
 }
