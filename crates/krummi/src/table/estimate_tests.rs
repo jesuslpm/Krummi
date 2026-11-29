@@ -375,8 +375,8 @@ fn ac_ec6_a_sample_that_memory_cannot_share_is_its_own() {
     assert_eq!(store.statistics_work(), (false, 0, 0), "nothing to save");
 }
 
-/// RDD R3-004 (EC6): when memory runs out both to share a sample and to keep it as the transaction's own, each estimate
-/// still answers from the sample it built.
+/// RDD R3-004 (EC6): when memory runs out before sharing a sample, for the room to keep it as the transaction's own,
+/// and then to share it, each estimate still answers from the sample it built.
 #[test]
 fn ac_ec6_a_sample_that_memory_can_neither_share_nor_keep_serves_its_estimate() {
     use crate::table::value::Value;
@@ -427,4 +427,35 @@ fn a_durable_commit_shares_what_it_saved_after_its_own_emptying() {
         _ => None,
     };
     assert_eq!(shared, Some((50, true)));
+}
+
+/// Codex R3 (EC6, EC3): the room to keep a sample as the transaction's own is reserved before sharing it, so a sharing
+/// that runs out of memory keeps it with no further allocation: the next estimate, with memory back, does not sample.
+#[test]
+fn ac_ec6_a_sample_keeps_its_room_before_sharing() {
+    use crate::table::value::Value;
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    pair_table(&store, 0..100);
+    let read = store.read().unwrap();
+    let table = read.open_table("t").unwrap();
+    let built = read.build_statistics(&table, None).unwrap();
+    let mut own = super::PrivateStatistics::new();
+    assert!(store.shared().reserve_own(&built, &mut own));
+    let wanted = built.columns.len() + built.prefixes.len();
+    assert!(
+        own.capacity() - own.len() >= wanted,
+        "no allocation left to keep"
+    );
+
+    let condition = crate::Condition::Equal {
+        column: "n",
+        value: Value::I64(1),
+    };
+    let samples = store.statistics_samples();
+    store.shared().statistics.state().fail_share = true;
+    read.estimate(&table, &condition).unwrap();
+    read.estimate(&table, &condition).unwrap();
+    assert_eq!(store.statistics_samples(), samples + 1);
+    let kept = read.column_statistics(&table, "n").unwrap();
+    assert_eq!(kept.map(|s| s.origin_rows), Some(100), "kept as its own");
 }

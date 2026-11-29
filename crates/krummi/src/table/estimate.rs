@@ -68,7 +68,7 @@ pub(crate) struct StatsMemory {
     pages: AtomicU64,
     /// The seed of the samples of large tables that a test fixed, or 0 (ST14).
     seed: AtomicU64,
-    /// A test hook: the next transaction that keeps a sample as its own runs out of memory (EC6).
+    /// A test hook: the next transaction that reserves room to keep a sample as its own runs out of memory (EC6).
     #[cfg(test)]
     fail_keep: std::sync::atomic::AtomicBool,
 }
@@ -854,14 +854,21 @@ impl crate::Shared {
         shared
     }
 
-    /// Keeps in `own` what of `built` a transaction that sees `rows` rows could not share, or shared and cannot use,
-    /// as its own (EC3): the same statistics, with no copy. Without memory to keep them, the estimate that sampled still
-    /// uses them (EC6).
-    fn keep_own(&self, built: &Built, shared: &[Target], rows: u64, own: &mut PrivateStatistics) {
+    /// Reserves room in `own` to keep every statistic of `built` as the transaction's own, before it shares them, so
+    /// that a sharing that runs out of memory still keeps them (EC6). Returns whether it has the room; without it,
+    /// memory ran out before sharing, and the estimate that sampled still uses them.
+    fn reserve_own(&self, built: &Built, own: &mut PrivateStatistics) -> bool {
         #[cfg(test)]
         if self.statistics.fail_keep.swap(false, Ordering::Relaxed) {
-            return;
+            return false;
         }
+        (own.try_reserve(built.columns.len() + built.prefixes.len())).is_ok()
+    }
+
+    /// Keeps in `own` what of `built` a transaction that sees `rows` rows could not share, or shared and cannot use,
+    /// as its own (EC3): the same statistics, with no copy, in the room [`reserve_own`](Self::reserve_own) made, which
+    /// needs no allocation unless another estimate of the same transaction took it meanwhile.
+    fn keep_own(&self, built: &Built, shared: &[Target], rows: u64, own: &mut PrivateStatistics) {
         if (own.try_reserve(built.columns.len() + built.prefixes.len())).is_err() {
             return;
         }
@@ -959,10 +966,12 @@ impl ReadTransaction<'_> {
     fn sample(&self, table: &ReadTable<'_>) -> Result<Built> {
         let built = self.build_statistics(table, None)?;
         let rows = self.row_count(table)?;
+        let own = || (self.own_statistics.lock()).unwrap_or_else(PoisonError::into_inner);
+        let room = self.store.reserve_own(&built, &mut own());
         let shared = self.store.share_sample(&built);
-        let mut own = (self.own_statistics.lock()).unwrap_or_else(PoisonError::into_inner);
-        self.store.keep_own(&built, &shared, rows, &mut own);
-        drop(own);
+        if room {
+            self.store.keep_own(&built, &shared, rows, &mut own());
+        }
         Ok(built)
     }
 }
@@ -1124,10 +1133,12 @@ impl WriteTransaction<'_> {
         let count = self.row_count(table)?;
         Ok(match committed {
             Some(built) => {
+                let room = (self.store).reserve_own(&built, &mut self.own_statistics.borrow_mut());
                 let shared = self.store.share_sample(&built);
-                let mut own = self.own_statistics.borrow_mut();
-                self.store.keep_own(&built, &shared, count, &mut own);
-                drop(own);
+                if room {
+                    let mut own = self.own_statistics.borrow_mut();
+                    self.store.keep_own(&built, &shared, count, &mut own);
+                }
                 built
             }
             None => {
