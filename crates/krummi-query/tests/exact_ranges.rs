@@ -1,4 +1,4 @@
-//! The ranges that need no filter (step 3 of the query overhead work, `odd/tasks/queries-overhead.md`, S4): a keyed path
+//! The ranges that need no filter (step 3 of the query overhead work, `odd/done/queries/queries-overhead.md`, S4): a keyed path
 //! that consumes every leaf of the predicate reads its rows without filtering them again when the key's elements order
 //! and equal exactly as the filter compares the values. For each such type, the integers of every width, the temporal
 //! types and `ulid`, as a primary key and as an index key without nulls, every comparison with parameters inside and

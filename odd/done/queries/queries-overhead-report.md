@@ -1,7 +1,7 @@
 # Sobrecoste de las consultas reducido: verificado, en la rama sin fusionar
 
 Informe de cierre de `queries-overhead` (2026-11-29). Enfoque de ejecución: ODD.
-Fuente de producto: el umbral de CU22 de [queries-single-table.prd.md](../../docs/prd/krummi/queries/queries-single-table.prd.md)
+Fuente de producto: el umbral de CU22 de [queries-single-table.prd.md](../../../docs/prd/krummi/queries/queries-single-table.prd.md)
 (W33 a W35 frente a su operación directa, 0,80), que la ejecución anterior dejó como cambio aparte por K13; no cambia
 el comportamiento del producto. Documento de ejecución: [queries-overhead.md](queries-overhead.md).
 
@@ -41,9 +41,9 @@ registros, la revisión de Codex y este informe.
 - **Revisiones:**
   - RDD en cada commit (tabla RDD).
   - Revisión cruzada de Codex de `0e97d87..3ee873a`, aprobada en la primera ronda:
-    [2026-11-29-code.md](../../docs/reviews/queries-overhead/2026-11-29-code.md), «Approved — no findings in the
+    [2026-11-29-code.md](../../../docs/reviews/queries-overhead/2026-11-29-code.md), «Approved — no findings in the
     requested scope.»; resoluciones en
-    [2026-11-29-code-resolutions.md](../../docs/reviews/queries-overhead/2026-11-29-code-resolutions.md).
+    [2026-11-29-code-resolutions.md](../../../docs/reviews/queries-overhead/2026-11-29-code-resolutions.md).
 - **Hallazgos corregidos por el camino:**
   - **De las pruebas y las mutaciones:**
     - La prueba de nulos del paso 3 no fallaba al quitar la condición: un `i64` contra un `i64` nunca pierde una cota.

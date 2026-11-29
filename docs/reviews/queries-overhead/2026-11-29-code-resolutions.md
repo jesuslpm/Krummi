@@ -13,4 +13,4 @@ findings, no open questions, no unexpected changes), thread `01a226f6-7d73-79a0-
 Verdict, quoted: «Approved — no findings in the requested scope.» The loop ends after one round.
 
 The report records one formatting diagnostic outside its findings: `git diff --check` reports a new blank line at the
-end of `odd/tasks/queries-overhead.md`. Removed in the closing commit.
+end of `odd/done/queries/queries-overhead.md`. Removed in the closing commit.

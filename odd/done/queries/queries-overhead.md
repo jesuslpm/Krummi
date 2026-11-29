@@ -231,8 +231,8 @@ code of one engine and depends on the previous one's measurement, so there are n
   `under_budget`, reviewed by the closing rule): approved without findings, lineage `review-6a1823a844163019`. Every
   commit of the run has been through RDD.
 - **L25** — Codex cross review of `0e97d87..3ee873a`, round 1:
-  [2026-11-29-code.md](../../docs/reviews/queries-overhead/2026-11-29-code.md), wrapper status `approved`, «Approved — no
+  [2026-11-29-code.md](../../../docs/reviews/queries-overhead/2026-11-29-code.md), wrapper status `approved`, «Approved — no
   findings in the requested scope.»; resolutions in
-  [2026-11-29-code-resolutions.md](../../docs/reviews/queries-overhead/2026-11-29-code-resolutions.md). Its one
+  [2026-11-29-code-resolutions.md](../../../docs/reviews/queries-overhead/2026-11-29-code-resolutions.md). Its one
   formatting diagnostic, a blank line at the end of this document, is removed.
 - **L26** — Closing report: [queries-overhead-report.md](queries-overhead-report.md).
