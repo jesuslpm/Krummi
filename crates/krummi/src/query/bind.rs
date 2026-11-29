@@ -107,6 +107,8 @@ pub(crate) struct Bound {
     /// The columns the query uses, by their names' bytes, with their identities: the `bind` of the query.
     pub used: Vec<(String, u64)>,
     pub paths: NodePaths,
+    /// The scan's path of `paths`, shared by the executions, which name it in their errors.
+    pub scan_path: std::sync::Arc<str>,
 }
 
 /// An invalid document error of `code` at `at`.
@@ -285,6 +287,7 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         .map(|f| compile(&normalize(&f.predicate), &position, prefix, &mut lists));
     let (output, result) = bind_output(query, &columns, &position, prefix);
     let kinds = columns.iter().map(|c| c.kind).collect();
+    let paths = prefixed(paths, prefix);
     Ok(Bound {
         kinds,
         table_id: schema.table_id(),
@@ -297,7 +300,8 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         params: query.params.iter().map(|p| p.ty).collect(),
         result: result.into(),
         used,
-        paths: prefixed(paths, prefix),
+        scan_path: paths.scan.as_str().into(),
+        paths,
     })
 }
 

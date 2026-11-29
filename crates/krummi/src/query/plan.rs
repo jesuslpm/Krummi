@@ -60,7 +60,7 @@ enum Point {
 pub(crate) struct Keyed {
     index: Option<usize>,
     /// The index's name, for its scans.
-    index_name: Option<String>,
+    index_name: Option<Arc<str>>,
     /// The key columns of the path, as their elements are encoded, with their schema positions.
     key: Vec<(usize, KeyColumn)>,
     prefix: Vec<Point>,
@@ -137,6 +137,8 @@ pub(crate) struct Candidates {
     primary: Vec<(usize, KeyColumn)>,
     /// The leaves of the predicate's top-level conjunction.
     leaves: usize,
+    /// The position of the first keyed candidate, the first one [`choose`] may find certainly the best.
+    first_keyed: Option<usize>,
 }
 
 /// The leaves of the top-level conjunction of a predicate.
@@ -297,7 +299,7 @@ fn keyed(
     }
     Keyed {
         index,
-        index_name: index.map(|i| schema.indexes()[i].name.clone()),
+        index_name: index.map(|i| schema.indexes()[i].name.as_str().into()),
         key,
         prefix,
         lower,
@@ -461,11 +463,15 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         }
     }
     let descriptions = list.iter().map(|c| c.access.describe(schema)).collect();
+    let first_keyed = list
+        .iter()
+        .position(|c| matches!(c.access, Access::Keyed(_)));
     Candidates {
         list,
         descriptions,
         primary: key_columns(bound, schema, None),
         leaves: leaves.len(),
+        first_keyed,
     }
 }
 
@@ -647,6 +653,18 @@ pub(crate) struct Ranges {
     points: bool,
 }
 
+impl Ranges {
+    /// The ranges of a path that no row can be in.
+    fn empty() -> Ranges {
+        Ranges {
+            prefixes: Vec::new(),
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+            points: false,
+        }
+    }
+}
+
 /// The tighter of two lower bounds (or, with `upper`, of two upper bounds) of a column.
 fn tighter(
     kind: &ColumnKind,
@@ -694,7 +712,7 @@ fn ranges(
     args: &[Arg],
     lists: &[Option<Vec<Value<'static>>>],
 ) -> Option<Ranges> {
-    let mut prefixes: Vec<Vec<Value<'static>>> = vec![Vec::new()];
+    let mut prefixes: Vec<Vec<Value<'static>>> = vec![Vec::with_capacity(k.prefix.len())];
     let mut size = 0usize;
     let mut used = 0;
     for (i, point) in k.prefix.iter().enumerate() {
@@ -736,16 +754,23 @@ fn ranges(
             break;
         }
         size += longest;
-        prefixes = prefixes
-            .into_iter()
-            .flat_map(|p| {
-                values.iter().map(move |v| {
-                    let mut p = p.clone();
-                    p.push(v.clone());
-                    p
+        if let [value] = &values[..] {
+            // One value, as an `eq` gives: every prefix takes it.
+            for p in &mut prefixes {
+                p.push(value.clone());
+            }
+        } else {
+            prefixes = prefixes
+                .into_iter()
+                .flat_map(|p| {
+                    values.iter().map(move |v| {
+                        let mut p = p.clone();
+                        p.push(v.clone());
+                        p
+                    })
                 })
-            })
-            .collect();
+                .collect();
+        }
         used += 1;
     }
     let full_key = k.index.is_none() && used == k.key.len();
@@ -897,7 +922,8 @@ fn estimate_rows(
 
 /// The chosen access path of an execution, with its values.
 pub(crate) struct Chosen {
-    pub access: Access,
+    /// The candidate chosen, by its position in the [`Candidates`].
+    pub at: usize,
     pub ranges: Vec<Ranges>,
     pub ordered: bool,
     pub considered: Vec<Considered>,
@@ -932,29 +958,55 @@ pub(crate) fn choose(
         _ => None,
     };
     let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
-    let mut options: Vec<(Option<f64>, Vec<Ranges>, bool, bool)> = Vec::new();
+    // Whether the keyed candidate `c`, with these ranges, is certainly the best: no row, one row by its primary key,
+    // or the rows of the limit in the order asked for with nothing left to filter.
+    let is_certain = |c: &Candidate, k: &Keyed, r: &Ranges, empty: bool| {
+        let one_point = r.points && r.prefixes.len() == 1;
+        let bounded = k.consumed.len() == candidates.leaves && c.ordered && limit.is_some();
+        empty || one_point || bounded
+    };
+    // The search below takes the first keyed candidate that is certainly the best; when the first keyed candidate is,
+    // it is chosen without the values of the others, which an execution outside the test hooks does not show.
+    if forced.is_none()
+        && !explain
+        && let Some(at) = candidates.first_keyed
+    {
+        let c = &candidates.list[at];
+        let Access::Keyed(k) = &c.access else {
+            unreachable!("a keyed candidate")
+        };
+        let (r, empty) = match ranges(k, kinds, args, lists) {
+            Some(r) => (r, false),
+            None => (Ranges::empty(), true),
+        };
+        if is_certain(c, k, &r, empty) {
+            return Ok(Chosen {
+                at,
+                ranges: vec![r],
+                ordered: c.ordered,
+                considered: Vec::new(),
+            });
+        }
+    }
+    let mut options: Vec<(Option<f64>, Vec<Ranges>, bool, bool)> =
+        Vec::with_capacity(candidates.list.len());
     // First the values of each candidate, and whether one is certainly the best.
     let mut certain = None;
     for (i, c) in candidates.list.iter().enumerate() {
-        let (paths, residual_free): (Vec<&Keyed>, bool) = match &c.access {
-            Access::FullScan { .. } => (Vec::new(), false),
-            Access::Keyed(k) => (vec![k], k.consumed.len() == candidates.leaves),
-            Access::Union(ks) => (ks.iter().collect(), false),
-            Access::Intersect(a, b) => (vec![a, b], false),
+        let paths: Vec<&Keyed> = match &c.access {
+            Access::FullScan { .. } => Vec::new(),
+            Access::Keyed(k) => vec![k],
+            Access::Union(ks) => ks.iter().collect(),
+            Access::Intersect(a, b) => vec![a, b],
         };
-        let mut all = Vec::new();
+        let mut all = Vec::with_capacity(paths.len());
         let mut empty = false;
         for k in &paths {
             match ranges(k, kinds, args, lists) {
                 Some(r) => all.push(r),
                 None => {
                     empty = true;
-                    all.push(Ranges {
-                        prefixes: Vec::new(),
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        points: false,
-                    });
+                    all.push(Ranges::empty());
                 }
             }
         }
@@ -962,12 +1014,11 @@ pub(crate) fn choose(
             Access::Union(_) => all.iter().all(|r| r.prefixes.is_empty()),
             _ => empty,
         };
-        if certain.is_none() && matches!(c.access, Access::Keyed(_)) {
-            let one_point = all[0].points && all[0].prefixes.len() == 1;
-            let bounded = residual_free && c.ordered && limit.is_some();
-            if empty || one_point || bounded {
-                certain = Some(i);
-            }
+        if certain.is_none()
+            && let Access::Keyed(k) = &c.access
+            && is_certain(c, k, &all[0], empty)
+        {
+            certain = Some(i);
         }
         options.push((if empty { Some(0.0) } else { None }, all, c.ordered, empty));
     }
@@ -1070,7 +1121,7 @@ pub(crate) fn choose(
     };
     let (_, ranges, ordered, _) = options.swap_remove(chosen);
     Ok(Chosen {
-        access: candidates.list[chosen].access.clone(),
+        at: chosen,
         ranges,
         ordered,
         considered,
@@ -1145,7 +1196,7 @@ enum Current<'t> {
 /// The rows of a keyed path: its lookups by key, or its ranges one after another.
 struct KeyedScan<'t> {
     table: Rc<dyn TableAccess<'t> + 't>,
-    index: Option<String>,
+    index: Option<Arc<str>>,
     covering: bool,
     reverse: bool,
     ranges: Ranges,
@@ -1331,17 +1382,17 @@ pub(crate) fn source<'t>(
     rows: &Arc<RowColumns>,
 ) -> (Box<dyn Source<'t> + 't>, Columns) {
     let mut ranges = chosen.ranges.into_iter();
-    let key = candidates.primary.clone();
-    match chosen.access {
+    let key = || candidates.primary.clone();
+    match &candidates.list[chosen.at].access {
         Access::FullScan { reverse } => (
             Box::new(FullScan {
                 table,
-                reverse,
+                reverse: *reverse,
                 rows: None,
             }),
             Columns::Table(Arc::clone(rows)),
         ),
-        Access::Keyed(k) => keyed_source(&k, ranges.next().expect("its ranges"), &table, rows),
+        Access::Keyed(k) => keyed_source(k, ranges.next().expect("its ranges"), &table, rows),
         Access::Union(ks) => {
             let sources = ks
                 .iter()
@@ -1352,22 +1403,22 @@ pub(crate) fn source<'t>(
                     sources,
                     at: 0,
                     seen: HashSet::new(),
-                    key,
+                    key: key(),
                 }),
                 Columns::Table(Arc::clone(rows)),
             )
         }
         Access::Intersect(a, b) => {
-            let first = keyed_source(&a, ranges.next().expect("its ranges"), &table, rows);
+            let first = keyed_source(a, ranges.next().expect("its ranges"), &table, rows);
             let (second, second_columns) =
-                keyed_source(&b, ranges.next().expect("its ranges"), &table, rows);
+                keyed_source(b, ranges.next().expect("its ranges"), &table, rows);
             (
                 Box::new(Intersect {
                     first: Some(first),
                     second,
                     second_columns: second_columns.clone(),
                     keys: HashSet::new(),
-                    key,
+                    key: key(),
                 }),
                 second_columns,
             )

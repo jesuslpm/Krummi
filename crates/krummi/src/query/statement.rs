@@ -128,7 +128,7 @@ fn open<'t>(
     tx: &'t dyn QueryTx,
     query: &Query,
     pinned: Option<u64>,
-) -> Result<Box<dyn TableAccess<'t> + 't>> {
+) -> Result<Rc<dyn TableAccess<'t> + 't>> {
     // A pinned table that is gone, also when another kind of object now has its name, is a different schema (CU13).
     match tx.table(&query.table) {
         Err(error)
@@ -263,7 +263,7 @@ impl Statement {
         options: &ExecuteOptions,
     ) -> Result<Cursor<'t>> {
         self.run(tx, args, options, None, false)
-            .map(|(cursor, _)| cursor)
+            .map(|(cursor, ..)| cursor)
     }
 
     /// A test hook, not part of the interface (AC-CS1, AC-CU15): the paths the planner considers for `args` in `tx`,
@@ -271,7 +271,16 @@ impl Statement {
     #[doc(hidden)]
     pub fn considered(&self, tx: &dyn QueryTx, args: &Args) -> Result<Vec<Considered>> {
         self.run(tx, args, &ExecuteOptions::default(), None, true)
-            .map(|(_, considered)| considered)
+            .map(|(_, considered, _)| considered)
+    }
+
+    /// A test hook, not part of the interface: the position, in the order of [`considered`](Self::considered), of
+    /// the path an execution with `args` in `tx` reads, which plans without the test hook's list; `None` for an
+    /// execution that the table's row count answers.
+    #[doc(hidden)]
+    pub fn chosen_position(&self, tx: &dyn QueryTx, args: &Args) -> Result<Option<usize>> {
+        self.run(tx, args, &ExecuteOptions::default(), None, false)
+            .map(|(_, _, at)| at)
     }
 
     /// A test hook, not part of the interface (AC-CS1): executes with the path the planner considered at `alternative`
@@ -285,7 +294,7 @@ impl Statement {
         alternative: usize,
     ) -> Result<Cursor<'t>> {
         self.run(tx, args, options, Some(alternative), false)
-            .map(|(cursor, _)| cursor)
+            .map(|(cursor, ..)| cursor)
     }
 
     fn run<'t>(
@@ -295,8 +304,7 @@ impl Statement {
         options: &ExecuteOptions,
         forced: Option<usize>,
         explain: bool,
-    ) -> Result<(Cursor<'t>, Vec<Considered>)> {
-        let start = Instant::now();
+    ) -> Result<(Cursor<'t>, Vec<Considered>, Option<usize>)> {
         if tx.store_id() != self.store || args.store != self.store {
             return Err(misuse(
                 tx,
@@ -311,16 +319,14 @@ impl Statement {
         }
         let batch_rows = options.batch()?;
         let budgets = tx.queries().limits.execution(&options.limits)?;
+        // The clock is read only for a deadline, which counts from here: the checks above read no page.
+        let started = budgets.deadline_ms.map(|_| Instant::now());
         let (table, compiled) = self.compiled_for(tx)?;
         let bound = &compiled.bound;
-        let values: Vec<&Arg> = args
-            .values
-            .iter()
-            .map(|v| v.as_ref().expect("set"))
-            .collect();
+        let values = |p: usize| args.values[p].as_ref().expect("set");
         if let BoundOutput::Rows { count, offset, .. } = &bound.output {
             for p in [count, offset].into_iter().flatten() {
-                if matches!(values[*p], Arg::Scalar(Value::Null)) {
+                if matches!(values(*p), Arg::Scalar(Value::Null)) {
                     return Err(QueryError::new(
                         ErrorKind::InvalidValue,
                         "count and offset cannot be null",
@@ -336,7 +342,7 @@ impl Statement {
             in_lists(pred, &mut lists);
         }
         for (_, param, _, path) in &lists {
-            if let Arg::List(Some(list)) = values[*param]
+            if let Arg::List(Some(list)) = values(*param)
                 && list.len() as u64 > budgets.in_list
             {
                 return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
@@ -348,25 +354,24 @@ impl Statement {
         // The list of each `in`, normalized for its own column (CU7).
         let mut in_values = vec![None; bound.lists];
         for (col, param, slot, _) in &lists {
-            if let Arg::List(Some(list)) = values[*param] {
+            if let Arg::List(Some(list)) = values(*param) {
                 in_values[*slot] = Some(normalize_list(&bound.columns[*col].kind, list.clone()));
             }
         }
-        let kept: Vec<Arg> = values.into_iter().cloned().collect();
+        let kept: Vec<Arg> = (0..args.values.len()).map(|p| values(p).clone()).collect();
         let control = Control::new(
-            start,
+            started,
             budgets,
             options.cancel.clone(),
-            bound.paths.scan.clone().into(),
+            Arc::clone(&bound.scan_path),
         );
-        let table: Rc<dyn TableAccess<'t> + 't> = table.into();
         let row_count = if counts_rows(bound) {
             Some(table.row_count().map_err(|e| control.store_error(e))?)
         } else {
             None
         };
         let samples = tx.samples();
-        let chosen = if row_count.is_some() {
+        let mut chosen = if row_count.is_some() {
             None
         } else {
             let mut planning = Planning {
@@ -394,9 +399,10 @@ impl Statement {
             Some(chosen)
         };
         let considered = chosen
-            .as_ref()
-            .map(|c| c.considered.clone())
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.considered))
             .unwrap_or_default();
+        let at = chosen.as_ref().map(|c| c.at);
         let (source, columns, ordered) = match chosen {
             Some(chosen) => {
                 let ordered = chosen.ordered;
@@ -428,7 +434,7 @@ impl Statement {
                 folder: folder.to_path_buf(),
             }),
         };
-        Ok((Cursor::new(exec, table), considered))
+        Ok((Cursor::new(exec, table), considered, at))
     }
 
     /// The table and the compiled statement for the catalog that `tx` sees: the one it has when the table's state is
@@ -437,7 +443,7 @@ impl Statement {
     fn compiled_for<'t>(
         &self,
         tx: &'t dyn QueryTx,
-    ) -> Result<(Box<dyn TableAccess<'t> + 't>, Arc<Compiled>)> {
+    ) -> Result<(Rc<dyn TableAccess<'t> + 't>, Arc<Compiled>)> {
         let current = Arc::clone(&self.compiled.lock().expect("not poisoned"));
         let table = open(tx, &self.query, Some(self.pinned.0))?;
         let schema = table.schema()?;

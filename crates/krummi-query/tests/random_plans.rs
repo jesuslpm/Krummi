@@ -424,6 +424,13 @@ fn ac_cs1_every_alternative_of_generated_queries_is_admissible() {
             }
         }
         let considered = statement.considered(&read, &args).unwrap();
+        // An execution chooses the path the test hook's planning does, also when it skips the other candidates.
+        assert_eq!(
+            statement.chosen_position(&read, &args).unwrap(),
+            considered.iter().position(|c| c.chosen),
+            "{}",
+            g.doc
+        );
         if considered
             .iter()
             .any(|c| c.chosen && c.description != "full scan")

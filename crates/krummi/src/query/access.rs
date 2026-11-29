@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::ops::Bound;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::table::value::Value;
@@ -26,7 +27,7 @@ pub trait QueryTx {
     /// have been a wait of that execution (CU14).
     fn samples(&self) -> u64;
     /// The table `name`, with the failures of opening it.
-    fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>>;
+    fn table<'t>(&'t self, name: &str) -> Result<Rc<dyn TableAccess<'t> + 't>>;
     /// The folder of the store, `None` for a temporary one: whether an execution can spill (CU17).
     fn folder(&self) -> Option<&std::path::Path>;
     /// The names of the tables the transaction sees, for the description of the store (CU20).
@@ -169,7 +170,7 @@ impl QueryTx for ReadTransaction<'_> {
     fn samples(&self) -> u64 {
         self.store.statistics.samples()
     }
-    fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>> {
+    fn table<'t>(&'t self, name: &str) -> Result<Rc<dyn TableAccess<'t> + 't>> {
         let table = {
             let mut tables = self.query_tables.lock().expect("not poisoned");
             match tables.iter().find(|(n, _)| n == name) {
@@ -181,7 +182,7 @@ impl QueryTx for ReadTransaction<'_> {
                 }
             }
         };
-        Ok(Box::new(ReadAccess { tx: self, table }))
+        Ok(Rc::new(ReadAccess { tx: self, table }))
     }
     fn folder(&self) -> Option<&std::path::Path> {
         self.folder.0
@@ -263,9 +264,9 @@ impl QueryTx for WriteTransaction<'_> {
     fn samples(&self) -> u64 {
         self.store.statistics.samples()
     }
-    fn table<'t>(&'t self, name: &str) -> Result<Box<dyn TableAccess<'t> + 't>> {
+    fn table<'t>(&'t self, name: &str) -> Result<Rc<dyn TableAccess<'t> + 't>> {
         let table = self.open_table(name)?;
-        Ok(Box::new(WriteAccess { tx: self, table }))
+        Ok(Rc::new(WriteAccess { tx: self, table }))
     }
     fn folder(&self) -> Option<&std::path::Path> {
         self.folder.0

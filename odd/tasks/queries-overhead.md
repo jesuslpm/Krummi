@@ -72,3 +72,11 @@ code of one engine and depends on the previous one's measurement, so there are n
     the whole direct checksum), the filter `Predicate::eval` 9.2 %, `KeyedScan::next` 25.0 % (the tree's `ReadRows`
     16.0 %).
   The order of the steps holds: step 1 targets W34's value reads, step 2 W33's `execute`, step 3 the filter.
+- **L8** — T1 committed (`196f126`). RDD assess of `0e97d87..196f126`: `medium`, `under_budget` (pending, the last
+  reviewed boundary stays `0e97d87`). Linux, `query_overhead --completa`
+  (`work/runner/20261129T075638.593Z-196f126e5061-run`): W33/W26 0.47, W34/W27 0.31 (from 0.26), W35/W32 0.80. Profile
+  of W34 at `196f126` (`work/runner/20261129T075844.447Z-196f126e5061-run`, 14,635 query samples against 4,849
+  direct): `Row::value` 39.2 % (`Columns::value` itself 17.8 %, binding the row and choosing the access for each value;
+  `key_value` of the ULID key 5.6 %; `from_utf8` 3.7 %, which every `Value::String` needs and a check-free read would
+  need `unsafe` code that `krummi` does not allow, D12); the filter 11.5 %, mostly reading `id` again with `key_value`
+  (8.2 %), which step 3 removes.

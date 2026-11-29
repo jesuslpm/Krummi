@@ -42,7 +42,7 @@ pub(crate) struct Control {
     pub(crate) examined: u64,
     since_check: u32,
     /// The path of the scan, which the budget of rows examined and a failure of reading the store name.
-    pub(crate) scan_path: Box<str>,
+    pub(crate) scan_path: Arc<str>,
     pub(crate) budgets: ExecutionBudgets,
     /// The memory the execution keeps for its sort, union or intersection (CU16).
     memory: u64,
@@ -52,18 +52,21 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    /// The control of an execution that started at `start`, which only a deadline needs.
     pub(crate) fn new(
-        start: Instant,
+        start: Option<Instant>,
         budgets: ExecutionBudgets,
         cancel: Option<CancelToken>,
-        scan_path: Box<str>,
+        scan_path: Arc<str>,
     ) -> Control {
         Control {
             cancel,
             // A deadline the clock cannot hold counts as none (CU16).
-            deadline: budgets
-                .deadline_ms
-                .and_then(|ms| start.checked_add(std::time::Duration::from_millis(ms))),
+            deadline: budgets.deadline_ms.and_then(|ms| {
+                start
+                    .expect("the start of an execution with a deadline")
+                    .checked_add(std::time::Duration::from_millis(ms))
+            }),
             rows_limit: budgets.rows_examined,
             examined: 0,
             since_check: 0,
@@ -77,7 +80,7 @@ impl Control {
 
     /// Keeps `bytes` more memory, at the scan's path: past the budget fails.
     pub(crate) fn reserve(&mut self, bytes: u64) -> Result<()> {
-        let path = self.scan_path.clone();
+        let path = Arc::clone(&self.scan_path);
         self.reserve_at(bytes, &path)
     }
 
@@ -187,7 +190,7 @@ impl Control {
     pub(crate) fn store_error(&self, error: Error) -> Error {
         match error {
             Error::Query(_) => error,
-            error => QueryError::engine(error, Some(self.scan_path.clone())).into(),
+            error => QueryError::engine(error, Some(self.scan_path.as_ref().into())).into(),
         }
     }
 }
