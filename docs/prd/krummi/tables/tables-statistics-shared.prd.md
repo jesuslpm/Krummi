@@ -24,7 +24,8 @@ la trasacción empezara antes de confirmarse las últimas estadísticas.» En lu
 nuevas compartidas (usuario, a la opción que lo decía: «También la ausencia», EC4).
 
 Este PRD hereda todo lo de sus ascendientes; cambia ST1 y ST8 y precisa ST3, ST5, ST9, ST14 y ST16 del padre, y
-amplía la excepción a G3 y AC6 de la raíz (*Anotaciones a otros PRD*).
+amplía la excepción a G3 y AC6 de la raíz y hace una excepción a G6 y G12 para la lectura de las guardadas (EC5)
+(*Anotaciones a otros PRD*).
 
 ### Decisiones de producto
 
@@ -34,7 +35,7 @@ amplía la excepción a G3 y AC6 de la raíz (*Anotaciones a otros PRD*).
 | EC2 | **Las compartidas y cuándo cambian**: de cada columna y de cada prefijo, las compartidas son las de mayor contador de origen entre las construidas en memoria (ST1, ST3, ST6, ST7) y las últimas guardadas confirmadas en el almacén, o ninguna; con contadores iguales, las compartidas no cambian, tampoco cuando las iguales vienen de analizar en una escritura que no cambió filas. Una confirmación que guarda estadísticas (el guardado del hilo, ST6; analizar en el almacén o en una escritura, ST7) o que las quita (quitar una columna o un índice, vaciar o borrar la tabla, también al sobrescribirla al renombrar otra, ST8) cambia las compartidas al volver la confirmación, también si aún no es duradera (usuario: «Al volver la confirmación»): toda estimación o lectura de estadísticas que empieza después usa esas o unas más nuevas, y ninguna usa las quitadas, tampoco una transacción abierta antes; lo que queda es lo de la escritura entera, así que una que quita y analiza deja lo analizado. Si después la confirmación no llega a ser duradera (T12), las compartidas siguen hasta cerrar el almacén. Una escritura que se aborta, o cuya confirmación falla, no cambia las compartidas, tampoco si quitaba algo. Unas guardadas con un contador de origen menor que el de las compartidas no las reemplazan (ST6). Lo que analizar en una escritura guarda, de las columnas y prefijos que construyó, queda compartido al confirmarse (cambia «las de analizar en una escritura no van a memoria», ST1). |
 | EC3 | **Lo que una transacción muestrea y no puede compartir** (precisa ST3): cuando una transacción muestrea (ST3) y ST6 descarta lo que construyó de una columna o de un prefijo, por cualquiera de sus motivos (después de su instantánea la tabla se vació o se borró, se quitó la columna o el índice, o las compartidas tienen un contador de origen mayor), o lo comparte pero las compartidas siguen siendo de menos de 500 filas para ella (ST2, como en una escritura que insertó muchas), lo que construyó vale solo para ella, hasta que termina, en las columnas y prefijos en que no ve compartidas que pueda usar (no hay, o son de menos de 500 filas para ella, ST2), y sus estimaciones siguientes no vuelven a muestrear por eso; en las demás sigue usando las compartidas y lo que construyó se olvida. Se mira en cada uso: cuando aparecen compartidas que puede usar, las usa y olvida las propias de esa columna o prefijo (usuario: «Propio por columna», «Las compartidas», «Las compartidas nuevas»). Lo propio no se guarda ni pide guardarse. |
 | EC4 | **Lo guardado se lee una vez**: desde que se abre el almacén, de cada columna y de cada prefijo se lee del almacén si hay estadísticas guardadas, y cuáles, la primera vez que una transacción las necesita, y desde entonces la respuesta, también que no hay, sirve a todas sin volver a leerla, hasta que una confirmación las cambia (EC2) o se cierra el almacén (ST10) (usuario: «También la ausencia»). Ya están respondidas, sin leer el almacén, las de una columna o un prefijo que tienen unas construidas en memoria desde que se abrió el almacén y las que fijó una confirmación: quien confirma estadísticas las deja compartidas, y quien las quita deja que no hay, aunque nadie las hubiera leído antes, así que una lectura posterior del almacén no vuelve a traer lo quitado. Si dos transacciones las necesitan a la vez, una las lee y la otra espera a esa lectura; una confirmación nunca la espera, y una lectura que empezó antes de una confirmación que cambia esas estadísticas no comparte lo que leyó: la estimación que la pidió lo usa, y las siguientes usan las de la confirmación. |
-| EC5 | **Un fallo al leer lo guardado**: si leer del almacén las estadísticas guardadas falla (daño, entrada y salida, memoria agotada), no se recuerda nada y la estimación muestrea como si no las hubiera (ST3), y solo falla, con la clase del muestreo, si también falla este (usuario: «Muestrear en su lugar»); un fallo de la lectura que la estimación supera muestreando no la hace fallar, tampoco en una escritura (T11 sigue valiendo para un muestreo que falla). Lo que construye se comparte con las reglas de ST6. Una lectura de estadísticas (ST16), que nunca muestrea, falla con la clase de ese fallo. Quien esperaba esa lectura (EC4) la vuelve a intentar. |
+| EC5 | **Un fallo al leer lo guardado**: si leer del almacén las estadísticas guardadas falla (daño, entrada y salida, memoria agotada), no se recuerda nada y la estimación muestrea como si no las hubiera (ST3), y solo falla, con la clase del muestreo, si también falla este (usuario: «Muestrear en su lugar»); un fallo de la lectura que la estimación supera muestreando no la hace fallar, tampoco en una escritura (T11 sigue valiendo para un muestreo que falla). Lo que construye se comparte con las reglas de ST6. Una lectura de estadísticas (ST16), que nunca muestrea, falla con la clase de ese fallo. Quien esperaba esa lectura (EC4) la vuelve a intentar. Es una excepción a G6 y G12 de la raíz, solo para esta lectura: un daño o un fallo de entrada y salida al leer las guardadas no hace fallar la estimación que muestrea con éxito; una lectura de estadísticas (ST16) y un muestreo que falla siguen fallando con su clase. |
 | EC6 | **Memoria** (usuario: «Sin desalojo»): las compartidas se quedan en memoria hasta que una confirmación las quita (ST8) o se cierra el almacén, como las de memoria de hoy (ST1), sin límite propio ni desalojo; como mucho, unas por columna y por prefijo de índice de las tablas cuyas estadísticas se han necesitado. Una memoria agotada al leer lo guardado es un fallo de EC5; al compartir lo que una estimación muestreó, la estimación lo usa como propio (EC3). |
 | EC7 | **Guardar las que solo están en memoria** (precisa ST9): la siguiente estimación que use unas compartidas que solo están en memoria, porque su guardado falló o aún no se confirmó, pide que se guarden (ST9); unas leídas del almacén, guardadas por una confirmación o con el mismo contador de origen que las guardadas no lo piden. En un almacén que no acepta escrituras no se pide nada (ST6). |
 | EC8 | **Ganchos de prueba** (amplía ST14): uno cuenta, por tabla, identificada por su identidad (E2), cuántas lecturas del almacén de si hay estadísticas guardadas de una columna o de un prefijo han empezado, también las que fallan (EC4); otro detiene la siguiente de esas lecturas después de leer y antes de compartir lo leído; otro informa cuántas transacciones esperan una lectura detenida; y otro hace fallar la siguiente con una clase dada (EC5). Son mecanismos de prueba, no contratos públicos. |
@@ -53,8 +54,9 @@ Verificado el 2026-11-29 en el código:
   estadísticas propias de ST3.
 - Las de analizar en una escritura no van a memoria: una lectura abierta antes de que esa escritura se confirme no las
   ve nunca, y una lectura posterior las lee del almacén.
-- Tras abrir el almacén, cada transacción que estima lee las guardadas del almacén al menos una vez, también cuando no
-  hay ninguna.
+- Tras abrir el almacén, cada transacción con una estimación que necesita estadísticas lee las guardadas del almacén al
+  menos una vez, también cuando no hay ninguna; una estimación sobre una tabla que la transacción ve sin filas da cero
+  sin leerlas (ST2).
 
 ## Actores
 
@@ -181,7 +183,9 @@ traducciones también):
 - [krummi.prd.md](../krummi.prd.md): G3 y AC6 (la excepción para las estadísticas se amplía: también las guardadas son
   compartidas, y toda transacción ve las últimas confirmadas desde que vuelve la confirmación, aunque no sea duradera y
   aunque se confirmaran después de su instantánea; las filas, el contador de modificaciones y los demás datos siguen G3;
-  EC1, EC2).
+  EC1, EC2); G6 y G12 (excepción: un daño o un fallo de entrada y salida al leer las estadísticas guardadas no hace
+  fallar una estimación que muestrea con éxito en su lugar; una lectura de estadísticas y un muestreo que falla siguen
+  fallando con su clase, EC5).
 - [tables-statistics.prd.md](tables-statistics.prd.md): ST1 (cambia: lo que ve una transacción, EC1, y lo que guarda
   analizar en una escritura se comparte al confirmarse, EC2); ST3 (precisa: lo que una transacción no puede compartir
   vale para ella, EC3); ST5 (la diferencia negativa vale también con las compartidas confirmadas después de la
@@ -192,7 +196,7 @@ traducciones también):
 
 - Padre: [tables-statistics.prd.md](tables-statistics.prd.md) (ST1, ST2, ST3, ST5, ST6, ST7, ST8, ST9, ST10, ST11,
   ST12, ST14, ST16, ST18, AC-ST2, AC-ST6, AC-ST8, AC-ST14); su padre, [tables.prd.md](tables.prd.md) (N8, N11,
-  AC-N10); la raíz, [krummi.prd.md](../krummi.prd.md) (G3, G11, AC6); [tables-schema.prd.md](tables-schema.prd.md) (E2);
+  AC-N10); la raíz, [krummi.prd.md](../krummi.prd.md) (G3, G6, G11, G12, AC6); [tables-schema.prd.md](tables-schema.prd.md) (E2);
   [transactions.prd.md](../transactions/transactions.prd.md) (T11, T12).
 - Ejecución `queries-overhead`: [queries-overhead.md](../../../../odd/done/queries/queries-overhead.md) y su
   [informe](../../../../odd/done/queries/queries-overhead-report.md).
