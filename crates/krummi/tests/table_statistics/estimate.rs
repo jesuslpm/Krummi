@@ -160,7 +160,6 @@ fn st1_a_read_estimates_with_the_newest_statistics_at_each_use() {
         for id in (0..10_000).filter(|id| id % 10 <= 3) {
             assert!(write.delete_row(&handle, &[Value::I64(id)]).unwrap());
         }
-        drop(handle);
         write.commit().unwrap();
         store.analyze("d", None).unwrap();
         store.wait_statistics_idle();
