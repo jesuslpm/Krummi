@@ -10,7 +10,9 @@
 //! taken (5 by default), so that a profile of one pair is mostly its own work rather than the loading of the store.
 //!
 //! It also times, without a direct reference, a query that the entries of `ix_n` cover: `id` and `n` of the row
-//! with each `n` of W26's order (`--solo cubierta` for it alone), to compare planner changes on that shape.
+//! with each `n` of W26's order (`--solo cubierta` for it alone), to compare planner changes on that shape; and the
+//! whole row with each `n` (`--solo estimada`), which `ix_n` does not cover, so that its planner estimates the paths
+//! at every execution.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -33,7 +35,11 @@ fn ulid_keys(rows: Vec<u32>) -> Vec<[u8; ID_LEN]> {
 /// The query that the entries of `ix_n` cover: `id` and `n` of the rows with the `n` of the parameter 0.
 const COVERED: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"i64"}],"root":{"op":"project","columns":["id","n"],"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}"#;
 
-/// The rows of [`COVERED`] executed, in one read, with each of `values`, which must give one row each.
+/// The query of the whole rows with the `n` of the parameter 0, which `ix_n` does not cover.
+const ESTIMATED: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"i64"}],"root":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}"#;
+
+/// The rows of `statement`, [`COVERED`] or [`ESTIMATED`], executed, in one read, with each of `values`, which must
+/// give one row each, with that `n` in its column 1.
 fn covered(store: &Store, statement: &Statement, values: &[i64]) -> Result<u64> {
     let tx = store.read().map_err(|e| e.to_string())?;
     let mut args = statement.args();
@@ -85,7 +91,7 @@ fn main() -> Result<()> {
             "--completa" => scale = Scale::Full,
             "--solo" => {
                 let load = args.next().ok_or("falta la carga de --solo")?;
-                if !["W33", "W34", "W35", "cubierta"].contains(&load.as_str()) {
+                if !["W33", "W34", "W35", "cubierta", "estimada"].contains(&load.as_str()) {
                     return Err(format!("carga desconocida: {load}"));
                 }
                 only = Some(load);
@@ -163,20 +169,31 @@ fn main() -> Result<()> {
             query / direct
         );
     }
-    if wanted("cubierta") {
+    let values: Vec<i64> = table_data::order(table_data::W26, n)
+        .into_iter()
+        .map(|r| table_data::n(u64::from(r)))
+        .collect();
+    for (load, document, name) in [
+        (
+            "cubierta",
+            COVERED,
+            "Consulta cubierta por `ix_n` (`n = ?`, `id` y `n`)",
+        ),
+        (
+            "estimada",
+            ESTIMATED,
+            "Consulta estimada por `ix_n` (`n = ?`, la fila entera)",
+        ),
+    ] {
+        if !wanted(load) {
+            continue;
+        }
         let tx = store.read().map_err(|e| e.to_string())?;
-        let statement = krummi_query::prepare(&tx, COVERED).map_err(|e| e.to_string())?;
+        let statement = krummi_query::prepare(&tx, document).map_err(|e| e.to_string())?;
         drop(tx);
-        let values: Vec<i64> = table_data::order(table_data::W26, n)
-            .into_iter()
-            .map(|r| table_data::n(u64::from(r)))
-            .collect();
         let (seconds, rows) = best(runs, || covered(&store, &statement, &values))?;
         println!();
-        println!(
-            "Consulta cubierta por `ix_n` (`n = ?`, `id` y `n`): {:.0} filas/s",
-            rows as f64 / seconds
-        );
+        println!("{name}: {:.0} filas/s", rows as f64 / seconds);
     }
     drop((by_key, by_range, by_index));
     store.close().map_err(|e| e.to_string())
