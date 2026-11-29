@@ -8,14 +8,19 @@
 //!
 //! `--solo W33`, `W34` or `W35` times only that pair, and `--repeticiones` sets how many timings of each side are
 //! taken (5 by default), so that a profile of one pair is mostly its own work rather than the loading of the store.
+//!
+//! It also times, without a direct reference, a query that the entries of `ix_n` cover: `id` and `n` of the row
+//! with each `n` of W26's order (`--solo cubierta` for it alone), to compare planner changes on that shape.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
+use krummi::table::value::Value;
 use krummi::{Store, StoreOptions};
 use krummi_bench::table_data::{self, ID_LEN, KeyKind};
 use krummi_bench::worker::tables;
 use krummi_bench::workload::{Load, Scale, params};
+use krummi_query::{ExecuteOptions, Statement};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -23,6 +28,38 @@ fn ulid_keys(rows: Vec<u32>) -> Vec<[u8; ID_LEN]> {
     rows.into_iter()
         .map(|r| table_data::key(u64::from(r), KeyKind::Ulid))
         .collect()
+}
+
+/// The query that the entries of `ix_n` cover: `id` and `n` of the rows with the `n` of the parameter 0.
+const COVERED: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"i64"}],"root":{"op":"project","columns":["id","n"],"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}"#;
+
+/// The rows of [`COVERED`] executed, in one read, with each of `values`, which must give one row each.
+fn covered(store: &Store, statement: &Statement, values: &[i64]) -> Result<u64> {
+    let tx = store.read().map_err(|e| e.to_string())?;
+    let mut args = statement.args();
+    let mut rows = 0;
+    for &n in values {
+        args.set(0, Value::I64(n)).map_err(|e| e.to_string())?;
+        let mut cursor = statement
+            .execute(&tx, &args, &ExecuteOptions::default())
+            .map_err(|e| e.to_string())?;
+        loop {
+            let batch = cursor.next_batch().map_err(|e| e.to_string())?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch.iter() {
+                if row.value(1) != Some(Value::I64(n)) {
+                    return Err(format!("la consulta cubierta no dio la fila de n = {n}"));
+                }
+                rows += 1;
+            }
+        }
+    }
+    if rows != values.len() as u64 {
+        return Err(format!("la consulta cubierta dio {rows} filas"));
+    }
+    Ok(rows)
 }
 
 /// The best of `runs` timings of `f`, in seconds.
@@ -48,7 +85,7 @@ fn main() -> Result<()> {
             "--completa" => scale = Scale::Full,
             "--solo" => {
                 let load = args.next().ok_or("falta la carga de --solo")?;
-                if !["W33", "W34", "W35"].contains(&load.as_str()) {
+                if !["W33", "W34", "W35", "cubierta"].contains(&load.as_str()) {
                     return Err(format!("carga desconocida: {load}"));
                 }
                 only = Some(load);
@@ -114,14 +151,31 @@ fn main() -> Result<()> {
             })?,
         ));
     }
-    println!("| Carga | Directa (filas/s) | Consulta (filas/s) | Razón |");
-    println!("|---|---:|---:|---:|");
+    if !pairs.is_empty() {
+        println!("| Carga | Directa (filas/s) | Consulta (filas/s) | Razón |");
+        println!("|---|---:|---:|---:|");
+    }
     for (name, (direct_s, direct_rows), (query_s, query_rows)) in pairs {
         let direct = direct_rows as f64 / direct_s;
         let query = query_rows as f64 / query_s;
         println!(
             "| {name} | {direct:.0} | {query:.0} | {:.2} |",
             query / direct
+        );
+    }
+    if wanted("cubierta") {
+        let tx = store.read().map_err(|e| e.to_string())?;
+        let statement = krummi_query::prepare(&tx, COVERED).map_err(|e| e.to_string())?;
+        drop(tx);
+        let values: Vec<i64> = table_data::order(table_data::W26, n)
+            .into_iter()
+            .map(|r| table_data::n(u64::from(r)))
+            .collect();
+        let (seconds, rows) = best(runs, || covered(&store, &statement, &values))?;
+        println!();
+        println!(
+            "Consulta cubierta por `ix_n` (`n = ?`, `id` y `n`): {:.0} filas/s",
+            rows as f64 / seconds
         );
     }
     drop((by_key, by_range, by_index));

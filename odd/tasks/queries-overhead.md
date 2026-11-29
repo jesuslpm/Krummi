@@ -80,3 +80,23 @@ code of one engine and depends on the previous one's measurement, so there are n
   `key_value` of the ULID key 5.6 %; `from_utf8` 3.7 %, which every `Value::String` needs and a check-free read would
   need `unsafe` code that `krummi` does not allow, D12); the filter 11.5 %, mostly reading `id` again with `key_value`
   (8.2 %), which step 3 removes.
+- **L9** — T2, `b88fe0b`: `Chosen` names its candidate by position instead of cloning its `Access`; the index name is
+  an `Arc<str>`; when neither the test hook's list nor a forced alternative is asked for and the first keyed candidate
+  is certainly the best for the values (no row, one row by its primary key, or the limit's rows in order with nothing
+  left to filter), `choose` takes it without the ranges of the others, which is the candidate the full search takes
+  first; a single prefix value is pushed in place; the arguments are not collected twice; the clock is read only for a
+  deadline; the scan's path is shared; tables open as `Rc`. New hook `Statement::chosen_position`, checked in
+  `random_plans.rs` against `considered` for the 10,000 queries; it fails when the fast path takes the first keyed
+  candidate even when it is not certain (a mutation, reverted). Tests 1,492 / 0 / 38 ignored. Linux
+  (`work/runner/20261129T080510.982Z-b88fe0b87639-run`): W33/W26 0.56 (from 0.47), W34/W27 0.30, W35/W32 0.82. The
+  direct operation varies about 4 % between runs of the same code, about ±0.02 in a ratio. Profile of W33 at
+  `b88fe0b` (`work/runner/20261129T081657.331Z-b88fe0b87639-run`, 10,252 query samples against 5,896 direct): the
+  lookup is the same on both sides; of the rest, the plan (`choose`, mostly `ranges`, and `source`) 9.3 %, the
+  execution's machinery about 17 % (`run` itself 5.0 %, `QueryLimits::execution` 3.1 %, `Cursor::new` 2.5 %, the
+  arguments' copy 1.9 %, the `in` lists' vector 1.3 %, opening the table 1.0 %), the value reads about 8 % more than
+  the direct checksum, the filter and the cursor's batch about 5 %.
+- **L10** — 2026-11-29, the user: «Ese costo fijo parte del plan de ejecución? No podría el plan de ejecución estar
+  mejor preparado para que ejecutarlo sea más barato?». Within S3 («Lo que no depende de los valores pasa a
+  `Compiled`»), so done as T2's second part, `3673fd2`: the store's budgets are resolved once (`QueryShared`), the
+  `in` lists' vector is not built without lists, the result's positions are an `Arc<[usize]>` shared by the cursors
+  and the sort, and the spill place is built only for an execution that sorts.
