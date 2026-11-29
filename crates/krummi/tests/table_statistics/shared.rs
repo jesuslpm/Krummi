@@ -487,3 +487,95 @@ fn ac_ec6_a_failed_read_of_the_saved_statistics_samples() {
         }
     });
 }
+
+/// Verifier follow-up (EC4, EC5): a transaction waiting for a read of the saved statistics that fails reads them
+/// itself, without failing or sampling.
+#[test]
+fn ac_ec5_a_waiter_reads_again_after_a_failed_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path(), &StoreOptions::default()).unwrap();
+    create(&store, "u", 0..1_000);
+    store.analyze("u", Some("a")).unwrap();
+    store.close().unwrap();
+    let store = Store::open(tmp.path(), &StoreOptions::default()).unwrap();
+    let handle = store.read().unwrap();
+    let other = handle.open_table("u").unwrap();
+    std::thread::scope(|scope| {
+        let held = Held::new(&store);
+        store.fail_next_statistics_read(Some(ErrorKind::Io));
+        let first = scope.spawn(|| {
+            let read = store.read().unwrap();
+            let u = read.open_table("u").unwrap();
+            read.column_statistics(&u, "a").map(|s| s.is_some())
+        });
+        wait_until("the first read", || store.statistics_reads(&other) == 1);
+        let second = scope.spawn(|| {
+            let read = store.read().unwrap();
+            let u = read.open_table("u").unwrap();
+            read.estimate(&u, &equal("a", 1)).unwrap()
+        });
+        wait_until("a waiter", || store.statistics_waiting() == 1);
+        drop(held);
+        assert_eq!(first.join().unwrap().unwrap_err().kind(), ErrorKind::Io);
+        let est = second.join().unwrap();
+        assert!(!est.stale);
+    });
+    assert_eq!(store.statistics_reads(&other), 2);
+    assert_eq!(store.statistics_samples(), 0);
+    drop(handle);
+    store.close().unwrap();
+}
+
+/// Verifier follow-up (EC5): in a write, a failed read of the saved statistics fails a read of statistics (ST16)
+/// with its class, and the next one reads them.
+#[test]
+fn ac_ec5_a_write_reports_a_failed_read_of_statistics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path(), &StoreOptions::default()).unwrap();
+    create(&store, "u", 0..1_000);
+    store.analyze("u", None).unwrap();
+    store.close().unwrap();
+    let store = Store::open(tmp.path(), &StoreOptions::default()).unwrap();
+    let write = store.write().unwrap();
+    let t = write.open_table("u").unwrap();
+    store.fail_next_statistics_read(Some(ErrorKind::Damaged));
+    assert_eq!(
+        write.column_statistics(&t, "a").unwrap_err().kind(),
+        ErrorKind::Damaged
+    );
+    assert!(write.column_statistics(&t, "a").unwrap().is_some());
+    store.fail_next_statistics_read(Some(ErrorKind::Io));
+    assert_eq!(
+        write.index_statistics(&t, "ix").unwrap_err().kind(),
+        ErrorKind::Io
+    );
+    assert!(write.index_statistics(&t, "ix").unwrap().is_some());
+    write.abort();
+    store.close().unwrap();
+}
+
+/// Verifier follow-up (EC2, EC7): the statistics a commit saved are shared as saved, so the estimates that use
+/// them sample nothing and ask for no save.
+#[test]
+fn ac_ec7_the_statistics_a_commit_saved_ask_for_no_save() {
+    stores(|store, _| {
+        create(store, "t", 0..1_000);
+        store.analyze("t", None).unwrap();
+        let read = store.read().unwrap();
+        let table = read.open_table("t").unwrap();
+        let mut write = store.write().unwrap();
+        let written = write.open_table("t").unwrap();
+        for id in 1_000..1_600 {
+            write.insert_row(&written, &row(id)).unwrap();
+        }
+        write.analyze(&written, None).unwrap();
+        write.commit().unwrap();
+        store.wait_statistics_idle();
+        let samples = store.statistics_samples();
+        read.estimate(&table, &equal("a", 1)).unwrap();
+        let pair = Condition::EqualColumns(vec![("a", Value::I64(1)), ("b", Value::I64(1))]);
+        read.estimate(&table, &pair).unwrap();
+        assert_eq!(store.statistics_work(), (false, 0, 0));
+        assert_eq!(store.statistics_samples(), samples);
+    });
+}

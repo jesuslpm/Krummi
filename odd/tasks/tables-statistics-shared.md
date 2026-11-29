@@ -88,3 +88,12 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
 - **L8** — T2 and T3 checks: `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets -- -D warnings`
   clean, `cargo test --workspace` 1509 passed, 0 failed, 38 ignored. Risk: item 4 (locks, condition variable and the
   single read of the saved statistics), so an independent verifier and the RDD review follow the commit.
+- **L9** — Independent verifier (sonnet, high) of `9179f5f..38c202b`: S1–S8 PASS, no blockers; S9 out of its scope.
+  Lock order, no lock across the read or the hook, condition variable and overtaken reads checked. Findings: a
+  loader that panics leaves its read in progress and its waiters wait forever (hardening); EC5's waiter after a
+  failed read, the write's ST16 failure and the commit-saved statistics asking for no save had no test; the tie rule
+  is only seen through the `saved` flag. Fixed: `Unwinding` ends the read in progress on unwind
+  (`estimate::tests::a_read_that_unwinds_leaves_no_read_in_progress`, RED at the slot left, then GREEN); the three
+  probes became `shared::ac_ec5_a_waiter_reads_again_after_a_failed_read`,
+  `shared::ac_ec5_a_write_reports_a_failed_read_of_statistics` and
+  `shared::ac_ec7_the_statistics_a_commit_saved_ask_for_no_save`. Tie rule left as is: mutation M7 is caught (L7).

@@ -330,6 +330,30 @@ fn injected(folder: Folder<'_>, kind: crate::ErrorKind) -> Error {
     }
 }
 
+/// Ends the read in progress of a caller that unwinds before finishing it, so that the transactions waiting for it read
+/// the statistics themselves instead of waiting forever (EC4).
+struct Unwinding<'m> {
+    memory: &'m StatsMemory,
+    key: (u64, Target),
+    token: u64,
+    armed: bool,
+}
+
+impl Drop for Unwinding<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.memory.state();
+        if matches!(state.slots.get(&self.key), Some(Slot::Reading { token, .. }) if *token == self.token)
+        {
+            state.slots.remove(&self.key);
+        }
+        drop(state);
+        self.memory.changed.notify_all();
+    }
+}
+
 impl crate::Shared {
     /// The shared statistics of `target` of the table `table` (EC2), read from the store with `read` the first time a
     /// transaction needs them since the store opened (EC4), and whether they are only in memory (EC7). A transaction
@@ -363,12 +387,19 @@ impl crate::Shared {
             *state.reads.entry(table).or_default() += 1;
             (token, state.fail_next.take())
         };
+        let mut unwinding = Unwinding {
+            memory,
+            key,
+            token,
+            armed: true,
+        };
         let result = match fail {
             Some(kind) => Err(injected(Folder(self.engine.folder()), kind)),
             None => read(),
         };
         self.work.pass(super::StatisticsPoint::SavedRead);
         let mut state = memory.state();
+        unwinding.armed = false;
         let pending = match state.slots.get(&key) {
             Some(Slot::Reading { token: t, pending }) if *t == token => Some(pending.clone()),
             _ => None,

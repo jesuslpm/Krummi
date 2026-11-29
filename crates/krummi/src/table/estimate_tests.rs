@@ -196,3 +196,18 @@ fn ac_ec8_the_shared_statistics_change_when_the_commit_returns() {
     assert_eq!(origin(&store).1, Some(last), "until the store closes");
     drop(store.close());
 }
+
+/// Verifier follow-up (EC4): a read of the saved statistics that unwinds ends its read in progress, so the next
+/// transaction that needs them reads them instead of waiting forever.
+#[test]
+fn a_read_that_unwinds_leaves_no_read_in_progress() {
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    let shared = store.shared();
+    let target = super::Target::Column(1);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shared.shared_statistics(7, target, &|| panic!("injected"))
+    }));
+    assert!(unwound.is_err());
+    assert!(!shared.statistics.state().slots.contains_key(&(7, target)));
+    assert!(shared.shared_statistics(7, target, &|| Ok(None)).is_ok());
+}
