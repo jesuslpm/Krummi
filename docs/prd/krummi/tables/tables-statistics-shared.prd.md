@@ -1,6 +1,6 @@
 # Estadísticas compartidas por todo el almacén — PRD
 
-**Versión**: 0.4 (borrador; no autoriza la implementación)
+**Versión**: 1.0
 **Fecha**: 2026-11-29
 **Documento padre**: [Estadísticas de las tablas — PRD](tables-statistics.prd.md) (v1.0)
 

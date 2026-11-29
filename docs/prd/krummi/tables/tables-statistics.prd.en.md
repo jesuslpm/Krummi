@@ -99,6 +99,22 @@ unlike ST2 (VI7); the estimates of 7.3 do not change.*
 authoritative): Out of scope, adjusting the estimates with what queries return ("module 17"): stays out of module 17,
 with the estimate directives of design document 15.*
 
+*Annotations of 2026-11-29 from the shared statistics ([tables-statistics-shared.prd.en.md](tables-statistics-shared.prd.en.md); Spanish
+authoritative):*
+
+- *ST1 (changes): every transaction sees the shared ones of the store, those with the highest counter among those in
+  memory and the latest stored ones committed, even if they were committed after its snapshot, except the own ones of
+  a write and those a transaction could not share (EC1, EC2); what analyzing in a write stores is shared when it is
+  committed (EC2).*
+- *ST3 (makes precise): what a transaction samples and ST6 discards is valid for it while it sees no shared ones it
+  can use (EC3).*
+- *ST5: the negative difference also holds with the shared ones committed after the snapshot.*
+- *ST8 (changes): what a write removes stops being seen by everyone when its commit returns (EC2).*
+- *ST9 (makes precise): those read from the store, those stored by a commit and those with a counter equal to that of
+  the stored ones are not asked to be stored (EC7).*
+- *ST14 (extends): the hooks of EC8.*
+- *ST16: reads the shared ones and fails with its class if the read of the stored ones fails (EC1, EC5).*
+
 ### Starting state
 
 Verified on 2026-11-19 in the code and in the design documents:

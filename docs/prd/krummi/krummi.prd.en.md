@@ -281,6 +281,8 @@ authoritative):*
 
 *Annotation of 2026-11-19 from the table statistics ([tables-statistics.prd.md](tables/tables-statistics.prd.md), 7.3): exception to G3 and AC6 for statistics. The statistics a store holds in memory are shared: a read transaction may use statistics built from a snapshot later than its own, and two estimates in the same transaction may use different statistics (ST1). Rows, the modification counter and saved statistics still follow G3. Exception to G6 for sampling: a row stored in a run of pages is sampled by reading only its first pages and those of its columns that are not large, without verifying the checksum of the whole run; a statistic built from a damaged run may be wrong, but no application read returns damaged data as valid (ST1).*
 
+*Annotation of 2026-11-29 from the shared statistics ([tables-statistics-shared.prd.en.md](tables/tables-statistics-shared.prd.en.md)): the exception to G3 and AC6 for statistics is extended. The stored ones are shared too: every transaction sees the latest committed ones from when the commit returns, even if it is not durable and even if they were committed after its snapshot (EC1, EC2). The rows, the modification counter and the other data still follow G3. Exception to G6 and G12 for the reading of the stored statistics: damage or an input/output failure when reading them does not make fail an estimate that samples successfully instead; a reading of statistics and a sampling that fails still fail with their class (EC5).*
+
 ## Flow
 
 1. The integrating developer opens a store giving its folder, or in temporary mode. If the folder does not exist,

@@ -30,3 +30,15 @@ Artifact version: the fix commit that follows `a4255e8` (consistency and evidenc
   at least once, and that an estimate on a table the transaction sees without rows gives zero without reading them
   (ST2), as `crates/krummi/src/table/estimate.rs:623` shows.
 - Status: claimed, unverified until a follow-up review.
+
+## 2026-11-29 (verification)
+
+Review record: [2026-11-29-prd-02.md](2026-11-29-prd-02.md), follow-up of `a4255e8..83d3e84`, wrapper status `approved`,
+thread `01a22745-0e9e-7540-b7b6-79c56543f0ef`. Telemetry:
+- coordinator `gpt-6.1-sol` / `high`;
+- reviewer `krummi-review` (Dirac) `gpt-6.1-sol` / `high`.
+
+Verdict, quoted: «Ready for implementation; no open findings in the requested follow-up scope.»
+
+- R1: «Verified resolved».
+- R2: «Verified resolved».
