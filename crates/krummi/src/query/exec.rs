@@ -52,16 +52,18 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    /// The control of an execution with `budgets`, ending at `deadline`, which [`deadline`] computes from them.
+    /// The control of an execution with `budgets` that starts now, which reads the clock only for a deadline; one the
+    /// clock cannot hold counts as none (CU16).
     pub(crate) fn new(
-        deadline: Option<Instant>,
         budgets: ExecutionBudgets,
         cancel: Option<CancelToken>,
         scan_path: Arc<str>,
     ) -> Control {
         Control {
             cancel,
-            deadline,
+            deadline: budgets
+                .deadline_ms
+                .and_then(|ms| Instant::now().checked_add(std::time::Duration::from_millis(ms))),
             rows_limit: budgets.rows_examined,
             examined: 0,
             since_check: 0,
@@ -188,14 +190,6 @@ impl Control {
             error => QueryError::engine(error, Some(self.scan_path.as_ref().into())).into(),
         }
     }
-}
-
-/// The deadline of an execution with `budgets` that starts now: read from the clock only when it has one, which counts
-/// as none when the clock cannot hold it (CU16).
-pub(crate) fn deadline(budgets: &ExecutionBudgets) -> Option<Instant> {
-    budgets
-        .deadline_ms
-        .and_then(|ms| Instant::now().checked_add(std::time::Duration::from_millis(ms)))
 }
 
 pub(crate) fn cancelled() -> Error {

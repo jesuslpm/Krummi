@@ -199,4 +199,16 @@ code of one engine and depends on the previous one's measurement, so there are n
     (a mutation of `ranges`, reverted), an error the filter hid before step 3.
   - R3-covered-fastpath-stale-estimate (SUGGESTION): dismissed with evidence: `estimate_rows` clamps both fractions to
     1 (`plan.rs:965`, `plan.rs:978`), so `n <= rows` for any statistics, and both paths read the same `row_count`.
+- **L20** — `3633da1`: the RDD fixes. Final measurement, Linux, `query_overhead --completa`
+  (`work/runner/20261129T094620.159Z-3633da1db08c-run`): W33/W26 0.60 (baseline 0.46), W34/W27 0.31 (0.26), W35/W32
+  0.83 (0.80); the covered query 761,471 rows/s (217,835 at `778ef5d`), the estimated one 474,252 (215,934 at
+  `6e0fdb4`). The first RDD preflight of `dcebadc..3633da1` timed out (`operation_timeout`, `retry_safe`) while the
+  Windows suite ran; retried after it.
+- **L21** — RDD of `dcebadc..3633da1` (322 changed lines; lenses resilience, readability, reliability): approved,
+  lineage `review-c7c40561d27a9ccf`, acknowledged and burned. Findings, all fixed in the next commit:
+  R3-reference-path-not-proved-full-scan (WARNING: the test now asserts that path 0 is the full scan and filters);
+  R3-filter-drop-not-asserted (`Considered.filtered`, a test hook field, says whether a path reads without the filter;
+  the test requires one such path for every type, and fails when `exact_order` is always false, a mutation, reverted);
+  R2-keyed-threshold-unexplained (the threshold replaced by a keyed path for every statement); R2-deadline-shadows-fn
+  (`Control::new` computes the deadline from its budgets, so the two cannot drift); R2-case-doc-stale-field (fixed).
 

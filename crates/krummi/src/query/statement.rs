@@ -17,7 +17,7 @@ use crate::{Error, Result};
 use super::access::{QueryTx, TableAccess};
 use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
 use super::cursor::{Cursor, Execution};
-use super::exec::{Arg, Columns, Control, RawRow, cancelled, deadline, normalize_list};
+use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
 use super::limits::{
     ExecuteOptions, ExecutionBudgets, ExecutionLimits, PrepareLimits, QueryLimits, exceeded, names,
 };
@@ -333,8 +333,6 @@ impl Statement {
         }
         let batch_rows = options.batch()?;
         let budgets = tx.queries().budgets(&options.limits)?;
-        // A deadline counts from here: the checks above read no page.
-        let deadline = deadline(&budgets);
         let (table, compiled) = self.compiled_for(tx)?;
         let bound = &compiled.bound;
         let values = |p: usize| args.values[p].as_ref().expect("set");
@@ -377,8 +375,8 @@ impl Statement {
             }
         }
         let kept: Vec<Arg> = (0..args.values.len()).map(|p| values(p).clone()).collect();
+        // A deadline counts from here: the checks above read no page.
         let control = Control::new(
-            deadline,
             budgets,
             options.cancel.clone(),
             Arc::clone(&bound.scan_path),

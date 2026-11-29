@@ -899,6 +899,8 @@ pub struct Considered {
     pub cost: f64,
     /// Whether it gives the order asked for, so that no sort runs.
     pub ordered: bool,
+    /// Whether an execution through it filters its rows with the predicate: not when its ranges hold exactly them.
+    pub filtered: bool,
     pub chosen: bool,
 }
 
@@ -1195,6 +1197,10 @@ pub(crate) fn choose(
                 description: candidates.descriptions[i].clone(),
                 cost: options[i].0.unwrap_or(f64::NAN),
                 ordered: c.ordered,
+                filtered: options[i]
+                    .1
+                    .first()
+                    .is_none_or(|r| needs_filter(candidates, i, r)),
                 chosen: i == chosen,
             })
             .collect()

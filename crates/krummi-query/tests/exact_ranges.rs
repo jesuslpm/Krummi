@@ -15,8 +15,8 @@ use krummi::{
 use krummi_query::{ExecuteOptions, Statement};
 use support::rows;
 
-/// A type of the test: the column's type, its document name, the values its rows hold, in order, and the parameters
-/// its comparisons take, with their document type.
+/// A type of the test: the column's type, the values its rows hold, in order, and the parameters its comparisons
+/// take, each with its document type.
 struct Case {
     ty: ColumnType,
     values: Vec<Value<'static>>,
@@ -164,8 +164,9 @@ fn store(case: &Case) -> Store {
     store
 }
 
-/// The rows of every path the planner considers for `statement` with `args`, which must all equal the full scan's,
-/// and how many paths there were.
+/// The rows of every path the planner considers for `statement` with `args`, which must all equal those of the full
+/// scan, the first path, which filters; and how many of the others read without the filter. There is at least one
+/// other path.
 fn every_path_agrees(
     store: &Store,
     statement: &Statement,
@@ -174,6 +175,9 @@ fn every_path_agrees(
 ) -> usize {
     let read = store.read().unwrap();
     let considered = statement.considered(&read, args).unwrap();
+    assert_eq!(considered[0].description, "full scan", "{doc}");
+    assert!(considered[0].filtered, "{doc}");
+    assert!(considered.len() > 1, "a keyed path for {doc}");
     let run = |i: usize| {
         let mut cursor = statement
             .execute_alternative(&read, args, &ExecuteOptions::default(), i)
@@ -186,7 +190,7 @@ fn every_path_agrees(
     for (i, c) in considered.iter().enumerate().skip(1) {
         assert_eq!(run(i), reference, "path {i} ({}) of {doc}", c.description);
     }
-    considered.len()
+    considered.iter().filter(|c| !c.filtered).count()
 }
 
 fn prepare(store: &Store, doc: &str) -> Statement {
@@ -196,9 +200,10 @@ fn prepare(store: &Store, doc: &str) -> Statement {
 
 #[test]
 fn every_exact_type_gives_the_full_scans_rows_without_the_filter() {
-    let mut keyed = 0;
     for case in cases() {
         let store = store(&case);
+        // The paths of the type's statements that read without the filter.
+        let mut unfiltered = 0;
         for col in ["k", "v"] {
             for op in ["eq", "ge", "gt", "le", "lt"] {
                 for (ty, value) in &case.params {
@@ -209,7 +214,7 @@ fn every_exact_type_gives_the_full_scans_rows_without_the_filter() {
                     for value in [value.clone(), Value::Null] {
                         let mut args = statement.args();
                         args.set(0, value).unwrap();
-                        keyed += every_path_agrees(&store, &statement, &args, &doc) - 1;
+                        unfiltered += every_path_agrees(&store, &statement, &args, &doc);
                     }
                 }
             }
@@ -226,11 +231,10 @@ fn every_exact_type_gives_the_full_scans_rows_without_the_filter() {
             for list in [Some(list), None] {
                 let mut args = statement.args();
                 args.set_list(0, list).unwrap();
-                keyed += every_path_agrees(&store, &statement, &args, &doc) - 1;
+                unfiltered += every_path_agrees(&store, &statement, &args, &doc);
             }
         }
         drop(store);
+        assert!(unfiltered > 0, "a path of {:?} without the filter", case.ty);
     }
-    // The keyed paths ran: two per comparison at least, the primary key's and the index's.
-    assert!(keyed > 1_000, "{keyed}");
 }
