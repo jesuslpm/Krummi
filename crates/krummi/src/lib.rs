@@ -1729,10 +1729,12 @@ impl WriteTransaction<'_> {
         // Once the commit passed its point of no return and before it lets go of the turn: only when it applies (R18),
         // and before any later writer or save (R11). What it saved is shared once it is durable, so that a commit that
         // fails changes no shared statistics (EC2).
+        let mut applied = 0;
         inner.commit_applying(true, &mut |txid| {
             store.statistics.commit(&retired, txid, false);
+            applied = txid;
         })?;
-        store.statistics.share_saved(&retired);
+        store.statistics.share_saved(&retired, applied);
         if vectors {
             store.vectors.kick(store);
         }

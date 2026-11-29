@@ -304,7 +304,7 @@ fn a_durable_commit_shares_late_behind_later_commits() {
     memory.commit(&durable, 5, false);
     assert_eq!(counter(&memory), None, "nothing before it is durable");
     memory.commit(&saved(20), 6, true);
-    memory.share_saved(&durable);
+    memory.share_saved(&durable, 5);
     assert_eq!(counter(&memory), Some(20), "the newer ones stay");
 
     let durable = saved(30);
@@ -314,7 +314,7 @@ fn a_durable_commit_shares_late_behind_later_commits() {
         ..Retired::default()
     };
     memory.commit(&removed, 8, true);
-    memory.share_saved(&durable);
+    memory.share_saved(&durable, 7);
     assert!(
         !memory.state().slots.contains_key(&(table, target)),
         "removed"
@@ -328,10 +328,21 @@ fn a_durable_commit_shares_late_behind_later_commits() {
         ..Retired::default()
     };
     memory.commit(&emptied, 10, true);
-    memory.share_saved(&durable);
+    memory.share_saved(&durable, 9);
     assert!(
         !memory.state().slots.contains_key(&(table, target)),
         "emptied"
+    );
+
+    // Codex R4 (EC2): emptying an empty table keeps its counter, so only the order of the commits bars the late share.
+    let memory = StatsMemory::default();
+    let durable = saved(50);
+    memory.commit(&durable, 11, false);
+    memory.commit(&emptied, 12, true);
+    memory.share_saved(&durable, 11);
+    assert!(
+        !memory.state().slots.contains_key(&(table, target)),
+        "emptied with the same counter"
     );
 }
 

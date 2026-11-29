@@ -289,15 +289,18 @@ impl StatsMemory {
         self.changed.notify_all();
     }
 
-    /// Shares the statistics a durable commit saved, once it is durable and before it returns (EC2). A later commit may
-    /// have changed them since its point of no return: what it removed or emptied bars them, and newer ones stay.
-    pub(crate) fn share_saved(&self, retired: &Retired) {
+    /// Shares the statistics a durable commit `txid` saved, once it is durable and before it returns (EC2). A later
+    /// commit may have changed them since its point of no return: what it removed bars them, an emptying or a deletion
+    /// of their table after `txid` too, also with the same counter, and newer ones stay.
+    pub(crate) fn share_saved(&self, retired: &Retired, txid: u64) {
         if retired.saved.is_empty() {
             return;
         }
         let mut state = self.state();
         for (table, target, stats) in &retired.saved {
-            state.share(*table, *target, Arc::clone(stats), true);
+            if valid(&state, *table, txid) {
+                state.share(*table, *target, Arc::clone(stats), true);
+            }
         }
         drop(state);
         self.changed.notify_all();
