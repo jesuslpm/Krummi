@@ -205,3 +205,11 @@ Status: claimed, unverified until a follow-up review.
 
 - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - `cargo test --workspace` at `877f36e`: 1521 passed, 0 failed, 38 ignored.
+
+## 2026-11-29 (verification, round 5)
+
+Follow-up [2026-11-29-code-05.md](2026-11-29-code-05.md), wrapper status `approved`, `threadId`
+`01a22996-f07e-7221-a1ff-40d5d7ce2ac8`. Telemetry: coordinator `gpt-6.1-sol`, effort `high`; reviewer
+`krummi-review-critical`, `gpt-6-astra`, effort `xhigh`. Verdict, quoted: «Approved — R3 verified resolved; no open
+findings in the requested follow-up scope.» The L14 dismissal «remains confirmed for its original failed-durability
+scenario». No open product questions. The loop ends after five rounds; R1, R2, R3 and R4 are verified resolved.

@@ -161,3 +161,6 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   never allocates. Default taken (EC6, ST3): an estimate that cannot reserve that room fails with out of memory before
   sampling, the failure the parent PRD gives a sample without memory, and in a write it is the write's failure (T11).
   Checks at `877f36e`: fmt and clippy clean, `cargo test --workspace` 1521/0/38.
+- **L19** — Codex follow-up R5 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-05.md)):
+  `approved`, R3 verified resolved, no open findings and no product questions. The loop ends after five rounds, with R1
+  to R4 verified resolved.
