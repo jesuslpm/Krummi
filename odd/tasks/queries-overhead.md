@@ -100,3 +100,37 @@ code of one engine and depends on the previous one's measurement, so there are n
   `Compiled`»), so done as T2's second part, `3673fd2`: the store's budgets are resolved once (`QueryShared`), the
   `in` lists' vector is not built without lists, the result's positions are an `Arc<[usize]>` shared by the cursors
   and the sort, and the spill place is built only for an execution that sorts.
+- **L11** — `3673fd2`: tests 1,492 / 0 / 38 ignored; Linux (`work/runner/20261129T082015.161Z-3673fd23d56f-run`):
+  W33/W26 0.59 (from 0.56), W34/W27 0.30, W35/W32 0.82.
+- **L12** — 2026-11-29, the user: «Ya, la cuestión es que el camino óptimo unas veces no depende de los parámetros y otras
+  veces sí. Por ejemplo SELECT c1, c2 FROM t WHERE c3 = @c3, si hay un índice con clave en c3 e incluye c1 y c2, siempre
+  es mejor usar el índice que un table scan.» Asked to include it, the user: «¿Qué me recomendarías? el coste de crear
+  el plan de ejecución subiría apreciablemente? o es barato para el beneficio que aporta»; after the recommendation
+  (include it, measured with a covered query in `query_overhead`): «Sí, hazlo así». Done as T2's third part:
+  - `778ef5d`: `query_overhead` times `id, n` of the row with each `n` of W26's order, which `ix_n`'s entries cover
+    (`--solo cubierta`). Baseline, Linux (`work/runner/20261129T083737.304Z-778ef5df0142-run`): 217,835 rows/s, about
+    4.6 µs an execution against W33's 1 µs.
+  - `28f4c23`: `Candidates.covered` marks candidates that are only the full scan and an index's entries, with no sort
+    and no limit. Then, with one prefix and planning budget left, `choose` takes the entries once the table has more
+    than `LOOKUP / (ROW - ENTRY)` = 8 rows, without estimating: they cost `LOOKUP + n * ENTRY` with `n <= rows` against
+    the full scan's `rows * ROW`, so the search chooses them for every estimate. With 8 rows or fewer, or without
+    budget, the search runs as before. New test `an_equality_that_an_index_covers_reads_its_entries_unless_the_table_is_tiny`
+    (planner.rs): 2,000 rows read the entries, 3 rows the full scan, the execution's choice equals the search's and every
+    alternative agrees; it fails when the row condition is dropped (a mutation, reverted).
+  - Linux, `28f4c23` (`work/runner/20261129T084021.294Z-28f4c23ceac1-run`): the covered query 735,398 rows/s (from
+    217,835, 3.4 times; about 1.36 µs an execution instead of 4.6 µs, so the estimate it skips cost about 3.2 µs);
+    W33/W26 0.59, W34/W27 0.30, W35/W32 0.83, unchanged within the noise.
+- **L13** — 2026-11-29, the user: «Hay otras que tampoco dependen de valores de parámetros, por ejemplo: SELECT * FROM t
+  WHERE email = ?, cuando hay un índice único sobre email, o cuando email es muy selectivo en todos los casos.» The
+  planner ignores `SchemaIndex::unique`; the selective case depends on the data, not on a constraint, and the
+  statistics give one estimate per value (`Estimate { rows, stale, joint }`), so the recommendation was the unique index
+  rule and a profile of the estimate. The user: «Sí, hazlo así». Profile of the covered query at `778ef5d`
+  (`work/runner/20261129T084509.992Z-778ef5df0142-run`): the estimate is 91.5 % of `execute`; in it
+  `seen_statistics` reads and decodes the saved statistic (`stored_at` 37 %), `Shared::seen` 35 %, and freeing the
+  decoded `ColumnStats` about 14 %. The user, on whether to do it here: «Aplica lo de las estadísticas también. Hay más,
+  hacer un index scan y un predicado sobre un índice de cobertura es más barato que table scan y predicado. por ejemplo
+  SELECT c1, c2 FROM t WHERE c3 = @c3 cuando tenemos un índice que c3 no está en la clave pero incluida y c1 y c2 están
+  en la clave o incluida. Es más barato porque se tiene que escanear menos páginas siendo el índice más pequeño que la
+  tabla (índice agrupado por clave primaria)». The planner already lists a covering index that constrains nothing
+  (`plan.rs:417`, «entries (all)»), costed `LOOKUP + rows * ENTRY` without estimating, so it wins past 8 rows; a test
+  pins it. The statistics change is mapped by a read-only explorer first (another module, with its own rules).

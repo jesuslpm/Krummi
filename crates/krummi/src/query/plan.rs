@@ -70,6 +70,8 @@ pub(crate) struct Keyed {
     reverse: bool,
     /// For an index whose entries hold every column the query needs: the entry's position of each schema position.
     covering: Option<Vec<usize>>,
+    /// Whether the path is a unique index's: two of its entries without nulls never have the same key (N7).
+    unique: bool,
     /// The leaves of the top-level conjunction that the path's prefix and bounds express.
     consumed: Vec<usize>,
 }
@@ -304,6 +306,7 @@ fn keyed(
     Keyed {
         index,
         index_name: index.map(|i| schema.indexes()[i].name.as_str().into()),
+        unique: index.is_some_and(|i| schema.indexes()[i].unique),
         key,
         prefix,
         lower,
@@ -666,6 +669,8 @@ pub(crate) struct Ranges {
     upper: Bound<Value<'static>>,
     /// Whether the prefix covers every column of the primary key: lookups by key.
     points: bool,
+    /// Whether the prefix covers every column of the path's key.
+    whole: bool,
 }
 
 impl Ranges {
@@ -676,6 +681,7 @@ impl Ranges {
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             points: false,
+            whole: false,
         }
     }
 }
@@ -829,6 +835,7 @@ fn ranges(
         lower,
         upper,
         points: full_key,
+        whole: used == k.key.len(),
     })
 }
 
@@ -973,10 +980,15 @@ pub(crate) fn choose(
         _ => None,
     };
     let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
-    // Whether the keyed candidate `c`, with these ranges, is certainly the best: no row, one row by its primary key,
-    // or the rows of the limit in the order asked for with nothing left to filter.
+    // Whether the keyed candidate `c`, with these ranges, is certainly the best: no row, one row by its primary key or
+    // at most one by a unique index's key that parameters fix (a null one gives no range), or the rows of the limit
+    // in the order asked for with nothing left to filter.
     let is_certain = |c: &Candidate, k: &Keyed, r: &Ranges, empty: bool| {
-        let one_point = r.points && r.prefixes.len() == 1;
+        let unique_point = k.unique
+            && r.whole
+            && r.prefixes.len() == 1
+            && k.prefix.iter().all(|p| matches!(p, Point::Param(_)));
+        let one_point = (r.points && r.prefixes.len() == 1) || unique_point;
         let bounded = k.consumed.len() == candidates.leaves && c.ordered && limit.is_some();
         empty || one_point || bounded
     };

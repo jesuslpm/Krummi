@@ -403,3 +403,100 @@ fn an_equality_that_an_index_covers_reads_its_entries_unless_the_table_is_tiny()
         );
     }
 }
+
+#[test]
+fn an_equality_on_a_unique_index_reads_it_without_estimating() {
+    // `email` has a unique index and `nick` the same values with one that is not unique. An equality on `email` gives
+    // at most one row, so the planner reads its index without estimating any path (the costs the test hook shows stay
+    // unknown); one on `nick` estimates them. A null `email` gives no row.
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("email", ColumnType::String),
+            Column::new("nick", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("u", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..1_000i64 {
+        let name = s(&format!("u{id}@x"));
+        let row = [
+            ("id", Value::I64(id)),
+            ("email", name.clone()),
+            ("nick", name),
+        ];
+        write.insert_row(&table, &row).unwrap();
+    }
+    let unique = IndexDefinition::new("ix_email", vec![IndexKey::new("email")]).unique();
+    write
+        .create_index(&table, &unique, IndexMode::CreateNew)
+        .unwrap();
+    let ix_nick = IndexDefinition::new("ix_nick", vec![IndexKey::new("nick")]);
+    write
+        .create_index(&table, &ix_nick, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    for (column, index, estimated) in [
+        ("email", "index ix_email", false),
+        ("nick", "index ix_nick", true),
+    ] {
+        let doc = format!(
+            r#"{{"krummi":"query/1","table":"u","params":[{{"type":"string"}}],"root":{{"op":"filter","predicate":{{"op":"eq","col":"{column}","value":{{"param":0}}}},"input":{{"op":"scan"}}}}}}"#
+        );
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut args = statement.args();
+        args.set(0, s("u42@x")).unwrap();
+        let considered = statement.considered(&read, &args).unwrap();
+        drop(read);
+        let chosen = considered.iter().find(|c| c.chosen).unwrap();
+        assert_eq!(chosen.description, index);
+        let scan = considered
+            .iter()
+            .find(|c| c.description == "full scan")
+            .unwrap();
+        assert_eq!(!scan.cost.is_nan(), estimated, "{column}: {considered:?}");
+        let (searched, executed) = chosen_both_ways(&store, &statement, &args);
+        assert_eq!(executed, searched);
+        assert_eq!(
+            every_alternative_agrees(&store, &statement, &args, false),
+            1
+        );
+        args.set(0, Value::Null).unwrap();
+        assert_eq!(
+            every_alternative_agrees(&store, &statement, &args, false),
+            0
+        );
+    }
+}
+
+#[test]
+fn a_filter_on_an_included_column_reads_the_covering_index_whole() {
+    // `t` is only included in `ix_a`, whose entries also hold `id`: they cover the query, so the planner reads all of
+    // them and filters, as it does the full scan, because entries cost less to read than rows.
+    let store = store();
+    let doc = query(
+        r#"{"type":"string"}"#,
+        r#"{"op":"project","columns":["id","t"],"input":{"op":"filter","predicate":{"op":"eq","col":"t","value":{"param":0}},"input":{"op":"scan"}}}"#,
+    );
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    drop(read);
+    let mut args = statement.args();
+    args.set(0, s("t5")).unwrap();
+    let (names, chosen) = considered(&store, &statement, &args);
+    assert_eq!(names, ["full scan", "index ix_a entries (all)"]);
+    assert_eq!(chosen, "index ix_a entries (all)");
+    let (searched, executed) = chosen_both_ways(&store, &statement, &args);
+    assert_eq!(executed, searched);
+    // 2,000 rows: `t` is `t5` for each `id % 13 == 5` whose `id % 11` is not 0.
+    let expected = (0..2_000).filter(|id| id % 13 == 5 && id % 11 != 0).count();
+    assert_eq!(
+        every_alternative_agrees(&store, &statement, &args, false),
+        expected
+    );
+}
