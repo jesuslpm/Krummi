@@ -97,3 +97,11 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   probes became `shared::ac_ec5_a_waiter_reads_again_after_a_failed_read`,
   `shared::ac_ec5_a_write_reports_a_failed_read_of_statistics` and
   `shared::ac_ec7_the_statistics_a_commit_saved_ask_for_no_save`. Tie rule left as is: mutation M7 is caught (L7).
+- **L10** — RDD review of `9179f5f..2667c62` (lineage `review-c5bd3d95e762c53e`), risk high (item 4 escalated),
+  consent granted (project rule), lenses risk, resilience, reliability: approved and acknowledged (authority burned).
+  Findings, all non-blocking: risk none. R4-001 (WARNING, resilience, `estimate.rs:1018-1024`), a write's ST16 read can
+  now fail when the new read it opens fails, without poisoning the write: the design EC5 asks for, accepted. R3-removed-id-namespace
+  (WARNING, reliability, `estimate.rs:135-141`), column and index identities share the removed set: dismissed, a new
+  identity differs from every column and index identity of the schema (`schema.rs:625-632`), as the baseline already
+  assumed. R3-pending-share-reports-success (SUGGESTION, reliability, `estimate.rs:162-167`), `share` reports true for
+  a build kept behind a newer pending one, which asks for a wasted save: left as a follow-up, answers stay correct.
