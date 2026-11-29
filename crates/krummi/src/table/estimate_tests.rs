@@ -375,10 +375,10 @@ fn ac_ec6_a_sample_that_memory_cannot_share_is_its_own() {
     assert_eq!(store.statistics_work(), (false, 0, 0), "nothing to save");
 }
 
-/// RDD R3-004 (EC6): when memory runs out before sharing a sample, for the room to keep it as the transaction's own,
-/// and then to share it, each estimate still answers from the sample it built.
+/// Codex R3 (EC6, ST3): the room to keep a sample as the transaction's own is memory the sample needs: without it the
+/// estimate fails with out of memory before sampling, and the next one, with memory back, samples and keeps it.
 #[test]
-fn ac_ec6_a_sample_that_memory_can_neither_share_nor_keep_serves_its_estimate() {
+fn ac_ec6_a_sample_without_room_to_keep_it_runs_out_of_memory() {
     use crate::table::value::Value;
     let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
     pair_table(&store, 0..100);
@@ -389,15 +389,15 @@ fn ac_ec6_a_sample_that_memory_can_neither_share_nor_keep_serves_its_estimate() 
         value: Value::I64(1),
     };
     let samples = store.statistics_samples();
-    let mut estimates = Vec::new();
+    (store.shared().statistics.fail_keep).store(true, std::sync::atomic::Ordering::Relaxed);
+    let failed = read.estimate(&table, &condition).unwrap_err();
+    assert_eq!(failed.kind(), crate::ErrorKind::OutOfMemory);
+    assert_eq!(store.statistics_samples(), samples, "no sample");
+    store.shared().statistics.state().fail_share = true;
     for _ in 0..2 {
-        store.shared().statistics.state().fail_share = true;
-        (store.shared().statistics.fail_keep).store(true, std::sync::atomic::Ordering::Relaxed);
-        estimates.push(read.estimate(&table, &condition).unwrap().rows);
+        read.estimate(&table, &condition).unwrap();
     }
-    assert_eq!(store.statistics_samples(), samples + 2, "nothing kept");
-    assert_eq!(estimates[0], estimates[1]);
-    assert!(estimates[0] > 0.0);
+    assert_eq!(store.statistics_samples(), samples + 1, "kept as its own");
 }
 
 /// RDD R3-003 (EC2): a durable commit that empties a table and saves its statistics still shares them once durable:
@@ -429,8 +429,8 @@ fn a_durable_commit_shares_what_it_saved_after_its_own_emptying() {
     assert_eq!(shared, Some((50, true)));
 }
 
-/// Codex R3 (EC6, EC3): the room to keep a sample as the transaction's own is reserved before sharing it, so a sharing
-/// that runs out of memory keeps it with no further allocation: the next estimate, with memory back, does not sample.
+/// Codex R3 (EC6, EC3): the room to keep a sample as the transaction's own is reserved before the sample, also for
+/// two samples in progress at once, so keeping them after a sharing that runs out of memory allocates nothing.
 #[test]
 fn ac_ec6_a_sample_keeps_its_room_before_sharing() {
     use crate::table::value::Value;
@@ -438,14 +438,16 @@ fn ac_ec6_a_sample_keeps_its_room_before_sharing() {
     pair_table(&store, 0..100);
     let read = store.read().unwrap();
     let table = read.open_table("t").unwrap();
+    let mut own = super::OwnStatistics::default();
+    let first = store.shared().reserve_own(&table.schema, &mut own).unwrap();
+    let second = store.shared().reserve_own(&table.schema, &mut own).unwrap();
+    assert_eq!(first, super::most_statistics(&table.schema));
+    assert!(own.map.capacity() >= first + second, "room for both");
+    let capacity = own.map.capacity();
     let built = read.build_statistics(&table, None).unwrap();
-    let mut own = super::PrivateStatistics::new();
-    assert!(store.shared().reserve_own(&built, &mut own));
-    let wanted = built.columns.len() + built.prefixes.len();
-    assert!(
-        own.capacity() - own.len() >= wanted,
-        "no allocation left to keep"
-    );
+    crate::Shared::keep_own(&built, &[], 100, first, &mut own);
+    assert_eq!(own.map.capacity(), capacity, "no allocation to keep");
+    assert_eq!(own.room, second);
 
     let condition = crate::Condition::Equal {
         column: "n",
@@ -458,4 +460,27 @@ fn ac_ec6_a_sample_keeps_its_room_before_sharing() {
     assert_eq!(store.statistics_samples(), samples + 1);
     let kept = read.column_statistics(&table, "n").unwrap();
     assert_eq!(kept.map(|s| s.origin_rows), Some(100), "kept as its own");
+}
+
+/// Codex R3, round 4 (EC3): a write whose sample is shared but stays too small for it keeps it as its own, so its next
+/// estimate does not sample, whatever memory did before sharing.
+#[test]
+fn ac_ec3_a_shared_sample_too_small_for_a_write_is_its_own() {
+    use crate::table::value::Value;
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    pair_table(&store, 0..100);
+    let mut write = store.write().unwrap();
+    insert(&mut write, 100..400);
+    let table = write.open_table("t").unwrap();
+    let condition = crate::Condition::Equal {
+        column: "n",
+        value: Value::I64(1),
+    };
+    let samples = store.statistics_samples();
+    for _ in 0..2 {
+        write.estimate(&table, &condition).unwrap();
+    }
+    assert_eq!(store.statistics_samples(), samples + 1);
+    let shared = store.shared().statistics.state().slots.len();
+    assert!(shared > 0, "the sample was shared");
 }

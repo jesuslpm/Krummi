@@ -54,6 +54,20 @@ pub struct Estimate {
 /// it changed or analyzed (ST3, ST7); in any transaction, those it could not share (EC3).
 pub(crate) type PrivateStatistics = HashMap<(u64, Target), Arc<ColumnStats>>;
 
+/// The statistics a transaction keeps as its own (EC3), with the room reserved in them for its samples in progress, so
+/// that keeping a sample needs no allocation (EC6).
+#[derive(Default)]
+pub(crate) struct OwnStatistics {
+    pub(crate) map: PrivateStatistics,
+    room: usize,
+}
+
+/// The most statistics a sample of a table of `schema` builds: one per column and one per prefix of an index key.
+fn most_statistics(schema: &TableSchema) -> usize {
+    let prefixes: usize = (schema.indexes().iter()).map(|index| index.key.len()).sum();
+    schema.columns().len() + prefixes
+}
+
 /// The statistics the whole store shares, by table and target identity (EC2 of the shared statistics PRD): the newest
 /// of those built in memory and the last saved ones committed, read from the store once (EC4).
 #[derive(Default)]
@@ -854,27 +868,41 @@ impl crate::Shared {
         shared
     }
 
-    /// Reserves room in `own` to keep every statistic of `built` as the transaction's own, before it shares them, so
-    /// that a sharing that runs out of memory still keeps them (EC6). Returns whether it has the room; without it,
-    /// memory ran out before sharing, and the estimate that sampled still uses them.
-    fn reserve_own(&self, built: &Built, own: &mut PrivateStatistics) -> bool {
+    /// Reserves room in `own` to keep as its own every statistic a sample of a table of `schema` may build, besides the
+    /// room of its other samples in progress, before the sample: it is memory the sample needs, so without it the
+    /// sample fails with out of memory (ST3); with it, keeping the sample after sharing it, also when sharing runs out
+    /// of memory, allocates nothing (EC6). Returns the room reserved, which [`keep_own`](Self::keep_own) or
+    /// [`release_own`](Self::release_own) gives back.
+    fn reserve_own(&self, schema: &TableSchema, own: &mut OwnStatistics) -> Result<usize> {
+        let most = most_statistics(schema);
+        let wanted = own.room + most;
+        let out_of_memory = || Error::OutOfMemory {
+            requested: u64::try_from(wanted * size_of::<((u64, Target), Arc<ColumnStats>)>())
+                .unwrap_or(u64::MAX),
+        };
         #[cfg(test)]
         if self.statistics.fail_keep.swap(false, Ordering::Relaxed) {
-            return false;
+            return Err(out_of_memory());
         }
-        (own.try_reserve(built.columns.len() + built.prefixes.len())).is_ok()
+        own.map.try_reserve(wanted).map_err(|_| out_of_memory())?;
+        own.room = wanted;
+        Ok(most)
+    }
+
+    /// Gives back the room `room` of a sample that failed.
+    fn release_own(own: &mut OwnStatistics, room: usize) {
+        own.room -= room;
     }
 
     /// Keeps in `own` what of `built` a transaction that sees `rows` rows could not share, or shared and cannot use,
-    /// as its own (EC3): the same statistics, with no copy, in the room [`reserve_own`](Self::reserve_own) made, which
-    /// needs no allocation unless another estimate of the same transaction took it meanwhile.
-    fn keep_own(&self, built: &Built, shared: &[Target], rows: u64, own: &mut PrivateStatistics) {
-        if (own.try_reserve(built.columns.len() + built.prefixes.len())).is_err() {
-            return;
-        }
+    /// as its own (EC3): the same statistics, with no copy, in the room `room` that
+    /// [`reserve_own`](Self::reserve_own) made for it, so with no allocation.
+    fn keep_own(built: &Built, shared: &[Target], rows: u64, room: usize, own: &mut OwnStatistics) {
+        own.room -= room;
         let mine = (targets(built))
             .filter(|(target, stats)| !shared.contains(target) || too_small(stats, rows));
-        own.extend(mine.map(|(target, stats)| ((built.table, target), Arc::clone(stats))));
+        own.map
+            .extend(mine.map(|(target, stats)| ((built.table, target), Arc::clone(stats))));
     }
 }
 
@@ -959,19 +987,24 @@ impl ReadTransaction<'_> {
         };
         let mut own = (self.own_statistics.lock()).unwrap_or_else(PoisonError::into_inner);
         let rows = self.row_count(table)?;
-        Ok(choose(shared, rows, &mut own, (table.id, target)))
+        Ok(choose(shared, rows, &mut own.map, (table.id, target)))
     }
 
     /// Samples `table` for an estimate (ST3) and shares what it can (EC2, EC3).
     fn sample(&self, table: &ReadTable<'_>) -> Result<Built> {
-        let built = self.build_statistics(table, None)?;
-        let rows = self.row_count(table)?;
         let own = || (self.own_statistics.lock()).unwrap_or_else(PoisonError::into_inner);
-        let room = self.store.reserve_own(&built, &mut own());
+        let room = self.store.reserve_own(&table.schema, &mut own())?;
+        let sampled = (self.build_statistics(table, None))
+            .and_then(|built| Ok((built, self.row_count(table)?)));
+        let (built, rows) = match sampled {
+            Ok(sampled) => sampled,
+            Err(error) => {
+                crate::Shared::release_own(&mut own(), room);
+                return Err(error);
+            }
+        };
         let shared = self.store.share_sample(&built);
-        if room {
-            self.store.keep_own(&built, &shared, rows, &mut own());
-        }
+        crate::Shared::keep_own(&built, &shared, rows, room, &mut own());
         Ok(built)
     }
 }
@@ -1085,7 +1118,7 @@ impl WriteTransaction<'_> {
         Ok(choose(
             shared,
             rows,
-            &mut self.own_statistics.borrow_mut(),
+            &mut self.own_statistics.borrow_mut().map,
             key,
         ))
     }
@@ -1113,10 +1146,18 @@ impl WriteTransaction<'_> {
                     && (schema.indexes().iter())
                         .all(|i| handle.schema.indexes().iter().any(|h| h.id == i.id)) =>
             {
-                Some(
-                    read.build_statistics(&handle, None)
-                        .map_err(|error| self.inner.fail(error))?,
-                )
+                let own = &self.own_statistics;
+                let room = (self
+                    .store
+                    .reserve_own(&handle.schema, &mut own.borrow_mut()))
+                .map_err(|error| self.inner.fail(error))?;
+                match read.build_statistics(&handle, None) {
+                    Ok(built) => Some((built, room)),
+                    Err(error) => {
+                        crate::Shared::release_own(&mut own.borrow_mut(), room);
+                        return Err(self.inner.fail(error));
+                    }
+                }
             }
             Ok(_) => None,
             Err(error)
@@ -1132,13 +1173,10 @@ impl WriteTransaction<'_> {
         };
         let count = self.row_count(table)?;
         Ok(match committed {
-            Some(built) => {
-                let room = (self.store).reserve_own(&built, &mut self.own_statistics.borrow_mut());
+            Some((built, room)) => {
                 let shared = self.store.share_sample(&built);
-                if room {
-                    let mut own = self.own_statistics.borrow_mut();
-                    self.store.keep_own(&built, &shared, count, &mut own);
-                }
+                let mut own = self.own_statistics.borrow_mut();
+                crate::Shared::keep_own(&built, &shared, count, room, &mut own);
                 built
             }
             None => {
@@ -1151,7 +1189,7 @@ impl WriteTransaction<'_> {
                     let mine = if state.changed(target) {
                         &mut private
                     } else {
-                        &mut own
+                        &mut own.map
                     };
                     mine.insert((id, target), Arc::clone(stats));
                 }

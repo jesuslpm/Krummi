@@ -455,7 +455,7 @@ pub struct ReadTransaction<'s> {
     query_tables: std::sync::Mutex<Vec<(String, Arc<ReadTable<'s>>)>>,
     /// The statistics its estimates sampled and could not share, which serve only it (EC3 of the shared statistics
     /// PRD).
-    own_statistics: std::sync::Mutex<table::PrivateStatistics>,
+    own_statistics: std::sync::Mutex<table::OwnStatistics>,
 }
 
 /// The write transaction of a store. It stays on the thread that opened it. Dropping it without committing
@@ -481,7 +481,7 @@ pub struct WriteTransaction<'s> {
     private_statistics: RefCell<table::PrivateStatistics>,
     /// The statistics its estimates sampled and could not share, which serve only it (EC3 of the shared statistics
     /// PRD).
-    own_statistics: RefCell<table::PrivateStatistics>,
+    own_statistics: RefCell<table::OwnStatistics>,
 }
 
 /// How [`WriteTransaction::open_tree_with`], [`WriteTransaction::open_multi_tree_with`] and
