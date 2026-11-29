@@ -12,7 +12,8 @@
 //! It also times, without a direct reference, a query that the entries of `ix_n` cover: `id` and `n` of the row
 //! with each `n` of W26's order (`--solo cubierta` for it alone), to compare planner changes on that shape; and the
 //! whole row with each `n` (`--solo estimada`), which `ix_n` does not cover, so that its planner estimates the paths
-//! at every execution.
+//! at every execution: all the executions in one read, and with a new read for each (`--solo estimada-nueva`), so
+//! that each execution's first estimate is that of its transaction (EC9 of the shared statistics PRD).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -38,13 +39,24 @@ const COVERED: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"
 /// The query of the whole rows with the `n` of the parameter 0, which `ix_n` does not cover.
 const ESTIMATED: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"i64"}],"root":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}"#;
 
-/// The rows of `statement`, [`COVERED`] or [`ESTIMATED`] (the load `load` of `--solo`), executed, in one read, with
-/// each of `values`, which must give one row each, with that `n` in its column 1.
-fn by_n(store: &Store, load: &str, statement: &Statement, values: &[i64]) -> Result<u64> {
-    let tx = store.read().map_err(|e| e.to_string())?;
+/// The rows of `statement`, [`COVERED`] or [`ESTIMATED`] (the load `load` of `--solo`), executed with each of
+/// `values`, which must give one row each, with that `n` in its column 1: in one read, or with `fresh` in a new read
+/// for each.
+fn by_n(
+    store: &Store,
+    load: &str,
+    statement: &Statement,
+    values: &[i64],
+    fresh: bool,
+) -> Result<u64> {
+    let mut tx = store.read().map_err(|e| e.to_string())?;
     let mut args = statement.args();
     let mut rows = 0;
     for &n in values {
+        if fresh {
+            drop(tx);
+            tx = store.read().map_err(|e| e.to_string())?;
+        }
         args.set(0, Value::I64(n)).map_err(|e| e.to_string())?;
         let mut cursor = statement
             .execute(&tx, &args, &ExecuteOptions::default())
@@ -91,7 +103,16 @@ fn main() -> Result<()> {
             "--completa" => scale = Scale::Full,
             "--solo" => {
                 let load = args.next().ok_or("falta la carga de --solo")?;
-                if !["W33", "W34", "W35", "cubierta", "estimada"].contains(&load.as_str()) {
+                if ![
+                    "W33",
+                    "W34",
+                    "W35",
+                    "cubierta",
+                    "estimada",
+                    "estimada-nueva",
+                ]
+                .contains(&load.as_str())
+                {
                     return Err(format!("carga desconocida: {load}"));
                 }
                 only = Some(load);
@@ -173,16 +194,24 @@ fn main() -> Result<()> {
         .into_iter()
         .map(|r| table_data::n(u64::from(r)))
         .collect();
-    for (load, document, name) in [
+    for (load, document, fresh, name) in [
         (
             "cubierta",
             COVERED,
+            false,
             "Consulta cubierta por `ix_n` (`n = ?`, `id` y `n`)",
         ),
         (
             "estimada",
             ESTIMATED,
+            false,
             "Consulta estimada por `ix_n` (`n = ?`, la fila entera)",
+        ),
+        (
+            "estimada-nueva",
+            ESTIMATED,
+            true,
+            "Consulta estimada por `ix_n`, una lectura nueva por ejecución",
         ),
     ] {
         if !wanted(load) {
@@ -191,7 +220,7 @@ fn main() -> Result<()> {
         let tx = store.read().map_err(|e| e.to_string())?;
         let statement = krummi_query::prepare(&tx, document).map_err(|e| e.to_string())?;
         drop(tx);
-        let (seconds, rows) = best(runs, || by_n(&store, load, &statement, &values))?;
+        let (seconds, rows) = best(runs, || by_n(&store, load, &statement, &values, fresh))?;
         println!();
         println!("{name}: {:.0} filas/s", rows as f64 / seconds);
     }
