@@ -137,9 +137,6 @@ fn ac_st1_the_estimates_follow_the_rows() {
     });
 }
 
-/// AC-ST2 (ST2, ST3): without statistics the first estimate samples and gives the values of AC-ST1; the others use
-/// what it left in memory; an empty table estimates zero without sampling; small statistics of a table that more than
-/// doubled are sampled again.
 #[test]
 fn st1_a_read_estimates_with_the_newest_statistics_at_each_use() {
     // A read keeps the saved statistics its snapshot sees, but compares them with memory's at every estimate: newer
@@ -169,6 +166,9 @@ fn st1_a_read_estimates_with_the_newest_statistics_at_each_use() {
     });
 }
 
+/// AC-ST2 (ST2, ST3): without statistics the first estimate samples and gives the values of AC-ST1; the others use
+/// what it left in memory; an empty table estimates zero without sampling; small statistics of a table that more than
+/// doubled are sampled again.
 #[test]
 fn ac_st2_the_first_estimate_samples_and_the_others_use_memory() {
     stores(|store, _| {

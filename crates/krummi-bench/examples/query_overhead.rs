@@ -38,9 +38,9 @@ const COVERED: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"
 /// The query of the whole rows with the `n` of the parameter 0, which `ix_n` does not cover.
 const ESTIMATED: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"i64"}],"root":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}"#;
 
-/// The rows of `statement`, [`COVERED`] or [`ESTIMATED`], executed, in one read, with each of `values`, which must
-/// give one row each, with that `n` in its column 1.
-fn covered(store: &Store, statement: &Statement, values: &[i64]) -> Result<u64> {
+/// The rows of `statement`, [`COVERED`] or [`ESTIMATED`] (the load `load` of `--solo`), executed, in one read, with
+/// each of `values`, which must give one row each, with that `n` in its column 1.
+fn by_n(store: &Store, load: &str, statement: &Statement, values: &[i64]) -> Result<u64> {
     let tx = store.read().map_err(|e| e.to_string())?;
     let mut args = statement.args();
     let mut rows = 0;
@@ -56,14 +56,14 @@ fn covered(store: &Store, statement: &Statement, values: &[i64]) -> Result<u64> 
             }
             for row in batch.iter() {
                 if row.value(1) != Some(Value::I64(n)) {
-                    return Err(format!("la consulta cubierta no dio la fila de n = {n}"));
+                    return Err(format!("la consulta {load} no dio la fila de n = {n}"));
                 }
                 rows += 1;
             }
         }
     }
     if rows != values.len() as u64 {
-        return Err(format!("la consulta cubierta dio {rows} filas"));
+        return Err(format!("la consulta {load} dio {rows} filas"));
     }
     Ok(rows)
 }
@@ -191,7 +191,7 @@ fn main() -> Result<()> {
         let tx = store.read().map_err(|e| e.to_string())?;
         let statement = krummi_query::prepare(&tx, document).map_err(|e| e.to_string())?;
         drop(tx);
-        let (seconds, rows) = best(runs, || covered(&store, &statement, &values))?;
+        let (seconds, rows) = best(runs, || by_n(&store, load, &statement, &values))?;
         println!();
         println!("{name}: {:.0} filas/s", rows as f64 / seconds);
     }

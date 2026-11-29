@@ -31,8 +31,8 @@ query results. Branch `feat/queries-single-table` (user's choice, L2). Delivery:
 | T0 | S1, S5 | inline | done | `bf19a8f`; profile L7 |
 | T1 | S2, S6 | inline | done | tests 1,492 / 0 / 38 ignored (L6) |
 | T2 | S3, S6 | inline | done | `b88fe0b`, `3673fd2`, `778ef5d`, `28f4c23`, `eff542b`, `6e0fdb4`, `fb14c1a` (L9–L16) |
-| T3 | S4, S6 | inline | in progress | |
-| T4 | S5, S6 | inline | pending | |
+| T3 | S4, S6 | inline | done | `dcebadc`; RDD fixes (L17–L19) |
+| T4 | S5, S6 | inline | in progress | |
 
 T4: final Linux measurement, Codex review, closing report and archive. Routes are inline: each step changes shared
 code of one engine and depends on the previous one's measurement, so there are no independent parallel units.
@@ -169,3 +169,34 @@ code of one engine and depends on the previous one's measurement, so there are n
   tombstone, with readers inserting only into an empty entry closes it). Decision: «Sí, déjalo como cambio aparte y
   sigue con el paso 3» — store-wide statistics (amend ST1 and ST9 of the statistics PRD, Codex review, race tests) is
   a separate change, listed in the closing report.
+- **L17** — `fb79579`: the ST1 test of `fb14c1a` failed `cargo clippy -D warnings` (a needless `drop` of a table
+  handle); fixed in its own commit. T3, `dcebadc`: `Ranges.exact` says whether a path's prefix and bounds hold exactly
+  the rows its consumed leaves make true for the values: every prefix and bounded column of a type whose key order and
+  equality are the filter's (`exact_order`: the integers, the temporal types, `ulid`), the whole prefix used, no bound
+  left out for the key size, and a bounded index column without nulls. `Chosen.filter` is false for a keyed path that
+  consumes every leaf of the conjunction with exact ranges, and the cursor then skips the predicate. New tests in
+  planner.rs: `a_range_on_an_index_column_with_nulls_keeps_the_filter` (four orders of an index on a nullable `i32`,
+  bounds within and beyond its type) and `lists_past_the_planners_prefix_limit_keep_the_filter` (two lists of 1,000
+  values on a two-column primary key). Mutations, each reverted: dropping the nulls condition fails the first (at first
+  it did not: an `i64` column and parameter never drop a bound, so the test moved to an `i32` with bounds beyond it,
+  the case `random_plans` found) and `random_plans`; dropping the whole-prefix condition fails the second; counting
+  every type as exact fails no test, as a conservative exclusion keeps the filter, which is always correct.
+- **L18** — Linux, `dcebadc` (`work/runner/20261129T093058.129Z-dcebadcf56dc-run`): W33/W26 0.59, W34/W27 0.32 (from
+  0.30; 7.44 → 7.87 M rows/s, 6 %), W35/W32 0.84 (from 0.82); the covered query 818,444 rows/s (from 775,753), the
+  estimated one 481,205 (unchanged, it reads rows through a non-unique index and keeps its filter only as the ranges
+  require).
+- **L19** — RDD of `0e97d87..dcebadc` (1,454 changed lines; lenses risk, resilience, readability, reliability; assess
+  `high`, `high_risk`): approved, lineage `review-fdd65b0d073379f1`, acknowledged and burned. Findings and resolutions:
+  - R2-doc-comment-reattached (WARNING): the ST1 test sat between AC-ST2's doc comment and its test; moved above it.
+  - R2-covered-helper-misnamed (WARNING): `query_overhead`'s helper also runs the estimated query; renamed `by_n`, its
+    errors name the load.
+  - R2-control-start-invariant (SUGGESTION): `Control::new` took an optional start and `expect`ed it with a deadline;
+    it now takes the deadline itself, computed by the caller.
+  - R3-exactness-coverage (WARNING): no test showed that dropping the filter is safe for every type it allows; new
+    `exact_ranges.rs`: every integer width, the temporal types and `ulid`, as primary key and as an index without
+    nulls, `eq`, `ge`, `gt`, `le`, `lt` with parameters inside and outside the type, of another width and null, and an
+    `in` list and a null list: every path gives the full scan's rows. It fails when strict bounds include their value
+    (a mutation of `ranges`, reverted), an error the filter hid before step 3.
+  - R3-covered-fastpath-stale-estimate (SUGGESTION): dismissed with evidence: `estimate_rows` clamps both fractions to
+    1 (`plan.rs:965`, `plan.rs:978`), so `n <= rows` for any statistics, and both paths read the same `row_count`.
+
