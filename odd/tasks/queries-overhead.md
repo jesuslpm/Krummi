@@ -32,7 +32,7 @@ query results. Branch `feat/queries-single-table` (user's choice, L2). Delivery:
 | T1 | S2, S6 | inline | done | tests 1,492 / 0 / 38 ignored (L6) |
 | T2 | S3, S6 | inline | done | `b88fe0b`, `3673fd2`, `778ef5d`, `28f4c23`, `eff542b`, `6e0fdb4`, `fb14c1a` (L9–L16) |
 | T3 | S4, S6 | inline | done | `dcebadc`; RDD fixes (L17–L19) |
-| T4 | S5, S6 | inline | in progress | |
+| T4 | S5, S6 | inline | done | final measurement L20, Codex L25, report |
 
 T4: final Linux measurement, Codex review, closing report and archive. Routes are inline: each step changes shared
 code of one engine and depends on the previous one's measurement, so there are no independent parallel units.
@@ -230,4 +230,9 @@ code of one engine and depends on the previous one's measurement, so there are n
   the comment now says so (`7c79366`). RDD of `65fee9e..7c79366` (5 lines, readability; assess `medium`,
   `under_budget`, reviewed by the closing rule): approved without findings, lineage `review-6a1823a844163019`. Every
   commit of the run has been through RDD.
-
+- **L25** — Codex cross review of `0e97d87..3ee873a`, round 1:
+  [2026-11-29-code.md](../../docs/reviews/queries-overhead/2026-11-29-code.md), wrapper status `approved`, «Approved — no
+  findings in the requested scope.»; resolutions in
+  [2026-11-29-code-resolutions.md](../../docs/reviews/queries-overhead/2026-11-29-code-resolutions.md). Its one
+  formatting diagnostic, a blank line at the end of this document, is removed.
+- **L26** — Closing report: [queries-overhead-report.md](queries-overhead-report.md).
