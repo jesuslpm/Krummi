@@ -221,18 +221,21 @@ impl StatsMemory {
     }
 }
 
+/// The saved statistics a read transaction decoded, by table, root and emptying of its statistics part, and target.
+pub(crate) type SavedStatistics = HashMap<(u64, u64, u64, Target), Option<Arc<ColumnStats>>>;
+
 /// The newest of `saved` and `kept`, the saved statistics a transaction sees and those of memory, with `table`'s
 /// statistics part as it sees it: memory's are ignored when built before its last emptying; and whether those are
 /// only in memory, newer than the saved ones.
 pub(crate) fn newest(
-    saved: Option<ColumnStats>,
+    saved: Option<Arc<ColumnStats>>,
     kept: Option<Arc<ColumnStats>>,
     table: TableStats,
 ) -> (Option<Arc<ColumnStats>>, bool) {
     let kept = kept.filter(|kept| kept.counter >= table.emptied);
     match (saved, kept) {
         (Some(saved), Some(kept)) if kept.counter > saved.counter => (Some(kept), true),
-        (Some(saved), _) => (Some(Arc::new(saved)), false),
+        (Some(saved), _) => (Some(saved), false),
         (None, kept) => {
             let unsaved = kept.is_some();
             (kept, unsaved)
@@ -261,7 +264,7 @@ impl crate::Shared {
         table: u64,
         name: &str,
         target: Target,
-        saved: Option<ColumnStats>,
+        saved: Option<Arc<ColumnStats>>,
         private: Option<Arc<ColumnStats>>,
         stats: TableStats,
     ) -> Option<Arc<ColumnStats>> {
@@ -585,7 +588,7 @@ impl ReadTransaction<'_> {
             let rows = self.row_count(table)?;
             let source = Source {
                 lookup: &|target| {
-                    let saved = saved_target(&self.inner, table.stats, target)?;
+                    let saved = self.saved_statistics(table, target)?;
                     Ok(self
                         .store
                         .seen(table.id, &table.name, target, saved, None, table.stats))
@@ -658,11 +661,32 @@ impl ReadTransaction<'_> {
         table: &ReadTable<'_>,
         column: u64,
     ) -> Result<Option<Arc<ColumnStats>>> {
-        let saved = stored(&self.inner, table.stats, column)?;
         let target = Target::Column(column);
+        let saved = self.saved_statistics(table, target)?;
         Ok(self
             .store
             .seen(table.id, &table.name, target, saved, None, table.stats))
+    }
+
+    /// The saved statistics of `target` of `table` that this transaction sees, read and decoded at their first use:
+    /// its snapshot never changes them. A failure is not kept, so a later use reads them again.
+    pub(crate) fn saved_statistics(
+        &self,
+        table: &ReadTable<'_>,
+        target: Target,
+    ) -> Result<Option<Arc<ColumnStats>>> {
+        let key = (table.id, table.stats.root, table.stats.emptied, target);
+        let decoded = || {
+            self.saved_statistics
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(saved) = decoded().get(&key) {
+            return Ok(saved.clone());
+        }
+        let saved = saved_target(&self.inner, table.stats, target)?.map(Arc::new);
+        decoded().insert(key, saved.clone());
+        Ok(saved)
     }
 }
 
@@ -687,7 +711,7 @@ impl WriteTransaction<'_> {
             drop(state);
             let source = Source {
                 lookup: &|target| {
-                    let saved = saved_target(&self.inner, stats, target)?;
+                    let saved = saved_target(&self.inner, stats, target)?.map(Arc::new);
                     let private = self.private_statistics.borrow().get(&(id, target)).cloned();
                     Ok(self.store.seen(id, &name, target, saved, private, stats))
                 },
@@ -720,7 +744,7 @@ impl WriteTransaction<'_> {
         }
         let target = Target::Column(column.id);
         let private = self.private_statistics.borrow().get(&(id, target)).cloned();
-        let saved = stored(&self.inner, stats, column.id)?;
+        let saved = stored(&self.inner, stats, column.id)?.map(Arc::new);
         let found = self.store.seen(id, &name, target, saved, private, stats);
         let found = match found {
             Some(found) if !too_small(&found, rows) => found,

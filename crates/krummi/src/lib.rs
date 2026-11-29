@@ -402,6 +402,7 @@ impl Shared {
             projections: &self.projections,
             store: self,
             query_tables: std::sync::Mutex::default(),
+            saved_statistics: std::sync::Mutex::default(),
         })
     }
 
@@ -451,6 +452,9 @@ pub struct ReadTransaction<'s> {
     store: &'s Shared,
     /// The tables its queries opened, which every later execution in it reuses: its catalog never changes.
     query_tables: std::sync::Mutex<Vec<(String, Arc<ReadTable<'s>>)>>,
+    /// The saved statistics its estimates read, decoded once: its snapshot never changes them (ST1 compares them with
+    /// those of memory at every use).
+    saved_statistics: std::sync::Mutex<table::SavedStatistics>,
 }
 
 /// The write transaction of a store. It stays on the thread that opened it. Dropping it without committing

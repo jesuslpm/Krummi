@@ -537,7 +537,7 @@ impl ReadTransaction<'_> {
     ) -> Result<Option<ColumnStatistics>> {
         self.check_table(table)?;
         let column = stats_column(self.folder, &table.name, &table.schema, column)?;
-        let saved = stored(&self.inner, table.stats, column.id)?;
+        let saved = self.saved_statistics(table, super::estimate::Target::Column(column.id))?;
         let kept = self.store.statistics.get(table.id, column.id);
         let found = newest(saved, kept, table.stats).0;
         Ok(found.map(|found| statistics(column, &found, table.stats.counter)))
@@ -649,7 +649,7 @@ impl WriteTransaction<'_> {
             .get(&(state.id(), target))
             .cloned()
             .filter(|private| private.counter >= state.stats.emptied);
-        let saved = stored(&self.inner, state.stats, column.id)?;
+        let saved = stored(&self.inner, state.stats, column.id)?.map(std::sync::Arc::new);
         let kept = self.store.statistics.get(state.id(), column.id);
         let found = match (newest(saved, kept, state.stats).0, private) {
             (Some(found), Some(private)) if found.counter > private.counter => Some(found),

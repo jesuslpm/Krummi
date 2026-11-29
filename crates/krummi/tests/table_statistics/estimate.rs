@@ -141,6 +141,36 @@ fn ac_st1_the_estimates_follow_the_rows() {
 /// what it left in memory; an empty table estimates zero without sampling; small statistics of a table that more than
 /// doubled are sampled again.
 #[test]
+fn st1_a_read_estimates_with_the_newest_statistics_at_each_use() {
+    // A read keeps the saved statistics its snapshot sees, but compares them with memory's at every estimate: newer
+    // ones published while it lives serve its next estimate.
+    stores(|store, _| {
+        commit_distribution(store);
+        store.analyze("d", None).unwrap();
+        store.wait_statistics_idle();
+        let read = store.read().unwrap();
+        let table = read.open_table("d").unwrap();
+        let seven = equal("n", Value::I64(7));
+        let before = read.estimate(&table, &seven).unwrap().rows;
+        assert!(same(before, 4_000.0), "{before}");
+        assert!(same(read.estimate(&table, &seven).unwrap().rows, before));
+        // Every row whose `n` is 7 is deleted, and the statistics built again.
+        let mut write = store.write().unwrap();
+        let handle = write.open_table("d").unwrap();
+        for id in (0..10_000).filter(|id| id % 10 <= 3) {
+            assert!(write.delete_row(&handle, &[Value::I64(id)]).unwrap());
+        }
+        drop(handle);
+        write.commit().unwrap();
+        store.analyze("d", None).unwrap();
+        store.wait_statistics_idle();
+        let after = read.estimate(&table, &seven).unwrap().rows;
+        assert!(after < 100.0, "the newer statistics: {after}");
+        assert!(same(read.estimate(&table, &seven).unwrap().rows, after));
+    });
+}
+
+#[test]
 fn ac_st2_the_first_estimate_samples_and_the_others_use_memory() {
     stores(|store, _| {
         commit_distribution(store);
