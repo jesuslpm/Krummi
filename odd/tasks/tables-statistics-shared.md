@@ -117,3 +117,10 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   (`work/runner/20261129T204905.142Z-a2d24cd8c645-run`), against the base of L3: the estimated query with a new read
   per execution 271,468 rows/s (base 149,733, ×1.81), with every execution in one read 478,653 (base 461,728); W33/W26
   0.60, W34/W27 0.32, W35/W32 0.83 (base 0.84), the covered query 774,858 (base 779,652).
+- **L13** — Codex code review R1 of `13d7898..c0f02fe`
+  ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code.md),
+  [resolutions](../../docs/reviews/tables-statistics-shared/2026-11-29-code-resolutions.md)): `findings`, R1 blocker
+  (a failed durable commit shared what it analyzed), R2 major (an equality of columns sampled again over its own
+  statistics) and R3 major (no fallback when memory runs out while sharing), all reproduced with a failing test and
+  fixed: `de3436c` (R1), `4b76bf2` (R2), `3b59690` (R3). Checks at `3b59690`: fmt and clippy clean, `cargo test
+  --workspace` 1517/0/38.
