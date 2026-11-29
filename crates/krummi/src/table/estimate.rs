@@ -244,12 +244,14 @@ impl StatsMemory {
 
     /// Applies a commit that passed its point of no return, before it lets go of the turn (EC2): forgets what
     /// `retired` names (ST8), whole tables, whose epoch grows so that a build sampled before is dropped, and removed
-    /// columns and indexes; then shares the statistics it saved, unless the shared ones are as new.
-    pub(crate) fn commit(&self, retired: &Retired, txid: u64) {
+    /// columns and indexes; then, with `share`, shares the statistics it saved, unless the shared ones are as new. A
+    /// durable commit shares them with [`share_saved`](Self::share_saved) once it is durable, so that one that fails
+    /// shares nothing.
+    pub(crate) fn commit(&self, retired: &Retired, txid: u64, share: bool) {
         if retired.tables.is_empty()
             && retired.columns.is_empty()
             && retired.indexes.is_empty()
-            && retired.saved.is_empty()
+            && (retired.saved.is_empty() || !share)
         {
             return;
         }
@@ -275,6 +277,22 @@ impl StatsMemory {
                     Target::Prefix(index, _) => !retired.indexes.contains(&(*table, *index)),
                 }
         });
+        if share {
+            for (table, target, stats) in &retired.saved {
+                state.share(*table, *target, Arc::clone(stats), true);
+            }
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Shares the statistics a durable commit saved, once it is durable and before it returns (EC2). A later commit may
+    /// have changed them since its point of no return: what it removed or emptied bars them, and newer ones stay.
+    pub(crate) fn share_saved(&self, retired: &Retired) {
+        if retired.saved.is_empty() {
+            return;
+        }
+        let mut state = self.state();
         for (table, target, stats) in &retired.saved {
             state.share(*table, *target, Arc::clone(stats), true);
         }

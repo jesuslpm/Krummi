@@ -12,14 +12,14 @@ fn deleting_a_table_prunes_its_removed_targets() {
         indexes: vec![(table, id + 1)],
         ..Retired::default()
     };
-    memory.commit(&removed(1, 10), 5);
-    memory.commit(&removed(2, 10), 6);
+    memory.commit(&removed(1, 10), 5, true);
+    memory.commit(&removed(2, 10), 6, true);
     assert_eq!(memory.state().removed.len(), 4);
     let deleted = Retired {
         tables: vec![(1, u64::MAX)],
         ..Retired::default()
     };
-    memory.commit(&deleted, 7);
+    memory.commit(&deleted, 7, true);
     let state = memory.state();
     assert_eq!(state.removed.len(), 2);
     assert!(state.removed.iter().all(|(table, _)| *table == 2));
@@ -35,12 +35,12 @@ fn emptying_a_table_keeps_its_removed_targets() {
         columns: vec![(1, 10)],
         ..Retired::default()
     };
-    memory.commit(&removed, 5);
+    memory.commit(&removed, 5, true);
     let emptied = Retired {
         tables: vec![(1, 3)],
         ..Retired::default()
     };
-    memory.commit(&emptied, 6);
+    memory.commit(&emptied, 6, true);
     assert!(memory.state().removed.contains(&(1, 10)));
 }
 
@@ -145,6 +145,40 @@ fn ac_ec3_an_equality_of_columns_uses_its_own_statistics() {
     }
 }
 
+/// Codex R1 (EC2): a durable commit that fails while it waits for the disk (T12) shares nothing its write analyzed,
+/// also for a read opened before.
+#[test]
+fn ac_ec8_a_durable_commit_that_fails_shares_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::Store::open(tmp.path(), &crate::StoreOptions::default()).unwrap();
+    pair_table(&store, 0..100);
+    store.analyze("t", None).unwrap();
+    let read = store.read().unwrap();
+    let handle = read.open_table("t").unwrap();
+    let origin = || {
+        let found = read.column_statistics(&handle, "n").unwrap();
+        found.map(|s| s.origin_counter)
+    };
+    let before = origin();
+    assert!(before.is_some());
+    let mut write = store.write().unwrap();
+    insert(&mut write, 100..200);
+    let table = write.open_table("t").unwrap();
+    write.analyze(&table, None).unwrap();
+    krummi_pager::testing::reset();
+    krummi_pager::testing::inject(
+        krummi_pager::testing::Op::Write,
+        0,
+        krummi_pager::testing::Action::Fail(std::io::ErrorKind::Other),
+    );
+    let committed = write.commit();
+    krummi_pager::testing::reset();
+    assert_eq!(committed.unwrap_err().kind(), crate::ErrorKind::Io);
+    assert_eq!(origin(), before, "a failed commit changes nothing");
+    drop(read);
+    drop(store.close());
+}
+
 /// AC-EC8 (EC2): on a store on disk, the statistics a write analyzed are shared once its deferred commit returns,
 /// before it is durable; a commit that fails changes nothing; and when making a commit durable fails (T12), what it
 /// shared stays until the store closes.
@@ -238,4 +272,51 @@ fn a_read_that_unwinds_leaves_no_read_in_progress() {
     assert!(unwound.is_err());
     assert!(!shared.statistics.state().slots.contains_key(&(7, target)));
     assert!(shared.shared_statistics(7, target, &|| Ok(None)).is_ok());
+}
+
+/// Codex R1 (EC2): what a durable commit saved, shared once it is durable, brings back nothing that a later commit
+/// removed in between, and does not replace newer statistics a later commit saved.
+#[test]
+fn a_durable_commit_shares_late_behind_later_commits() {
+    use std::sync::Arc;
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    pair_table(&store, 0..100);
+    let read = store.read().unwrap();
+    let handle = read.open_table("t").unwrap();
+    let built = read.build_statistics(&handle, None).unwrap();
+    let (table, (column, stats)) = (built.table, built.columns[0].clone());
+    let target = super::Target::Column(column);
+    let memory = StatsMemory::default();
+    let saved = |counter| {
+        let mut stats = stats.clone();
+        stats.counter = counter;
+        Retired {
+            saved: vec![(table, target, Arc::new(stats))],
+            ..Retired::default()
+        }
+    };
+    let counter = |memory: &StatsMemory| match memory.state().slots.get(&(table, target)) {
+        Some(super::Slot::Known { stats, .. }) => stats.as_ref().map(|s| s.counter),
+        _ => None,
+    };
+
+    let durable = saved(10);
+    memory.commit(&durable, 5, false);
+    assert_eq!(counter(&memory), None, "nothing before it is durable");
+    memory.commit(&saved(20), 6, true);
+    memory.share_saved(&durable);
+    assert_eq!(counter(&memory), Some(20), "the newer ones stay");
+
+    let durable = saved(30);
+    memory.commit(&durable, 7, false);
+    let removed = Retired {
+        columns: vec![(table, column)],
+        ..Retired::default()
+    };
+    memory.commit(&removed, 8, true);
+    memory.share_saved(&durable);
+    assert!(
+        !memory.state().slots.contains_key(&(table, target)),
+        "removed"
+    );
 }

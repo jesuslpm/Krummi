@@ -1727,8 +1727,12 @@ impl WriteTransaction<'_> {
         let (inner, retired, store) = self.finish()?;
         let vectors = retired.vectors;
         // Once the commit passed its point of no return and before it lets go of the turn: only when it applies (R18),
-        // and before any later writer or save (R11); the shared statistics change when it returns (EC2).
-        inner.commit_applying(true, &mut |txid| store.statistics.commit(&retired, txid))?;
+        // and before any later writer or save (R11). What it saved is shared once it is durable, so that a commit that
+        // fails changes no shared statistics (EC2).
+        inner.commit_applying(true, &mut |txid| {
+            store.statistics.commit(&retired, txid, false);
+        })?;
+        store.statistics.share_saved(&retired);
         if vectors {
             store.vectors.kick(store);
         }
@@ -1744,7 +1748,9 @@ impl WriteTransaction<'_> {
     pub fn commit_deferred(self) -> Result<()> {
         let (inner, retired, store) = self.finish()?;
         let vectors = retired.vectors;
-        inner.commit_applying(false, &mut |txid| store.statistics.commit(&retired, txid))?;
+        inner.commit_applying(false, &mut |txid| {
+            store.statistics.commit(&retired, txid, true);
+        })?;
         if vectors {
             store.vectors.kick(store);
         }
