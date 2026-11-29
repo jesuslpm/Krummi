@@ -1135,6 +1135,8 @@ impl WriteTransaction<'_> {
         stats: TableStats,
     ) -> Result<Built> {
         let changed = self.live_table(table)?.changed_any();
+        // Before any room is reserved, so that nothing fails between the reservation and keeping the sample.
+        let count = self.row_count(table)?;
         let read = self.store.read().map_err(|error| self.inner.fail(error))?;
         let committed = match read.open_table(name) {
             Ok(handle)
@@ -1171,7 +1173,6 @@ impl WriteTransaction<'_> {
             // A sample that fails is this write's failure (T11).
             Err(error) => return Err(self.inner.fail(error)),
         };
-        let count = self.row_count(table)?;
         Ok(match committed {
             Some((built, room)) => {
                 let shared = self.store.share_sample(&built);

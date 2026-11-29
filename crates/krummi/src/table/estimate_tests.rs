@@ -484,3 +484,25 @@ fn ac_ec3_a_shared_sample_too_small_for_a_write_is_its_own() {
     let shared = store.shared().statistics.state().slots.len();
     assert!(shared > 0, "the sample was shared");
 }
+
+/// RDD R3-write-reservation-oom-untested (EC6, T11): a write that cannot reserve the room to keep its sample fails its
+/// estimate with out of memory before sampling, and that failure is the write's: its commit fails.
+#[test]
+fn ac_ec6_a_write_without_room_to_keep_a_sample_fails() {
+    use crate::table::value::Value;
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    pair_table(&store, 0..100);
+    let write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    let condition = crate::Condition::Equal {
+        column: "n",
+        value: Value::I64(1),
+    };
+    let samples = store.statistics_samples();
+    (store.shared().statistics.fail_keep).store(true, std::sync::atomic::Ordering::Relaxed);
+    let failed = write.estimate(&table, &condition).unwrap_err();
+    assert_eq!(failed.kind(), crate::ErrorKind::OutOfMemory);
+    assert_eq!(store.statistics_samples(), samples, "no sample");
+    let committed = write.commit().unwrap_err();
+    assert_eq!(committed.kind(), crate::ErrorKind::OutOfMemory);
+}
