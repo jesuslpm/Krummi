@@ -30,8 +30,8 @@ query results. Branch `feat/queries-single-table` (user's choice, L2). Delivery:
 |---|---|---|---|---|
 | T0 | S1, S5 | inline | done | `bf19a8f`; profile L7 |
 | T1 | S2, S6 | inline | done | tests 1,492 / 0 / 38 ignored (L6) |
-| T2 | S3, S6 | inline | pending | |
-| T3 | S4, S6 | inline | pending | |
+| T2 | S3, S6 | inline | done | `b88fe0b`, `3673fd2`, `778ef5d`, `28f4c23`, `eff542b`, `6e0fdb4`, `fb14c1a` (L9–L16) |
+| T3 | S4, S6 | inline | in progress | |
 | T4 | S5, S6 | inline | pending | |
 
 T4: final Linux measurement, Codex review, closing report and archive. Routes are inline: each step changes shared
@@ -134,3 +134,38 @@ code of one engine and depends on the previous one's measurement, so there are n
   tabla (índice agrupado por clave primaria)». The planner already lists a covering index that constrains nothing
   (`plan.rs:417`, «entries (all)»), costed `LOOKUP + rows * ENTRY` without estimating, so it wins past 8 rows; a test
   pins it. The statistics change is mapped by a read-only explorer first (another module, with its own rules).
+- **L14** — `28f4c23`: tests 1,493 / 0 / 38 ignored. `eff542b`: `Keyed.unique` and `Ranges.whole`; `is_certain`, which
+  the fast path and the search share, counts as a point an equality with parameters on every key column of a unique
+  index (at most one row, N7; a null parameter gives no range). New tests in planner.rs:
+  `an_equality_on_a_unique_index_reads_it_without_estimating` (the full scan's cost stays unknown for the unique
+  `email` and is estimated for the same values in `nick`; it fails without the rule, a mutation, reverted) and
+  `a_filter_on_an_included_column_reads_the_covering_index_whole`. Explorer's map of the statistics (spot-checked at
+  `estimate.rs:233-235`): each estimate walks the statistics tree, decodes the saved `ColumnStats` (about 110
+  allocations) and wraps it in a new `Arc`; on equal counters the saved one is used, and it is freed at the end of the
+  estimate. ST1 («each time it uses them it sees those of that moment») forbids caching memory's statistics; the
+  saved ones a read sees never change. `fb14c1a`: `ReadTransaction` keeps the decoded saved statistics by table, root,
+  emptying and target (`saved_statistics`), failures not kept; `newest` and `Shared::seen` take an `Arc`; the
+  comparison with memory, the save request and the stale flag still run at every estimate; writes read as before. New
+  test `st1_a_read_estimates_with_the_newest_statistics_at_each_use` (table_statistics/estimate.rs): one read estimates
+  4,000 rows of `n = 7`, then those rows are deleted and analysed again, and the same read estimates fewer than 100; it
+  fails when `newest` ignores newer statistics of memory (a mutation, reverted). Statistics tests 49 / 0. `6e0fdb4`:
+  `query_overhead --solo estimada` times the whole row with each `n`, which `ix_n` does not cover, so its planner
+  estimates at every execution.
+- **L15** — Linux, before and after the statistics cache (`work/runner/20261129T085856.745Z-6e0fdb40d7af-run`,
+  `work/runner/20261129T090127.670Z-fb14c1a00e8d-run`): the estimated query 215,934 → 486,398 rows/s (2.25 times,
+  about 4.6 → 2.1 µs an execution); the covered one 769,496 → 775,753; W33/W26 0.58 → 0.60, W34/W27 0.30 → 0.30,
+  W35/W32 0.82 → 0.82, within the noise.
+- **L16** — `fb14c1a`: tests 1,496 / 0 / 38 ignored. The user asked why the cache is per transaction and not per store:
+  the saved statistics' key cannot tell versions apart across commits (the statistics tree's root rarely changes on a
+  save, `statistics.rs:807-811`), so a per-store cache needs a version or the writer's help. The user: «Las
+  estadísticas en sí son aproximaciones y además están desfasadas en cuanto se hace una escritura que las afecta, sin
+  embargo no se recalculan las estadísticas en cada escritura. Por tanto no tiene mucho sentido forzar aislamiento de
+  estadísticas a nivel de transacción. ¿Qué opinas?.»; then «Sería ideal que todo el mundo viera las mismas
+  estadísticas. El escritor de estadísticas invalida la caché a nivel de almacén de las estadísticas de la tabla en
+  cuestión. Cuando alguien necesita estadísticas y no está en la caché obtiene las últimas estadísticas confirmadas
+  aunque la trasacción empezara antes de confirmarse las últimas estadísticas. ¿Qué opinas de este enfoque?»; on the
+  fill race: «Lo de la carrera creo que se solucionaría si la invalidas justo después de confirmar.» (it does not: a
+  reader that read v1 before the commit can publish it after the invalidation; the writer publishing v2, or a
+  tombstone, with readers inserting only into an empty entry closes it). Decision: «Sí, déjalo como cambio aparte y
+  sigue con el paso 3» — store-wide statistics (amend ST1 and ST9 of the statistics PRD, Codex review, race tests) is
+  a separate change, listed in the closing report.

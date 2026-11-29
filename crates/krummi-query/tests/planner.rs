@@ -500,3 +500,119 @@ fn a_filter_on_an_included_column_reads_the_covering_index_whole() {
         expected
     );
 }
+
+/// A store with the table `q (a i64, b i64 key, n i32, m i64)`, `a` 0 to 39 by `b` 0 to 39, `n` null for every 4th row
+/// and `(a + b) % 10` otherwise, `m` their product, and four indexes on `n`, none holding `m`: `ix_n` ascending with
+/// its nulls first, `ix_n_last` with them last, `ix_n_desc` descending and `ix_n_desc_last` descending with them last.
+fn store_with_nulls() -> Store {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("a", ColumnType::I64).not_null(),
+            Column::new("b", ColumnType::I64).not_null(),
+            Column::new("n", ColumnType::I32),
+            Column::new("m", ColumnType::I64),
+        ],
+        &["a", "b"],
+    );
+    let table = write
+        .open_table_with("q", TableMode::CreateNew(&schema))
+        .unwrap();
+    for a in 0..40i64 {
+        for b in 0..40i64 {
+            let n = if (a * 40 + b) % 4 == 0 {
+                Value::Null
+            } else {
+                Value::I32(((a + b) % 10) as i32)
+            };
+            let row = [
+                ("a", Value::I64(a)),
+                ("b", Value::I64(b)),
+                ("n", n),
+                ("m", Value::I64(a * b)),
+            ];
+            write.insert_row(&table, &row).unwrap();
+        }
+    }
+    for (name, key) in [
+        ("ix_n", IndexKey::new("n")),
+        ("ix_n_last", IndexKey::new("n").nulls_last()),
+        ("ix_n_desc", IndexKey::new("n").descending()),
+        (
+            "ix_n_desc_last",
+            IndexKey::new("n").descending().nulls_last(),
+        ),
+    ] {
+        let index = IndexDefinition::new(name, vec![key]);
+        write
+            .create_index(&table, &index, IndexMode::CreateNew)
+            .unwrap();
+    }
+    write.commit().unwrap();
+    store
+}
+
+/// The rows of `q` with `n` not null that `keep` keeps.
+fn rows_of_q(keep: impl Fn(i64, i64, i64) -> bool) -> usize {
+    (0..40i64)
+        .flat_map(|a| (0..40i64).map(move |b| (a, b)))
+        .filter(|(a, b)| (a * 40 + b) % 4 != 0 && keep(*a, *b, (a + b) % 10))
+        .count()
+}
+
+#[test]
+fn a_range_on_an_index_column_with_nulls_keeps_the_filter() {
+    // On the unbounded side of a range an index of `n` holds its nulls, which only the filter leaves out; a bound beyond
+    // every `i32` leaves the range unbounded on both sides. Every path through each of the four indexes gives the full
+    // scan's rows.
+    let store = store_with_nulls();
+    let beyond = 3_000_000_000i64;
+    for (op, value) in [("ge", 5), ("le", 5), ("le", beyond), ("ge", -beyond)] {
+        let doc = format!(
+            r#"{{"krummi":"query/1","table":"q","params":[{{"type":"i64"}}],"root":{{"op":"filter","predicate":{{"op":"{op}","col":"n","value":{{"param":0}}}},"input":{{"op":"scan"}}}}}}"#
+        );
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        drop(read);
+        let mut args = statement.args();
+        args.set(0, Value::I64(value)).unwrap();
+        let (names, _) = considered(&store, &statement, &args);
+        // Their entries lack `m`: each path reads the rows.
+        for index in ["ix_n", "ix_n_last", "ix_n_desc", "ix_n_desc_last"] {
+            assert!(names.contains(&format!("index {index}")), "{names:?}");
+        }
+        let expected = rows_of_q(|_, _, n| if op == "ge" { n >= value } else { n <= value });
+        assert_eq!(
+            every_alternative_agrees(&store, &statement, &args, false),
+            expected
+        );
+    }
+}
+
+#[test]
+fn lists_past_the_planners_prefix_limit_keep_the_filter() {
+    // Two lists of 1,000 values on the primary key `(a, b)` would make a million prefixes, past the planner's limit,
+    // so the prefix stops after `a` and the filter applies the list of `b`.
+    let store = store_with_nulls();
+    let doc = r#"{"krummi":"query/1","table":"q","params":[{"type":"list","element":{"type":"i64"}},{"type":"list","element":{"type":"i64"}}],"root":{"op":"filter","predicate":{"op":"and","args":[{"op":"in","col":"a","values":{"param":0}},{"op":"in","col":"b","values":{"param":1}}]},"input":{"op":"scan"}}}"#;
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    drop(read);
+    let mut args = statement.args();
+    args.set_list(0, Some((0..1_000).map(Value::I64).collect()))
+        .unwrap();
+    let b: Vec<Value<'_>> = [3, 7]
+        .into_iter()
+        .chain(1_000..1_998)
+        .map(Value::I64)
+        .collect();
+    args.set_list(1, Some(b)).unwrap();
+    let (searched, executed) = chosen_both_ways(&store, &statement, &args);
+    assert_eq!(executed, searched);
+    // Every row whose `b` is 3 or 7, nulls of `n` included: 40 values of `a` by two of `b`.
+    assert_eq!(
+        every_alternative_agrees(&store, &statement, &args, false),
+        80
+    );
+}

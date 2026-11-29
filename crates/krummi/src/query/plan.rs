@@ -671,6 +671,9 @@ pub(crate) struct Ranges {
     points: bool,
     /// Whether the prefix covers every column of the path's key.
     whole: bool,
+    /// Whether the prefix and the bounds hold exactly the rows that the leaves the path consumes make true, for these
+    /// values (see [`exact_order`]): then they need no filter.
+    exact: bool,
 }
 
 impl Ranges {
@@ -682,8 +685,32 @@ impl Ranges {
             upper: Bound::Unbounded,
             points: false,
             whole: false,
+            exact: false,
         }
     }
+}
+
+/// Whether the elements of a key column of type `ty` order and equal exactly as the filter compares its values, so
+/// that a prefix or bounds on it hold the rows its leaves make true and no others: the integers, whose parameters of
+/// another width convert exactly or fall outside every value, the temporal types and `ulid`. A float, a decimal, a
+/// text with its collation and the other types keep the filter.
+fn exact_order(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::I8
+            | ColumnType::I16
+            | ColumnType::I32
+            | ColumnType::I64
+            | ColumnType::U8
+            | ColumnType::U16
+            | ColumnType::U32
+            | ColumnType::U64
+            | ColumnType::Date
+            | ColumnType::Time
+            | ColumnType::Timestamp
+            | ColumnType::Duration
+            | ColumnType::Ulid
+    )
 }
 
 /// The tighter of two lower bounds (or, with `upper`, of two upper bounds) of a column.
@@ -736,9 +763,11 @@ fn ranges(
     let mut prefixes: Vec<Vec<Value<'static>>> = vec![Vec::with_capacity(k.prefix.len())];
     let mut size = 0usize;
     let mut used = 0;
+    let mut exact = true;
     for (i, point) in k.prefix.iter().enumerate() {
         let (col, column) = &k.key[i];
         let kind = &kinds[*col];
+        exact &= exact_order(&column.ty);
         let values: Vec<Value<'static>> = match point {
             Point::Null => vec![Value::Null],
             Point::Param(p) => match &args[*p] {
@@ -795,10 +824,17 @@ fn ranges(
         used += 1;
     }
     let full_key = k.index.is_none() && used == k.key.len();
+    // A prefix that stopped before its last column leaves its leaves, and the bounds, to the filter.
+    exact &= used == k.prefix.len();
     let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
     if used == k.prefix.len() && used < k.key.len() {
         let (col, column) = &k.key[used];
         let kind = &kinds[*col];
+        // Bounds hold the rows above or below a value; an index's column that takes nulls holds them past an open side,
+        // or anywhere once a bound beyond every value of the column drops out.
+        if !k.lower.is_empty() || !k.upper.is_empty() {
+            exact &= exact_order(&column.ty) && !column.nullable;
+        }
         for (side, bounds) in [(true, &k.lower), (false, &k.upper)] {
             for (p, included) in bounds {
                 let Arg::Scalar(v) = &args[*p] else {
@@ -810,6 +846,7 @@ fn ranges(
                     (Converted::Value(v), widened) => {
                         // A bound that does not fit with the prefix is left out: the filter applies it.
                         if size + column.element_len(&v) > MAX_KEY {
+                            exact = false;
                             continue;
                         }
                         if *included || widened {
@@ -836,6 +873,7 @@ fn ranges(
         upper,
         points: full_key,
         whole: used == k.key.len(),
+        exact,
     })
 }
 
@@ -948,6 +986,9 @@ pub(crate) struct Chosen {
     pub at: usize,
     pub ranges: Vec<Ranges>,
     pub ordered: bool,
+    /// Whether the execution filters the rows: unless the path is keyed, consumes every leaf of the predicate's
+    /// top-level conjunction and its ranges are exact (step 3 of the query overhead work).
+    pub filter: bool,
     pub considered: Vec<Considered>,
 }
 
@@ -1022,6 +1063,7 @@ pub(crate) fn choose(
         if take {
             return Ok(Chosen {
                 at,
+                filter: needs_filter(candidates, at, &r),
                 ranges: vec![r],
                 ordered: c.ordered,
                 considered: Vec::new(),
@@ -1162,10 +1204,22 @@ pub(crate) fn choose(
     let (_, ranges, ordered, _) = options.swap_remove(chosen);
     Ok(Chosen {
         at: chosen,
+        filter: ranges
+            .first()
+            .is_none_or(|r| needs_filter(candidates, chosen, r)),
         ranges,
         ordered,
         considered,
     })
+}
+
+/// Whether an execution of the candidate at `at`, whose first ranges are `r`, filters its rows: unless it is keyed, it
+/// consumes every leaf of the predicate's top-level conjunction and `r` is exact.
+fn needs_filter(candidates: &Candidates, at: usize, r: &Ranges) -> bool {
+    match &candidates.list[at].access {
+        Access::Keyed(k) => !(k.consumed.len() == candidates.leaves && r.exact),
+        _ => true,
+    }
 }
 
 /// The cost of reading a keyed path: its lookups or its rows, and for an index the row of each entry unless it covers.

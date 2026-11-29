@@ -66,6 +66,8 @@ pub struct Cursor<'t> {
     kinds: Arc<[ColumnKind]>,
     /// How the source's rows hold the table's columns.
     columns: Columns,
+    /// Whether the source's rows are filtered with the predicate.
+    filter: bool,
     rows: Vec<RawRow<'t>>,
     /// The position of each result column in the rows of the current stage.
     map: Arc<[usize]>,
@@ -84,6 +86,8 @@ pub(crate) struct Execution<'t> {
     pub columns: Columns,
     /// Whether the source gives the rows in the order of the sort keys, so that no sort is needed.
     pub ordered: bool,
+    /// Whether the rows are filtered with the predicate: not when the source's ranges hold exactly its rows.
+    pub filter: bool,
     /// For aggregates that are all `count(*)` without a filter: the table's row count, examining no rows.
     pub row_count: Option<u64>,
     pub control: Control,
@@ -180,6 +184,7 @@ impl<'t> Cursor<'t> {
             lists: exec.lists,
             kinds,
             columns: exec.columns,
+            filter: exec.filter,
             rows: Vec::new(),
             map,
             _table: table,
@@ -228,12 +233,14 @@ impl<'t> Cursor<'t> {
     /// Fills `rows` with the next batch.
     fn fill(&mut self) -> Result<()> {
         self.control.check()?;
-        let predicate = self.bound.predicate.as_ref().map(|pred| Predicate {
-            pred,
-            kinds: &self.kinds,
-            args: &self.args,
-            lists: &self.lists,
-        });
+        let predicate = (self.bound.predicate.as_ref())
+            .filter(|_| self.filter)
+            .map(|pred| Predicate {
+                pred,
+                kinds: &self.kinds,
+                args: &self.args,
+                lists: &self.lists,
+            });
         let passes = |columns: &Columns, row: &RawRow<'_>| {
             predicate.as_ref().is_none_or(|p| p.passes(columns, row))
         };

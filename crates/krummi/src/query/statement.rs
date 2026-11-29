@@ -422,20 +422,21 @@ impl Statement {
             .map(|c| std::mem::take(&mut c.considered))
             .unwrap_or_default();
         let at = chosen.as_ref().map(|c| c.at);
-        let (source, columns, ordered) = match chosen {
+        let (source, columns, ordered, filter) = match chosen {
             Some(chosen) => {
-                let ordered = chosen.ordered;
+                let (ordered, filter) = (chosen.ordered, chosen.filter);
                 let (source, columns) = source(
                     chosen,
                     &compiled.candidates,
                     Rc::clone(&table),
                     &compiled.rows,
                 );
-                (source, columns, ordered)
+                (source, columns, ordered, filter)
             }
             None => (
                 empty_source(),
                 Columns::Table(Arc::clone(&compiled.rows)),
+                true,
                 true,
             ),
         };
@@ -448,6 +449,7 @@ impl Statement {
             source,
             columns,
             ordered,
+            filter,
             row_count,
             control,
             batch_rows: batch_rows as usize,
