@@ -325,7 +325,7 @@ impl StatsMemory {
             return None;
         }
         for (target, stats) in targets(built) {
-            if state.share(built.table, target, Arc::new(stats.clone()), false) {
+            if state.share(built.table, target, Arc::clone(stats), false) {
                 shared.push(target);
             }
         }
@@ -509,10 +509,16 @@ pub(crate) fn saved_target<S: krummi_tree::PageSource + ?Sized>(
 }
 
 /// The statistics `found` of `target` of the table `table`, named `name`, as a save request.
-fn one_target(table: u64, name: &str, target: Target, found: &ColumnStats, epoch: u64) -> Built {
+fn one_target(
+    table: u64,
+    name: &str,
+    target: Target,
+    found: &Arc<ColumnStats>,
+    epoch: u64,
+) -> Built {
     let (columns, prefixes) = match target {
-        Target::Column(column) => (vec![(column, found.clone())], Vec::new()),
-        Target::Prefix(index, k) => (Vec::new(), vec![((index, k), found.clone())]),
+        Target::Column(column) => (vec![(column, Arc::clone(found))], Vec::new()),
+        Target::Prefix(index, k) => (Vec::new(), vec![((index, k), Arc::clone(found))]),
     };
     Built {
         table,
@@ -812,7 +818,7 @@ impl crate::Store {
 }
 
 /// The targets of `built` with their statistics.
-fn targets(built: &Built) -> impl Iterator<Item = (Target, &ColumnStats)> {
+fn targets(built: &Built) -> impl Iterator<Item = (Target, &Arc<ColumnStats>)> {
     let columns = (built.columns.iter()).map(|(column, stats)| (Target::Column(*column), stats));
     let prefixes =
         (built.prefixes.iter()).map(|((index, k), stats)| (Target::Prefix(*index, *k), stats));
@@ -822,7 +828,7 @@ fn targets(built: &Built) -> impl Iterator<Item = (Target, &ColumnStats)> {
 impl crate::Shared {
     /// Shares what a transaction that sees `rows` rows sampled for an estimate, `built` (EC2), asks to save what it
     /// shared (ST6), and returns what it could not share or shared and cannot use, its own (EC3).
-    fn share_sample(&self, built: &Built, rows: u64) -> PrivateStatistics {
+    fn share_sample(&self, built: &Built, rows: u64, own: &mut PrivateStatistics) {
         self.work.pass(super::StatisticsPoint::EstimateSampled);
         // Out of memory to share them, the estimate uses them as its own (EC6).
         let shared = self.statistics.publish(built).unwrap_or_default();
@@ -842,10 +848,16 @@ impl crate::Shared {
                 pages: 0,
             });
         }
-        (targets(built))
-            .filter(|(target, stats)| !shared.contains(target) || too_small(stats, rows))
-            .map(|(target, stats)| ((built.table, target), Arc::new(stats.clone())))
-            .collect()
+        // What it cannot share, or shares and cannot use, is its own, the same statistics with no copy; without memory to
+        // keep them, this estimate still uses them (EC3, EC6).
+        if own
+            .try_reserve(built.columns.len() + built.prefixes.len())
+            .is_ok()
+        {
+            let mine = (targets(built))
+                .filter(|(target, stats)| !shared.contains(target) || too_small(stats, rows));
+            own.extend(mine.map(|(target, stats)| ((built.table, target), Arc::clone(stats))));
+        }
     }
 }
 
@@ -894,7 +906,7 @@ impl ReadTransaction<'_> {
             _ => {
                 let built = self.sample(table)?;
                 let found = built.columns.into_iter().find(|(id, _)| *id == column.id);
-                Arc::new(found.expect("every column but vectors").1)
+                found.expect("every column but vectors").1
             }
         };
         let stale = super::stats::is_stale(found.rows, found.counter, table.stats.counter);
@@ -936,10 +948,10 @@ impl ReadTransaction<'_> {
     /// Samples `table` for an estimate (ST3) and shares what it can (EC2, EC3).
     fn sample(&self, table: &ReadTable<'_>) -> Result<Built> {
         let built = self.build_statistics(table, None)?;
-        let own = self.store.share_sample(&built, self.row_count(table)?);
-        (self.own_statistics.lock())
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(own);
+        let rows = self.row_count(table)?;
+        let mut own = (self.own_statistics.lock()).unwrap_or_else(PoisonError::into_inner);
+        self.store.share_sample(&built, rows, &mut own);
+        drop(own);
         Ok(built)
     }
 }
@@ -997,7 +1009,7 @@ impl WriteTransaction<'_> {
             _ => {
                 let built = self.sample_built(table, id, &name, &schema, stats)?;
                 let found = built.columns.into_iter().find(|(c, _)| *c == column.id);
-                Arc::new(found.expect("every column but vectors").1)
+                found.expect("every column but vectors").1
             }
         };
         let stale = super::stats::is_stale(found.rows, found.counter, stats.counter);
@@ -1101,8 +1113,7 @@ impl WriteTransaction<'_> {
         let count = self.row_count(table)?;
         Ok(match committed {
             Some(built) => {
-                let own = self.store.share_sample(&built, count);
-                self.own_statistics.borrow_mut().extend(own);
+                (self.store).share_sample(&built, count, &mut self.own_statistics.borrow_mut());
                 built
             }
             None => {
@@ -1117,7 +1128,7 @@ impl WriteTransaction<'_> {
                     } else {
                         &mut own
                     };
-                    mine.insert((id, target), Arc::new(stats.clone()));
+                    mine.insert((id, target), Arc::clone(stats));
                 }
                 built
             }
@@ -1255,12 +1266,12 @@ fn estimate_columns(
                     .columns
                     .iter()
                     .find(|(c, _)| c == column)
-                    .map(|(_, s)| s.clone()),
+                    .map(|(_, s)| Arc::clone(s)),
                 Target::Prefix(index, k) => (built.prefixes.iter())
                     .find(|((i, n), _)| i == index && n == k)
-                    .map(|(_, s)| s.clone()),
+                    .map(|(_, s)| Arc::clone(s)),
             };
-            *slot = stats.map(Arc::new);
+            *slot = stats;
         }
     }
     let mut stale = false;

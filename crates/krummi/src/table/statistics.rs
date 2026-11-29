@@ -74,9 +74,9 @@ pub(crate) struct Built {
     pub table: u64,
     /// The table's name in the snapshot.
     pub name: String,
-    pub columns: Vec<(u64, ColumnStats)>,
+    pub columns: Vec<(u64, Arc<ColumnStats>)>,
     /// The index prefixes', by index identity and number of key columns (ST17).
-    pub prefixes: Vec<((u64, u8), ColumnStats)>,
+    pub prefixes: Vec<((u64, u8), Arc<ColumnStats>)>,
     /// The id of the last commit its snapshot sees; an emptying or deletion of the table it does not see makes it
     /// invalid (ST8).
     pub epoch: u64,
@@ -89,10 +89,10 @@ impl Built {
     pub(crate) fn stamp(&mut self, txid: u64) {
         self.epoch = txid;
         for (_, stats) in &mut self.columns {
-            stats.snapshot = txid;
+            Arc::make_mut(stats).snapshot = txid;
         }
         for (_, stats) in &mut self.prefixes {
-            stats.snapshot = txid;
+            Arc::make_mut(stats).snapshot = txid;
         }
     }
 }
@@ -310,7 +310,7 @@ pub(crate) fn build<'r>(
     let mut columns = Vec::with_capacity(wanted.len());
     for ((_, column), gather) in wanted.iter().zip(gathers) {
         match gather.finish(count, read, counter, cancel) {
-            Some(stats) => columns.push((column.id, stats)),
+            Some(stats) => columns.push((column.id, Arc::new(stats))),
             None => return Ok(cancelled()),
         }
     }
@@ -319,7 +319,7 @@ pub(crate) fn build<'r>(
         for (at, gather) in gathers.into_iter().enumerate() {
             let k = u8::try_from(at + 2).expect("at most 32 key columns");
             match gather.finish_combinations(count, read, counter, cancel) {
-                Some(stats) => finished.push(((*index, k), stats)),
+                Some(stats) => finished.push(((*index, k), Arc::new(stats))),
                 None => return Ok(cancelled()),
             }
         }
@@ -786,7 +786,7 @@ impl WriteTransaction<'_> {
         let private = self.private_statistics.get_mut();
         let state = (self.tables.get_mut().get_mut(built.table)).expect("a live table");
         for (target, found) in saved {
-            private.insert((built.table, target), Arc::new(found));
+            private.insert((built.table, target), found);
             if !state.saved.contains(&target) {
                 state.saved.push(target);
             }

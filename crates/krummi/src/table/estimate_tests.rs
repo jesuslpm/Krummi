@@ -103,6 +103,7 @@ fn ac_ec3_a_write_uses_its_own_until_it_can_use_shared_ones() {
     let handle = read.open_table("t").unwrap();
     let mut built = read.build_statistics(&handle, None).unwrap();
     for (_, stats) in &mut built.columns {
+        let stats = std::sync::Arc::make_mut(stats);
         stats.rows = 1_000;
         stats.counter = 101;
     }
@@ -288,7 +289,7 @@ fn a_durable_commit_shares_late_behind_later_commits() {
     let target = super::Target::Column(column);
     let memory = StatsMemory::default();
     let saved = |counter| {
-        let mut stats = stats.clone();
+        let mut stats = (*stats).clone();
         stats.counter = counter;
         Retired {
             saved: vec![(table, target, Arc::new(stats))],
