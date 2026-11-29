@@ -58,3 +58,49 @@ Review record: [2026-11-29-code.md](2026-11-29-code.md), wrapper status `finding
 - `cargo test -p krummi --lib`: 229 passed, 0 failed, 5 ignored. `cargo test -p krummi --test table_statistics`: 59
   passed.
 - `cargo test --workspace` at `3b59690`: 1517 passed, 0 failed, 38 ignored.
+
+## 2026-11-29 (verification)
+
+Follow-up [2026-11-29-code-02.md](2026-11-29-code-02.md), wrapper status `findings` (R3, R4), `threadId`
+`01a2293c-11f3-7212-b48a-d0f7e8c59e96`. Telemetry: coordinator `gpt-6.1-sol`, effort `high`; reviewer
+`krummi-review-critical`, `gpt-6-astra`, effort `xhigh`. Per-ID outcome, quoted: R1 «Verified resolved for the
+original failure»; R2 «Verified resolved»; R3 «Still open, partially fixed»; R4 new, «A delayed durable publication
+resurrects statistics removed by a later emptying». The L14 dismissal of the RDD share-window findings: «dismissal
+confirmed for the failed-durability scenario».
+
+## 2026-11-29 (round 2)
+
+Artifact versions: reviewed fix range `c0f02fe..b7b5b0a`; fixes `a7fee8e` (R4) and `a101fcb` (R3).
+
+### R4 — major: a delayed durable publication resurrects statistics removed by a later emptying
+
+Disposition: fixed. Reproduced first: the new case of `a_durable_commit_shares_late_behind_later_commits` (an emptying
+with the same counter as the late share) failed with "emptied with the same counter" before the fix.
+`StatsMemory::share_saved` now takes the durable commit's id, and it shares nothing of a table that a later commit
+emptied or deleted (`valid(&state, table, txid)`, the same check `publish` uses), whatever the counters. The commit
+passes the id it got at its point of no return (`crates/krummi/src/lib.rs`).
+
+Status: claimed, unverified until a follow-up review.
+
+### R3 — major: the sharing fallback still allocates infallibly after memory runs out
+
+Disposition: fixed. A build now holds its statistics as `Arc<ColumnStats>`, made when the sample is built
+(`statistics.rs`). Sharing them and keeping them as the transaction's own take the same `Arc` with no deep copy
+(`StatsMemory::publish`, `Shared::share_sample` and the write's own path in `estimate.rs`). `share_sample` inserts the
+own statistics into the transaction's map only after `try_reserve` succeeds. Without that memory, the estimate still
+uses the sample it built and returns. The slots map and the shared-target list were already reserved with
+`try_reserve` (`3b59690`). The estimate's answer comes from the build's `Arc`, so no step after a failed reservation
+allocates.
+
+Limit, stated as fact: when the own map cannot be reserved either, nothing is kept, so a later estimate samples again.
+Keeping something needs memory to keep it in. The save request (ST6) built after a successful share still allocates
+as in the base.
+
+Status: claimed, unverified until a follow-up review.
+
+### Checks before the follow-up
+
+- `cargo fmt --all --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo test -p krummi --lib`: 229 passed, 0 failed, 5 ignored. `cargo test -p krummi --test table_statistics`: 59
+  passed.
+- `cargo test --workspace` at `a101fcb`: 1517 passed, 0 failed, 38 ignored.

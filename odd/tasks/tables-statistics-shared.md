@@ -132,3 +132,10 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   (`krummi-tx/src/transaction.rs:622-624`, E3), so nothing reads them before the wait succeeds.
   R3-late-share-emptied-untested (SUGGESTION): fixed, `3a492c73` adds the emptied table to
   `a_durable_commit_shares_late_behind_later_commits`.
+- **L15** — Codex follow-up R2 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-02.md)):
+  `findings`. R1 and R2 verified resolved, the L14 dismissal confirmed. R3 still open (the fallback copied and grew a
+  map with no reservation), and R4 new, a regression of `de3436c` (a late durable share brought back statistics that a
+  later emptying of an empty table removed, with equal counters). Both reproduced and fixed: `a7fee8e` (R4, the late
+  share checks the table's last retirement against the commit's id) and `a101fcb` (R3, builds hold `Arc`s, so sharing
+  and keeping them copy nothing, and the own map is reserved with `try_reserve`). Checks at `a101fcb`: fmt and clippy
+  clean, `cargo test --workspace` 1517/0/38.
