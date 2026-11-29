@@ -19,7 +19,9 @@ use super::access::{QueryTx, TableAccess};
 use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
 use super::cursor::{Cursor, Execution};
 use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
-use super::limits::{ExecuteOptions, PrepareLimits, QueryLimits, exceeded, names};
+use super::limits::{
+    ExecuteOptions, ExecutionBudgets, ExecutionLimits, PrepareLimits, QueryLimits, exceeded, names,
+};
 use super::model::{Expr, Output, ParamType, Query, ScalarType};
 use super::plan::{
     Candidates, Considered, Planning, Source, candidates, choose, counts_rows, source,
@@ -32,6 +34,8 @@ pub struct QueryShared {
     pub(crate) id: u64,
     live: Arc<AtomicUsize>,
     pub(crate) limits: QueryLimits,
+    /// The budgets of an execution whose call sets none: the store's, resolved once.
+    store_budgets: ExecutionBudgets,
     cache: Mutex<PlanCache>,
 }
 
@@ -41,8 +45,19 @@ impl QueryShared {
             id,
             live: Arc::default(),
             limits,
+            store_budgets: limits
+                .execution(&ExecutionLimits::default())
+                .expect("a call without budgets checks none"),
             cache: Mutex::default(),
         }
+    }
+
+    /// The budgets of an execution called with `call`: the call's, else the store's, else the defaults (CU16).
+    fn budgets(&self, call: &ExecutionLimits) -> Result<ExecutionBudgets> {
+        if *call == ExecutionLimits::default() {
+            return Ok(self.store_budgets);
+        }
+        self.limits.execution(call)
     }
 
     /// How many statements and argument sets of the store are alive: closing fails while there is one (CU13).
@@ -318,7 +333,7 @@ impl Statement {
             return Err(misuse(tx, "a parameter of the statement has no value"));
         }
         let batch_rows = options.batch()?;
-        let budgets = tx.queries().limits.execution(&options.limits)?;
+        let budgets = tx.queries().budgets(&options.limits)?;
         // The clock is read only for a deadline, which counts from here: the checks above read no page.
         let started = budgets.deadline_ms.map(|_| Instant::now());
         let (table, compiled) = self.compiled_for(tx)?;
@@ -352,7 +367,11 @@ impl Statement {
             return Err(cancelled());
         }
         // The list of each `in`, normalized for its own column (CU7).
-        let mut in_values = vec![None; bound.lists];
+        let mut in_values = if bound.lists == 0 {
+            Vec::new()
+        } else {
+            vec![None; bound.lists]
+        };
         for (col, param, slot, _) in &lists {
             if let Arg::List(Some(list)) = values(*param) {
                 in_values[*slot] = Some(normalize_list(&bound.columns[*col].kind, list.clone()));
@@ -420,6 +439,8 @@ impl Statement {
                 true,
             ),
         };
+        let sorts =
+            !ordered && matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
         let exec = Execution {
             bound: Arc::clone(bound),
             args: kept,
@@ -430,7 +451,8 @@ impl Statement {
             row_count,
             control,
             batch_rows: batch_rows as usize,
-            spill: tx.folder().map(|folder| SpillPlace {
+            // Only a sort spills.
+            spill: tx.folder().filter(|_| sorts).map(|folder| SpillPlace {
                 folder: folder.to_path_buf(),
             }),
         };

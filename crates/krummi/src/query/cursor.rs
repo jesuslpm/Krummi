@@ -68,7 +68,7 @@ pub struct Cursor<'t> {
     columns: Columns,
     rows: Vec<RawRow<'t>>,
     /// The position of each result column in the rows of the current stage.
-    map: Vec<usize>,
+    map: Arc<[usize]>,
     /// The table, which the source's lookups use; dropped after the stages, which borrow it.
     _table: Rc<dyn TableAccess<'t> + 't>,
 }
@@ -147,12 +147,12 @@ impl<'t> Cursor<'t> {
                             skip,
                             remaining,
                         },
-                        project.clone(),
+                        Arc::clone(project),
                     )
                 } else {
                     let sorter = Sorter::new(
                         sort_keys(sort, &bound),
-                        project.clone(),
+                        Arc::clone(project),
                         skip.saturating_add(remaining),
                         exec.control.budgets,
                         exec.spill,
@@ -165,7 +165,7 @@ impl<'t> Cursor<'t> {
                             skip,
                             remaining,
                         },
-                        project.clone(),
+                        Arc::clone(project),
                     )
                 }
             }

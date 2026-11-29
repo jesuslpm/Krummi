@@ -11,6 +11,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use krummi_pager::{SortFiles, SortReader, SortRun, SortWriter};
 
@@ -75,7 +76,7 @@ impl Default for Kept<'_> {
 pub(crate) struct Sorter<'t> {
     keys: Vec<(usize, KeyColumn)>,
     /// The schema positions of the projected columns: the values a spilled row holds, and where they are read back.
-    project: Vec<usize>,
+    project: Arc<[usize]>,
     /// The rows that the query keeps from the front, `offset + count`, or `u64::MAX`.
     keep: u64,
     budgets: ExecutionBudgets,
@@ -91,7 +92,7 @@ pub(crate) struct Sorter<'t> {
 impl<'t> Sorter<'t> {
     pub(crate) fn new(
         keys: Vec<(usize, KeyColumn)>,
-        project: Vec<usize>,
+        project: Arc<[usize]>,
         keep: u64,
         budgets: ExecutionBudgets,
         spill: Option<SpillPlace>,
@@ -311,7 +312,7 @@ impl<'t> Sorter<'t> {
             _files: files,
             left: self.keep,
             path: self.path.clone(),
-            project: std::mem::take(&mut self.project),
+            project: Arc::clone(&self.project),
             width,
         };
         Ok(Box::new(rows.map(|row| row.map(RawRow::Owned))))
@@ -481,7 +482,7 @@ struct MergedRows {
     left: u64,
     path: Box<str>,
     /// The schema positions of the values of a record.
-    project: Vec<usize>,
+    project: Arc<[usize]>,
     /// The positions of a row: one past the last projected.
     width: usize,
 }

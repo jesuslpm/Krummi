@@ -74,8 +74,8 @@ pub(crate) enum BoundOutput {
         sort: Vec<BoundKey>,
         count: Option<usize>,
         offset: Option<usize>,
-        /// The positions of the result's columns.
-        project: Vec<usize>,
+        /// The positions of the result's columns, shared by the executions' cursors.
+        project: std::sync::Arc<[usize]>,
     },
     Aggregate(Vec<BoundAggregate>),
 }
@@ -557,7 +557,7 @@ fn bind_output(
             limit,
             project,
         } => {
-            let project: Vec<usize> = match project {
+            let project: std::sync::Arc<[usize]> = match project {
                 Some(cols) => cols.iter().map(position).collect(),
                 None => (0..columns.len()).collect(),
             };
