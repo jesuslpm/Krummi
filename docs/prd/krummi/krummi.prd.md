@@ -273,6 +273,8 @@ alcance.*
 
 *Anotación del 2026-11-19 desde las estadísticas de las tablas ([tables-statistics.prd.md](tables/tables-statistics.prd.md), 7.3): excepción a G3 y AC6 para las estadísticas. Las estadísticas que el almacén tiene en memoria son compartidas: una transacción de lectura puede usar unas construidas de una instantánea posterior a la suya, y dos estimaciones de la misma transacción pueden usar estadísticas distintas (ST1). Las filas, el contador de modificaciones y las estadísticas guardadas siguen G3. Excepción a G6 para el muestreo: una fila guardada en un tramo de páginas se muestrea leyendo solo sus primeras páginas y las de sus columnas que no son grandes, sin verificar la suma de comprobación del tramo entero; una estadística construida de un tramo dañado puede ser mala, pero ninguna lectura de la aplicación devuelve datos dañados como válidos (ST1).*
 
+*Anotación del 2026-11-29 desde las estadísticas compartidas ([tables-statistics-shared.prd.md](tables/tables-statistics-shared.prd.md)): la excepción a G3 y AC6 para las estadísticas se amplía. También las guardadas son compartidas: toda transacción ve las últimas confirmadas desde que vuelve la confirmación, aunque no sea duradera y aunque se confirmaran después de su instantánea (EC1, EC2). Las filas, el contador de modificaciones y los demás datos siguen G3.*
+
 ## Flujo
 
 1. El desarrollador integrador abre un almacén indicando su carpeta, o en modo temporal. Si la carpeta no existe,

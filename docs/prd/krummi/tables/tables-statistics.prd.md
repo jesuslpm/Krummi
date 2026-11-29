@@ -93,6 +93,21 @@ distinto de ST2 (VI7); las estimaciones de 7.3 no cambian.*
 «Ajustar las estimaciones con lo que devuelven las consultas [...]: módulo 17»: queda fuera del módulo 17, con las
 directivas de estimación del documento de diseño 15.*
 
+*Anotaciones del 2026-11-29 desde las estadísticas compartidas ([tables-statistics-shared.prd.md](tables-statistics-shared.prd.md)):*
+
+- *ST1 (cambia): toda transacción ve las compartidas del almacén, las de mayor contador entre las de memoria y las
+  últimas guardadas confirmadas, aunque se confirmaran después de su instantánea, salvo las propias de una escritura y
+  las que una transacción no pudo compartir (EC1, EC2); lo que guarda analizar en una escritura se comparte al
+  confirmarse (EC2).*
+- *ST3 (precisa): lo que una transacción muestrea y ST6 descarta vale para ella mientras no vea compartidas que pueda
+  usar (EC3).*
+- *ST5: la diferencia negativa vale también con las compartidas confirmadas después de la instantánea.*
+- *ST8 (cambia): lo que una escritura quita deja de verse para todos al volver su confirmación (EC2).*
+- *ST9 (precisa): no piden guardarse las leídas del almacén, las guardadas por una confirmación ni las de contador igual
+  al de las guardadas (EC7).*
+- *ST14 (amplía): los ganchos de EC8.*
+- *ST16: lee las compartidas y falla con su clase si falla la lectura de las guardadas (EC1, EC5).*
+
 ### Estado de partida
 
 Verificado el 2026-11-19 en el código y en los documentos de diseño:
