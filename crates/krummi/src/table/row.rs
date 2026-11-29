@@ -619,15 +619,8 @@ impl<'r> Row<'_, 'r> {
     /// accepts, and a panic for one it rejects, for a row whose content was not checked (L2 of the row reads PRD).
     #[inline]
     pub fn read(&self, position: usize) -> Value<'r> {
-        const MALFORMED: &str = "a malformed row: a column that does not decode";
-        let malformed = || -> Infallible { panic!("{MALFORMED}") };
         match self.column_bytes(position) {
-            Ok(Some(bytes)) => {
-                match decode_with(&self.layout.columns[position].ty, bytes, malformed) {
-                    Ok(value) => value,
-                    Err(never) => match never {},
-                }
-            }
+            Ok(Some(bytes)) => read_stored(&self.layout.columns[position].ty, bytes),
             Ok(None) => Value::Null,
             Err(RowDamaged) => panic!("{MALFORMED}"),
         }
@@ -720,6 +713,20 @@ fn always_decodes(ty: &ColumnType) -> bool {
 #[inline]
 fn decode<'r>(ty: &ColumnType, bytes: &'r [u8]) -> Result<Value<'r>, RowDamaged> {
     decode_with(ty, bytes, || RowDamaged)
+}
+
+/// The panic of a read of a malformed row (L2 of the row reads PRD).
+const MALFORMED: &str = "a malformed row: a column that does not decode";
+
+/// The value of the stored bytes `bytes` of a column of type `ty`, as [`Row::read`] gives it: [`decode`], with a panic
+/// for bytes that do not decode, for a row whose content was not checked (L2 of the row reads PRD).
+#[inline]
+pub(crate) fn read_stored<'r>(ty: &ColumnType, bytes: &'r [u8]) -> Value<'r> {
+    let malformed = || -> Infallible { panic!("{MALFORMED}") };
+    match decode_with(ty, bytes, malformed) {
+        Ok(value) => value,
+        Err(never) => match never {},
+    }
 }
 
 /// [`decode`], with `damaged()` as the error of bytes that are not such a value: a read that panics instead

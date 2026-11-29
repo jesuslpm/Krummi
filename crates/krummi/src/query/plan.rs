@@ -18,9 +18,11 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::Bound;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::Result;
 use crate::table::key::KeyColumn;
+use crate::table::projection::RowColumns;
 use crate::table::value::{ColumnType, Decimal, Value};
 use crate::table::{Condition, Direction, Nulls, TableSchema};
 
@@ -1303,10 +1305,11 @@ fn keyed_source<'t>(
     k: &Keyed,
     ranges: Ranges,
     table: &Rc<dyn TableAccess<'t> + 't>,
+    rows: &Arc<RowColumns>,
 ) -> (Box<dyn Source<'t> + 't>, Columns) {
     let columns = match &k.covering {
         Some(map) => Columns::Entry(map.clone()),
-        None => Columns::Table,
+        None => Columns::Table(Arc::clone(rows)),
     };
     let source = KeyedScan {
         table: Rc::clone(table),
@@ -1320,11 +1323,12 @@ fn keyed_source<'t>(
     (Box::new(source), columns)
 }
 
-/// The source of the chosen path over `table`, and how its rows hold the columns.
+/// The source of the chosen path over `table`, and how its rows hold the columns, table rows read with `rows`.
 pub(crate) fn source<'t>(
     chosen: Chosen,
     candidates: &Candidates,
     table: Rc<dyn TableAccess<'t> + 't>,
+    rows: &Arc<RowColumns>,
 ) -> (Box<dyn Source<'t> + 't>, Columns) {
     let mut ranges = chosen.ranges.into_iter();
     let key = candidates.primary.clone();
@@ -1335,13 +1339,13 @@ pub(crate) fn source<'t>(
                 reverse,
                 rows: None,
             }),
-            Columns::Table,
+            Columns::Table(Arc::clone(rows)),
         ),
-        Access::Keyed(k) => keyed_source(&k, ranges.next().expect("its ranges"), &table),
+        Access::Keyed(k) => keyed_source(&k, ranges.next().expect("its ranges"), &table, rows),
         Access::Union(ks) => {
             let sources = ks
                 .iter()
-                .map(|k| keyed_source(k, ranges.next().expect("its ranges"), &table))
+                .map(|k| keyed_source(k, ranges.next().expect("its ranges"), &table, rows))
                 .collect();
             (
                 Box::new(Union {
@@ -1350,13 +1354,13 @@ pub(crate) fn source<'t>(
                     seen: HashSet::new(),
                     key,
                 }),
-                Columns::Table,
+                Columns::Table(Arc::clone(rows)),
             )
         }
         Access::Intersect(a, b) => {
-            let first = keyed_source(&a, ranges.next().expect("its ranges"), &table);
+            let first = keyed_source(&a, ranges.next().expect("its ranges"), &table, rows);
             let (second, second_columns) =
-                keyed_source(&b, ranges.next().expect("its ranges"), &table);
+                keyed_source(&b, ranges.next().expect("its ranges"), &table, rows);
             (
                 Box::new(Intersect {
                     first: Some(first),

@@ -28,8 +28,8 @@ query results. Branch `feat/queries-single-table` (user's choice, L2). Delivery:
 
 | ID | Specs | Route | Status | Commit / evidence |
 |---|---|---|---|---|
-| T0 | S1, S5 | inline | pending | |
-| T1 | S2, S6 | inline | pending | |
+| T0 | S1, S5 | inline | done | `bf19a8f`; profile L7 |
+| T1 | S2, S6 | inline | done | tests 1,492 / 0 / 38 ignored (L6) |
 | T2 | S3, S6 | inline | pending | |
 | T3 | S4, S6 | inline | pending | |
 | T4 | S5, S6 | inline | pending | |
@@ -45,3 +45,30 @@ code of one engine and depends on the previous one's measurement, so there are n
   document, instead of a new worktree copy).
 - **L3** — Estimate 5–9 h, given at 07:33:04 UTC; confirmed «Sí»; start 2026-11-29 07:33:29 UTC (`date -u`). No product
   question: when values ask for another plan is left to the implementation (`queries.prd.md:230`).
+- **L4** — T0, `bf19a8f`: `query_overhead` takes `--solo <W33|W34|W35>` and `--repeticiones <n>`. The first profile
+  (`work/runner/20261129T073501.263Z-bf19a8fddf23-run`) failed: the Linux machine has `kernel.perf_event_paranoid` 4,
+  and `perf` needs 1 or lower (`docs/linux-runner.md`); changing it needs `sudo` there, asked of the user. The baseline
+  profile runs later on `bf19a8f` itself, so step 1 starts meanwhile.
+- **L5** — Baseline, Linux, `bf19a8f`, `query_overhead --completa` (1,000,000 rows,
+  `work/runner/20261129T074222.211Z-bf19a8fddf23-run`): W33/W26 0.46, W34/W27 0.26, W35/W32 0.80.
+- **L6** — T1 design: `RowColumns` (in `table::projection`) is a projection of every live column in schema order,
+  prepared from the first row a compiled statement reads and never kept by the store (CU13); `Compiled.rows` holds it
+  and `Columns::Table` carries it, so every table row of every execution is read through the prepared slots instead of
+  `Reader::stored_value`, which parses the row's header for each value. A row of another schema falls back to its
+  position. The type of a column cannot change (N3 of the tables PRD), so the plan of an older version keeps the
+  column's type. New test `a_query_reads_the_rows_of_every_schema_version_as_their_positions` (statements.rs): rows of
+  two versions (null, fixed and text defaults, a dropped and a renamed column, a two-column key) read by one statement
+  in two transactions equal `get_row`; it passes, and fails when the constant default is read as null (a mutation,
+  reverted).
+- **L7** — T0 closed. After the user set `perf_event_paranoid` to 1, baseline profile on Linux, `bf19a8f`, frame
+  pointers, 1,000,000 rows, `--solo` and 10 repetitions (`work/runner/20261129T075015.499Z-bf19a8fddf23-run`; stacks
+  folded in `work/runner/20261129T075154.965Z-bf19a8fddf23-run`). Shares of the query side's samples:
+  - W33 (`query_by_key` 13,412 samples, `read_by_key` 6,197): `execute` 40.2 % (`Statement::run` 37.2 %: `choose`
+    13.9 %, of which the ranges' `Vec<Vec<Value>>` 3.75 % and `Keyed::clone` 1.5 %; `source` 4.0 %; `run` itself
+    4.1 %; `QueryLimits::execution` 2.9 %; moves of large values about 5 %; the arguments' `Vec<Arg>` 1.7 %; the `in`
+    lists 1.1 %; `Cursor::new` 1.5 %; `Instant::now` 1.0 %); `next_batch` 44.2 %, about the direct `get_row`;
+    `query_checksum` 8.6 % against the direct checksum's 4.2 % of a path half as long.
+  - W34 (`query_ranges` 17,259 samples, `read_ranges` 5,146): `Row::value` 44.1 % (7,610 samples against 3,110 for
+    the whole direct checksum), the filter `Predicate::eval` 9.2 %, `KeyedScan::next` 25.0 % (the tree's `ReadRows`
+    16.0 %).
+  The order of the steps holds: step 1 targets W34's value reads, step 2 W33's `execute`, step 3 the filter.

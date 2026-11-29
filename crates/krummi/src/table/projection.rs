@@ -67,7 +67,7 @@ use krummi_pager::{Error, Result, SchemaDifference, ValueRule};
 use super::catalog::{ReadTable, WriteTable};
 use super::json::Json;
 use super::key::key_value;
-use super::row::{FixedSlot, RowLayout, Slot, json_text, slot_array};
+use super::row::{FixedSlot, RowLayout, Slot, json_text, read_stored, slot_array};
 use super::rows::{Fault, OldVersion, Reader, SchemaId, Stored, TableRow, needs_stored};
 use super::schema::Different;
 use super::value::{ColumnType, Decimal, Value};
@@ -213,6 +213,69 @@ enum Access {
 }
 
 impl Prepared {
+    /// The projection of `key`'s columns, whose schema `reader` reads, kept by the store or not.
+    fn new(
+        key: Arc<ListKey>,
+        folder: Option<PathBuf>,
+        reader: &Arc<Reader>,
+        kept: bool,
+    ) -> Prepared {
+        Prepared {
+            current: Prepared::plan(reader, &key.positions, None),
+            older: (0..reader.layout.version())
+                .map(|_| OnceLock::new())
+                .collect(),
+            key,
+            folder,
+            reader: Arc::clone(reader),
+            kept,
+        }
+    }
+
+    /// `row` bound to this projection, or `None` when it is a row of another table, store or schema (PY3).
+    #[inline]
+    fn bind<'p, 't>(&'p self, row: &'p TableRow<'t>) -> Option<ProjectedRow<'p, 't>> {
+        if row.reader.schema != self.key.schema {
+            return None;
+        }
+        let (plan, row) = match &row.stored {
+            Stored::Owned(values) => (&self.current[..], Bound::Owned(values)),
+            Stored::Row {
+                key,
+                starts,
+                bytes,
+                old,
+                defaults,
+            } => {
+                let (plan, layout) = match old {
+                    None => (&self.current[..], &self.reader.layout),
+                    Some(old) => {
+                        let plan =
+                            self.older[usize::from(old.layout.version())].get_or_init(|| {
+                                Prepared::plan(&self.reader, &self.key.positions, Some(old))
+                            });
+                        (&plan[..], &old.layout)
+                    }
+                };
+                (
+                    plan,
+                    Bound::Row {
+                        key,
+                        starts: starts.as_deref(),
+                        bytes,
+                        layout,
+                        defaults: defaults.as_deref().map(Vec::as_slice),
+                    },
+                )
+            }
+        };
+        Some(ProjectedRow {
+            prepared: self,
+            plan,
+            row,
+        })
+    }
+
     /// How the columns at `positions` are read from the rows of `old`, or of the current version without it.
     fn plan(reader: &Reader, positions: &[usize], old: Option<&OldVersion>) -> Box<[Planned]> {
         positions
@@ -393,46 +456,7 @@ impl<'s> Projection<'s> {
     /// store or of another schema of the table (PY3). It reads no page.
     #[inline]
     pub fn bind<'p, 't>(&'p self, row: &'p TableRow<'t>) -> Result<ProjectedRow<'p, 't>> {
-        let prepared = &*self.prepared;
-        if row.reader.schema != prepared.key.schema {
-            return Err(self.wrong_row());
-        }
-        let (plan, row) = match &row.stored {
-            Stored::Owned(values) => (&prepared.current[..], Bound::Owned(values)),
-            Stored::Row {
-                key,
-                starts,
-                bytes,
-                old,
-                defaults,
-            } => {
-                let (plan, layout) = match old {
-                    None => (&prepared.current[..], &prepared.reader.layout),
-                    Some(old) => {
-                        let plan =
-                            prepared.older[usize::from(old.layout.version())].get_or_init(|| {
-                                Prepared::plan(&prepared.reader, &prepared.key.positions, Some(old))
-                            });
-                        (&plan[..], &old.layout)
-                    }
-                };
-                (
-                    plan,
-                    Bound::Row {
-                        key,
-                        starts: starts.as_deref(),
-                        bytes,
-                        layout,
-                        defaults: defaults.as_deref().map(Vec::as_slice),
-                    },
-                )
-            }
-        };
-        Ok(ProjectedRow {
-            prepared,
-            plan,
-            row,
-        })
+        self.prepared.bind(row).ok_or_else(|| self.wrong_row())
     }
 
     /// Whether the store keeps this projection (a test hook, PY5).
@@ -486,6 +510,70 @@ impl<'t> ProjectedRow<'_, 't> {
         match value {
             Value::Null => None,
             value => Some(T::value(value)),
+        }
+    }
+
+    /// The value of the column at `at` in the projection's list, as [`TableRow::value`] reads it by its position.
+    #[inline]
+    fn value(&self, at: usize) -> Value<'t> {
+        let planned = &self.plan[at];
+        match self.row {
+            Bound::Row {
+                key,
+                starts,
+                bytes,
+                layout,
+                defaults,
+            } => match planned.access {
+                Access::Fixed(fixed) => fixed
+                    .read(bytes)
+                    .map_or(Value::Null, |b| read_stored(&planned.ty, b)),
+                Access::Variable(slot) => layout
+                    .slot_bytes(bytes, slot)
+                    .map_or(Value::Null, |b| read_stored(&planned.ty, b)),
+                Access::Key(k) => {
+                    let start = starts.map_or(0, |starts| usize::from(starts[k]));
+                    key_value(&planned.ty, &key[start..])
+                }
+                Access::Constant(ref value) => value.clone(),
+                Access::Default => {
+                    defaults.expect("the stored defaults of an older row")[planned.position].clone()
+                }
+            },
+            Bound::Owned(values) => values[planned.position].clone(),
+        }
+    }
+}
+
+/// Every live column of a table's rows, in schema order, read as a projection reads them (PY3): for the query engine,
+/// prepared once for a compiled statement, from the first row it reads, and never kept by the store, so that queries
+/// do not take the places the store keeps for the application's projections (CU13 of the single-table queries PRD).
+#[derive(Default)]
+pub(crate) struct RowColumns(OnceLock<Prepared>);
+
+impl fmt::Debug for RowColumns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RowColumns")
+            .field("prepared", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl RowColumns {
+    /// The value of the live column at `position` of `row`, as [`TableRow::value`] gives it. A row of another schema
+    /// than the first one read, which a compiled statement never reads, is read by its position.
+    #[inline]
+    pub(crate) fn value<'t>(&self, row: &TableRow<'t>, position: usize) -> Value<'t> {
+        let prepared = self.0.get_or_init(|| {
+            let key = ListKey {
+                schema: row.reader.schema,
+                positions: (0..row.reader.columns.len()).collect(),
+            };
+            Prepared::new(Arc::new(key), None, row.reader.shared(), false)
+        });
+        match prepared.bind(row) {
+            Some(projected) => projected.value(position),
+            None => row.value(position).expect("a live column"),
         }
     }
 }
@@ -566,15 +654,8 @@ fn prepare<'s>(
         schema: reader.schema,
         positions,
     };
-    let prepared = projections.keep(key, |key, kept| Prepared {
-        current: Prepared::plan(reader, &key.positions, None),
-        older: (0..reader.layout.version())
-            .map(|_| OnceLock::new())
-            .collect(),
-        key,
-        folder: folder.owned(),
-        reader: Arc::clone(reader),
-        kept,
+    let prepared = projections.keep(key, |key, kept| {
+        Prepared::new(key, folder.owned(), reader, kept)
     });
     Ok(Projection {
         prepared,

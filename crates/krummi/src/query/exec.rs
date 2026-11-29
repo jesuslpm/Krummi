@@ -6,10 +6,12 @@
 //! rows borrow the transaction's pages, the rest are copies.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 
 use krummi_pager::{Detail, ErrorKind, QueryError};
 
+use crate::table::projection::RowColumns;
 use crate::table::value::{ColumnType, Decimal, Value};
 use crate::table::{IndexEntry, TableRow};
 use crate::{Error, Result};
@@ -226,8 +228,8 @@ pub(crate) enum RawRow<'t> {
     reason = "index entries come with the index paths of the planner (T7)"
 )]
 pub(crate) enum Columns {
-    /// Table rows: the schema position is the row's.
-    Table,
+    /// Table rows: the schema position is the row's, read with the compiled statement's [`RowColumns`].
+    Table(Arc<RowColumns>),
     /// Index entries: the entry's position of each schema position, `usize::MAX` for one the entry lacks.
     Entry(Vec<usize>),
 }
@@ -236,12 +238,13 @@ impl Columns {
     #[inline]
     pub(crate) fn value<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
         match (self, row) {
-            (_, RawRow::Table(row)) => row.value(at).expect("a live column"),
+            (Columns::Table(columns), RawRow::Table(row)) => columns.value(row, at),
+            (Columns::Entry(_), RawRow::Table(row)) => row.value(at).expect("a live column"),
             (Columns::Entry(map), RawRow::Entry(entry)) => {
                 entry.value(map[at]).expect("a column of the entry")
             }
             (_, RawRow::Owned(values) | RawRow::Aggregate(values)) => values[at].reborrow(),
-            (Columns::Table, RawRow::Entry(_)) => unreachable!("entries come with their map"),
+            (Columns::Table(_), RawRow::Entry(_)) => unreachable!("entries come with their map"),
         }
     }
 

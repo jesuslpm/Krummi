@@ -182,6 +182,110 @@ fn ac_cs11_closing_with_a_live_statement_or_argument_set_is_misuse_and_the_store
     store.close().unwrap();
 }
 
+/// The row of key `i` of [`a_query_reads_the_rows_of_every_schema_version_as_their_positions`].
+fn versioned_key(i: i64) -> [Value<'static>; 2] {
+    [Value::I64(i % 3), Value::String(format!("k{i:02}").into())]
+}
+
+#[test]
+fn a_query_reads_the_rows_of_every_schema_version_as_their_positions() {
+    // Rows written before columns were added (null, a fixed default, a text default), dropped and renamed, with a
+    // primary key of two columns, read by one statement in two transactions: the values reading each row by its
+    // position gives.
+    let store = Store::open_temporary(&krummi::StoreOptions::default()).unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("a", ColumnType::I64).not_null(),
+            Column::new("b", ColumnType::String).not_null(),
+            Column::new("n", ColumnType::I32),
+            Column::new("s", ColumnType::String),
+            Column::new("gone", ColumnType::U8),
+        ],
+        &["a", "b"],
+    );
+    change(&store, |w| {
+        let t = w
+            .open_table_with("t", TableMode::CreateNew(&schema))
+            .unwrap();
+        for i in 0..20 {
+            let [a, b] = versioned_key(i);
+            let n = if i % 4 == 0 {
+                Value::Null
+            } else {
+                Value::I32(i as i32)
+            };
+            let s = Value::String(format!("text {i}").into());
+            let row = [
+                ("a", a),
+                ("b", b),
+                ("n", n),
+                ("s", s),
+                ("gone", Value::U8(i as u8)),
+            ];
+            w.insert_row(&t, &row).unwrap();
+        }
+    });
+    change(&store, |w| {
+        let t = w.open_table("t").unwrap();
+        w.add_column(&t, &Column::new("x", ColumnType::F64))
+            .unwrap();
+        let d = Column::new("d", ColumnType::I64).with_default(Value::I64(7));
+        w.add_column(&t, &d).unwrap();
+        let fallback = Value::String("fallback".into());
+        w.add_column(
+            &t,
+            &Column::new("u", ColumnType::String).with_default(fallback),
+        )
+        .unwrap();
+        w.drop_column(&t, "gone").unwrap();
+        w.rename_column(&t, "s", "text").unwrap();
+        for i in 20..30 {
+            let [a, b] = versioned_key(i);
+            let row = [
+                ("a", a),
+                ("b", b),
+                ("n", Value::I32(i as i32)),
+                ("text", Value::Null),
+                ("x", Value::F64(i as f64 / 2.0)),
+                ("d", Value::I64(-i)),
+                ("u", Value::String(format!("new {i}").into())),
+            ];
+            w.insert_row(&t, &row).unwrap();
+        }
+    });
+    let all = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"sort","keys":[{"col":"a"},{"col":"b"}],"input":{"op":"scan"}}}"#;
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, all).unwrap();
+    drop(read);
+    // The order of the primary key: `a`, then `b`, whose two digits follow the numbers.
+    let mut order: Vec<i64> = (0..30).collect();
+    order.sort_by_key(|&i| (i % 3, i));
+    let keys: Vec<_> = order.into_iter().map(versioned_key).collect();
+    for _ in 0..2 {
+        let read = store.read().unwrap();
+        let t = read.open_table("t").unwrap();
+        let expected: Vec<Vec<Value<'static>>> = keys
+            .iter()
+            .map(|key| {
+                let row = read.get_row(&t, key).unwrap().expect("written");
+                row.values().map(Value::into_owned).collect()
+            })
+            .collect();
+        let args = statement.args();
+        let mut cursor = statement
+            .execute(&read, &args, &ExecuteOptions::default())
+            .unwrap();
+        assert_eq!(rows(&mut cursor), expected);
+        // The old rows read their added columns as null and their defaults.
+        assert_eq!(
+            expected[0][4..],
+            [Value::Null, Value::I64(7), Value::String("fallback".into())]
+        );
+    }
+    drop(statement);
+    store.close().unwrap();
+}
+
 #[test]
 fn ac_cs13_a_bound_query_fails_after_its_column_is_replaced_and_the_unbound_one_binds_the_new_one()
 {

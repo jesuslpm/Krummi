@@ -9,6 +9,7 @@ use std::time::Instant;
 use krummi_pager::{Detail, DocumentCode, ErrorKind, QueryError};
 
 use crate::table::TableSchema;
+use crate::table::projection::RowColumns;
 use crate::table::value::{
     DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIME_MAX, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
 };
@@ -91,6 +92,8 @@ impl std::fmt::Debug for Live {
 pub(crate) struct Compiled {
     pub bound: Arc<Bound>,
     pub candidates: Candidates,
+    /// How its executions read the columns of the table's rows, prepared once for all of them.
+    pub rows: Arc<RowColumns>,
 }
 
 /// A prepared query (CS5): it belongs to its store and can be executed in any of its transactions, also from several
@@ -397,10 +400,19 @@ impl Statement {
         let (source, columns, ordered) = match chosen {
             Some(chosen) => {
                 let ordered = chosen.ordered;
-                let (source, columns) = source(chosen, &compiled.candidates, Rc::clone(&table));
+                let (source, columns) = source(
+                    chosen,
+                    &compiled.candidates,
+                    Rc::clone(&table),
+                    &compiled.rows,
+                );
                 (source, columns, ordered)
             }
-            None => (empty_source(), Columns::Table, true),
+            None => (
+                empty_source(),
+                Columns::Table(Arc::clone(&compiled.rows)),
+                true,
+            ),
         };
         let exec = Execution {
             bound: Arc::clone(bound),
@@ -486,6 +498,7 @@ fn compile(
     let compiled = Arc::new(Compiled {
         bound: Arc::new(bound),
         candidates,
+        rows: Arc::default(),
     });
     shared.cache.lock().expect("not poisoned").insert(
         key,

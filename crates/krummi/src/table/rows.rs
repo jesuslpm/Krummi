@@ -1165,11 +1165,18 @@ impl<'t> TableRow<'t> {
             Stored::Row { .. } => self.values().map(Value::into_owned).collect(),
         };
         TableRow {
-            reader: RowReader::Owned(match self.reader {
-                RowReader::Kept(_, reader) => Arc::clone(reader),
-                RowReader::Owned(reader) => reader,
-            }),
+            reader: RowReader::Owned(Arc::clone(self.reader.shared())),
             stored: Stored::Owned(values),
+        }
+    }
+}
+
+impl RowReader<'_> {
+    /// The `Arc` that holds the reader.
+    pub(super) fn shared(&self) -> &Arc<Reader> {
+        match self {
+            RowReader::Kept(_, reader) => reader,
+            RowReader::Owned(reader) => reader,
         }
     }
 }
