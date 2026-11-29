@@ -320,3 +320,29 @@ fn a_durable_commit_shares_late_behind_later_commits() {
         "removed"
     );
 }
+
+/// Codex R3 (EC6, EC3): when memory runs out while sharing what an estimate sampled, the estimate uses it as its own:
+/// nothing is shared nor asked to be saved, and its next estimate does not sample again.
+#[test]
+fn ac_ec6_a_sample_that_memory_cannot_share_is_its_own() {
+    use crate::table::value::Value;
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    pair_table(&store, 0..100);
+    let read = store.read().unwrap();
+    let table = read.open_table("t").unwrap();
+    let condition = crate::Condition::Equal {
+        column: "n",
+        value: Value::I64(1),
+    };
+    store.shared().statistics.state().fail_share = true;
+    let samples = store.statistics_samples();
+    for _ in 0..2 {
+        read.estimate(&table, &condition).unwrap();
+    }
+    assert_eq!(store.statistics_samples(), samples + 1);
+    let state = store.shared().statistics.state();
+    let shared = |slot: &super::Slot| matches!(slot, super::Slot::Known { stats: Some(_), .. });
+    assert!(!state.slots.values().any(shared), "nothing shared");
+    drop(state);
+    assert_eq!(store.statistics_work(), (false, 0, 0), "nothing to save");
+}

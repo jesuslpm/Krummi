@@ -105,6 +105,9 @@ struct MemoryState {
     reads: HashMap<u64, u64>,
     waiting: usize,
     fail_next: Option<crate::ErrorKind>,
+    /// A test hook: the next sharing of a sample runs out of memory (EC6).
+    #[cfg(test)]
+    fail_share: bool,
 }
 
 fn valid(state: &MemoryState, table: u64, epoch: u64) -> bool {
@@ -302,33 +305,28 @@ impl StatsMemory {
 
     /// Shares the columns and prefixes of `built` (EC2), each unless the shared ones are as new (N8) or its target was
     /// removed, and nothing when the table's epoch moved since the build started; under the same lock as
-    /// [`commit`](Self::commit). Returns what it shared, to be saved (ST6).
-    pub(crate) fn publish(&self, built: &Built) -> Built {
-        let mut shared = Built {
-            table: built.table,
-            name: built.name.clone(),
-            columns: Vec::new(),
-            prefixes: Vec::new(),
-            epoch: built.epoch,
-            pages: 0,
-        };
+    /// [`commit`](Self::commit). Returns the targets it shared, to be saved (ST6), or `None` when memory runs out to
+    /// share them, and then it shares none (EC6).
+    pub(crate) fn publish(&self, built: &Built) -> Option<Vec<Target>> {
+        let mut shared = Vec::new();
+        let count = built.columns.len() + built.prefixes.len();
         let mut state = self.state();
         if !valid(&state, built.table, built.epoch) {
-            return shared;
+            return Some(shared);
         }
-        for ((index, columns), stats) in &built.prefixes {
-            let target = Target::Prefix(*index, *columns);
+        #[cfg(test)]
+        if std::mem::take(&mut state.fail_share) {
+            return None;
+        }
+        if shared.try_reserve(count).is_err() || state.slots.try_reserve(count).is_err() {
+            return None;
+        }
+        for (target, stats) in targets(built) {
             if state.share(built.table, target, Arc::new(stats.clone()), false) {
-                shared.prefixes.push(((*index, *columns), stats.clone()));
+                shared.push(target);
             }
         }
-        for (column, stats) in &built.columns {
-            let target = Target::Column(*column);
-            if state.share(built.table, target, Arc::new(stats.clone()), false) {
-                shared.columns.push((*column, stats.clone()));
-            }
-        }
-        shared
+        Some(shared)
     }
 }
 
@@ -469,7 +467,7 @@ impl crate::Shared {
         let (shared, unsaved) = self.shared_statistics(table, target, read)?;
         let shared = shared.filter(|s| s.counter >= stats.emptied);
         if let Some(found) = shared.as_ref().filter(|_| unsaved && estimating) {
-            self.request_save(&one_target(table, name, target, found, found.snapshot));
+            self.request_save(one_target(table, name, target, found, found.snapshot));
         }
         Ok(shared)
     }
@@ -732,8 +730,8 @@ pub(crate) fn alone_unique(schema: &TableSchema, column: u64) -> bool {
 
 impl crate::Shared {
     /// Asks the statistics thread to save the statistics of `built` (ST6).
-    pub(crate) fn request_save(&self, built: &Built) {
-        self.work.request(self, Job::Save(built.clone()));
+    pub(crate) fn request_save(&self, built: Built) {
+        self.work.request(self, Job::Save(built));
     }
 
     /// Asks the statistics thread to renew the stale statistics of the table `table`, named `name` (ST6).
@@ -810,16 +808,6 @@ impl crate::Store {
     }
 }
 
-/// Whether the build `built` shared its statistics of `target` (see [`StatsMemory::publish`]).
-fn shared_has(built: &Built, target: Target) -> bool {
-    match target {
-        Target::Column(column) => built.columns.iter().any(|(c, _)| *c == column),
-        Target::Prefix(index, k) => {
-            (built.prefixes.iter()).any(|((i, n), _)| *i == index && *n == k)
-        }
-    }
-}
-
 /// The targets of `built` with their statistics.
 fn targets(built: &Built) -> impl Iterator<Item = (Target, &ColumnStats)> {
     let columns = (built.columns.iter()).map(|(column, stats)| (Target::Column(*column), stats));
@@ -833,12 +821,26 @@ impl crate::Shared {
     /// shared (ST6), and returns what it could not share or shared and cannot use, its own (EC3).
     fn share_sample(&self, built: &Built, rows: u64) -> PrivateStatistics {
         self.work.pass(super::StatisticsPoint::EstimateSampled);
-        let shared = self.statistics.publish(built);
-        if !(shared.columns.is_empty() && shared.prefixes.is_empty()) {
-            self.request_save(&shared);
+        // Out of memory to share them, the estimate uses them as its own (EC6).
+        let shared = self.statistics.publish(built).unwrap_or_default();
+        if !shared.is_empty() {
+            let columns = built.columns.iter();
+            let prefixes = built.prefixes.iter();
+            self.request_save(Built {
+                table: built.table,
+                name: built.name.clone(),
+                columns: (columns.filter(|(c, _)| shared.contains(&Target::Column(*c))))
+                    .cloned()
+                    .collect(),
+                prefixes: (prefixes.filter(|((i, k), _)| shared.contains(&Target::Prefix(*i, *k))))
+                    .cloned()
+                    .collect(),
+                epoch: built.epoch,
+                pages: 0,
+            });
         }
         (targets(built))
-            .filter(|(target, stats)| !shared_has(&shared, *target) || too_small(stats, rows))
+            .filter(|(target, stats)| !shared.contains(target) || too_small(stats, rows))
             .map(|(target, stats)| ((built.table, target), Arc::new(stats.clone())))
             .collect()
     }
