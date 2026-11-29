@@ -213,3 +213,14 @@ Follow-up [2026-11-29-code-05.md](2026-11-29-code-05.md), wrapper status `approv
 `krummi-review-critical`, `gpt-6-astra`, effort `xhigh`. Verdict, quoted: «Approved — R3 verified resolved; no open
 findings in the requested follow-up scope.» The L14 dismissal «remains confirmed for its original failed-durability
 scenario». No open product questions. The loop ends after five rounds; R1, R2, R3 and R4 are verified resolved.
+
+## 2026-11-29 (round 6, after the approval)
+
+`251c4e6` changed code after round 5's approval, as a fix of the last-slice RDD review: a write counts its rows before
+it reserves room for its sample, and a test covers a write without room. Checks at `251c4e6`: fmt and clippy clean,
+`cargo test --workspace` 1522 passed, 0 failed, 38 ignored.
+
+Follow-up [2026-11-29-code-06.md](2026-11-29-code-06.md), wrapper status `approved`, `threadId`
+`01a229ab-23cf-75b1-9523-bcca939c2da6`. Telemetry: coordinator `gpt-6.1-sol`, effort `high`; reviewer
+`krummi-review-critical`, `gpt-6-astra`, effort `xhigh`. Verdict, quoted: «Approved — no open findings in the
+requested follow-up scope.»

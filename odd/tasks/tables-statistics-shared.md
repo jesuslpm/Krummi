@@ -174,3 +174,11 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   - R3-concurrent-room-untested (SUGGESTION): left as a follow-up. The accounting of two rooms at once is pinned by
     `ac_ec6_a_sample_keeps_its_room_before_sharing`, and the race between two threads by Codex's probe in
     [round 5](../../docs/reviews/tables-statistics-shared/2026-11-29-code-05.md).
+- **L21** — Checks at `251c4e6`: fmt and clippy clean, `cargo test --workspace` 1522/0/38. RDD review of
+  `5df733c..87f8845` (lineage `review-e5c23b6b99eda916`), risk medium, consent granted, lenses resilience and
+  reliability: approved and acknowledged. Its one finding, R3-row-count-first-untested (SUGGESTION, no test makes a
+  write's row count fail), is left as a follow-up: that count reads the write's live state, which has no fault hook.
+  Codex follow-up R6 over `7881209..87f8845`
+  ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-06.md)): `approved`.
+- **L22** — The fixes after `a2d24cd` change the sampling and the durable commit, so EC9 and the table loads are
+  measured again at the final commit, one round of W23–W32 on each machine and `query_overhead --completa` on Linux.
