@@ -124,3 +124,11 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   statistics) and R3 major (no fallback when memory runs out while sharing), all reproduced with a failing test and
   fixed: `de3436c` (R1), `4b76bf2` (R2), `3b59690` (R3). Checks at `3b59690`: fmt and clippy clean, `cargo test
   --workspace` 1517/0/38.
+- **L14** — RDD review of `2667c62..555e5f0` (lineage `review-df9ea4d5bb97d3e3`), risk high (item 4 escalated: R1
+  moves a durable commit's sharing after its wait), consent granted (project rule), lenses resilience and reliability:
+  approved and acknowledged (authority burned). Findings, all advisory. R4-late-share-window and R3-durable-share-window
+  (WARNING), a read could load the commit's saved statistics during the wait: dismissed, a new read takes
+  `scratch.snapshot()` (`krummi-tx/src/lib.rs:367`) and read transactions see a commit only once it is durable
+  (`krummi-tx/src/transaction.rs:622-624`, E3), so nothing reads them before the wait succeeds.
+  R3-late-share-emptied-untested (SUGGESTION): fixed, `3a492c73` adds the emptied table to
+  `a_durable_commit_shares_late_behind_later_commits`.
