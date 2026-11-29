@@ -134,6 +134,27 @@ fn ac_cu11_ac_cu16_after_an_error_or_a_cancellation_every_read_is_misuse_and_a_l
 }
 
 #[test]
+fn a_far_deadline_does_not_end_the_execution() {
+    // CU16: a deadline of `u64::MAX` milliseconds reads every row; the clocks of Windows and Linux hold it, so the case of
+    // one they cannot hold, which counts as none, does not arise with them.
+    let store = numbers(100);
+    let statement = prepare(&store, SCAN);
+    let args = statement.args();
+    let read = store.read().unwrap();
+    let mut cursor = statement
+        .execute(
+            &read,
+            &args,
+            &limits(ExecutionLimits {
+                deadline_ms: Some(u64::MAX),
+                ..ExecutionLimits::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(rows(&mut cursor).len(), 100);
+}
+
+#[test]
 fn ac_cu12_a_deadline_already_past_and_a_token_already_cancelled() {
     let store = numbers(100);
     let statement = prepare(&store, SCAN);

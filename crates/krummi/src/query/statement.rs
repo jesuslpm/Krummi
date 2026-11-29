@@ -335,7 +335,7 @@ impl Statement {
         let budgets = tx.queries().budgets(&options.limits)?;
         // The deadline counts from here, before the statement is bound to the catalog: only checks of the call in
         // memory come before it.
-        let ends = budgets.deadline();
+        let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx)?;
         let bound = &compiled.bound;
         let values = |p: usize| args.values[p].as_ref().expect("set");
@@ -379,7 +379,7 @@ impl Statement {
         }
         let kept: Vec<Arg> = (0..args.values.len()).map(|p| values(p).clone()).collect();
         let control = Control::new(
-            ends,
+            deadline,
             budgets,
             options.cancel.clone(),
             Arc::clone(&bound.scan_path),

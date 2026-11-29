@@ -218,4 +218,11 @@ code of one engine and depends on the previous one's measurement, so there are n
   in-memory checks of the call before it, in AC-CU10's order (store, values, options, then catalog). Fixed in the next
   commit. R2-002 and R3-filtered-first-range-only (SUGGESTION): the execution and `Considered.filtered` now share
   `needs_filter` over a path's ranges, a keyed path's single one.
+- **L23** — `957c3a5`: tests 1,499 / 0 / 38 ignored; fmt and clippy clean. RDD of `6aa2b31..957c3a5` (55 changed lines;
+  readability, reliability): approved, lineage `review-0332e907d02e2d6f`, acknowledged and burned, suggestions only:
+  R2-001 (the deadline and the budgets reach `Control::new` apart): accepted as is, folding them back reads the clock
+  after the binding, which R3 of the previous round rejected; the local renamed `deadline`. R3-deadline-start-untested:
+  new test `a_far_deadline_does_not_end_the_execution`; a deadline the clock cannot hold does not arise on Windows or
+  Linux, whose `Instant` holds `u64::MAX` ms (a mutation to an unchecked add was not caught for that reason), and no
+  deterministic test shows that rebinding time counts against the deadline without a waiting hook: left pending.
 
