@@ -327,7 +327,9 @@ fn settle(store: &Store) {
     store.wait_vector_idle();
 }
 
-/// R1 (T11): an auxiliary snapshot that cannot open fails the requesting write too.
+/// R1 (T11): an auxiliary snapshot that cannot open fails the requesting write too. The first one reads the saved
+/// statistics, whose failure the estimate overcomes by sampling (EC5 of the shared statistics PRD); the second one is
+/// the sample's.
 #[test]
 fn r1_a_failed_auxiliary_snapshot_fails_the_write() {
     let store = Store::open_temporary(&krummi::StoreOptions::default()).unwrap();
@@ -348,7 +350,7 @@ fn r1_a_failed_auxiliary_snapshot_fails_the_write() {
     krummi_pager::testing::reset();
     krummi_pager::testing::inject(
         krummi_pager::testing::Op::Snapshot,
-        0,
+        1,
         krummi_pager::testing::Action::Fail(std::io::ErrorKind::OutOfMemory),
     );
     let error = write.estimate(&table, &equal("n", 1)).unwrap_err();
@@ -485,7 +487,7 @@ fn r16_a_rename_keeps_a_pending_build() {
 }
 
 /// R11 (ST8): once a write that removed a column commits, an older read that samples it does not publish its
-/// statistics again for the others.
+/// statistics again for the others; it uses them itself (EC3 of the shared statistics PRD).
 #[test]
 fn r11_a_removed_column_is_not_republished() {
     stores(|store, _| {
@@ -498,14 +500,22 @@ fn r11_a_removed_column_is_not_republished() {
             .unwrap();
         write.commit().unwrap();
         let old = store.read().unwrap();
+        let other = store.read().unwrap();
         let mut write = store.write().unwrap();
         let table = write.open_table("t").unwrap();
         write.drop_column(&table, "n").unwrap();
         write.commit().unwrap();
         let old_table = old.open_table("t").unwrap();
         old.estimate(&old_table, &equal("n", 1)).unwrap();
-        // The old read's own sample served it, but memory keeps nothing for the removed column.
-        assert!(old.column_statistics(&old_table, "n").unwrap().is_none());
+        // The old read's own sample serves it, but the store shares nothing for the removed column.
+        assert!(old.column_statistics(&old_table, "n").unwrap().is_some());
+        let other_table = other.open_table("t").unwrap();
+        assert!(
+            other
+                .column_statistics(&other_table, "n")
+                .unwrap()
+                .is_none()
+        );
     });
 }
 

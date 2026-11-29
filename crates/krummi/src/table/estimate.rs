@@ -2,14 +2,15 @@
 //! from the statistics the transaction sees. It never answers with a guess: without statistics it samples at once
 //! (ST3), and with stale ones it uses them.
 //!
-//! The statistics a transaction sees of a column are the newest, by their origin counter, of the saved ones it sees
-//! and those the store keeps in memory, ignoring those built before an emptying of the table that the transaction sees
-//! (ST1).
+//! The statistics a transaction sees of a column or index prefix are those the whole store shares (EC1, EC2 of the
+//! shared statistics PRD): the newest, by their origin counter, of those built in memory and the last saved ones
+//! committed, read from the store once since it opened (EC4); a write sees its own for what it changed or analyzed,
+//! and any transaction its own where it could not share what it sampled (EC1, EC3).
 
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::catalog::{ReadTable, WriteTable};
 use super::key::KeyColumn;
@@ -49,14 +50,18 @@ pub struct Estimate {
     pub joint: bool,
 }
 
-/// The statistics a write's estimates built from its own view, by table and column identity (ST3).
+/// The statistics a transaction built and uses itself, by table and target identity (EC1): in a write, those of what
+/// it changed or analyzed (ST3, ST7); in any transaction, those it could not share (EC3).
 pub(crate) type PrivateStatistics = HashMap<(u64, Target), Arc<ColumnStats>>;
 
-/// The statistics the store keeps in memory, by table and column identity (ST1): the newest built of each.
+/// The statistics the whole store shares, by table and target identity (EC2 of the shared statistics PRD): the newest
+/// of those built in memory and the last saved ones committed, read from the store once (EC4).
 #[derive(Default)]
 pub(crate) struct StatsMemory {
-    /// Under one lock, so that retiring and publishing are atomic (R11 of the code review).
+    /// Under one lock, so that retiring, publishing, reading and committing are atomic (R11 of the code review).
     state: Mutex<MemoryState>,
+    /// Wakes the transactions that wait for a read of the saved statistics (EC4).
+    changed: Condvar,
     /// How many samples the store read, for the tests (ST14).
     samples: AtomicU64,
     /// The pages of value runs its samples read, for the tests (ST14).
@@ -65,21 +70,41 @@ pub(crate) struct StatsMemory {
     seed: AtomicU64,
 }
 
+/// What the store shares of one column or prefix.
+enum Slot {
+    /// The shared statistics, or none, and whether the store has them saved, with their counter (EC7).
+    Known {
+        stats: Option<Arc<ColumnStats>>,
+        saved: bool,
+    },
+    /// A read of the saved ones in progress, by `token`, with the newest build shared meanwhile (EC4).
+    Reading {
+        token: u64,
+        pending: Option<Arc<ColumnStats>>,
+    },
+}
+
 #[derive(Default)]
 struct MemoryState {
-    columns: HashMap<(u64, u64), Arc<ColumnStats>>,
-    /// Those of the index prefixes, by table, index and number of key columns (ST17).
-    prefixes: HashMap<(u64, u64, u8), Arc<ColumnStats>>,
+    slots: HashMap<(u64, Target), Slot>,
     /// Per table, the id of the last commit that emptied or deleted it: a build from a snapshot that does not see that
     /// commit is dropped (ST8, R11 of the code review).
     retired_at: HashMap<u64, u64>,
     /// Per table, the counter of its last committed emptying, or `u64::MAX` once deleted: statistics of an earlier
-    /// snapshot are not published (R11 of the code review).
+    /// snapshot are not shared (R11 of the code review), and the store has none saved but those a commit set (EC4).
     floors: HashMap<u64, u64>,
-    /// The columns and indexes removed from tables by committed writes: never published again (R11). Those of a
-    /// table are forgotten when it is deleted, which its floor covers; the rest stay until the store closes, one entry
-    /// per removed column or index, like `retired_at` and `floors`, one entry per table emptied or deleted.
+    /// The columns and indexes removed from tables by committed writes: never shared again (R11), and known to have
+    /// none (EC4). Those of a table are forgotten when it is deleted, which its floor covers; the rest stay until the
+    /// store closes, one entry per removed column or index, like `retired_at` and `floors`, one entry per table emptied
+    /// or deleted.
     removed: std::collections::HashSet<(u64, u64)>,
+    /// The token of the next read of saved statistics.
+    next_token: u64,
+    /// The test hooks of EC8: the reads started per table, the transactions waiting for one, and the class of the
+    /// next read's injected failure.
+    reads: HashMap<u64, u64>,
+    waiting: usize,
+    fail_next: Option<crate::ErrorKind>,
 }
 
 fn valid(state: &MemoryState, table: u64, epoch: u64) -> bool {
@@ -89,14 +114,91 @@ fn valid(state: &MemoryState, table: u64, epoch: u64) -> bool {
         .is_none_or(|retired| *retired <= epoch)
 }
 
-/// What a commit retires from memory (ST8): the tables it emptied or deleted, whole, and the columns and indexes it
-/// removed from the tables it kept.
+/// The identity of the column or index of `target`.
+fn target_id(target: Target) -> u64 {
+    match target {
+        Target::Column(id) | Target::Prefix(id, _) => id,
+    }
+}
+
+impl MemoryState {
+    /// Whether statistics of `target` of `table` with the counter `counter` may not be shared: its table was deleted,
+    /// or emptied after them, or its column or index removed.
+    fn barred(&self, table: u64, target: Target, counter: u64) -> bool {
+        counter < self.floors.get(&table).copied().unwrap_or(0)
+            || self.removed.contains(&(table, target_id(target)))
+    }
+
+    /// The shared statistics of `target` of `table` when the store answers without reading: those of its slot, or
+    /// none when its table was emptied or deleted, or its column or index removed, since the store opened (EC4); and
+    /// whether they are only in memory (EC7).
+    fn answer(&self, table: u64, target: Target) -> Option<(Option<Arc<ColumnStats>>, bool)> {
+        match self.slots.get(&(table, target)) {
+            Some(Slot::Known { stats, saved }) => Some((stats.clone(), stats.is_some() && !saved)),
+            Some(Slot::Reading { .. }) => None,
+            None => (self.floors.contains_key(&table)
+                || self.removed.contains(&(table, target_id(target))))
+            .then_some((None, false)),
+        }
+    }
+
+    /// Shares `stats` of `target` of `table`, saved or only in memory, unless barred or the shared ones are as new;
+    /// a read in progress keeps the newest of those shared meanwhile. Returns whether it shared them.
+    fn share(&mut self, table: u64, target: Target, stats: Arc<ColumnStats>, saved: bool) -> bool {
+        if self.barred(table, target, stats.counter) {
+            return false;
+        }
+        match self.slots.get_mut(&(table, target)) {
+            Some(Slot::Known {
+                stats: Some(kept),
+                saved: kept_saved,
+            }) if kept.counter >= stats.counter => {
+                // Equal ones that a commit saved are now saved (EC7); the shared ones never change for them (EC2).
+                *kept_saved |= saved && kept.counter == stats.counter;
+                false
+            }
+            // A commit's saved ones are the last saved: they replace a read in progress, unless a newer build
+            // waits in it (EC4).
+            Some(Slot::Reading { pending, .. }) if !saved => {
+                if pending.as_ref().is_none_or(|p| p.counter < stats.counter) {
+                    *pending = Some(stats);
+                }
+                true
+            }
+            Some(Slot::Reading {
+                pending: Some(pending),
+                ..
+            }) if pending.counter > stats.counter => {
+                let pending = Arc::clone(pending);
+                self.slots.insert(
+                    (table, target),
+                    Slot::Known {
+                        stats: Some(pending),
+                        saved: false,
+                    },
+                );
+                true
+            }
+            _ => {
+                let stats = Some(stats);
+                self.slots
+                    .insert((table, target), Slot::Known { stats, saved });
+                true
+            }
+        }
+    }
+}
+
+/// What a commit changes in the shared statistics (EC2): the tables it emptied or deleted, whole, the columns and
+/// indexes it removed from the tables it kept, and the statistics it saved.
 #[derive(Default)]
 pub(crate) struct Retired {
     /// The tables emptied or deleted, with the counter of the emptying or `u64::MAX` for a deletion.
     pub tables: Vec<(u64, u64)>,
     pub columns: Vec<(u64, u64)>,
     pub indexes: Vec<(u64, u64)>,
+    /// The statistics it saved, as the commit leaves them (ST6, ST7).
+    pub saved: Vec<(u64, Target, Arc<ColumnStats>)>,
     /// Whether the commit leaves work to the vector indexes' worker (VI3, VI4).
     pub vectors: bool,
 }
@@ -134,30 +236,21 @@ impl StatsMemory {
         self.samples.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn get(&self, table: u64, column: u64) -> Option<Arc<ColumnStats>> {
-        self.state().columns.get(&(table, column)).cloned()
-    }
-
-    pub(crate) fn get_prefix(
-        &self,
-        table: u64,
-        index: u64,
-        columns: u8,
-    ) -> Option<Arc<ColumnStats>> {
-        self.state().prefixes.get(&(table, index, columns)).cloned()
-    }
-
     /// Whether a build of the table `table` from a snapshot that sees the commits up to `epoch` is still valid: it
     /// sees the last commit that emptied or deleted the table.
     pub(crate) fn valid(&self, table: u64, epoch: u64) -> bool {
         valid(&self.state(), table, epoch)
     }
 
-    /// Forgets what `retired` names (ST8), before the write that changed it lets go of the turn: whole tables, whose
-    /// epoch grows so that a build sampled before is dropped, and removed columns and indexes. A commit that then fails
-    /// only made the store sample again.
-    pub(crate) fn retire(&self, retired: &Retired, txid: u64) {
-        if retired.tables.is_empty() && retired.columns.is_empty() && retired.indexes.is_empty() {
+    /// Applies a commit that passed its point of no return, before it lets go of the turn (EC2): forgets what
+    /// `retired` names (ST8), whole tables, whose epoch grows so that a build sampled before is dropped, and removed
+    /// columns and indexes; then shares the statistics it saved, unless the shared ones are as new.
+    pub(crate) fn commit(&self, retired: &Retired, txid: u64) {
+        if retired.tables.is_empty()
+            && retired.columns.is_empty()
+            && retired.indexes.is_empty()
+            && retired.saved.is_empty()
+        {
             return;
         }
         let mut state = self.state();
@@ -175,71 +268,181 @@ impl StatsMemory {
             state.removed.retain(|(table, _)| !deleted(table));
         }
         let gone = |table: &u64| retired.tables.iter().any(|(t, _)| t == table);
-        state.columns.retain(|(table, column), _| {
-            !gone(table) && !retired.columns.contains(&(*table, *column))
+        state.slots.retain(|(table, target), _| {
+            !gone(table)
+                && match target {
+                    Target::Column(column) => !retired.columns.contains(&(*table, *column)),
+                    Target::Prefix(index, _) => !retired.indexes.contains(&(*table, *index)),
+                }
         });
-        state.prefixes.retain(|(table, index, _), _| {
-            !gone(table) && !retired.indexes.contains(&(*table, *index))
-        });
+        for (table, target, stats) in &retired.saved {
+            state.share(*table, *target, Arc::clone(stats), true);
+        }
+        drop(state);
+        self.changed.notify_all();
     }
 
-    /// Keeps the columns and prefixes of `built`, each unless memory has its statistics of a later snapshot (N8), and
-    /// nothing when the table's epoch moved since the build started; under the same lock as [`retire`](Self::retire).
-    pub(crate) fn publish(&self, built: &Built) {
+    /// Shares the columns and prefixes of `built` (EC2), each unless the shared ones are as new (N8) or its target was
+    /// removed, and nothing when the table's epoch moved since the build started; under the same lock as
+    /// [`commit`](Self::commit). Returns what it shared, to be saved (ST6).
+    pub(crate) fn publish(&self, built: &Built) -> Built {
+        let mut shared = Built {
+            table: built.table,
+            name: built.name.clone(),
+            columns: Vec::new(),
+            prefixes: Vec::new(),
+            epoch: built.epoch,
+            pages: 0,
+        };
         let mut state = self.state();
         if !valid(&state, built.table, built.epoch) {
-            return;
+            return shared;
         }
-        // Statistics of a snapshot before a committed emptying or deletion, or of a removed target, are not published.
-        let floor = state.floors.get(&built.table).copied().unwrap_or(0);
         for ((index, columns), stats) in &built.prefixes {
-            if stats.counter < floor || state.removed.contains(&(built.table, *index)) {
-                continue;
-            }
-            let key = (built.table, *index, *columns);
-            if state
-                .prefixes
-                .get(&key)
-                .is_none_or(|kept| kept.counter <= stats.counter)
-            {
-                state.prefixes.insert(key, Arc::new(stats.clone()));
+            let target = Target::Prefix(*index, *columns);
+            if state.share(built.table, target, Arc::new(stats.clone()), false) {
+                shared.prefixes.push(((*index, *columns), stats.clone()));
             }
         }
         for (column, stats) in &built.columns {
-            if stats.counter < floor || state.removed.contains(&(built.table, *column)) {
-                continue;
-            }
-            let key = (built.table, *column);
-            if state
-                .columns
-                .get(&key)
-                .is_none_or(|kept| kept.counter <= stats.counter)
-            {
-                state.columns.insert(key, Arc::new(stats.clone()));
+            let target = Target::Column(*column);
+            if state.share(built.table, target, Arc::new(stats.clone()), false) {
+                shared.columns.push((*column, stats.clone()));
             }
         }
+        shared
     }
 }
 
-/// The saved statistics a read transaction decoded, by table, root and emptying of its statistics part, and target.
-pub(crate) type SavedStatistics = HashMap<(u64, u64, u64, Target), Option<Arc<ColumnStats>>>;
+/// The error of the class `kind` that the hook of EC8 injects in a read of the saved statistics: damage, running out
+/// of memory, or an input and output failure for any other class.
+fn injected(folder: Folder<'_>, kind: crate::ErrorKind) -> Error {
+    match kind {
+        crate::ErrorKind::Damaged => Error::Damaged {
+            folder: folder.owned(),
+            page: None,
+        },
+        crate::ErrorKind::OutOfMemory => Error::OutOfMemory { requested: 0 },
+        _ => Error::Io {
+            folder: folder.owned().unwrap_or_default(),
+            source: std::io::Error::other("injected by the statistics hook"),
+        },
+    }
+}
 
-/// The newest of `saved` and `kept`, the saved statistics a transaction sees and those of memory, with `table`'s
-/// statistics part as it sees it: memory's are ignored when built before its last emptying; and whether those are
-/// only in memory, newer than the saved ones.
-pub(crate) fn newest(
-    saved: Option<Arc<ColumnStats>>,
-    kept: Option<Arc<ColumnStats>>,
-    table: TableStats,
-) -> (Option<Arc<ColumnStats>>, bool) {
-    let kept = kept.filter(|kept| kept.counter >= table.emptied);
-    match (saved, kept) {
-        (Some(saved), Some(kept)) if kept.counter > saved.counter => (Some(kept), true),
-        (Some(saved), _) => (Some(saved), false),
-        (None, kept) => {
-            let unsaved = kept.is_some();
-            (kept, unsaved)
+impl crate::Shared {
+    /// The shared statistics of `target` of the table `table` (EC2), read from the store with `read` the first time a
+    /// transaction needs them since the store opened (EC4), and whether they are only in memory (EC7). A transaction
+    /// that needs them while another reads them waits for that read; a read that a commit or a retirement overtook is
+    /// not shared and serves only its caller. A failure of the read is kept nowhere (EC5).
+    pub(crate) fn shared_statistics(
+        &self,
+        table: u64,
+        target: Target,
+        read: &dyn Fn() -> Result<Option<ColumnStats>>,
+    ) -> Result<(Option<Arc<ColumnStats>>, bool)> {
+        let memory = &self.statistics;
+        let key = (table, target);
+        let (token, fail) = {
+            let mut state = memory.state();
+            loop {
+                if let Some(answer) = state.answer(table, target) {
+                    return Ok(answer);
+                }
+                if !state.slots.contains_key(&key) {
+                    break;
+                }
+                state.waiting += 1;
+                state = (memory.changed.wait(state)).unwrap_or_else(PoisonError::into_inner);
+                state.waiting -= 1;
+            }
+            let token = state.next_token;
+            state.next_token += 1;
+            let pending = None;
+            state.slots.insert(key, Slot::Reading { token, pending });
+            *state.reads.entry(table).or_default() += 1;
+            (token, state.fail_next.take())
+        };
+        let result = match fail {
+            Some(kind) => Err(injected(Folder(self.engine.folder()), kind)),
+            None => read(),
+        };
+        self.work.pass(super::StatisticsPoint::SavedRead);
+        let mut state = memory.state();
+        let pending = match state.slots.get(&key) {
+            Some(Slot::Reading { token: t, pending }) if *t == token => Some(pending.clone()),
+            _ => None,
+        };
+        let answer = match (result, pending) {
+            (Err(error), Some(pending)) => {
+                // Nothing read is kept; a build shared meanwhile is.
+                state.slots.remove(&key);
+                if let Some(pending) = pending {
+                    state.share(table, target, pending, false);
+                }
+                Err(error)
+            }
+            (Err(error), None) => Err(error),
+            (Ok(saved), Some(pending)) => {
+                // That the store has none is an answer too (EC4).
+                let none = Slot::Known {
+                    stats: None,
+                    saved: true,
+                };
+                state.slots.insert(key, none);
+                if let Some(saved) = saved {
+                    state.share(table, target, Arc::new(saved), true);
+                }
+                if let Some(pending) = pending {
+                    state.share(table, target, pending, false);
+                }
+                Ok(state.answer(table, target).unwrap_or((None, false)))
+            }
+            // A commit or a retirement overtook the read: what it read serves only this caller (EC4).
+            (Ok(saved), None) => Ok((saved.map(Arc::new), false)),
+        };
+        drop(state);
+        memory.changed.notify_all();
+        answer
+    }
+
+    /// The shared statistics of `target` of the table `table`, named `name`, that a transaction whose view of the
+    /// table has the statistics part `stats` can use (EC1): those built before an emptying it sees are left out
+    /// (ST1); for an estimate, those only in memory are asked to be saved (EC7), which a read of statistics never asks
+    /// (ST16).
+    pub(crate) fn seen(
+        &self,
+        (table, name, target): (u64, &str, Target),
+        stats: TableStats,
+        estimating: bool,
+        read: &dyn Fn() -> Result<Option<ColumnStats>>,
+    ) -> Result<Option<Arc<ColumnStats>>> {
+        let (shared, unsaved) = self.shared_statistics(table, target, read)?;
+        let shared = shared.filter(|s| s.counter >= stats.emptied);
+        if let Some(found) = shared.as_ref().filter(|_| unsaved && estimating) {
+            self.request_save(&one_target(table, name, target, found, found.snapshot));
         }
+        Ok(shared)
+    }
+}
+
+/// What a transaction that sees `rows` rows uses of `key` (EC1, EC3): the shared statistics `shared` when it can use
+/// them, forgetting its own; otherwise its own ones in `own`, or else `shared`; and whether they are its own.
+pub(crate) fn choose(
+    shared: Option<Arc<ColumnStats>>,
+    rows: u64,
+    own: &mut PrivateStatistics,
+    key: (u64, Target),
+) -> (Option<Arc<ColumnStats>>, bool) {
+    match shared {
+        Some(shared) if !too_small(&shared, rows) => {
+            own.remove(&key);
+            (Some(shared), false)
+        }
+        shared => match own.get(&key) {
+            Some(own) => (Some(Arc::clone(own)), true),
+            None => (shared, false),
+        },
     }
 }
 
@@ -252,43 +455,6 @@ pub(crate) fn saved_target<S: krummi_tree::PageSource + ?Sized>(
     match target {
         Target::Column(column) => stored(tx, stats, column),
         Target::Prefix(index, k) => stored_prefix(tx, stats, index, k),
-    }
-}
-
-impl crate::Shared {
-    /// The statistics of `target` of the table `table`, named `name`, that a transaction sees (ST1): the newest of
-    /// the saved ones `saved`, those of memory and, in a write, its own `private`, those built before an emptying it
-    /// sees left out; when the newest are only in memory, it asks for them to be saved again (ST9).
-    pub(crate) fn seen(
-        &self,
-        table: u64,
-        name: &str,
-        target: Target,
-        saved: Option<Arc<ColumnStats>>,
-        private: Option<Arc<ColumnStats>>,
-        stats: TableStats,
-    ) -> Option<Arc<ColumnStats>> {
-        let kept = match target {
-            Target::Column(column) => self.statistics.get(table, column),
-            Target::Prefix(index, k) => self.statistics.get_prefix(table, index, k),
-        };
-        let (found, unsaved) = newest(saved, kept, stats);
-        let private = private.filter(|p| p.counter >= stats.emptied);
-        match (found, private) {
-            (Some(found), Some(private)) if found.counter > private.counter => {
-                if unsaved {
-                    self.request_save(&one_target(table, name, target, &found, found.snapshot));
-                }
-                Some(found)
-            }
-            (_, Some(private)) => Some(private),
-            (found, None) => {
-                if let Some(found) = found.as_ref().filter(|_| unsaved) {
-                    self.request_save(&one_target(table, name, target, found, found.snapshot));
-                }
-                found
-            }
-        }
     }
 }
 
@@ -554,7 +720,7 @@ impl crate::Store {
         self.shared().statistics.seed.store(seed, Ordering::Relaxed);
     }
 
-    /// A test hook, not part of the interface: holds or releases a point of the statistics work (ST14).
+    /// A test hook, not part of the interface: holds or releases a point of the statistics work (ST14, EC8).
     #[doc(hidden)]
     pub fn hold_statistics(&self, point: super::StatisticsPoint, held: bool) {
         self.shared().work.hold(point, held);
@@ -572,14 +738,69 @@ impl crate::Store {
     pub fn wait_statistics_idle(&self) {
         self.shared().work.wait_idle();
     }
+
+    /// A test hook, not part of the interface: how many reads of saved statistics from the store started for the
+    /// table of `table`'s identity since the store opened, failed ones included (EC8).
+    #[doc(hidden)]
+    pub fn statistics_reads(&self, table: &ReadTable<'_>) -> u64 {
+        let state = self.shared().statistics.state();
+        state.reads.get(&table.id).copied().unwrap_or(0)
+    }
+
+    /// A test hook, not part of the interface: how many transactions wait for a read of saved statistics (EC8).
+    #[doc(hidden)]
+    pub fn statistics_waiting(&self) -> usize {
+        self.shared().statistics.state().waiting
+    }
+
+    /// A test hook, not part of the interface: makes the next read of saved statistics fail with the class `kind`,
+    /// damage, running out of memory or else input and output, or with `None` read normally again (EC8).
+    #[doc(hidden)]
+    pub fn fail_next_statistics_read(&self, kind: Option<crate::ErrorKind>) {
+        self.shared().statistics.state().fail_next = kind;
+    }
+}
+
+/// Whether the build `built` shared its statistics of `target` (see [`StatsMemory::publish`]).
+fn shared_has(built: &Built, target: Target) -> bool {
+    match target {
+        Target::Column(column) => built.columns.iter().any(|(c, _)| *c == column),
+        Target::Prefix(index, k) => {
+            (built.prefixes.iter()).any(|((i, n), _)| *i == index && *n == k)
+        }
+    }
+}
+
+/// The targets of `built` with their statistics.
+fn targets(built: &Built) -> impl Iterator<Item = (Target, &ColumnStats)> {
+    let columns = (built.columns.iter()).map(|(column, stats)| (Target::Column(*column), stats));
+    let prefixes =
+        (built.prefixes.iter()).map(|((index, k), stats)| (Target::Prefix(*index, *k), stats));
+    columns.chain(prefixes)
+}
+
+impl crate::Shared {
+    /// Shares what a transaction that sees `rows` rows sampled for an estimate, `built` (EC2), asks to save what it
+    /// shared (ST6), and returns what it could not share or shared and cannot use, its own (EC3).
+    fn share_sample(&self, built: &Built, rows: u64) -> PrivateStatistics {
+        self.work.pass(super::StatisticsPoint::EstimateSampled);
+        let shared = self.statistics.publish(built);
+        if !(shared.columns.is_empty() && shared.prefixes.is_empty()) {
+            self.request_save(&shared);
+        }
+        (targets(built))
+            .filter(|(target, stats)| !shared_has(&shared, *target) || too_small(stats, rows))
+            .map(|(target, stats)| ((built.table, target), Arc::new(stats.clone())))
+            .collect()
+    }
 }
 
 impl ReadTransaction<'_> {
     /// An estimate of how many rows of `table` meet `condition` (ST2). It uses the statistics of the column the
-    /// transaction sees, stale or not; without any, or with those of fewer than 500 rows when the table has more than
-    /// doubled, it samples the transaction's snapshot at once and waits for the sample (ST3), and keeps the result in
-    /// the store's memory for the other transactions. A table without rows estimates zero. Fails as
-    /// [`column_statistics`](Self::column_statistics), then with
+    /// store shares, stale or not; without any, or with those of fewer than 500 rows when the table has more than
+    /// doubled, it samples the transaction's snapshot at once and waits for the sample (ST3), and shares the result
+    /// with the other transactions when it can (EC2, EC3). A failure to read the saved statistics samples instead
+    /// (EC5). A table without rows estimates zero. Fails as [`column_statistics`](Self::column_statistics), then with
     /// [`ErrorKind::InvalidValue`](crate::ErrorKind::InvalidValue) for a value of another type, out of its domain or a
     /// null as a bound, and then with the failures of reading the sample.
     pub fn estimate(&self, table: &ReadTable<'_>, condition: &Condition<'_>) -> Result<Estimate> {
@@ -587,21 +808,8 @@ impl ReadTransaction<'_> {
         if let Condition::EqualColumns(pairs) = condition {
             let rows = self.row_count(table)?;
             let source = Source {
-                lookup: &|target| {
-                    let saved = self.saved_statistics(table, target)?;
-                    Ok(self
-                        .store
-                        .seen(table.id, &table.name, target, saved, None, table.stats))
-                },
-                sample: &|| {
-                    let built = self.build_statistics(table, None)?;
-                    self.store
-                        .work
-                        .pass(super::StatisticsPoint::EstimateSampled);
-                    self.store.statistics.publish(&built);
-                    self.store.request_save(&built);
-                    Ok(built)
-                },
+                lookup: &|target| Ok(self.used_statistics(table, target, true)?.0),
+                sample: &|| self.sample(table),
             };
             let estimate = estimate_columns(
                 self.folder,
@@ -627,16 +835,10 @@ impl ReadTransaction<'_> {
                 joint: true,
             });
         }
-        let found = self.seen_statistics(table, column.id)?;
-        let found = match found {
-            Some(found) if !too_small(&found, rows) => found,
+        let found = match self.used_statistics(table, Target::Column(column.id), true)? {
+            (Some(found), own) if own || !too_small(&found, rows) => found,
             _ => {
-                let built = self.build_statistics(table, None)?;
-                self.store
-                    .work
-                    .pass(super::StatisticsPoint::EstimateSampled);
-                self.store.statistics.publish(&built);
-                self.store.request_save(&built);
+                let built = self.sample(table)?;
                 let found = built.columns.into_iter().find(|(id, _)| *id == column.id);
                 Arc::new(found.expect("every column but vectors").1)
             }
@@ -655,38 +857,36 @@ impl ReadTransaction<'_> {
         ))
     }
 
-    /// The statistics of the column `column` of `table` that the transaction sees (ST1).
-    pub(crate) fn seen_statistics(
-        &self,
-        table: &ReadTable<'_>,
-        column: u64,
-    ) -> Result<Option<Arc<ColumnStats>>> {
-        let target = Target::Column(column);
-        let saved = self.saved_statistics(table, target)?;
-        Ok(self
-            .store
-            .seen(table.id, &table.name, target, saved, None, table.stats))
-    }
-
-    /// The saved statistics of `target` of `table` that this transaction sees, read and decoded at their first use:
-    /// its snapshot never changes them. A failure is not kept, so a later use reads them again.
-    pub(crate) fn saved_statistics(
+    /// The statistics of `target` of `table` that the transaction uses (EC1, EC3), and whether they are its own; the
+    /// saved ones are read from its snapshot, which has those of the last commit that changed them since the store
+    /// opened, as every commit that changes them sets them (EC4). For an estimate, a failure to read them gives none,
+    /// so that it samples (EC5).
+    pub(crate) fn used_statistics(
         &self,
         table: &ReadTable<'_>,
         target: Target,
-    ) -> Result<Option<Arc<ColumnStats>>> {
-        let key = (table.id, table.stats.root, table.stats.emptied, target);
-        let decoded = || {
-            self.saved_statistics
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+        estimating: bool,
+    ) -> Result<(Option<Arc<ColumnStats>>, bool)> {
+        let read = || saved_target(&self.inner, table.stats, target);
+        let key = (table.id, table.name.as_str(), target);
+        let shared = match (self.store).seen(key, table.stats, estimating, &read) {
+            Ok(shared) => shared,
+            Err(_) if estimating => None,
+            Err(error) => return Err(error),
         };
-        if let Some(saved) = decoded().get(&key) {
-            return Ok(saved.clone());
-        }
-        let saved = saved_target(&self.inner, table.stats, target)?.map(Arc::new);
-        decoded().insert(key, saved.clone());
-        Ok(saved)
+        let mut own = (self.own_statistics.lock()).unwrap_or_else(PoisonError::into_inner);
+        let rows = self.row_count(table)?;
+        Ok(choose(shared, rows, &mut own, (table.id, target)))
+    }
+
+    /// Samples `table` for an estimate (ST3) and shares what it can (EC2, EC3).
+    fn sample(&self, table: &ReadTable<'_>) -> Result<Built> {
+        let built = self.build_statistics(table, None)?;
+        let own = self.store.share_sample(&built, self.row_count(table)?);
+        (self.own_statistics.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(own);
+        Ok(built)
     }
 }
 
@@ -694,8 +894,8 @@ impl WriteTransaction<'_> {
     /// An estimate of how many rows of `table` meet `condition`, with the failures and rules of
     /// [`ReadTransaction::estimate`], counting the rows this transaction sees. When it samples, it reads the snapshot a
     /// new read transaction would see, without the write's changes; when that snapshot lacks the table, the column or
-    /// the rows after an emptying of this write, it reads what the write sees, and that statistic serves only this
-    /// write (ST3). It is not a change for T10 and ends no reference.
+    /// the rows after an emptying of this write, or this write changed them, it reads what the write sees, and that
+    /// statistic serves only this write (ST3, EC1). It is not a change for T10 and ends no reference.
     pub fn estimate(&self, table: &WriteTable<'_>, condition: &Condition<'_>) -> Result<Estimate> {
         self.check_write_table(table)?;
         condition_names(self.folder, condition)?;
@@ -710,11 +910,7 @@ impl WriteTransaction<'_> {
             );
             drop(state);
             let source = Source {
-                lookup: &|target| {
-                    let saved = saved_target(&self.inner, stats, target)?.map(Arc::new);
-                    let private = self.private_statistics.borrow().get(&(id, target)).cloned();
-                    Ok(self.store.seen(id, &name, target, saved, private, stats))
-                },
+                lookup: &|target| Ok(self.used_statistics(table, target, true)?.0),
                 sample: &|| self.sample_built(table, id, &name, &schema, stats),
             };
             let estimate =
@@ -742,13 +938,13 @@ impl WriteTransaction<'_> {
                 joint: true,
             });
         }
-        let target = Target::Column(column.id);
-        let private = self.private_statistics.borrow().get(&(id, target)).cloned();
-        let saved = stored(&self.inner, stats, column.id)?.map(Arc::new);
-        let found = self.store.seen(id, &name, target, saved, private, stats);
-        let found = match found {
-            Some(found) if !too_small(&found, rows) => found,
-            _ => self.sample_for(table, id, &name, &schema, stats, column.id)?,
+        let found = match self.used_statistics(table, Target::Column(column.id), true)? {
+            (Some(found), own) if own || !too_small(&found, rows) => found,
+            _ => {
+                let built = self.sample_built(table, id, &name, &schema, stats)?;
+                let found = built.columns.into_iter().find(|(c, _)| *c == column.id);
+                Arc::new(found.expect("every column but vectors").1)
+            }
         };
         let stale = super::stats::is_stale(found.rows, found.counter, stats.counter);
         if stale {
@@ -759,25 +955,58 @@ impl WriteTransaction<'_> {
         ))
     }
 
-    /// Samples the table `id`, named `name` with `schema` and the statistics part `stats` in this write, for the
-    /// column `column` (ST3).
-    fn sample_for(
+    /// The statistics of `target` of `table` that this write uses, and whether they are its own (EC1, EC3): those
+    /// it built of what it changed or saved when analyzing, and none for what it changed without them, without
+    /// reading the shared ones; otherwise as a read transaction, the saved ones read through a new read, so that a
+    /// failure is not this write's (EC5).
+    pub(crate) fn used_statistics(
         &self,
         table: &WriteTable<'_>,
-        id: u64,
-        name: &str,
-        schema: &TableSchema,
-        stats: TableStats,
-        column: u64,
-    ) -> Result<Arc<ColumnStats>> {
-        let built = self.sample_built(table, id, name, schema, stats)?;
-        let found = built.columns.into_iter().find(|(c, _)| *c == column);
-        Ok(Arc::new(found.expect("every column but vectors").1))
+        target: Target,
+        estimating: bool,
+    ) -> Result<(Option<Arc<ColumnStats>>, bool)> {
+        let (id, name, stats, rows, changed) = {
+            let state = self.live_table(table)?;
+            let changed = state.changed(target);
+            (
+                state.id(),
+                state.name.clone(),
+                state.stats,
+                state.count,
+                changed,
+            )
+        };
+        let key = (id, target);
+        let private = self.private_statistics.borrow().get(&key).cloned();
+        if let Some(private) = private.filter(|p| p.counter >= stats.emptied) {
+            return Ok((Some(private), true));
+        }
+        if changed {
+            return Ok((None, true));
+        }
+        let read = || {
+            let read = self.store.read()?;
+            match super::worker::find_table(&read, id, &name)? {
+                Some(committed) => saved_target(&read.inner, committed.stats, target),
+                None => Ok(None),
+            }
+        };
+        let shared = match (self.store).seen((id, &name, target), stats, estimating, &read) {
+            Ok(shared) => shared,
+            Err(_) if estimating => None,
+            Err(error) => return Err(error),
+        };
+        Ok(choose(
+            shared,
+            rows,
+            &mut self.own_statistics.borrow_mut(),
+            key,
+        ))
     }
 
-    /// Samples the table `id` for an estimate of this write (ST3): the snapshot a new read sees, published for the
-    /// other transactions, when it has the table with every column and index of `schema` and no emptying of this
-    /// write came after it; otherwise what this write sees, for this write only.
+    /// Samples the table `id` for an estimate of this write (ST3): the snapshot a new read sees, shared with the
+    /// other transactions when it can (EC2, EC3), when it has the table with every column and index of `schema`,
+    /// and this write changed none of them; otherwise what this write sees, for this write only (EC1).
     fn sample_built(
         &self,
         table: &WriteTable<'_>,
@@ -786,10 +1015,12 @@ impl WriteTransaction<'_> {
         schema: &TableSchema,
         stats: TableStats,
     ) -> Result<Built> {
+        let changed = self.live_table(table)?.changed_any();
         let read = self.store.read().map_err(|error| self.inner.fail(error))?;
         let committed = match read.open_table(name) {
             Ok(handle)
-                if handle.id == id
+                if !changed
+                    && handle.id == id
                     && handle.stats.counter >= stats.emptied
                     && (schema.columns().iter())
                         .all(|c| handle.schema.columns().iter().any(|h| h.id == c.id))
@@ -813,25 +1044,26 @@ impl WriteTransaction<'_> {
             // A sample that fails is this write's failure (T11).
             Err(error) => return Err(self.inner.fail(error)),
         };
+        let count = self.row_count(table)?;
         Ok(match committed {
             Some(built) => {
-                self.store
-                    .work
-                    .pass(super::StatisticsPoint::EstimateSampled);
-                self.store.statistics.publish(&built);
-                self.store.request_save(&built);
+                let own = self.store.share_sample(&built, count);
+                self.own_statistics.borrow_mut().extend(own);
                 built
             }
             None => {
                 self.store.statistics.sampled();
-                let count = self.row_count(table)?;
                 let built = self.build_own(table, name, schema, None, count, stats.counter)?;
+                let state = self.live_table(table)?;
                 let mut private = self.private_statistics.borrow_mut();
-                for (column, found) in &built.columns {
-                    private.insert((id, Target::Column(*column)), Arc::new(found.clone()));
-                }
-                for ((index, k), found) in &built.prefixes {
-                    private.insert((id, Target::Prefix(*index, *k)), Arc::new(found.clone()));
+                let mut own = self.own_statistics.borrow_mut();
+                for (target, stats) in targets(&built) {
+                    let mine = if state.changed(target) {
+                        &mut private
+                    } else {
+                        &mut own
+                    };
+                    mine.insert((id, target), Arc::new(stats.clone()));
                 }
                 built
             }

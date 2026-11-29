@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::catalog::{ReadTable, WriteTable};
-use super::estimate::{StatsMemory, newest};
+use super::estimate::Target;
 use super::key::KeyColumn;
 use super::rows::{StoredLen, TableRow, Versions};
 use super::schema::{SchemaColumn, TableSchema, TableStats};
@@ -401,24 +401,20 @@ pub(crate) fn statistics(
 
 /// What a transaction sees of a table for reading its statistics.
 pub(crate) struct Seen<'a> {
-    pub table: u64,
     pub name: &'a str,
     pub schema: &'a TableSchema,
     pub stats: TableStats,
 }
 
-/// The statistics of the prefixes of the index `index` that `tx` sees of the table `seen`, with those of `memory`
-/// (see [`ReadTransaction::index_statistics`]).
-fn index_statistics<S: krummi_tree::PageSource + ?Sized>(
+/// The statistics of the prefixes of the index `index` of the table `seen` that `lookup` gives a transaction, by index
+/// identity and number of key columns (see [`ReadTransaction::index_statistics`]).
+fn index_statistics(
     folder: Folder<'_>,
-    tx: &S,
-    memory: &StatsMemory,
     seen: &Seen<'_>,
     index: &str,
-    private: &dyn Fn(u64, u8) -> Option<Arc<ColumnStats>>,
+    lookup: &dyn Fn(u64, u8) -> Result<Option<Arc<ColumnStats>>>,
 ) -> Result<Option<Vec<PrefixStatistics>>> {
-    let (table_id, table_name, table_schema, table_stats) =
-        (seen.table, seen.name, seen.schema, seen.stats);
+    let (table_name, table_schema, table_stats) = (seen.name, seen.schema, seen.stats);
     folder.check_index_name(index)?;
     let Some(found) = table_schema.indexes().iter().find(|i| i.name == index) else {
         return Err(Error::DifferentIndex {
@@ -433,22 +429,7 @@ fn index_statistics<S: krummi_tree::PageSource + ?Sized>(
     let mut prefixes = Vec::new();
     for k in 2..=found.key.len() {
         let columns = u8::try_from(k).expect("at most 32 key columns");
-        let saved = stored_prefix(tx, table_stats, found.id, columns)?;
-        let kept = memory.get_prefix(table_id, found.id, columns);
-        let newest = match (
-            saved,
-            kept.filter(|kept| kept.counter >= table_stats.emptied),
-        ) {
-            (Some(saved), Some(kept)) if kept.counter > saved.counter => Some((*kept).clone()),
-            (Some(saved), _) => Some(saved),
-            (None, kept) => kept.map(|kept| (*kept).clone()),
-        };
-        // A write's own, when not older (R9 of the first code review).
-        let newest = match (newest, private(found.id, columns)) {
-            (Some(found), Some(own)) if found.counter > own.counter => Some(found),
-            (_, Some(own)) => Some((*own).clone()),
-            (found, None) => found,
-        };
+        let newest = lookup(found.id, columns)?;
         if let Some(stats) = newest {
             let keys: Vec<KeyColumn> = (found.key[..k].iter())
                 .map(|key| {
@@ -525,11 +506,13 @@ fn indexes_len(indexes: &[(u64, usize)], index: u64) -> usize {
 }
 
 impl ReadTransaction<'_> {
-    /// The statistics of the column `column` of `table` that the transaction sees, or `None` (ST16). It samples
+    /// The statistics of the column `column` of `table` that the transaction sees, or `None` (ST16): those the store
+    /// shares, or its own where it could not share what it sampled (EC1, EC3 of the shared statistics PRD). It samples
     /// nothing and asks for no work, reads no page of the rows or the indexes, and fails with
     /// [`ErrorKind::InvalidSize`](crate::ErrorKind::InvalidSize) for a column name of other than 1 to 1,024 bytes,
     /// [`ErrorKind::DifferentSchema`](crate::ErrorKind::DifferentSchema) for a column the table does not have and
-    /// [`ErrorKind::InvalidSchema`](crate::ErrorKind::InvalidSchema) for a vector column (ST12).
+    /// [`ErrorKind::InvalidSchema`](crate::ErrorKind::InvalidSchema) for a vector column (ST12), and then with the
+    /// class of a failure to read the saved statistics from the store (EC5).
     pub fn column_statistics(
         &self,
         table: &ReadTable<'_>,
@@ -537,16 +520,17 @@ impl ReadTransaction<'_> {
     ) -> Result<Option<ColumnStatistics>> {
         self.check_table(table)?;
         let column = stats_column(self.folder, &table.name, &table.schema, column)?;
-        let saved = self.saved_statistics(table, super::estimate::Target::Column(column.id))?;
-        let kept = self.store.statistics.get(table.id, column.id);
-        let found = newest(saved, kept, table.stats).0;
+        let found = self
+            .used_statistics(table, Target::Column(column.id), false)?
+            .0;
         Ok(found.map(|found| statistics(column, &found, table.stats.counter)))
     }
 
     /// The statistics of the prefixes of 2 key columns up to all of the index `index` of `table` that the transaction
     /// sees, in that order, or `None` when it sees none of them or the index has one key column (ST16). Fails with
     /// [`ErrorKind::InvalidSize`](crate::ErrorKind::InvalidSize) for an index name of other than 1 to 1,024 bytes and
-    /// with [`ErrorKind::DifferentSchema`](crate::ErrorKind::DifferentSchema) for an index the table does not have.
+    /// with [`ErrorKind::DifferentSchema`](crate::ErrorKind::DifferentSchema) for an index the table does not have,
+    /// and then as [`column_statistics`](Self::column_statistics) when reading the saved statistics fails.
     pub fn index_statistics(
         &self,
         table: &ReadTable<'_>,
@@ -554,19 +538,16 @@ impl ReadTransaction<'_> {
     ) -> Result<Option<Vec<PrefixStatistics>>> {
         self.check_table(table)?;
         let seen = Seen {
-            table: table.id,
             name: &table.name,
             schema: &table.schema,
             stats: table.stats,
         };
-        index_statistics(
-            self.folder,
-            &self.inner,
-            &self.store.statistics,
-            &seen,
-            index,
-            &|_, _| None,
-        )
+        let lookup = |index, k| {
+            Ok(self
+                .used_statistics(table, Target::Prefix(index, k), false)?
+                .0)
+        };
+        index_statistics(self.folder, &seen, index, &lookup)
     }
 
     /// Builds the statistics of `table`, or of its column `column`, from the transaction's snapshot.
@@ -643,20 +624,13 @@ impl WriteTransaction<'_> {
         self.check_write_table(table)?;
         self.folder.check_column_name(column)?;
         let state = self.live_table(table)?;
-        let column = stats_column(self.folder, &state.name, &state.schema, column)?;
-        let target = super::estimate::Target::Column(column.id);
-        let private = (self.private_statistics.borrow())
-            .get(&(state.id(), target))
-            .cloned()
-            .filter(|private| private.counter >= state.stats.emptied);
-        let saved = stored(&self.inner, state.stats, column.id)?.map(std::sync::Arc::new);
-        let kept = self.store.statistics.get(state.id(), column.id);
-        let found = match (newest(saved, kept, state.stats).0, private) {
-            (Some(found), Some(private)) if found.counter > private.counter => Some(found),
-            (_, Some(private)) => Some(private),
-            (found, None) => found,
-        };
-        Ok(found.map(|found| statistics(column, &found, state.stats.counter)))
+        let column = stats_column(self.folder, &state.name, &state.schema, column)?.clone();
+        let counter = state.stats.counter;
+        drop(state);
+        let found = self
+            .used_statistics(table, Target::Column(column.id), false)?
+            .0;
+        Ok(found.map(|found| statistics(&column, &found, counter)))
     }
 
     /// The statistics of the prefixes of the index `index` of `table` that the transaction sees, with the failures
@@ -669,27 +643,17 @@ impl WriteTransaction<'_> {
         self.check_write_table(table)?;
         self.folder.check_index_name(index)?;
         let state = self.live_table(table)?;
-        let private = self.private_statistics.borrow();
-        let private = |index: u64, k: u8| {
-            private
-                .get(&(state.id(), super::estimate::Target::Prefix(index, k)))
-                .filter(|p| p.counter >= state.stats.emptied)
-                .cloned()
-        };
         let seen = Seen {
-            table: state.id(),
             name: &state.name,
             schema: &state.schema,
             stats: state.stats,
         };
-        index_statistics(
-            self.folder,
-            &self.inner,
-            &self.store.statistics,
-            &seen,
-            index,
-            &private,
-        )
+        let lookup = |index, k| {
+            Ok(self
+                .used_statistics(table, Target::Prefix(index, k), false)?
+                .0)
+        };
+        index_statistics(self.folder, &seen, index, &lookup)
     }
 
     /// Analyzes `table`, or its column `column`, in this write (ST7): builds the statistics from what the write sees,
@@ -782,17 +746,24 @@ impl WriteTransaction<'_> {
         };
         let entries = (built.columns.into_iter())
             .filter(|(column, _)| columns.contains(column))
-            .map(|(column, found)| (column_key(column).to_vec(), found))
+            .map(|(column, found)| (Target::Column(column), column_key(column).to_vec(), found))
             .chain(
                 (built.prefixes.into_iter())
                     .filter(|((index, k), _)| {
                         indexes.contains(&(*index, indexes_len(&indexes, *index)))
                             && indexes_len(&indexes, *index) >= usize::from(*k)
                     })
-                    .map(|((index, k), found)| (prefix_key(index, k).to_vec(), found)),
+                    .map(|((index, k), found)| {
+                        (
+                            Target::Prefix(index, k),
+                            prefix_key(index, k).to_vec(),
+                            found,
+                        )
+                    }),
             );
         let mut root = stats.root;
-        for (key, found) in entries {
+        let mut saved = Vec::new();
+        for (target, key, found) in entries {
             if found.counter < stats.emptied {
                 continue;
             }
@@ -806,9 +777,19 @@ impl WriteTransaction<'_> {
                 root = krummi_tree::create(&mut self.inner)?;
             }
             root = krummi_tree::set(&mut self.inner, root, &key, &found.encode())?.root;
+            saved.push((target, found));
         }
         if root != stats.root {
             self.set_stats_root(table, root);
+        }
+        // What it saved is what this write uses (EC1), and its commit shares it (EC2).
+        let private = self.private_statistics.get_mut();
+        let state = (self.tables.get_mut().get_mut(built.table)).expect("a live table");
+        for (target, found) in saved {
+            private.insert((built.table, target), Arc::new(found));
+            if !state.saved.contains(&target) {
+                state.saved.push(target);
+            }
         }
         Ok(())
     }

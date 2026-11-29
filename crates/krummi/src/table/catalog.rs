@@ -177,6 +177,11 @@ pub(crate) struct TableState {
     /// The columns and indexes this write removed from it, whose statistics in memory end when it commits (ST8).
     pub(super) removed_columns: Vec<u64>,
     pub(super) removed_indexes: Vec<u64>,
+    /// The identities of the columns and indexes it had when this write first opened it, or `None` when this write
+    /// created it: what this write changed has statistics of its own (EC1 of the shared statistics PRD).
+    pub(super) base: Option<Base>,
+    /// The columns and prefixes whose statistics this write saved, which its commit shares (EC2).
+    pub(super) saved: Vec<super::estimate::Target>,
     /// Its rows tree's root or count differ from its catalog entry, which the commit then rewrites.
     pub(super) dirty: bool,
     /// The rows tree's root and its rightmost leaf, while no change of the tree but an insert at its end has touched
@@ -190,10 +195,43 @@ pub(crate) struct TableState {
     pub(super) greatest: Option<Vec<u8>>,
 }
 
+/// The identities of the columns and indexes of a table when its write first opened it.
+pub(crate) struct Base {
+    columns: Vec<u64>,
+    indexes: Vec<u64>,
+}
+
+impl Base {
+    fn of(schema: &TableSchema) -> Base {
+        Base {
+            columns: schema.columns().iter().map(|c| c.id).collect(),
+            indexes: schema.indexes().iter().map(|i| i.id).collect(),
+        }
+    }
+}
+
 impl TableState {
     /// Its identity (P12).
     pub(super) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Whether this write changed what statistics of `target` describe (EC1): it created or emptied the table, or
+    /// created the column or the index.
+    pub(super) fn changed(&self, target: super::estimate::Target) -> bool {
+        use super::estimate::Target;
+        self.emptied
+            || self.base.as_ref().is_none_or(|base| match target {
+                Target::Column(column) => !base.columns.contains(&column),
+                Target::Prefix(index, _) => !base.indexes.contains(&index),
+            })
+    }
+
+    /// Whether this write changed what statistics of any column or index of the table describe (EC1).
+    pub(super) fn changed_any(&self) -> bool {
+        use super::estimate::Target;
+        (self.schema.columns().iter()).any(|c| self.changed(Target::Column(c.id)))
+            || (self.schema.indexes().iter()).any(|i| self.changed(Target::Prefix(i.id, 0)))
     }
 
     /// Where its rows are.
@@ -648,6 +686,8 @@ impl<'s> WriteTransaction<'s> {
                     count: found.entry.count,
                     history: found.history,
                     reader: Arc::new(Reader::new(&found.schema, self.projections.serial())),
+                    base: Some(Base::of(&found.schema)),
+                    saved: Vec::new(),
                     schema: found.schema,
                     index_roots: found.index_roots,
                     stats: found.stats,
@@ -771,7 +811,7 @@ impl<'s> WriteTransaction<'s> {
             &entry,
             &schema.encode(history, &[], &[], TableStats::default()),
         )?;
-        self.join(
+        let handle = self.join(
             name,
             Found {
                 entry,
@@ -781,7 +821,14 @@ impl<'s> WriteTransaction<'s> {
                 vector_roots: Vec::new(),
                 stats: TableStats::default(),
             },
-        )
+        )?;
+        // Created by this write: all its statistics are its own (EC1).
+        self.tables
+            .get_mut()
+            .get_mut(table_id)
+            .expect("joined")
+            .base = None;
+        Ok(handle)
     }
 
     /// Empties the table `name` of `found`: it keeps its identity, its schema with its indexes' definitions and
@@ -994,14 +1041,23 @@ impl<'s> WriteTransaction<'s> {
 
     /// Writes into the catalog the root and the row count of every table whose rows changed them, and the roots of
     /// its indexes (see [`WriteTransaction::finish`]).
-    /// Writes the catalog entries of the tables this write changed, and returns what of their statistics in memory
-    /// ends when it commits (ST8).
+    /// Writes the catalog entries of the tables this write changed, and returns what of the shared statistics its
+    /// commit changes (ST8, EC2): what it removed, and the statistics it saved as it leaves them.
     pub(crate) fn finish_tables(&mut self) -> Result<super::estimate::Retired> {
         let tables = self.tables.get_mut();
         for state in tables.0.iter().filter(|s| s.dirty && !s.deleted) {
             catalog::put_with_extra(&mut self.inner, &state.name, &state.entry(), &state.extra())?;
         }
         let mut retired = super::estimate::Retired::default();
+        for state in tables.0.iter().filter(|s| !s.deleted) {
+            for target in &state.saved {
+                if let Some(found) =
+                    super::estimate::saved_target(&self.inner, state.stats, *target)?
+                {
+                    retired.saved.push((state.id, *target, Arc::new(found)));
+                }
+            }
+        }
         for state in &tables.0 {
             if state.deleted {
                 retired.tables.push((state.id, u64::MAX));

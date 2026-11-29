@@ -40,6 +40,8 @@ pub enum StatisticsPoint {
     WorkSampled,
     /// A save that has the write turn and has not committed.
     SaveTurn,
+    /// A read of the saved statistics from the store, done and not yet shared (EC8 of the shared statistics PRD).
+    SavedRead,
 }
 
 /// The work of a store.
@@ -219,7 +221,7 @@ fn run(shared: &Shared) {
 }
 
 /// The table of identity `id` that `read` sees, by its last known name `name` or, once renamed, among the tables.
-fn find_table<'r>(
+pub(crate) fn find_table<'r>(
     read: &'r ReadTransaction<'_>,
     id: u64,
     name: &str,

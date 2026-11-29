@@ -111,7 +111,7 @@ off or to tune it.
 | An estimate | It finds no statistics it needs, or some of fewer than 500 rows when the table now has more than double | The committed snapshot the transaction sees (a write reads what a new read would see, without its own changes) | The store's memory at once; then the background thread stores them in the table |
 | The background thread | An estimate found stale statistics | A new read snapshot | Memory, then stored in the table |
 | `Store::analyze` | You call it | A new read snapshot | Memory, then stored with a short write of its own; it returns when they are stored |
-| `WriteTransaction::analyze` | You call it | What the write sees, its changes included | Stored inside the write, committed or aborted with it; not to memory |
+| `WriteTransaction::analyze` | You call it | What the write sees, its changes included | Stored inside the write and seen only by it; shared with every transaction when the write commits, nothing if it aborts |
 
 The background thread:
 
@@ -123,11 +123,28 @@ The background thread:
 - Its failures are silent: statistics in memory keep being used, and the next estimate asks again.
 - In a store that does not accept writes, no work is requested.
 
-Which statistics a transaction sees: of each column or prefix, those with the highest source counter among the stored
-ones its snapshot sees and those in the store's memory. Statistics never replace newer ones. Each estimate looks again,
-so two estimates in one transaction may use different statistics if newer ones appeared in between. A write that
-samples a table it created or emptied, or a column or index it added, reads what it sees instead and keeps what it
-builds to itself until it ends.
+Which statistics a transaction sees: every transaction, read or write, sees the statistics the whole store shares,
+even those committed after its snapshot began. Of each column or prefix, they are those with the highest source counter
+among the ones built in memory and the last ones stored by a commit; equal counters never replace them. A commit that
+stores statistics, or removes them (dropping a column or an index, emptying or deleting the table, also by renaming
+another table over it), changes them for everyone when the commit returns, durable or not; an abort or a failed commit
+changes nothing. The stored ones are read from the table once per column or prefix after the store opens, and that
+answer, also that there are none, serves every transaction; two transactions that need them at once share one read.
+Each estimate looks again, so two estimates in one transaction may use different statistics if newer ones appeared in
+between.
+
+A transaction uses statistics of its own instead in three cases, only until it ends:
+
+- A write that created or emptied the table, or added the column or the index, uses what it builds over its own view.
+- A write that analyzed uses what it stored.
+- A transaction whose sample could not be shared (the table was emptied or deleted, or the column or index removed,
+  after its snapshot, or the shared ones are as new) or that still finds the shared ones too small for the rows it
+  sees, uses what it built for the columns and prefixes where it finds no shared ones it can use, and never samples
+  again for them; once usable shared ones appear, it uses those.
+
+If reading the stored statistics from the table fails (damage, input and output, memory running out), an estimate
+samples instead and does not fail unless the sample fails; reading the statistics fails with the class of that
+failure.
 
 Statistics work the same in a temporary store, in memory.
 
@@ -156,7 +173,8 @@ Server's threshold, computed with their `origin_rows`:
 | More than 500 | More than the smaller of 500 + 20 % of the rows and √(1,000 × rows) |
 
 For example, statistics of 1,000 rows go stale after more than 700 modifications. A write counts its own changes, so
-it can see statistics go stale before it commits. An estimate keeps using stale statistics, says so in its `stale`
+it can see statistics go stale before it commits. Statistics built after a transaction's snapshot, with a higher
+counter than the one it sees, are never stale for it. An estimate keeps using stale statistics, says so in its `stale`
 field, and asks the background thread to refresh them without waiting.
 
 ```rust
@@ -365,7 +383,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `index_statistics(&table, index)` | `Option<Vec<PrefixStatistics>>`, one per prefix from 2 key columns up to all, in that order: `None` when it sees none or the index has a single key column. |
 
 Both exist on `ReadTransaction` and `WriteTransaction`. Reading the statistics never samples, never asks for work,
-reads no page of the rows or the indexes, is not a change and ends no references.
+reads no page of the rows or the indexes, is not a change and ends no references. It may read the stored statistics
+from the table, once after the store opens, and fails with the class of that read if it fails.
 
 ```rust
 use krummi::table::value::{ColumnType, Value};

@@ -17,6 +17,8 @@ mod codex;
 mod columns;
 #[path = "table_statistics/estimate.rs"]
 mod estimate;
+#[path = "table_statistics/shared.rs"]
+mod shared;
 
 use std::convert::Infallible;
 

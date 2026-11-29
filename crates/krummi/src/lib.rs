@@ -402,7 +402,7 @@ impl Shared {
             projections: &self.projections,
             store: self,
             query_tables: std::sync::Mutex::default(),
-            saved_statistics: std::sync::Mutex::default(),
+            own_statistics: std::sync::Mutex::default(),
         })
     }
 
@@ -434,6 +434,7 @@ impl Shared {
             projections: &self.projections,
             store: self,
             private_statistics: RefCell::default(),
+            own_statistics: RefCell::default(),
         })
     }
 }
@@ -452,9 +453,9 @@ pub struct ReadTransaction<'s> {
     store: &'s Shared,
     /// The tables its queries opened, which every later execution in it reuses: its catalog never changes.
     query_tables: std::sync::Mutex<Vec<(String, Arc<ReadTable<'s>>)>>,
-    /// The saved statistics its estimates read, decoded once: its snapshot never changes them (ST1 compares them with
-    /// those of memory at every use).
-    saved_statistics: std::sync::Mutex<table::SavedStatistics>,
+    /// The statistics its estimates sampled and could not share, which serve only it (EC3 of the shared statistics
+    /// PRD).
+    own_statistics: std::sync::Mutex<table::PrivateStatistics>,
 }
 
 /// The write transaction of a store. It stays on the thread that opened it. Dropping it without committing
@@ -475,8 +476,12 @@ pub struct WriteTransaction<'s> {
     projections: &'s table::Projections,
     /// The store, for the statistics it keeps in memory and its snapshots (ST1, ST3 of the statistics PRD).
     store: &'s Shared,
-    /// The statistics its estimates built from its own view, which serve only it (ST3 of the statistics PRD).
+    /// The statistics it built or saved of what it changed or analyzed, which serve only it until it commits (ST3,
+    /// ST7 of the statistics PRD, EC1 of the shared statistics PRD).
     private_statistics: RefCell<table::PrivateStatistics>,
+    /// The statistics its estimates sampled and could not share, which serve only it (EC3 of the shared statistics
+    /// PRD).
+    own_statistics: RefCell<table::PrivateStatistics>,
 }
 
 /// How [`WriteTransaction::open_tree_with`], [`WriteTransaction::open_multi_tree_with`] and
@@ -1722,8 +1727,8 @@ impl WriteTransaction<'_> {
         let (inner, retired, store) = self.finish()?;
         let vectors = retired.vectors;
         // Once the commit passed its point of no return and before it lets go of the turn: only when it applies (R18),
-        // and before any later writer or save (R11).
-        inner.commit_applying(true, &mut |txid| store.statistics.retire(&retired, txid))?;
+        // and before any later writer or save (R11); the shared statistics change when it returns (EC2).
+        inner.commit_applying(true, &mut |txid| store.statistics.commit(&retired, txid))?;
         if vectors {
             store.vectors.kick(store);
         }
@@ -1739,7 +1744,7 @@ impl WriteTransaction<'_> {
     pub fn commit_deferred(self) -> Result<()> {
         let (inner, retired, store) = self.finish()?;
         let vectors = retired.vectors;
-        inner.commit_applying(false, &mut |txid| store.statistics.retire(&retired, txid))?;
+        inner.commit_applying(false, &mut |txid| store.statistics.commit(&retired, txid))?;
         if vectors {
             store.vectors.kick(store);
         }
