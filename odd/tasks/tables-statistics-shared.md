@@ -139,3 +139,13 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   share checks the table's last retirement against the commit's id) and `a101fcb` (R3, builds hold `Arc`s, so sharing
   and keeping them copy nothing, and the own map is reserved with `try_reserve`). Checks at `a101fcb`: fmt and clippy
   clean, `cargo test --workspace` 1517/0/38.
+- **L16** — RDD review of `555e5f0..e941738` (lineage `review-d9ec4c15f30daa59`), risk high (item 4 escalated: the late
+  share's order against later retirements), consent granted, lenses resilience and reliability: approved and
+  acknowledged. Advisory findings, all addressed in `3d16f8f`:
+  - R4-own-lock-held-across-publish and R3-002 (WARNING): the own-statistics lock no longer covers the sharing.
+  - R3-001 (WARNING): `applied` is an `Option`.
+  - R3-003 (SUGGESTION): a test of a commit's own emptying.
+  - R3-004 (SUGGESTION): a test with a failed reservation of the own map.
+
+  `3d16f8f` assessed medium, `under_budget`: it is pending for the last-slice review. Checks at `3d16f8f`: fmt and
+  clippy clean, `cargo test --workspace` 1519/0/38.

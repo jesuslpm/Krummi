@@ -104,3 +104,21 @@ Status: claimed, unverified until a follow-up review.
 - `cargo test -p krummi --lib`: 229 passed, 0 failed, 5 ignored. `cargo test -p krummi --test table_statistics`: 59
   passed.
 - `cargo test --workspace` at `a101fcb`: 1517 passed, 0 failed, 38 ignored.
+
+### RDD review of round 2 and its follow-ups
+
+The RDD review of `555e5f0..e941738` (lineage `review-d9ec4c1`) approved, with advisory findings. `3d16f8f` addresses
+them:
+
+- `ReadTransaction::sample` held the transaction's own-statistics lock while it shared. Sharing (`share_sample`, which
+  now returns the shared targets) and keeping (`keep_own`) are now separate. The lock covers only the reservation and
+  the insertion.
+- A durable commit that applies nothing shares nothing, instead of sharing with id 0.
+- `ac_ec6_a_sample_that_memory_can_neither_share_nor_keep_serves_its_estimate` injects the own map's reservation
+  failure (`StatsMemory::fail_keep`, test only): each estimate still answers from its sample.
+- `a_durable_commit_shares_what_it_saved_after_its_own_emptying` pins the boundary: a commit's own emptying does not
+  bar its late share.
+- The R2 test now uses a two-column index prefix (`ix_n_id`), as the follow-up noted its one-key index formed no prefix
+  group.
+
+Checks at `3d16f8f`: fmt and clippy clean, `cargo test --workspace` 1519 passed, 0 failed, 38 ignored.
