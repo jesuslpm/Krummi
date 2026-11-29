@@ -139,6 +139,10 @@ pub(crate) struct Candidates {
     leaves: usize,
     /// The position of the first keyed candidate, the first one [`choose`] may find certainly the best.
     first_keyed: Option<usize>,
+    /// Whether the candidates are the full scan and the entries of an index, with nothing to sort and no limit: the
+    /// entries then cost less than the full scan for every value once the table has more than a few rows (see
+    /// [`choose`]).
+    covered: bool,
 }
 
 /// The leaves of the top-level conjunction of a predicate.
@@ -466,12 +470,23 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
     let first_keyed = list
         .iter()
         .position(|c| matches!(c.access, Access::Keyed(_)));
+    let unlimited = matches!(
+        &bound.output,
+        BoundOutput::Rows { count: None, .. } | BoundOutput::Aggregate(_)
+    );
+    let covered = unlimited
+        && !sorted
+        && matches!(&list[..], [
+            Candidate { access: Access::FullScan { .. }, .. },
+            Candidate { access: Access::Keyed(k), .. },
+        ] if k.index.is_some() && k.covering.is_some());
     Candidates {
         list,
         descriptions,
         primary: key_columns(bound, schema, None),
         leaves: leaves.len(),
         first_keyed,
+        covered,
     }
 }
 
@@ -979,7 +994,20 @@ pub(crate) fn choose(
             Some(r) => (r, false),
             None => (Ranges::empty(), true),
         };
-        if is_certain(c, k, &r, empty) {
+        // The entries of an index against the full scan, the only other candidate: with one prefix they cost a lookup
+        // and an entry for each of at most every row, `LOOKUP + n * ENTRY` with `n <= rows`, against `rows * ROW`, so
+        // past `LOOKUP / (ROW - ENTRY)` rows the search below chooses them whatever its estimate of `n`, which this
+        // skips. It estimates only while its planning budget allows it.
+        let cheaper = |table: &dyn TableAccess<'_>| -> Result<bool> {
+            let rows = table.row_count()? as f64;
+            Ok(rows * ROW > LOOKUP + rows * ENTRY)
+        };
+        let take = is_certain(c, k, &r, empty)
+            || (candidates.covered
+                && r.prefixes.len() == 1
+                && planning.work < planning.budget
+                && cheaper(table)?);
+        if take {
             return Ok(Chosen {
                 at,
                 ranges: vec![r],

@@ -340,3 +340,66 @@ fn ac_cu12_a_path_through_an_index_counts_its_entries_and_their_rows() {
     assert_eq!(rows(&mut cursor).len(), 40);
     assert_eq!(cursor.rows_examined(), 40);
 }
+
+/// The position of the chosen path in what the planner considered for `args`, and the one an execution reads.
+fn chosen_both_ways(
+    store: &Store,
+    statement: &Statement,
+    args: &krummi_query::Args,
+) -> (Option<usize>, Option<usize>) {
+    let read = store.read().unwrap();
+    let considered = statement.considered(&read, args).unwrap();
+    (
+        considered.iter().position(|c| c.chosen),
+        statement.chosen_position(&read, args).unwrap(),
+    )
+}
+
+#[test]
+fn an_equality_that_an_index_covers_reads_its_entries_unless_the_table_is_tiny() {
+    // `ix_a` covers `id` and `a`; its entries and the full scan are the only candidates. An execution, which does not
+    // estimate them, reads the entries past a few rows, and the full scan of a table of three rows, as the planner's
+    // search does.
+    let doc = query(
+        r#"{"type":"i32"}"#,
+        r#"{"op":"project","columns":["id","a"],"input":{"op":"filter","predicate":{"op":"eq","col":"a","value":{"param":0}},"input":{"op":"scan"}}}"#,
+    );
+    let big = store();
+    let tiny = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = tiny.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("a", ColumnType::I32),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..3i64 {
+        let row = [("id", Value::I64(id)), ("a", Value::I32(id as i32 % 2))];
+        write.insert_row(&table, &row).unwrap();
+    }
+    let ix_a = IndexDefinition::new("ix_a", vec![IndexKey::new("a")]);
+    write
+        .create_index(&table, &ix_a, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    for (store, expected, rows) in [(&big, "index ix_a entries", 40), (&tiny, "full scan", 2)] {
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        drop(read);
+        let mut args = statement.args();
+        args.set(0, Value::I32(0)).unwrap();
+        let (names, chosen) = considered(store, &statement, &args);
+        assert_eq!(names, ["full scan", "index ix_a entries"]);
+        assert_eq!(chosen, expected);
+        let (searched, executed) = chosen_both_ways(store, &statement, &args);
+        assert_eq!(executed, searched);
+        assert_eq!(
+            every_alternative_agrees(store, &statement, &args, false),
+            rows
+        );
+    }
+}
