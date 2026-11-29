@@ -149,3 +149,8 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
 
   `3d16f8f` assessed medium, `under_budget`: it is pending for the last-slice review. Checks at `3d16f8f`: fmt and
   clippy clean, `cargo test --workspace` 1519/0/38.
+- **L17** — Codex follow-up R3 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-03.md)):
+  `findings`. R4 is verified resolved. R3 is still open: when both the sharing and the own map's reservation failed,
+  the sample was lost. Fixed in `4bccad6`: the room for the own statistics is reserved before sharing, so a sharing that
+  runs out of memory keeps the sample with no allocation. Checks at `4bccad6`: fmt and clippy clean, `cargo test
+  --workspace` 1520/0/38.

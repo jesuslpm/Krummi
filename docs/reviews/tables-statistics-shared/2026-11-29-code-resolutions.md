@@ -122,3 +122,35 @@ them:
   group.
 
 Checks at `3d16f8f`: fmt and clippy clean, `cargo test --workspace` 1519 passed, 0 failed, 38 ignored.
+
+## 2026-11-29 (verification, round 3)
+
+Follow-up [2026-11-29-code-03.md](2026-11-29-code-03.md), wrapper status `findings` (R3), `threadId`
+`01a22966-19c3-7d31-b8fc-e17ddbb77562`. Per-ID outcome, quoted: R3 «Still open, partially fixed»; R4 «Verified
+resolved». The L14 dismissal is «confirmed again for its original failed-durability scenario».
+
+## 2026-11-29 (round 3)
+
+Artifact versions: reviewed fix range `b7b5b0a..8b056f1`; fix `4bccad6`.
+
+### R3 — major: allocation-failure recovery still loses the successful sample
+
+Disposition: fixed. The report's scenario is a failed reservation in `publish` followed by a failed reservation in
+`keep_own`. That order no longer exists. Before sharing, `reserve_own` reserves room in the transaction's own map for
+every statistic of the build. `keep_own` then inserts the build's `Arc`s into that room, and `try_reserve` makes no
+allocation when the room is there. A sharing that runs out of memory therefore keeps the sample with no further
+allocation. `ac_ec6_a_sample_keeps_its_room_before_sharing` checks the room, then makes sharing fail
+(`fail_share`): the second estimate does not sample, and the statistics read returns the kept sample (100 rows).
+
+What remains is a reservation that fails before sharing starts (`fail_keep`, the renamed case of
+`ac_ec6_a_sample_that_memory_can_neither_share_nor_keep_serves_its_estimate`). Memory then ran out before sharing,
+which EC6 does not cover. The estimate still answers from its sample, and nothing is kept. The room can also be taken
+by another estimate of the same read transaction on another thread. Then `keep_own` reserves again, and keeps nothing
+if that reservation fails.
+
+Status: claimed, unverified until a follow-up review.
+
+### Checks before the follow-up
+
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo test --workspace` at `4bccad6`: 1520 passed, 0 failed, 38 ignored.
