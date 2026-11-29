@@ -225,4 +225,9 @@ code of one engine and depends on the previous one's measurement, so there are n
   new test `a_far_deadline_does_not_end_the_execution`; a deadline the clock cannot hold does not arise on Windows or
   Linux, whose `Instant` holds `u64::MAX` ms (a mutation to an unchecked add was not caught for that reason), and no
   deterministic test shows that rebinding time counts against the deadline without a waiting hook: left pending.
+- **L24** — RDD of `957c3a5..65fee9e` (34 changed lines; readability, reliability): approved, lineage
+  `review-98a57ba59d365fec`; two suggestions that the test's comment hid that the overflow branch stays uncovered:
+  the comment now says so (`7c79366`). RDD of `65fee9e..7c79366` (5 lines, readability; assess `medium`,
+  `under_budget`, reviewed by the closing rule): approved without findings, lineage `review-6a1823a844163019`. Every
+  commit of the run has been through RDD.
 
