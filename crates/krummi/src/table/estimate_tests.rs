@@ -119,7 +119,7 @@ fn ac_ec3_a_write_uses_its_own_until_it_can_use_shared_ones() {
 }
 
 /// Codex R2 (EC3, ST18): an equality over a list of columns keeps using what a write built as its own, of a column and
-/// of an index prefix, as the equality of one column does: two estimates sample once.
+/// of a two-column index prefix, as the equality of one column does: two estimates sample once.
 #[test]
 fn ac_ec3_an_equality_of_columns_uses_its_own_statistics() {
     use crate::table::value::Value;
@@ -129,7 +129,8 @@ fn ac_ec3_an_equality_of_columns_uses_its_own_statistics() {
         if indexed {
             let mut write = store.write().unwrap();
             let table = write.open_table("t").unwrap();
-            let ix = crate::IndexDefinition::new("ix_n", vec![crate::IndexKey::new("n")]);
+            let keys = vec![crate::IndexKey::new("n"), crate::IndexKey::new("id")];
+            let ix = crate::IndexDefinition::new("ix_n_id", keys);
             (write.create_index(&table, &ix, crate::IndexMode::CreateNew)).unwrap();
             write.commit().unwrap();
         }
@@ -137,7 +138,8 @@ fn ac_ec3_an_equality_of_columns_uses_its_own_statistics() {
         let mut write = store.write().unwrap();
         insert(&mut write, 100..400);
         let table = write.open_table("t").unwrap();
-        let condition = crate::Condition::EqualColumns(vec![("n", Value::I64(1))]);
+        let pairs = vec![("n", Value::I64(1)), ("id", Value::I64(8))];
+        let condition = crate::Condition::EqualColumns(pairs);
         let samples = store.statistics_samples();
         for _ in 0..2 {
             write.estimate(&table, &condition).unwrap();
@@ -371,4 +373,58 @@ fn ac_ec6_a_sample_that_memory_cannot_share_is_its_own() {
     assert!(!state.slots.values().any(shared), "nothing shared");
     drop(state);
     assert_eq!(store.statistics_work(), (false, 0, 0), "nothing to save");
+}
+
+/// RDD R3-004 (EC6): when memory runs out both to share a sample and to keep it as the transaction's own, each estimate
+/// still answers from the sample it built.
+#[test]
+fn ac_ec6_a_sample_that_memory_can_neither_share_nor_keep_serves_its_estimate() {
+    use crate::table::value::Value;
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    pair_table(&store, 0..100);
+    let read = store.read().unwrap();
+    let table = read.open_table("t").unwrap();
+    let condition = crate::Condition::Equal {
+        column: "n",
+        value: Value::I64(1),
+    };
+    let samples = store.statistics_samples();
+    let mut estimates = Vec::new();
+    for _ in 0..2 {
+        store.shared().statistics.state().fail_share = true;
+        (store.shared().statistics.fail_keep).store(true, std::sync::atomic::Ordering::Relaxed);
+        estimates.push(read.estimate(&table, &condition).unwrap().rows);
+    }
+    assert_eq!(store.statistics_samples(), samples + 2, "nothing kept");
+    assert_eq!(estimates[0], estimates[1]);
+    assert!(estimates[0] > 0.0);
+}
+
+/// RDD R3-003 (EC2): a durable commit that empties a table and saves its statistics still shares them once durable:
+/// its own emptying does not bar them.
+#[test]
+fn a_durable_commit_shares_what_it_saved_after_its_own_emptying() {
+    use std::sync::Arc;
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    pair_table(&store, 0..100);
+    let read = store.read().unwrap();
+    let handle = read.open_table("t").unwrap();
+    let built = read.build_statistics(&handle, None).unwrap();
+    let (table, (column, stats)) = (built.table, built.columns[0].clone());
+    let target = super::Target::Column(column);
+    let mut stats = (*stats).clone();
+    stats.counter = 50;
+    let durable = Retired {
+        tables: vec![(table, 50)],
+        saved: vec![(table, target, Arc::new(stats))],
+        ..Retired::default()
+    };
+    let memory = StatsMemory::default();
+    memory.commit(&durable, 7, false);
+    memory.share_saved(&durable, 7);
+    let shared = match memory.state().slots.get(&(table, target)) {
+        Some(super::Slot::Known { stats, saved }) => stats.as_ref().map(|s| (s.counter, *saved)),
+        _ => None,
+    };
+    assert_eq!(shared, Some((50, true)));
 }

@@ -68,6 +68,9 @@ pub(crate) struct StatsMemory {
     pages: AtomicU64,
     /// The seed of the samples of large tables that a test fixed, or 0 (ST14).
     seed: AtomicU64,
+    /// A test hook: the next transaction that keeps a sample as its own runs out of memory (EC6).
+    #[cfg(test)]
+    fail_keep: std::sync::atomic::AtomicBool,
 }
 
 /// What the store shares of one column or prefix.
@@ -826,9 +829,9 @@ fn targets(built: &Built) -> impl Iterator<Item = (Target, &Arc<ColumnStats>)> {
 }
 
 impl crate::Shared {
-    /// Shares what a transaction that sees `rows` rows sampled for an estimate, `built` (EC2), asks to save what it
-    /// shared (ST6), and returns what it could not share or shared and cannot use, its own (EC3).
-    fn share_sample(&self, built: &Built, rows: u64, own: &mut PrivateStatistics) {
+    /// Shares what a transaction sampled for an estimate, `built` (EC2), asks to save what it shared (ST6), and returns
+    /// the targets it shared.
+    fn share_sample(&self, built: &Built) -> Vec<Target> {
         self.work.pass(super::StatisticsPoint::EstimateSampled);
         // Out of memory to share them, the estimate uses them as its own (EC6).
         let shared = self.statistics.publish(built).unwrap_or_default();
@@ -848,16 +851,23 @@ impl crate::Shared {
                 pages: 0,
             });
         }
-        // What it cannot share, or shares and cannot use, is its own, the same statistics with no copy; without memory to
-        // keep them, this estimate still uses them (EC3, EC6).
-        if own
-            .try_reserve(built.columns.len() + built.prefixes.len())
-            .is_ok()
-        {
-            let mine = (targets(built))
-                .filter(|(target, stats)| !shared.contains(target) || too_small(stats, rows));
-            own.extend(mine.map(|(target, stats)| ((built.table, target), Arc::clone(stats))));
+        shared
+    }
+
+    /// Keeps in `own` what of `built` a transaction that sees `rows` rows could not share, or shared and cannot use,
+    /// as its own (EC3): the same statistics, with no copy. Without memory to keep them, the estimate that sampled still
+    /// uses them (EC6).
+    fn keep_own(&self, built: &Built, shared: &[Target], rows: u64, own: &mut PrivateStatistics) {
+        #[cfg(test)]
+        if self.statistics.fail_keep.swap(false, Ordering::Relaxed) {
+            return;
         }
+        if (own.try_reserve(built.columns.len() + built.prefixes.len())).is_err() {
+            return;
+        }
+        let mine = (targets(built))
+            .filter(|(target, stats)| !shared.contains(target) || too_small(stats, rows));
+        own.extend(mine.map(|(target, stats)| ((built.table, target), Arc::clone(stats))));
     }
 }
 
@@ -949,8 +959,9 @@ impl ReadTransaction<'_> {
     fn sample(&self, table: &ReadTable<'_>) -> Result<Built> {
         let built = self.build_statistics(table, None)?;
         let rows = self.row_count(table)?;
+        let shared = self.store.share_sample(&built);
         let mut own = (self.own_statistics.lock()).unwrap_or_else(PoisonError::into_inner);
-        self.store.share_sample(&built, rows, &mut own);
+        self.store.keep_own(&built, &shared, rows, &mut own);
         drop(own);
         Ok(built)
     }
@@ -1113,7 +1124,10 @@ impl WriteTransaction<'_> {
         let count = self.row_count(table)?;
         Ok(match committed {
             Some(built) => {
-                (self.store).share_sample(&built, count, &mut self.own_statistics.borrow_mut());
+                let shared = self.store.share_sample(&built);
+                let mut own = self.own_statistics.borrow_mut();
+                self.store.keep_own(&built, &shared, count, &mut own);
+                drop(own);
                 built
             }
             None => {
