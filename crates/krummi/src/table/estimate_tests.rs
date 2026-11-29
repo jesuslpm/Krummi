@@ -117,6 +117,34 @@ fn ac_ec3_a_write_uses_its_own_until_it_can_use_shared_ones() {
     assert_eq!((shared.origin_rows, shared.origin_counter), (1_000, 101));
 }
 
+/// Codex R2 (EC3, ST18): an equality over a list of columns keeps using what a write built as its own, of a column and
+/// of an index prefix, as the equality of one column does: two estimates sample once.
+#[test]
+fn ac_ec3_an_equality_of_columns_uses_its_own_statistics() {
+    use crate::table::value::Value;
+    for indexed in [false, true] {
+        let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+        pair_table(&store, 0..100);
+        if indexed {
+            let mut write = store.write().unwrap();
+            let table = write.open_table("t").unwrap();
+            let ix = crate::IndexDefinition::new("ix_n", vec![crate::IndexKey::new("n")]);
+            (write.create_index(&table, &ix, crate::IndexMode::CreateNew)).unwrap();
+            write.commit().unwrap();
+        }
+        store.analyze("t", None).unwrap();
+        let mut write = store.write().unwrap();
+        insert(&mut write, 100..400);
+        let table = write.open_table("t").unwrap();
+        let condition = crate::Condition::EqualColumns(vec![("n", Value::I64(1))]);
+        let samples = store.statistics_samples();
+        for _ in 0..2 {
+            write.estimate(&table, &condition).unwrap();
+        }
+        assert_eq!(store.statistics_samples(), samples + 1, "indexed {indexed}");
+    }
+}
+
 /// AC-EC8 (EC2): on a store on disk, the statistics a write analyzed are shared once its deferred commit returns,
 /// before it is durable; a commit that fails changes nothing; and when making a commit durable fails (T12), what it
 /// shared stays until the store closes.

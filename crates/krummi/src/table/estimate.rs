@@ -839,7 +839,7 @@ impl ReadTransaction<'_> {
         if let Condition::EqualColumns(pairs) = condition {
             let rows = self.row_count(table)?;
             let source = Source {
-                lookup: &|target| Ok(self.used_statistics(table, target, true)?.0),
+                lookup: &|target| self.used_statistics(table, target, true),
                 sample: &|| self.sample(table),
             };
             let estimate = estimate_columns(
@@ -941,7 +941,7 @@ impl WriteTransaction<'_> {
             );
             drop(state);
             let source = Source {
-                lookup: &|target| Ok(self.used_statistics(table, target, true)?.0),
+                lookup: &|target| self.used_statistics(table, target, true),
                 sample: &|| self.sample_built(table, id, &name, &schema, stats),
             };
             let estimate =
@@ -1121,10 +1121,10 @@ pub(crate) enum Target {
     Prefix(u64, u8),
 }
 
-/// Where an estimate on several columns finds statistics: those the transaction sees, and a sample of the table when
-/// one is missing (ST3).
+/// Where an estimate on several columns finds statistics: those the transaction sees, with whether they are its own,
+/// and a sample of the table when one is missing (ST3).
 struct Source<'a> {
-    lookup: &'a dyn Fn(Target) -> Result<Option<Arc<ColumnStats>>>,
+    lookup: &'a dyn Fn(Target) -> Result<(Option<Arc<ColumnStats>>, bool)>,
     sample: &'a dyn Fn() -> Result<Built>,
 }
 
@@ -1217,10 +1217,12 @@ fn estimate_columns(
             groups.push((Target::Column(column.id), vec![at]));
         }
     }
-    // Their statistics, sampling once when one is missing or too small (ST2, ST3).
+    // Their statistics, sampling once when one is missing or too small, unless they are the transaction's own (ST2,
+    // ST3, EC3).
     let mut found: Vec<Option<Arc<ColumnStats>>> = Vec::with_capacity(groups.len());
     for (target, _) in &groups {
-        found.push((source.lookup)(*target)?.filter(|f| !too_small(f, rows)));
+        let (stats, own) = (source.lookup)(*target)?;
+        found.push(stats.filter(|f| own || !too_small(f, rows)));
     }
     if found.iter().any(Option::is_none) {
         let built = (source.sample)()?;
