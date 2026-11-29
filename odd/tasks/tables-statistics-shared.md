@@ -40,9 +40,9 @@ earlier snapshot had them; no memory limit, eviction or option (EC6).
 | ID | Specs | Route | Status | Commit / evidence |
 |---|---|---|---|---|
 | T1 | S9 | inline | done | `9179f5f`: `query_overhead --solo estimada-nueva`, one read per execution; Linux base measured (L3) |
-| T2 | S1-S8 | inline | done | store-wide shared statistics: lookup, single read, commit application, own statistics, hooks; commit in L8 |
+| T2 | S1-S8 | inline | done | store-wide shared statistics: lookup, single read, commit application, own statistics, hooks; `38c202b`, verifier fix `2667c62` (L9), RDD approved (L10) |
 | T3 | S1-S8 | inline | done | tests AC-EC1 to AC-EC8 (in-crate, disk and temporary stores); mutations L7; suite 1509/0/38 |
-| T4 | S9 | inline | pending | N11 A/B on Windows and Linux; EC9 at the end; closing report |
+| T4 | S9 | inline | in progress | N11 A/B on Windows and Linux (L11), EC9 at the end (L12) measured; Codex review and closing report pending |
 
 Routes: inline, no Writer trigger (one behavior, one edit surface).
 
@@ -105,3 +105,15 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   identity differs from every column and index identity of the schema (`schema.rs:625-632`), as the baseline already
   assumed. R3-pending-share-reports-success (SUGGESTION, reliability, `estimate.rs:162-167`), `share` reports true for
   a build kept behind a newer pending one, which asks for a wasted save: left as a follow-up, answers stay correct.
+- **L11** — N11 A/B, base `9179f5f` against `a2d24cd`, `scripts/bench/ab_loads.py`, op/s branch / base of the medians.
+  One round of W1–W32 on both machines (Windows `work/ab-windows.md`, Linux
+  `work/runner/20261129T175515.991Z-a2d24cd8c645-run`), then ten rounds of every load off ±3% on either machine plus
+  the table loads W23–W32. Windows, ten rounds (`work/ab-windows.md`, 18:12–20:03): every load between 0.953 (W1) and
+  1.045 (W31), at most 2 of 10 branch rounds slower than the slowest base round (W27). Linux, ten rounds
+  (`work/runner/20261129T181505.118Z-a2d24cd8c645-run`): every load between 0.939 (W10) and 1.048 (W25); W10, a tree
+  load of about 24 ns/op that the change does not reach (W1–W22 use only trees), has 3 of 10 slower rounds and 1.042
+  on Windows: taken as noise. No regression; the PRD sets no threshold.
+- **L12** — EC9 at the end, Linux, `a2d24cd`, `query_overhead --completa`
+  (`work/runner/20261129T204905.142Z-a2d24cd8c645-run`), against the base of L3: the estimated query with a new read
+  per execution 271,468 rows/s (base 149,733, ×1.81), with every execution in one read 478,653 (base 461,728); W33/W26
+  0.60, W34/W27 0.32, W35/W32 0.83 (base 0.84), the covered query 774,858 (base 779,652).

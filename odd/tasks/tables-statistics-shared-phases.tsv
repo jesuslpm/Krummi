@@ -8,3 +8,18 @@
 2026-11-29T14:49:33+00:00	mark	checks	T3
 2026-11-29T17:27:37+00:00	mark	verify	T2
 2026-11-29T17:36:15+00:00	mark	fix	T2
+2026-11-29T17:50:51+00:00	mark	review	T2
+2026-11-29T17:51:47+00:00	bg-start	review	rdd-r1
+2026-11-29T17:53:51+00:00	bg-end	review	rdd-r1
+2026-11-29T17:55:12+00:00	bg-start	acceptance	N11 Linux round 1
+2026-11-29T17:55:19+00:00	bg-start	acceptance	N11 Windows round 1
+2026-11-29T17:59:25+00:00	bg-end	acceptance	N11 Windows round 1
+2026-11-29T17:59:41+00:00	bg-start	acceptance	N11 Windows round 1
+2026-11-29T18:12:33+00:00	bg-end	acceptance	N11 Windows round 1
+2026-11-29T18:12:54+00:00	bg-start	acceptance	N11 Windows 10 rounds
+2026-11-29T18:14:46+00:00	bg-end	acceptance	N11 Linux round 1
+2026-11-29T18:15:02+00:00	bg-start	acceptance	N11 Linux 10 rounds
+2026-11-29T20:03:14+00:00	bg-end	acceptance	N11 Windows 10 rounds
+2026-11-29T20:48:40+00:00	bg-end	acceptance	N11 Linux 10 rounds
+2026-11-29T20:49:02+00:00	bg-start	acceptance	EC9 Linux final
+2026-11-29T20:51:13+00:00	bg-end	acceptance	EC9 Linux final
