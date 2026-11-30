@@ -550,10 +550,13 @@ impl<T: ReadAs> PreparedColumn<T> {
     /// and collations in the same order, nullability aside (LT5).
     #[inline]
     pub(crate) fn serves(&self, result: &[ResultColumn]) -> bool {
-        std::ptr::eq(self.result.as_ptr(), result.as_ptr()) && self.result.len() == result.len()
-            || self.result.len() == result.len()
-                && (self.result.iter().zip(result))
-                    .all(|(a, b)| a.name == b.name && a.ty == b.ty && a.collation == b.collation)
+        if self.result.len() != result.len() {
+            return false;
+        }
+        // The same result an execution of its statement shares, or one compiled again: compared column by column.
+        std::ptr::eq(self.result.as_ptr(), result.as_ptr())
+            || (self.result.iter().zip(result))
+                .all(|(a, b)| a.name == b.name && a.ty == b.ty && a.collation == b.collation)
     }
 }
 

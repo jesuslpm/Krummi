@@ -639,9 +639,12 @@ fn query_from<T>(
     for start in starts {
         args.set(0, value(start)).map_err(cause)?;
         args.set(1, Value::U64(range_len)).map_err(cause)?;
-        let first = |row: &QueryRow<'_, '_>| match starts_at(row, start) {
-            true => Ok(()),
-            false => Err(missing(start)),
+        let first = |row: &QueryRow<'_, '_>| {
+            if starts_at(row, start) {
+                Ok(())
+            } else {
+                Err(missing(start))
+            }
         };
         let (read, checksum) = run_query(&tx, statement, &args, first)?;
         if read == 0 {
