@@ -553,7 +553,8 @@ impl<T: ReadAs> PreparedColumn<T> {
         if self.result.len() != result.len() {
             return false;
         }
-        // The same result an execution of its statement shares, or one compiled again: compared column by column.
+        // Either the very result an execution of its statement shares (the same pointer), or a result compiled again
+        // that matches it column by column in name, type and collation.
         std::ptr::eq(self.result.as_ptr(), result.as_ptr())
             || (self.result.iter().zip(result))
                 .all(|(a, b)| a.name == b.name && a.ty == b.ty && a.collation == b.collation)
