@@ -185,6 +185,50 @@ fails returns none of its batch's rows, the earlier batches' rows were valid, an
 cancellation fails with misuse. `cursor.columns()` describes the result's columns: name, type, whether they may be null
 and, for text, the collation. Dropping a cursor ends its execution.
 
+A row gives each column as a dynamic value with `row.value(at)`, or as a Rust type by its position in the result:
+`row.get::<T>(at)` gives the value and fails if it is null, and `row.get::<Option<T>>(at)` gives `None` for a null. `T`
+is one of the types projections read with (see the [rows guide](rows.md#projections)), re-exported by `krummi_query`:
+the column's own type, with no conversion; a `string` is also read as `TextBytes`. A position past the columns, another
+type and a null read as `T` fail with misuse (`Error::ColumnRead`), in that order, and change nothing: the next columns
+and batches read as before. The values are those of `row.value(at)`, borrowed or copied as they are.
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, ErrorKind, Schema, Store, StoreOptions, TableMode};
+use krummi_query::{ExecuteOptions, Text};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("name", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let mut write = store.write()?;
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    write.insert_row(&t, &[("id", Value::I64(1)), ("name", Value::String("Ana".into()))])?;
+    write.insert_row(&t, &[("id", Value::I64(2))])?;
+    write.commit()?;
+
+    let read = store.read()?;
+    let statement = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#,
+    )?;
+    let mut cursor = statement.execute(&read, &statement.args(), &ExecuteOptions::default())?;
+    let batch = cursor.next_batch()?;
+    let (first, second) = (batch.row(0).unwrap(), batch.row(1).unwrap());
+    assert_eq!(first.get::<i64>(0)?, 1);
+    assert_eq!(first.get::<Text>(1)?, "Ana");
+    assert_eq!(second.get::<Option<Text>>(1)?, None);
+    assert_eq!(second.get::<Text>(1).unwrap_err().kind(), ErrorKind::Misuse);
+    assert_eq!(second.get::<i32>(0).unwrap_err().kind(), ErrorKind::Misuse);
+    Ok(())
+}
+```
+
 ## The planner
 
 The planner chooses by cost, with the estimates of the statistics, between reading by the primary key, by an index

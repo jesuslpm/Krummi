@@ -495,7 +495,7 @@ impl<'p, 't> ProjectedRow<'p, 't> {
     /// The value of the column at `at` of the projection's list as `T`, a type that column accepts, or `None` for a
     /// null.
     #[inline]
-    fn read<T: ReadAs>(&self, at: usize) -> Option<T::Output<'t>> {
+    pub(crate) fn read<T: ReadAs>(&self, at: usize) -> Option<T::Output<'t>> {
         let planned = &self.plan[at];
         let ty = &planned.ty;
         let value = match self.row {
@@ -594,10 +594,34 @@ impl fmt::Debug for RowColumns {
 }
 
 impl RowColumns {
+    /// The value of the live column at `position` of `row` as `T`, a type that column accepts, or `None` for a null:
+    /// as [`value`](Self::value) gives it.
+    #[inline]
+    pub(crate) fn read<'t, T: ReadAs>(
+        &self,
+        row: &TableRow<'t>,
+        position: usize,
+    ) -> Option<T::Output<'t>> {
+        match self.bind(row) {
+            Some(projected) => projected.read::<T>(position),
+            None => from_value::<T>(row.value(position).expect("a live column")),
+        }
+    }
+
     /// The value of the live column at `position` of `row`, as [`TableRow::value`] gives it. A row of another schema
     /// than the first one read, which a compiled statement never reads, is read by its position.
     #[inline]
     pub(crate) fn value<'t>(&self, row: &TableRow<'t>, position: usize) -> Value<'t> {
+        match self.bind(row) {
+            Some(projected) => projected.value(position),
+            None => row.value(position).expect("a live column"),
+        }
+    }
+
+    /// `row` bound to every live column in schema order, prepared from the first row read; `None` for a row of
+    /// another schema.
+    #[inline]
+    fn bind<'p, 't>(&'p self, row: &'p TableRow<'t>) -> Option<ProjectedRow<'p, 't>> {
         let prepared = self.0.get_or_init(|| {
             let key = ListKey {
                 schema: row.reader.schema,
@@ -605,10 +629,7 @@ impl RowColumns {
             };
             Prepared::new(Arc::new(key), None, row.reader.shared(), false)
         });
-        match prepared.bind(row) {
-            Some(projected) => projected.value(position),
-            None => row.value(position).expect("a live column"),
-        }
+        prepared.bind(row)
     }
 }
 
@@ -799,6 +820,15 @@ impl<'t, T: ReadAs> ColumnIndex<'t, ProjectedRow<'_, 't>, ByColumn<T>> for &Proj
             panic!("the prepared column is of another projection");
         }
         row.read::<T>(self.at)
+    }
+}
+
+/// `value`, of a column that `T` reads, as `T`, or `None` for a null.
+#[inline]
+pub(crate) fn from_value<T: ReadAs>(value: Value<'_>) -> Option<T::Output<'_>> {
+    match value {
+        Value::Null => None,
+        value => Some(T::value(value)),
     }
 }
 

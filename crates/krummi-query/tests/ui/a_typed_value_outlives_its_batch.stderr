@@ -1,0 +1,10 @@
+error[E0499]: cannot borrow `cursor` as mutable more than once at a time
+  --> tests/ui/a_typed_value_outlives_its_batch.rs:18:17
+   |
+16 |     let batch = cursor.next_batch().unwrap();
+   |                 ------ first mutable borrow occurs here
+17 |     let kept = batch.row(0).unwrap().get::<Text>(0).unwrap();
+18 |     let _next = cursor.next_batch();
+   |                 ^^^^^^ second mutable borrow occurs here
+19 |     drop(kept);
+   |          ---- first borrow later used here

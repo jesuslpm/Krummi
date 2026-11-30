@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use krummi_pager::{Detail, ErrorKind, QueryError};
 
-use crate::table::projection::RowColumns;
+use crate::table::projection::{ReadAs, RowColumns, from_value};
 use crate::table::value::{ColumnType, Decimal, Value};
 use crate::table::{IndexEntry, TableRow};
 use crate::{Error, Result};
@@ -244,6 +244,20 @@ impl Columns {
             }
             (_, RawRow::Owned(values) | RawRow::Aggregate(values)) => values[at].reborrow(),
             (Columns::Table(_), RawRow::Entry(_)) => unreachable!("entries come with their map"),
+        }
+    }
+
+    /// The value of the column at `at` as `T`, a type that column accepts, or `None` for a null: the value
+    /// [`value`](Self::value) gives (LT6 of the typed reads PRD), read without it for a table row.
+    #[inline]
+    pub(crate) fn read<'r, T: ReadAs>(
+        &self,
+        row: &'r RawRow<'r>,
+        at: usize,
+    ) -> Option<T::Output<'r>> {
+        match (self, row) {
+            (Columns::Table(columns), RawRow::Table(row)) => columns.read::<T>(row, at),
+            _ => from_value::<T>(self.value(row, at)),
         }
     }
 

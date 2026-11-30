@@ -552,6 +552,10 @@ The values are the same as reading the column by position.
 3. For each row, `projection.bind(&row)` gives a `ProjectedRow`; `projected.get(&column)` reads one column, `None`
    for a null.
 
+A bound row is also read by the position of a column in the list, asking for its type each time:
+`projected.get::<T>(at)` gives the value and fails if it is null, and `projected.get::<Option<T>>(at)` gives `None` for
+a null. Both return a `Result`; prepared columns check the type once and are the faster way in a loop.
+
 | Read as `T` (`krummi::table::projection::...`) | Column type | `get` returns |
 |---|---|---|
 | `bool`, `i8` … `u64`, `f32`, `f64` | the same | the number |
@@ -574,6 +578,11 @@ Rules and errors:
 | `column` with a position past the list | Panics: a fault of the program. |
 | `bind` of a row of another table, store or schema of the table | `DifferentSchema`, `SchemaDifference::Projection` |
 | `get` with a column of another projection or list order | Panics. |
+| `get::<T>(at)` or `get::<Option<T>>(at)` with a position past the list | `Misuse`: `Error::ColumnRead`, `ColumnRead::OutOfRange` with the position and the number of columns |
+| `get::<T>(at)` or `get::<Option<T>>(at)` with a type that is not the column's | `Misuse`: `ColumnRead::OtherType` with the column, the type asked and the column's |
+| `get::<T>(at)` of a null | `Misuse`: `ColumnRead::Null` with the column and the type asked |
+
+These misuse errors change nothing: the row, the transaction and a write's other changes stay as they were.
 
 A projection is tied to the schema it was prepared with. After a schema change, prepare a new one: rows of the new
 schema do not bind to the old projection. Preparing reads no page and does not end borrowed rows. The store keeps the

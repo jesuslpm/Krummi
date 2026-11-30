@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use crate::table::Direction;
 use crate::table::key::KeyColumn;
+use crate::table::projection::{
+    ColumnIndex, Positional, ReadAs, Typed, null, other_type, out_of_range,
+};
 use crate::table::value::Value;
 use crate::{Error, Result};
 
@@ -227,6 +230,7 @@ impl<'t> Cursor<'t> {
 
     fn batch(&self) -> Batch<'_, 't> {
         Batch {
+            result: &self.result,
             rows: &self.rows,
             map: &self.map,
             columns: &self.columns,
@@ -386,6 +390,7 @@ impl<'t> Cursor<'t> {
 
 /// A batch of rows of a cursor: up to the batch size the execution asked for; empty at the end.
 pub struct Batch<'c, 't> {
+    result: &'c [ResultColumn],
     rows: &'c [RawRow<'t>],
     map: &'c [usize],
     columns: &'c Columns,
@@ -403,6 +408,7 @@ impl<'c, 't> Batch<'c, 't> {
     /// The row at `at`.
     pub fn row(&self, at: usize) -> Option<Row<'c, 't>> {
         self.rows.get(at).map(|raw| Row {
+            result: self.result,
             raw,
             map: self.map,
             columns: self.columns,
@@ -417,6 +423,7 @@ impl<'c, 't> Batch<'c, 't> {
 
 /// A row of a batch: its values in the order of the result's columns.
 pub struct Row<'c, 't> {
+    result: &'c [ResultColumn],
     raw: &'c RawRow<'t>,
     map: &'c [usize],
     columns: &'c Columns,
@@ -439,11 +446,46 @@ impl<'c> Row<'c, '_> {
         Some(self.columns.value(self.raw, at))
     }
 
+    /// The column of the row at the position `at` of the result's columns, read as a type (LT1 of the typed reads
+    /// PRD): `get::<T>(at)` gives its value and fails with a null; `get::<Option<T>>(at)` also gives `None` for a null
+    /// (LT3). A position past the columns, a type other than the column's ([`ResultColumn::ty`]; a `string` is also
+    /// read as [`TextBytes`](crate::table::projection::TextBytes)) and a null read as `T` fail, in that order, with
+    /// [`Error::ColumnRead`], of the class misuse, without effect on the row, the cursor or the transaction (LT4). The
+    /// value is the one [`value`](Self::value) gives, borrowed or copied as it is (LT6).
+    #[inline]
+    pub fn get<W: Typed>(&self, index: impl ColumnIndex<'c, Self, W>) -> W::Output<'c> {
+        index.read(self)
+    }
+
+    /// The column at the position `at` of the result's columns as `W`, by position (LT3, LT4).
+    #[inline]
+    fn by_position<W: Positional>(&self, at: usize) -> W::Output<'c> {
+        let Some(&position) = self.map.get(at) else {
+            return W::fail(out_of_range(at, self.map.len()));
+        };
+        let column = &self.result[at];
+        let name = <W::Read as ReadAs>::NAME;
+        if !<W::Read as ReadAs>::accepts(&column.ty) {
+            return W::fail(other_type(&column.name, name, &column.ty));
+        }
+        let raw: &'c RawRow<'c> = self.raw;
+        W::finish(self.columns.read::<W::Read>(raw, position), || {
+            null(&column.name, name)
+        })
+    }
+
     /// Every value, in the order of the result's columns.
     pub fn values(&self) -> Vec<Value<'c>> {
         (0..self.len())
             .map(|at| self.value(at).expect("a column"))
             .collect()
+    }
+}
+
+impl<'c, 't, W: Positional> ColumnIndex<'c, Row<'c, 't>, W> for usize {
+    #[inline]
+    fn read(self, row: &Row<'c, 't>) -> W::Output<'c> {
+        row.by_position::<W>(self)
     }
 }
 
