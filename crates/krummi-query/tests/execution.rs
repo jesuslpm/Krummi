@@ -548,3 +548,102 @@ fn ac_cu17_an_execution_waits_for_a_sample_and_fails_when_its_deadline_or_token_
         releaser.join().unwrap();
     }
 }
+
+/// The rows of [`a_batch_read_into_the_previous_one_gives_every_row_of_every_schema_version`]: `(id, n, s, x)`, its
+/// even ids written before `x` was added, with its default, except 10, rewritten after.
+fn versioned_rows() -> Vec<Vec<Value<'static>>> {
+    (0..40)
+        .map(|id: i64| {
+            let x = if id % 2 == 1 || id == 10 {
+                id as f64
+            } else {
+                1.5
+            };
+            vec![
+                Value::I64(id),
+                Value::I32((id % 5) as i32),
+                support::s(&format!("s{id}")),
+                Value::F64(x),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn a_batch_read_into_the_previous_one_gives_every_row_of_every_schema_version() {
+    // A stream reads each batch into the rows of the previous one; rows of two schema versions alternate in key
+    // order, so that a row of each takes the place of one of the other, with a filter and an offset that read rows
+    // into a place they leave, from both ends and in batches of several sizes: every row as the table has it.
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("n", ColumnType::I32),
+            Column::new("s", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let expected = versioned_rows();
+    let mut write = store.write().unwrap();
+    let t = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    for row in expected.iter().step_by(2) {
+        let row = [
+            ("id", row[0].clone()),
+            ("n", row[1].clone()),
+            ("s", row[2].clone()),
+        ];
+        write.insert_row(&t, &row).unwrap();
+    }
+    let x = Column::new("x", ColumnType::F64).with_default(Value::F64(1.5));
+    write.add_column(&t, &x).unwrap();
+    for row in expected
+        .iter()
+        .filter(|row| row[0] == Value::I64(10) || row[3] != Value::F64(1.5))
+    {
+        let row = [
+            ("id", row[0].clone()),
+            ("n", row[1].clone()),
+            ("s", row[2].clone()),
+            ("x", row[3].clone()),
+        ];
+        write.upsert_row(&t, &row).unwrap();
+    }
+    write.commit().unwrap();
+    const RANGES: &str = r#"{"krummi":"query/1","table":"t","params":[{"type":"i64"},{"type":"i32"},{"type":"u64"},{"type":"u64"}],"root":{"op":"limit","count":{"param":2},"offset":{"param":3},"input":{"op":"sort","keys":[{"col":"id","desc":DESC}],"input":{"op":"filter","predicate":{"op":"and","args":[{"op":"ge","col":"id","value":{"param":0}},{"op":"not","arg":{"op":"eq","col":"n","value":{"param":1}}}]},"input":{"op":"scan"}}}}}"#;
+    let ranges = |desc: bool| RANGES.replace("DESC", &desc.to_string());
+    let read = store.read().unwrap();
+    for desc in [false, true] {
+        let statement = prepare(&store, &ranges(desc));
+        let mut args = statement.args();
+        let (from, n, count, offset) = (5i64, 3i32, 30u64, 2u64);
+        args.set(0, Value::I64(from)).unwrap();
+        args.set(1, Value::I32(n)).unwrap();
+        args.set(2, Value::U64(count)).unwrap();
+        args.set(3, Value::U64(offset)).unwrap();
+        let mut wanted: Vec<_> = (expected.iter())
+            .filter(|row| matches!(row[0], Value::I64(id) if id >= from) && row[1] != Value::I32(n))
+            .cloned()
+            .collect();
+        if desc {
+            wanted.reverse();
+        }
+        let wanted: Vec<_> = wanted
+            .into_iter()
+            .skip(offset as usize)
+            .take(count as usize)
+            .collect();
+        for size in [1u32, 2, 3, 7, 64] {
+            let mut cursor = statement.execute(&read, &args, &with_batch(size)).unwrap();
+            assert_eq!(rows(&mut cursor), wanted, "desc {desc}, batches of {size}");
+        }
+    }
+    let scan = prepare(&store, SCAN);
+    for size in [1u32, 3, 64] {
+        let mut cursor = scan
+            .execute(&read, &scan.args(), &with_batch(size))
+            .unwrap();
+        assert_eq!(rows(&mut cursor), expected, "the scan in batches of {size}");
+    }
+}

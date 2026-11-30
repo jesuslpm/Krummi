@@ -7,11 +7,45 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::table::value::Value;
-use crate::table::{Condition, Estimate, IndexEntry, ReadTable, TableRow, TableSchema, WriteTable};
+use crate::table::{
+    Condition, Estimate, IndexEntry, ReadTable, RefillRows, TableRow, TableSchema, WriteTable,
+};
 use crate::{ReadTransaction, Result, WriteTransaction};
 
+/// Rows of a scan, in its direction. Not part of the interface.
+#[doc(hidden)]
+pub trait TableRows<'t> {
+    /// The next row; after a failure, nothing more.
+    fn next(&mut self) -> Option<Result<TableRow<'t>>>;
+    /// The next row into `row`, a row the scan gave before, whose place it takes without building another when it
+    /// can: `false` at the end and after a failure, with `row` unchanged; a failure is returned once.
+    fn refill(&mut self, row: &mut TableRow<'t>) -> Result<bool>;
+}
+
 /// Rows of a scan.
-pub type Rows<'t> = Box<dyn Iterator<Item = Result<TableRow<'t>>> + 't>;
+pub type Rows<'t> = Box<dyn TableRows<'t> + 't>;
+
+/// A scan of rows from its front, or from its back with `back`.
+struct Directed<I> {
+    scan: I,
+    back: bool,
+}
+
+impl<'t, I: RefillRows<'t>> TableRows<'t> for Directed<I> {
+    #[inline]
+    fn next(&mut self) -> Option<Result<TableRow<'t>>> {
+        if self.back {
+            self.scan.next_back()
+        } else {
+            self.scan.next()
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self, row: &mut TableRow<'t>) -> Result<bool> {
+        self.scan.refill(self.back, row)
+    }
+}
 /// Entries of an index scan.
 pub type Entries<'t> = Box<dyn Iterator<Item = Result<IndexEntry<'t>>> + 't>;
 
@@ -80,15 +114,11 @@ impl<'v> std::ops::RangeBounds<Value<'v>> for Bounds<'_, 'v> {
     }
 }
 
-fn rows<'t, I>(scan: I, reverse: bool) -> Rows<'t>
-where
-    I: DoubleEndedIterator<Item = Result<TableRow<'t>>> + 't,
-{
-    if reverse {
-        Box::new(scan.rev())
-    } else {
-        Box::new(scan)
-    }
+fn rows<'t, I: RefillRows<'t> + 't>(scan: I, reverse: bool) -> Rows<'t> {
+    Box::new(Directed {
+        scan,
+        back: reverse,
+    })
 }
 
 fn entries<'t, I>(scan: I, reverse: bool) -> Entries<'t>

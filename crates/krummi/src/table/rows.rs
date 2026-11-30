@@ -550,10 +550,10 @@ impl Reader {
         })
     }
 
-    /// As [`Reader::decode`] of the entry `key`, `bytes` without `check`, into `current`, the scan's last row: a row
-    /// of the current version with a key of one column, when `current` holds such a row of this reader, only takes
-    /// the place of its key and bytes, without building another row. Always inlined: out of line, the scan hands
-    /// its entry through a temporary copy on every row, about 8 % of W27's time on Windows.
+    /// As [`Reader::decode`] of the entry `key`, `bytes` without `check`, into `row`, a row read before: a row of the
+    /// current version with a key of one column, when `row` holds such a row of this reader, only takes the place of
+    /// its key and bytes, without building another row. Always inlined: out of line, the scan hands its entry through
+    /// a temporary copy on every row, about 8 % of W27's time on Windows.
     #[inline(always)]
     pub(super) fn decode_into<'t, S: PageSource + ?Sized>(
         self: &'t Arc<Self>,
@@ -561,9 +561,10 @@ impl Reader {
         table: At<'_>,
         versions: &mut Versions<'t>,
         (key, bytes): (&'t [u8], &'t [u8]),
-        current: &mut Option<TableRow<'t>>,
+        row: &mut TableRow<'t>,
     ) -> Result<()> {
-        if let Some(TableRow {
+        if let TableRow {
+            reader,
             stored:
                 Stored::Row {
                     key: Cow::Borrowed(row_key),
@@ -572,8 +573,8 @@ impl Reader {
                     old: None,
                     defaults: None,
                 },
-            ..
-        }) = current
+        } = row
+            && std::ptr::eq::<Reader>(&**reader, &**self)
             && self.key_types.len() == 1
             && self.layout.row(bytes).is_ok()
         {
@@ -581,7 +582,7 @@ impl Reader {
             *row_bytes = bytes;
             return Ok(());
         }
-        *current = Some(self.decode(tx, table, versions, Cow::Borrowed(key), bytes, false)?);
+        *row = self.decode(tx, table, versions, Cow::Borrowed(key), bytes, false)?;
         Ok(())
     }
 

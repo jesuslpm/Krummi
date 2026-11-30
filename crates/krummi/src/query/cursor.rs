@@ -203,7 +203,10 @@ impl<'t> Cursor<'t> {
 
     /// The next batch of rows; an empty one at the end.
     pub fn next_batch(&mut self) -> Result<Batch<'_, 't>> {
-        self.rows.clear();
+        // A stream reads its batch into the rows of the previous one (`fill`).
+        if !matches!(self.stage, Stage::Stream { .. }) {
+            self.rows.clear();
+        }
         match self.stage {
             Stage::Failed => {
                 return Err(Error::Misuse {
@@ -251,16 +254,26 @@ impl<'t> Cursor<'t> {
                     skip,
                     remaining,
                 } => {
-                    while self.rows.len() < self.batch_rows {
+                    // Each row is read into the row at its place in the previous batch, while there is one, so that
+                    // a table row takes that one's place without building another (`Source::next_into`).
+                    let mut filled = 0;
+                    let mut more = true;
+                    while filled < self.batch_rows {
                         if *remaining == 0 {
-                            self.stage = Stage::Done;
-                            return Ok(());
+                            more = false;
+                            break;
                         }
-                        let Some(row) = source.next(&mut self.control)? else {
-                            self.stage = Stage::Done;
-                            return Ok(());
+                        let found = match self.rows.get_mut(filled) {
+                            Some(slot) => source.next_into(&mut self.control, slot),
+                            None => source
+                                .next(&mut self.control)
+                                .map(|row| row.map(|row| self.rows.push(row)).is_some()),
                         };
-                        if !passes(&self.columns, &row) {
+                        if !found? {
+                            more = false;
+                            break;
+                        }
+                        if !passes(&self.columns, &self.rows[filled]) {
                             continue;
                         }
                         if *skip > 0 {
@@ -268,7 +281,11 @@ impl<'t> Cursor<'t> {
                             continue;
                         }
                         *remaining -= 1;
-                        self.rows.push(row);
+                        filled += 1;
+                    }
+                    self.rows.truncate(filled);
+                    if !more {
+                        self.stage = Stage::Done;
                     }
                     return Ok(());
                 }

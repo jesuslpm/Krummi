@@ -84,8 +84,6 @@ pub(super) struct Scan<'t, S: PageSource + ?Sized, L: Locate> {
     /// What the scan resolves once for all its rows.
     versions: Versions<'t>,
     failed: bool,
-    /// The row that [`Scan::lend`] lent last, whose place the next one takes.
-    current: Option<TableRow<'t>>,
     /// How the scan reaches the row of each entry.
     locator: L,
 }
@@ -177,21 +175,42 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
             history: table.history,
             versions: Versions::default(),
             failed: false,
-            current: None,
             locator,
         })
     }
 
-    /// The next row from the front, lent until the next call, with the failures of [`Scan::row`].
+    /// The next row from the front into `current`, the row it gave last, as [`Scan::refill`] does, or a new one at
+    /// the first: `false` at the end and after a failure; a failure is returned once.
     #[inline]
-    fn lend(&mut self) -> Result<Option<&TableRow<'t>>> {
+    fn lend(&mut self, current: &mut Option<TableRow<'t>>) -> Result<bool> {
+        match current {
+            Some(row) => self.refill(|entries| entries.next(), row),
+            None => match self.row(|entries| entries.next()) {
+                Some(row) => {
+                    *current = Some(row?);
+                    Ok(true)
+                }
+                None => Ok(false),
+            },
+        }
+    }
+
+    /// The row of the entry that `step` takes from an end of the scan, into `row`, a row read before, whose place it
+    /// takes without building another row when it can ([`Reader::decode_into`]): `false` at the end and after a
+    /// failure, with `row` unchanged; a failure is returned once.
+    #[inline]
+    fn refill(
+        &mut self,
+        step: impl FnOnce(&mut krummi_tree::Range<'t, S>) -> Option<Result<(&'t [u8], &'t [u8])>>,
+        row: &mut TableRow<'t>,
+    ) -> Result<bool> {
         if self.failed {
-            return Ok(None);
+            return Ok(false);
         }
         // Each step matched on its own, without a `Result` that joins them: moving one through memory costs a scan of
         // the primary key a measurable part of each row.
-        let entry = match self.entries.next() {
-            None => return Ok(None),
+        let entry = match step(&mut self.entries) {
+            None => return Ok(false),
             Some(Ok(entry)) => entry,
             Some(Err(error)) => {
                 self.failed = true;
@@ -210,14 +229,14 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
             rows_root: self.rows_root,
             history: self.history,
         };
-        if let Err(error) =
-            self.reader
-                .decode_into(self.tx, table, &mut self.versions, entry, &mut self.current)
+        if let Err(error) = self
+            .reader
+            .decode_into(self.tx, table, &mut self.versions, entry, row)
         {
             self.failed = true;
             return Err(error);
         }
-        Ok(self.current.as_ref())
+        Ok(true)
     }
 
     /// The row of the entry that `step` takes from an end of the scan; after a failure, nothing more from either
@@ -268,21 +287,41 @@ pub(super) fn interval(range: &KeyRange) -> Interval<'_> {
 /// A scan of a range of a table's primary key in a read transaction, from [`ReadTransaction::range_rows`]: a
 /// double-ended iterator of rows in the order of N5 (E12). It can be sent to another thread, like its transaction.
 /// After a failure it returns nothing more from either end.
-pub struct ReadRows<'t>(Scan<'t, krummi_tx::ReadTransaction<'t>, PrimaryKey>);
+pub struct ReadRows<'t>(
+    Scan<'t, krummi_tx::ReadTransaction<'t>, PrimaryKey>,
+    Option<TableRow<'t>>,
+);
 
 /// A scan of a range of a table's primary key in a write transaction, from [`WriteTransaction::range_rows`], like
 /// [`ReadRows`]. It stays on its transaction's thread and ends at the transaction's next operation that may modify
 /// it.
-pub struct WriteRows<'t>(Scan<'t, krummi_tx::WriteTransaction<'t>, PrimaryKey>);
+pub struct WriteRows<'t>(
+    Scan<'t, krummi_tx::WriteTransaction<'t>, PrimaryKey>,
+    Option<TableRow<'t>>,
+);
 
 /// A scan of the rows of an interval of one of a table's indexes in a read transaction, from
 /// [`ReadTransaction::index_rows`]: a double-ended iterator of rows in the index's order (IX8), as [`ReadRows`] in
 /// everything else.
-pub struct ReadIndexRows<'t>(pub(super) Scan<'t, krummi_tx::ReadTransaction<'t>, Through>);
+pub struct ReadIndexRows<'t>(
+    pub(super) Scan<'t, krummi_tx::ReadTransaction<'t>, Through>,
+    pub(super) Option<TableRow<'t>>,
+);
 
 /// A scan of the rows of an interval of one of a table's indexes in a write transaction, from
 /// [`WriteTransaction::index_rows`], as [`WriteRows`] in everything else.
-pub struct WriteIndexRows<'t>(pub(super) Scan<'t, krummi_tx::WriteTransaction<'t>, Through>);
+pub struct WriteIndexRows<'t>(
+    pub(super) Scan<'t, krummi_tx::WriteTransaction<'t>, Through>,
+    pub(super) Option<TableRow<'t>>,
+);
+
+/// A scan of rows that can give its next row into a row it gave before (a query's batch keeps one for each of its
+/// rows), as [`Iterator::next`] gives it from the front, or as [`DoubleEndedIterator::next_back`] from the back
+/// with `back`, but taking the place of that row without building another when it can: `false` at the end and after a
+/// failure, with `row` unchanged; a failure is returned once.
+pub(crate) trait RefillRows<'t>: DoubleEndedIterator<Item = Result<TableRow<'t>>> {
+    fn refill(&mut self, back: bool, row: &mut TableRow<'t>) -> Result<bool>;
+}
 
 macro_rules! rows_iterator {
     ($scan:ident) => {
@@ -310,7 +349,22 @@ macro_rules! rows_iterator {
             /// one holder for every row. `Ok(None)` at the end and after a failure; a failure is returned once.
             #[inline]
             pub fn next_row(&mut self) -> Result<Option<&TableRow<'t>>> {
-                self.0.lend()
+                Ok(if self.0.lend(&mut self.1)? {
+                    self.1.as_ref()
+                } else {
+                    None
+                })
+            }
+        }
+
+        impl<'t> RefillRows<'t> for $scan<'t> {
+            #[inline]
+            fn refill(&mut self, back: bool, row: &mut TableRow<'t>) -> Result<bool> {
+                if back {
+                    self.0.refill(|entries| entries.next_back(), row)
+                } else {
+                    self.0.refill(|entries| entries.next(), row)
+                }
             }
         }
     };
@@ -344,16 +398,19 @@ impl ReadTransaction<'_> {
             bounds.start_bound(),
             bounds.end_bound(),
         )?;
-        Ok(ReadRows(Scan::new(
-            &self.inner,
-            &self
-                .readers
-                .keep(table.history, || Arc::clone(&table.reader))
-                .reader,
-            table.at(),
-            &range,
-            PrimaryKey,
-        )?))
+        Ok(ReadRows(
+            Scan::new(
+                &self.inner,
+                &self
+                    .readers
+                    .keep(table.history, || Arc::clone(&table.reader))
+                    .reader,
+                table.at(),
+                &range,
+                PrimaryKey,
+            )?,
+            None,
+        ))
     }
 }
 
@@ -376,16 +433,19 @@ impl WriteTransaction<'_> {
             bounds.start_bound(),
             bounds.end_bound(),
         )?;
-        Ok(WriteRows(Scan::new(
-            &self.inner,
-            &self
-                .readers
-                .keep(write_key(&state.reader), || Arc::clone(&state.reader))
-                .reader,
-            state.at(),
-            &range,
-            PrimaryKey,
-        )?))
+        Ok(WriteRows(
+            Scan::new(
+                &self.inner,
+                &self
+                    .readers
+                    .keep(write_key(&state.reader), || Arc::clone(&state.reader))
+                    .reader,
+                state.at(),
+                &range,
+                PrimaryKey,
+            )?,
+            None,
+        ))
     }
 
     /// Deletes the rows of a range of `table`, given as for [`range_rows`](Self::range_rows) and with its failures,

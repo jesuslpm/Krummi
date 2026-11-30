@@ -67,6 +67,7 @@ pub use nearest::DEFAULT_PROBE_SHARE;
 pub use nearest::{Nearest, Neighbour, Neighbours};
 pub(crate) use projection::Projections;
 pub use projection::{ProjectedColumn, ProjectedRow, Projection};
+pub(crate) use ranges::RefillRows;
 pub use ranges::{ReadIndexRows, ReadRows, WriteIndexRows, WriteRows};
 pub(crate) use rows::Readers;
 pub use rows::{TableRow, Upserted};

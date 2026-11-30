@@ -42,6 +42,43 @@ const MAX_POINTS: usize = 100_000;
 pub(crate) trait Source<'t> {
     /// The next row, counting what it decodes from the store as examined.
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>>;
+
+    /// The next row, as [`next`](Self::next) gives it, into `slot`, a row the source gave before: a table row takes
+    /// the place of the one `slot` holds without building another when it can, so that a batch read again into the
+    /// rows of the previous one moves no row. `false` at the end, with `slot` unchanged.
+    fn next_into(&mut self, control: &mut Control, slot: &mut RawRow<'t>) -> Result<bool> {
+        Ok(match self.next(control)? {
+            Some(row) => {
+                *slot = row;
+                true
+            }
+            None => false,
+        })
+    }
+}
+
+/// The next row of `source` that [`Source::next_into`] gives, for a source that implements it.
+fn next_by_slot<'t>(
+    source: &mut impl Source<'t>,
+    control: &mut Control,
+) -> Result<Option<RawRow<'t>>> {
+    let mut row = RawRow::Owned(Vec::new());
+    Ok(source.next_into(control, &mut row)?.then_some(row))
+}
+
+/// The next row of `rows` into `slot`, in the place of the table row `slot` holds, or as a new one.
+#[inline]
+fn refill<'t>(rows: &mut Rows<'t>, slot: &mut RawRow<'t>) -> Result<bool> {
+    if let RawRow::Table(row) = slot {
+        return rows.refill(row);
+    }
+    Ok(match rows.next() {
+        Some(row) => {
+            *slot = RawRow::Table(row?);
+            true
+        }
+        None => false,
+    })
 }
 
 /// What fixes the value of one key column in a path's prefix.
@@ -1259,6 +1296,10 @@ struct FullScan<'t> {
 
 impl<'t> Source<'t> for FullScan<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        next_by_slot(self, control)
+    }
+
+    fn next_into(&mut self, control: &mut Control, slot: &mut RawRow<'t>) -> Result<bool> {
         let rows = match &mut self.rows {
             Some(rows) => rows,
             None => {
@@ -1269,13 +1310,13 @@ impl<'t> Source<'t> for FullScan<'t> {
                 self.rows.insert(rows)
             }
         };
-        match rows.next() {
-            Some(Ok(row)) => {
+        match refill(rows, slot) {
+            Ok(true) => {
                 control.examine()?;
-                Ok(Some(RawRow::Table(row)))
+                Ok(true)
             }
-            Some(Err(error)) => Err(control.store_error(error)),
-            None => Ok(None),
+            Ok(false) => Ok(false),
+            Err(error) => Err(control.store_error(error)),
         }
     }
 }
@@ -1302,27 +1343,36 @@ struct KeyedScan<'t> {
 
 impl<'t> Source<'t> for KeyedScan<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        next_by_slot(self, control)
+    }
+
+    fn next_into(&mut self, control: &mut Control, slot: &mut RawRow<'t>) -> Result<bool> {
         loop {
-            let item = match &mut self.current {
-                Current::Rows(rows) | Current::Through(rows) => {
-                    rows.next().map(|r| r.map(RawRow::Table))
-                }
-                Current::Entries(entries) => entries.next().map(|r| r.map(RawRow::Entry)),
-                Current::None => None,
+            let found = match &mut self.current {
+                Current::Rows(rows) | Current::Through(rows) => refill(rows, slot),
+                Current::Entries(entries) => match entries.next() {
+                    Some(Ok(entry)) => {
+                        *slot = RawRow::Entry(entry);
+                        Ok(true)
+                    }
+                    Some(Err(error)) => Err(error),
+                    None => Ok(false),
+                },
+                Current::None => Ok(false),
             };
-            match item {
-                Some(Ok(row)) => {
+            match found {
+                Ok(true) => {
                     if matches!(self.current, Current::Through(_)) {
                         control.examine()?;
                     }
                     control.examine()?;
-                    return Ok(Some(row));
+                    return Ok(true);
                 }
-                Some(Err(error)) => return Err(control.store_error(error)),
-                None => {}
+                Err(error) => return Err(control.store_error(error)),
+                Ok(false) => {}
             }
             let Some(prefix) = self.ranges.prefixes.get(self.next) else {
-                return Ok(None);
+                return Ok(false);
             };
             self.next += 1;
             control.tick()?;
@@ -1331,7 +1381,8 @@ impl<'t> Source<'t> for KeyedScan<'t> {
                 match self.table.get(prefix).map_err(|e| control.store_error(e))? {
                     Some(row) => {
                         control.examine()?;
-                        return Ok(Some(RawRow::Table(row)));
+                        *slot = RawRow::Table(row);
+                        return Ok(true);
                     }
                     None => continue,
                 }

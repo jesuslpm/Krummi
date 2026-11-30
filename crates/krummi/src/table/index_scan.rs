@@ -463,13 +463,10 @@ impl ReadTransaction<'_> {
             root: table.index_roots[found.at],
             key: found.key,
         };
-        Ok(ReadIndexRows(Scan::new(
-            &self.inner,
-            reader,
-            table.at(),
-            &found.range,
-            through,
-        )?))
+        Ok(ReadIndexRows(
+            Scan::new(&self.inner, reader, table.at(), &found.range, through)?,
+            None,
+        ))
     }
 
     /// A scan of the entries of the index `index` of `table` in the interval of `prefix` and `bounds` (see the module's
@@ -534,13 +531,10 @@ impl WriteTransaction<'_> {
             root: state.index_roots[found.at],
             key: found.key,
         };
-        Ok(WriteIndexRows(Scan::new(
-            &self.inner,
-            reader,
-            state.at(),
-            &found.range,
-            through,
-        )?))
+        Ok(WriteIndexRows(
+            Scan::new(&self.inner, reader, state.at(), &found.range, through)?,
+            None,
+        ))
     }
 
     /// The entries of an interval of an index, as [`ReadTransaction::index_entries`] gives them.
