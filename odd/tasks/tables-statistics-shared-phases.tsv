@@ -48,3 +48,10 @@
 2026-11-29T23:36:48+00:00	mark	review	T4
 2026-11-29T23:36:48+00:00	bg-start	review	codex-R6
 2026-11-29T23:40:18+00:00	bg-end	review	codex-R6
+2026-11-29T23:41:03+00:00	bg-start	acceptance	EC9 and W23-W32 Linux final
+2026-11-29T23:41:09+00:00	bg-start	acceptance	W23-W32 Windows final
+2026-11-29T23:49:03+00:00	bg-end	acceptance	W23-W32 Windows final
+2026-11-29T23:49:23+00:00	bg-start	acceptance	W23-W32 Windows final 5 rounds
+2026-11-29T23:50:20+00:00	bg-end	acceptance	EC9 and W23-W32 Linux final
+2026-11-30T00:25:05+00:00	bg-end	acceptance	W23-W32 Windows final 5 rounds
+2026-11-30T00:25:35+00:00	end		

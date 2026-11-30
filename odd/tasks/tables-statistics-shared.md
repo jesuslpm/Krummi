@@ -42,7 +42,7 @@ earlier snapshot had them; no memory limit, eviction or option (EC6).
 | T1 | S9 | inline | done | `9179f5f`: `query_overhead --solo estimada-nueva`, one read per execution; Linux base measured (L3) |
 | T2 | S1-S8 | inline | done | store-wide shared statistics: lookup, single read, commit application, own statistics, hooks; `38c202b`, verifier fix `2667c62` (L9), RDD approved (L10) |
 | T3 | S1-S8 | inline | done | tests AC-EC1 to AC-EC8 (in-crate, disk and temporary stores); mutations L7; suite 1509/0/38 |
-| T4 | S9 | inline | in progress | N11 A/B on Windows and Linux (L11), EC9 at the end (L12) measured; Codex review and closing report pending |
+| T4 | S9 | inline | done | N11 A/B on Windows and Linux (L11, L23), EC9 at the end (L12, L23); Codex review approved after six rounds (L13–L21); [closing report](tables-statistics-shared-report.md) |
 
 Routes: inline, no Writer trigger (one behavior, one edit surface).
 
@@ -182,3 +182,17 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-06.md)): `approved`.
 - **L22** — The fixes after `a2d24cd` change the sampling and the durable commit, so EC9 and the table loads are
   measured again at the final commit, one round of W23–W32 on each machine and `query_overhead --completa` on Linux.
+- **L23** — Final measurements at `06d7fda` (the code of `251c4e6`).
+  - Linux (`work/runner/20261129T234105.928Z-06d7fda4549b-run`), `query_overhead --completa`:
+    - the estimated query with a new read per execution: 273,482 rows/s (base 149,733, ×1.83);
+    - with every execution in one read: 470,708 rows/s (base 461,728);
+    - W33/W26 0.60, W34/W27 0.33, W35/W32 0.83; the covered query 754,642 rows/s.
+  - Linux, one round of W23–W32: between 0.985 (W30) and 1.039 (W25).
+  - Windows (`work/ab-windows-final.md`):
+    - one round of W23–W32: between 0.925 (W29) and 1.032 (W23);
+    - then five rounds: between 0.944 (W27) and 1.042 (W31). W29 is at 0.998 and W30 at 1.006.
+  - W27 is a point read of about 53 ns/op that the change does not reach. None of its five branch rounds is slower
+    than the slowest base round. It had 0.976 over ten rounds at `a2d24cd` and 0.999 on Linux, so it is taken as noise.
+
+  No regression; the PRD sets no threshold.
+- **L24** — Closing report: [tables-statistics-shared-report.md](tables-statistics-shared-report.md).
