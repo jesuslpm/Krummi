@@ -698,3 +698,70 @@ fn a_batch_read_into_the_previous_one_gives_the_rows_of_a_compound_key() {
         }
     }
 }
+
+#[test]
+fn a_batch_read_into_the_previous_one_gives_the_rows_of_every_keyed_path() {
+    // Lookups by key across several keys, and the rows of an index that does not cover the query, read each batch
+    // into the rows of the previous one: every alternative the planner considers gives the rows of the table, in
+    // batches of several sizes.
+    let store = numbers(60);
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    let ix = IndexDefinition::new("ix_n", vec![IndexKey::new("n")]);
+    write
+        .create_index(&table, &ix, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    let row = |id: i64| {
+        let name = if id % 7 == 0 {
+            Value::Null
+        } else {
+            support::s(&format!("row {id}"))
+        };
+        vec![Value::I64(id), Value::I32((id % 10) as i32), name]
+    };
+    const KEYS: &str = r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}}],"root":{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}}"#;
+    const THROUGH: &str = r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"}],"root":{"op":"sort","keys":[{"col":"n"},{"col":"id"}],"input":{"op":"filter","predicate":{"op":"ge","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}"#;
+    let keys = [40i64, 3, 17, 5, 59, 22, 9];
+    let mut by_key: Vec<_> = keys.iter().map(|&id| row(id)).collect();
+    by_key.sort_by_key(|r| match r[0] {
+        Value::I64(id) => id,
+        _ => unreachable!(),
+    });
+    let mut through: Vec<_> = (0..60).filter(|id| id % 10 >= 8).map(row).collect();
+    through.sort_by_key(|r| match (&r[1], &r[0]) {
+        (Value::I32(n), Value::I64(id)) => (*n, *id),
+        _ => unreachable!(),
+    });
+    let read = store.read().unwrap();
+    let keyed = prepare(&store, KEYS);
+    let mut keyed_args = keyed.args();
+    let list = keys.iter().map(|&id| Value::I64(id)).collect();
+    keyed_args.set_list(0, Some(list)).unwrap();
+    let indexed = prepare(&store, THROUGH);
+    let mut indexed_args = indexed.args();
+    indexed_args.set(0, Value::I32(8)).unwrap();
+    for (statement, args, wanted, path) in [
+        (&keyed, &keyed_args, &by_key, "primary key"),
+        (&indexed, &indexed_args, &through, "ix_n"),
+    ] {
+        let considered = statement.considered(&read, args).unwrap();
+        assert!(
+            considered.iter().any(|c| c.description.contains(path)),
+            "{considered:?}"
+        );
+        for (alternative, path) in considered.iter().enumerate() {
+            for size in [1u32, 3, 64] {
+                let options = with_batch(size);
+                let mut cursor =
+                    (statement.execute_alternative(&read, args, &options, alternative)).unwrap();
+                assert_eq!(
+                    &rows(&mut cursor),
+                    wanted,
+                    "{}, batches of {size}",
+                    path.description
+                );
+            }
+        }
+    }
+}
