@@ -145,3 +145,5 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   R2 verified resolved, R1 still open with the product question "¿Se autoriza una excepción a LT9 para romper la
   compatibilidad de la API anterior de proyecciones?". The loop stops on it: asked to the user (project rule: product
   questions after the loop).
+- **L19 (user, R1).** «Excepción a LT9 (Recomendado)»: LT9 and *Fuera de alcance* annotated (PRD and translation); R1
+  recorded as fixed by the annotation, for Codex to verify.

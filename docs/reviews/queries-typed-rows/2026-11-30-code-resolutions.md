@@ -57,3 +57,18 @@ resolved."
   compatibilidad de la API anterior de proyecciones?"; the report adds: "Preserving compatibility with a different
   positional method name is within the PRD's implementation naming discretion." Remains pending: asked to the user.
 - R2: "**Status: verified resolved** by `3d10cc01185dfa68d9e737bdf9e85088ee9bd67c`".
+
+## 2026-11-30 (after the user's decision)
+
+Artifact versions: `df8c73ee` (annotation of LT9 and of *Fuera de alcance* in `queries-typed-rows.prd.md` and its
+translation).
+
+### R1 — major: existing prepared projection reads no longer compile
+
+- Disposition: fixed (requirement annotated by the user's decision; no code change).
+- Evidence: the user, asked whether to authorize an exception to LT9 or give the position read another name, chose
+  «Excepción a LT9 (Recomendado)». LT9 now carries a dated annotation: `row.get(&columna)` keeps the same call, values
+  and rules; `row.get::<T>(&columna)` and the call that passes a reference to the column's reference no longer compile,
+  an exception to «siguen como hoy» only in those two ways of writing the call; *Fuera de alcance* refers to it. The
+  English translation carries the same annotation.
+- Status: claimed fixed, unverified until a follow-up review.
