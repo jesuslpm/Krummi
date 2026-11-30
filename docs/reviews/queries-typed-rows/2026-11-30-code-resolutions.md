@@ -45,3 +45,15 @@ commit.
   pass; `cargo test --workspace` at `3d10cc01`: 1539 passed, 0 failed, 38 ignored. RDD of `fe2ff00d..3d10cc01` (lenses risk,
   reliability): approved, lineage `review-822b0fffdd599ab1`.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-11-30 (verification)
+
+Review record: [2026-11-30-code-02.md](2026-11-30-code-02.md), follow-up of `fe2ff00d..ddc9cd5a`, wrapper status
+`findings` (R1 open), thread `01a22de8-df22-7f33-a813-7f4d7ad76595`; telemetry: coordinator `gpt-6.1-sol` / `high`,
+reviewer `krummi-review` `gpt-6.1-sol` / `high`. Verdict, quoted: "Changes requested: R1 remains open; R2 is verified
+resolved."
+
+- R1: "**Status: still open.**" Open product question, quoted: "¿Se autoriza una excepción a LT9 para romper la
+  compatibilidad de la API anterior de proyecciones?"; the report adds: "Preserving compatibility with a different
+  positional method name is within the PRD's implementation naming discretion." Remains pending: asked to the user.
+- R2: "**Status: verified resolved** by `3d10cc01185dfa68d9e737bdf9e85088ee9bd67c`".

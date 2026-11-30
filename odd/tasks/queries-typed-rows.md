@@ -141,3 +141,7 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   R3-001 (WARNING, `IndexEntry::read` reads only included columns from their bytes; key texts are still decoded) —
   kept: IX8 makes key values decoded copies and IX12 leaves what a malformed key gives to the implementation; R3-002
   (SUGGESTION, `Row::read_as`) — its text was not kept by the review helper, not acted on.
+- **L18 (Codex R2, code).** [Follow-up](../../docs/reviews/queries-typed-rows/2026-11-30-code-02.md): status `findings`;
+  R2 verified resolved, R1 still open with the product question "¿Se autoriza una excepción a LT9 para romper la
+  compatibilidad de la API anterior de proyecciones?". The loop stops on it: asked to the user (project rule: product
+  questions after the loop).
