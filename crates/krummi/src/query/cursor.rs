@@ -4,10 +4,11 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::statement::PreparedColumn;
 use crate::table::Direction;
 use crate::table::key::KeyColumn;
 use crate::table::projection::{
-    ColumnIndex, Positional, ReadAs, Typed, null, other_type, out_of_range,
+    ByColumn, ColumnIndex, Positional, ReadAs, Typed, null, other_type, out_of_range, sealed,
 };
 use crate::table::value::Value;
 use crate::{Error, Result};
@@ -479,6 +480,20 @@ impl<'c> Row<'c, '_> {
         (0..self.len())
             .map(|at| self.value(at).expect("a column"))
             .collect()
+    }
+}
+
+impl<T: ReadAs> sealed::Index for &PreparedColumn<T> {}
+
+impl<'c, 't, T: ReadAs> ColumnIndex<'c, Row<'c, 't>, ByColumn<T>> for &PreparedColumn<T> {
+    /// The column's value, or `None` for a null (LT5); a row of a statement with another result panics.
+    #[inline]
+    fn read(self, row: &Row<'c, 't>) -> Option<T::Output<'c>> {
+        if !self.serves(row.result) {
+            panic!("the prepared column is of a statement with another result");
+        }
+        let raw: &'c RawRow<'c> = row.raw;
+        row.columns.read::<T>(raw, row.map[self.at()])
     }
 }
 

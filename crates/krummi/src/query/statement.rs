@@ -1,6 +1,7 @@
 //! Statements and argument sets (CU13–CU16 of the single-table queries PRD): a query prepared against the catalog a
 //! transaction sees, its parameters' values, and its executions.
 
+use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use krummi_pager::{Detail, DocumentCode, ErrorKind, QueryError};
 
 use crate::table::TableSchema;
-use crate::table::projection::RowColumns;
+use crate::table::projection::{ReadAs, RowColumns, other_type, out_of_range};
 use crate::table::value::{
     DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIME_MAX, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
 };
@@ -238,7 +239,30 @@ impl Statement {
         &self.query
     }
 
-    /// The columns of its result (CU9), for the catalog it was prepared against.
+    /// A column of its result prepared to be read as `T` (LT5 of the typed reads PRD): `at` is the column's position in
+    /// the result, and `T` a type that reads the column's type ([`ResultColumn::ty`]; a `string` also as
+    /// [`TextBytes`](crate::table::projection::TextBytes)). It fails with [`Error::ColumnRead`], of the class misuse,
+    /// for a position past the result or another type, as a read by position does. The column reads, with
+    /// [`Row::get`](super::Row::get), the rows of every execution of every statement with the same result as this
+    /// one's when it was obtained: the same columns, names and types, with their parameters and collations, in the
+    /// same order; whether they admit nulls does not count.
+    pub fn column<T: ReadAs>(&self, at: usize) -> Result<PreparedColumn<T>> {
+        let result = Arc::clone(&self.compiled.lock().expect("not poisoned").bound.result);
+        let Some(column) = result.get(at) else {
+            return Err(out_of_range(at, result.len()));
+        };
+        if !T::accepts(&column.ty) {
+            return Err(other_type(&column.name, T::NAME, &column.ty));
+        }
+        Ok(PreparedColumn {
+            result,
+            at,
+            _type: PhantomData,
+        })
+    }
+
+    /// The columns of its result (CU9), for the catalog it was prepared against, or bound to again by its last
+    /// execution (CS5).
     pub fn columns(&self) -> Vec<ResultColumn> {
         self.compiled
             .lock()
@@ -485,6 +509,51 @@ impl Statement {
         drop(schema);
         *self.compiled.lock().expect("not poisoned") = Arc::clone(&compiled);
         Ok((table, compiled))
+    }
+}
+
+/// A column of the result of a statement prepared to be read as `T` (LT5 of the typed reads PRD), from
+/// [`Statement::column`]. It reads the rows of every statement with the same result, from any thread, and does not keep
+/// its statement or its store alive.
+pub struct PreparedColumn<T: ReadAs> {
+    result: Arc<[ResultColumn]>,
+    at: usize,
+    _type: PhantomData<fn() -> T>,
+}
+
+impl<T: ReadAs> Clone for PreparedColumn<T> {
+    fn clone(&self) -> Self {
+        PreparedColumn {
+            result: Arc::clone(&self.result),
+            at: self.at,
+            _type: PhantomData,
+        }
+    }
+}
+
+impl<T: ReadAs> std::fmt::Debug for PreparedColumn<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedColumn")
+            .field("position", &self.at)
+            .field("type", &T::NAME)
+            .finish()
+    }
+}
+
+impl<T: ReadAs> PreparedColumn<T> {
+    /// Its position in the result.
+    pub(crate) fn at(&self) -> usize {
+        self.at
+    }
+
+    /// Whether `result` is the result it was prepared for: the same columns, names, types (with their parameters)
+    /// and collations in the same order, nullability aside (LT5).
+    #[inline]
+    pub(crate) fn serves(&self, result: &[ResultColumn]) -> bool {
+        std::ptr::eq(self.result.as_ptr(), result.as_ptr()) && self.result.len() == result.len()
+            || self.result.len() == result.len()
+                && (self.result.iter().zip(result))
+                    .all(|(a, b)| a.name == b.name && a.ty == b.ty && a.collation == b.collation)
     }
 }
 

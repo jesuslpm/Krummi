@@ -554,3 +554,137 @@ fn ac_lt7_typed_reads_do_not_change_the_execution() {
     };
     assert_eq!(run(true), run(false));
 }
+
+/// Whether `run` panics.
+fn panics(run: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err()
+}
+
+/// AC-LT5: a column prepared from a statement without `project`, one with `project` and `bind` and one with aggregates
+/// fails with misuse for a position past the result and another type; prepared well, it reads the rows of two
+/// executions of its statement and of the same query prepared again in another transaction, and a write commits; a row
+/// of a statement with another result, or of the statement without `project` once its table gained a column, panics.
+#[test]
+fn ac_lt5_a_prepared_column_of_a_statement_reads_its_rows() {
+    let store = typed_store();
+    let read = store.read().unwrap();
+    let all = prepare(&read, ALL);
+    let i32_v = all
+        .columns()
+        .iter()
+        .position(|c| c.name == "i32_v")
+        .unwrap();
+    let text_n = all
+        .columns()
+        .iter()
+        .position(|c| c.name == "text_n")
+        .unwrap();
+    let count = all.columns().len();
+    assert_eq!(
+        column_read(all.column::<i32>(count).unwrap_err()),
+        ColumnRead::OutOfRange {
+            position: count,
+            columns: count,
+        }
+    );
+    assert_eq!(
+        column_read(all.column::<i64>(i32_v).unwrap_err()),
+        ColumnRead::OtherType {
+            column: "i32_v".into(),
+            requested: "i64".into(),
+            found: "i32".into(),
+        }
+    );
+    let number = all.column::<i32>(i32_v).unwrap();
+    let text = all.column::<TextBytes>(text_n).unwrap();
+    for _ in 0..2 {
+        let mut cursor = all
+            .execute(&read, &all.args(), &ExecuteOptions::default())
+            .unwrap();
+        let batch = cursor.next_batch().unwrap();
+        for row in batch.iter() {
+            assert_eq!(row.get(&number), Some(-32));
+            assert_eq!(
+                row.get(&text).as_deref(),
+                row.get::<Option<TextBytes>>(text_n).unwrap().as_deref()
+            );
+        }
+        assert_eq!(batch.row(1).unwrap().get(&text), None, "the row with nulls");
+    }
+    let bound = krummi_query::validate(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"project","columns":["k1","dec2_v"],"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    assert!(bound.contains("\"bind\""), "{bound}");
+    let projected = prepare(&read, &bound);
+    let decimal = projected.column::<Decimal>(1).unwrap();
+    assert_eq!(
+        column_read(projected.column::<Decimal>(2).unwrap_err()),
+        ColumnRead::OutOfRange {
+            position: 2,
+            columns: 2,
+        }
+    );
+    let aggregates = prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"count","as":"n"},{"fn":"avg","col":"i32_v","as":"a"}],"input":{"op":"scan"}}}"#,
+    );
+    let n = aggregates.column::<u64>(0).unwrap();
+    let average = aggregates.column::<f64>(1).unwrap();
+    assert!(
+        aggregates.column::<i32>(1).is_err(),
+        "avg of an i32 is an f64"
+    );
+    let mut cursor = aggregates
+        .execute(&read, &aggregates.args(), &ExecuteOptions::default())
+        .unwrap();
+    let batch = cursor.next_batch().unwrap();
+    let row = batch.row(0).unwrap();
+    assert_eq!((row.get(&n), row.get(&average)), (Some(4), Some(-32.0)));
+    assert!(
+        panics(|| {
+            row.get(&decimal);
+        }),
+        "a row of a statement with another result"
+    );
+    drop(cursor);
+    drop(read);
+    let mut write = store.write().unwrap();
+    let again = prepare(&write, &bound);
+    let mut cursor = again
+        .execute(&write, &again.args(), &ExecuteOptions::default())
+        .unwrap();
+    let batch = cursor.next_batch().unwrap();
+    assert_eq!(
+        batch.row(0).unwrap().get(&decimal),
+        Some(Decimal {
+            mantissa: -12_345,
+            scale: 2
+        })
+    );
+    drop(cursor);
+    let table = write.open_table("t").unwrap();
+    write
+        .add_column(&table, &Column::new("later", ColumnType::I8))
+        .unwrap();
+    let mut cursor = all
+        .execute(&write, &all.args(), &ExecuteOptions::default())
+        .unwrap();
+    let batch = cursor.next_batch().unwrap();
+    let row = batch.row(0).unwrap();
+    assert!(
+        panics(|| {
+            row.get(&number);
+        }),
+        "the result gained a column"
+    );
+    let rebound = all.column::<i32>(i32_v).unwrap();
+    assert_eq!(
+        row.get(&rebound),
+        Some(-32),
+        "obtained again after the execution that bound again"
+    );
+    drop(cursor);
+    write.commit().unwrap();
+}

@@ -229,6 +229,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+In a loop over many rows, prepare the column once from the statement instead: `statement.column::<T>(at)` checks the
+position and the type once (both fail with misuse, as above) and gives a `PreparedColumn<T>`; `row.get(&column)` then
+gives the value or `None` for a null, with no check per row. A prepared column reads the rows of every execution of
+every statement with the same result (the same columns, names, types and collations, in the same order), from any
+thread; a row of a statement with another result panics. When a table gains a column, a query without `project` is
+bound again at its next execution and its result changes: obtain its columns again from the statement after that
+execution.
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::{ExecuteOptions, Text};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("name", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let mut write = store.write()?;
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    for id in 1..=3 {
+        write.insert_row(&t, &[("id", Value::I64(id)), ("name", Value::String(format!("n{id}").into()))])?;
+    }
+    write.commit()?;
+
+    let read = store.read()?;
+    let statement = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#,
+    )?;
+    let (id, name) = (statement.column::<i64>(0)?, statement.column::<Text>(1)?);
+    let mut cursor = statement.execute(&read, &statement.args(), &ExecuteOptions::default())?;
+    let mut total = 0;
+    loop {
+        let batch = cursor.next_batch()?;
+        if batch.is_empty() {
+            break;
+        }
+        for row in batch.iter() {
+            total += row.get(&id).unwrap_or(0);
+            assert!(row.get(&name).is_some_and(|n| n.starts_with('n')));
+        }
+    }
+    assert_eq!(total, 6);
+    Ok(())
+}
+```
+
 ## The planner
 
 The planner chooses by cost, with the estimates of the statistics, between reading by the primary key, by an index

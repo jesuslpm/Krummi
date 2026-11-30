@@ -30,4 +30,4 @@ pub use limits::{
 };
 pub use model::*;
 pub use plan::Considered;
-pub use statement::{Args, QueryShared, Statement, check_value};
+pub use statement::{Args, PreparedColumn, QueryShared, Statement, check_value};
