@@ -806,14 +806,32 @@ fn ranges(
         let kind = &kinds[*col];
         exact &= exact_order(&column.ty);
         let values: Vec<Value<'static>> = match point {
-            Point::Null => vec![Value::Null],
-            Point::Param(p) => match &args[*p] {
-                Arg::Scalar(v) => match convert(kind, v, None).0 {
-                    Converted::Value(v) => vec![v],
-                    _ => return None,
-                },
-                Arg::List(_) => unreachable!("a scalar"),
-            },
+            Point::Null | Point::Param(_) => {
+                // One value, as an `eq` gives: every prefix takes it, moved into the last one.
+                let value = match point {
+                    Point::Param(p) => match &args[*p] {
+                        Arg::Scalar(v) => match convert(kind, v, None).0 {
+                            Converted::Value(v) => v,
+                            _ => return None,
+                        },
+                        Arg::List(_) => unreachable!("a scalar"),
+                    },
+                    _ => Value::Null,
+                };
+                let len = column.element_len(&value);
+                if size + len > MAX_KEY || prefixes.len() > MAX_POINTS {
+                    break;
+                }
+                size += len;
+                if let Some((last, rest)) = prefixes.split_last_mut() {
+                    for p in rest {
+                        p.push(value.clone());
+                    }
+                    last.push(value);
+                }
+                used += 1;
+                continue;
+            }
             Point::List(slot) => {
                 let list = lists[*slot].as_ref()?;
                 let mut out: Vec<Value<'static>> = list
