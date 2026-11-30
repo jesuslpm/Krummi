@@ -32,7 +32,7 @@ it), R3, R5, R6, compiling queries to machine code.
 | T1 | S1, S4 | inline | dropped (L4) | `7e38f374`, `7e8023e2` reverted in `5f1b90d6`; `41fda32c` reverted in `afb44748` |
 | T2 | S2, S4 | inline | done | `17dbbc9b`, `38a5b28e`, test `0358d23f` (L7, L9) |
 | T3 | S3, S4 | inline | dropped (L8) | R2 `a876ef24` reverted in `0661ebda` |
-| T4 | S4, S5 | inline | in progress | |
+| T4 | S4, S5 | inline | done | `e0480dcd` (L11), RDD and Codex (L10–L12) |
 
 Route: inline; the tasks share `cursor.rs`/`exec.rs` and depend on each other, so no Writer trigger holds.
 
@@ -119,3 +119,9 @@ Route: inline; the tasks share `cursor.rs`/`exec.rs` and depend on each other, s
   of 6, W32 in 1). W4, W7, W8 and W18 (faster) and W1 are loads of trees the change does not reach. RDD of
   `40fe96b2..e0480dcd`, lenses risk and reliability, item 3 escalated: approved, no findings, lineage
   `review-b1f989974f264386`.
+- **L12 (Codex).** Checks before it at `d6ea3cf0`: fmt and clippy clean, workspace suite 1525 passed, 0 failed, 38
+  ignored. Round 1, code review of `83e6bd7a..d6ea3cf0`: approved, no findings
+  ([report](../../docs/reviews/queries-optimization/2026-11-30-code-02.md),
+  [resolutions](../../docs/reviews/queries-optimization/2026-11-30-code-resolutions.md)); notes that W34's −8 % was
+  measured at `0661ebda`, before `e0480dcd`, which changes only the public `next_row`'s first row.
+- **L13 (closing).** Closing report: [queries-optimization-report.md](queries-optimization-report.md).

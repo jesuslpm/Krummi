@@ -72,3 +72,15 @@ used: W27, unchanged, varied from 20.4 to 24.8 M rows/s between runs with the go
 - Disposition: pending, for the user after the run. Measured context for both: of W34's 44,553 Mcycles over W27 at
   the base, about 22,000 are reading each column as a `Value` (dispatch, decoding, UTF-8 check, dropping it), which
   only typed accessors on query rows would avoid (`work/runner/20261130T061550.151Z-83e6bd7a7a51-run`).
+
+## 2026-11-30 (verification)
+
+- Review record: [2026-11-30-code-02.md](2026-11-30-code-02.md), code review of `83e6bd7a..d6ea3cf0`, wrapper status
+  `approved`, thread `01a22bc1-42cf-7cc1-9ad0-0758dcf8689d`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer
+  `krummi-review` `gpt-6.1-sol` / `high`.
+- Outcome quoted from the report: "No introduced defects found. There are no open defect findings in the requested
+  scope." R1: "Verified that the proposed implementation was reverted (`5f1b90d6`)." R2: "Verified that the
+  singleton-prefix implementation was reverted (`0661ebda`)." R4: "Verified implemented by `17dbbc9b` and
+  `38a5b28e`, with the public lending-path adjustment in `e0480dcd` and added regression coverage. This verifies the
+  implementation and its correctness evidence, not a new performance result for the final head." R3, R5, R6:
+  "Outside the requested implementation scope". Verdict: Approved.
