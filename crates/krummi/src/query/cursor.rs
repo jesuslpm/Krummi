@@ -377,15 +377,18 @@ pub struct Batch<'c, 't> {
 }
 
 impl<'c, 't> Batch<'c, 't> {
+    #[inline]
     pub fn len(&self) -> usize {
         self.rows.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
     /// The row at `at`.
+    #[inline]
     pub fn row(&self, at: usize) -> Option<Row<'c, 't>> {
         self.rows.get(at).map(|raw| Row {
             raw,
@@ -395,6 +398,7 @@ impl<'c, 't> Batch<'c, 't> {
     }
 
     /// Its rows, in order.
+    #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Row<'c, 't>> + '_ {
         (0..self.rows.len()).map(|at| self.row(at).expect("in the batch"))
     }
@@ -408,10 +412,12 @@ pub struct Row<'c, 't> {
 }
 
 impl<'c> Row<'c, '_> {
+    #[inline]
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -419,6 +425,7 @@ impl<'c> Row<'c, '_> {
     /// The value of the result column at `at`. A text, bytes, vector or JSON value read from a table row borrows the
     /// transaction's page, also after a sort that kept its rows in memory; one from an index entry's key, an aggregate
     /// or a sort that spilled to disk is a copy that the cursor owns.
+    #[inline]
     pub fn value(&self, at: usize) -> Option<Value<'c>> {
         let at = *self.map.get(at)?;
         Some(self.columns.value(self.raw, at))
