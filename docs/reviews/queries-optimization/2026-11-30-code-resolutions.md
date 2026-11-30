@@ -2,7 +2,7 @@
 
 Resolutions of [2026-11-30-code.md](2026-11-30-code.md). Append-only: each update is dated and keeps the earlier
 ones. A claimed fix stays unverified until a follow-up review confirms it. Execution:
-[queries-optimization.md](../../../odd/tasks/queries-optimization.md) (log L4 to L10).
+[queries-optimization.md](../../../odd/done/queries/queries-optimization.md) (log L4 to L10).
 
 ## 2026-11-30
 
@@ -38,7 +38,7 @@ used: W27, unchanged, varied from 20.4 to 24.8 M rows/s between runs with the go
 
 ### R3 — Reuse the covering index's immutable entry layout
 
-- Disposition: not addressed (out of the run's scope, `odd/tasks/queries-optimization.md`, Specs).
+- Disposition: not addressed (out of the run's scope, `odd/done/queries/queries-optimization.md`, Specs).
 - Status: open.
 
 ### R4 — Fill exact primary-key range batches directly

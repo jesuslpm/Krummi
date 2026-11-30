@@ -3,7 +3,7 @@
 Informe de cierre de `queries-optimization` (2026-11-30). Enfoque de ejecución: ODD.
 Fuente de producto: sin PRD, porque es una optimización sin cambio de producto (`CLAUDE.md`). El origen es el
 análisis de rendimiento de Codex,
-[2026-11-30-code.md](../../docs/reviews/queries-optimization/2026-11-30-code.md). Documento de ejecución:
+[2026-11-30-code.md](../../../docs/reviews/queries-optimization/2026-11-30-code.md). Documento de ejecución:
 [queries-optimization.md](queries-optimization.md).
 
 El trabajo quedó en la rama `feat/queries-single-table`, en el worktree `C:\wt\krummi-queries-single-table`, sin
@@ -39,8 +39,8 @@ fusionar y sin subir nada. La base de la corrida es `83e6bd7a`. El último commi
     bloqueantes, y dejó un hallazgo menor, que ya quedó resuelto.
   - Hubo cuatro revisiones RDD, todas aprobadas.
   - Codex aprobó en la primera ronda, sin hallazgos:
-    [informe](../../docs/reviews/queries-optimization/2026-11-30-code-02.md),
-    [resoluciones](../../docs/reviews/queries-optimization/2026-11-30-code-resolutions.md).
+    [informe](../../../docs/reviews/queries-optimization/2026-11-30-code-02.md),
+    [resoluciones](../../../docs/reviews/queries-optimization/2026-11-30-code-resolutions.md).
 - **Hallazgos corregidos en el camino.**
   - **La regresión que encontró N11.** El `next_row` público movía la primera fila de cada recorrido en lugar de
     decodificarla en su lugar. Se corrigió en `e0480dcd`.
@@ -196,6 +196,10 @@ Ninguna de las dos se resuelve sin cambiar la API pública.
 - **`ac_js11_7_a_million_properties_take_at_most_20_times_a_hundred_thousand` falló una vez** en la suite de
   `17dbbc9b`. Es una razón de tiempos del lector JSON, que el cambio no alcanza. Pasó sola y en las suites
   siguientes.
+
+- Al archivar, el enlace de `docs/reviews/queries-optimization/2026-11-30-code-02.md:7` al documento de ejecución
+  quedó apuntando a `odd/tasks/`. Es un informe de Codex y no se edita; el documento está ahora en
+  `odd/done/queries/queries-optimization.md`.
 
 **Riesgo:** ítem 3. El cambio toca código de recorrido compartido con el `next_row` público. Está cubierto por el
 verificador independiente, por las revisiones RDD con el ítem escalado, por la revisión de Codex y por N11.

@@ -121,7 +121,7 @@ Route: inline; the tasks share `cursor.rs`/`exec.rs` and depend on each other, s
   `review-b1f989974f264386`.
 - **L12 (Codex).** Checks before it at `d6ea3cf0`: fmt and clippy clean, workspace suite 1525 passed, 0 failed, 38
   ignored. Round 1, code review of `83e6bd7a..d6ea3cf0`: approved, no findings
-  ([report](../../docs/reviews/queries-optimization/2026-11-30-code-02.md),
-  [resolutions](../../docs/reviews/queries-optimization/2026-11-30-code-resolutions.md)); notes that W34's −8 % was
+  ([report](../../../docs/reviews/queries-optimization/2026-11-30-code-02.md),
+  [resolutions](../../../docs/reviews/queries-optimization/2026-11-30-code-resolutions.md)); notes that W34's −8 % was
   measured at `0661ebda`, before `e0480dcd`, which changes only the public `next_row`'s first row.
 - **L13 (closing).** Closing report: [queries-optimization-report.md](queries-optimization-report.md).
