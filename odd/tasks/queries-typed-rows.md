@@ -133,3 +133,11 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   26.2 ms/op). A/A, the base binary against itself, ten rounds (`work/ab-typed-windows-w16-aa.md`): 1.086, medians 30.3
   and 27.9 ms/op. The same binary differs by 9 % and its medians move from 24 to 30 ms between sessions: W16 on Windows
   is file-system noise of ±9 %, so 0.914 is within it. AC-LT8: no regression in W1–W32 on Windows or Kubuntu.
+- **L17 (Codex R1, code).** [Report](../../docs/reviews/queries-typed-rows/2026-11-30-code.md),
+  [resolutions](../../docs/reviews/queries-typed-rows/2026-11-30-code-resolutions.md): status `findings`. R1 (major,
+  `get::<T>(&column)` and `&&column` no longer compile) → pending, a product decision asked after the loop; R2 (major,
+  an included text read as `TextBytes` through a covered query decoded first) → fixed in `3d10cc01` with its RED test.
+  RDD of `fe2ff00d..3d10cc01` (risk, reliability, `high_risk`): approved, lineage `review-822b0fffdd599ab1`; advisory
+  R3-001 (WARNING, `IndexEntry::read` reads only included columns from their bytes; key texts are still decoded) —
+  kept: IX8 makes key values decoded copies and IX12 leaves what a malformed key gives to the implementation; R3-002
+  (SUGGESTION, `Row::read_as`) — its text was not kept by the review helper, not acted on.
