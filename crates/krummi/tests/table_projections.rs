@@ -9,13 +9,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use krummi::ids::{Ulid, Uuid};
+use krummi::table::json::Json;
 use krummi::table::projection::{
     Bytes, Date, Duration, JsonDocument, MAX_PROJECTIONS, Text, TextBytes, Time, Timestamp, Vector,
 };
 use krummi::table::value::{ColumnType, Decimal, UuidOrder, Value, VectorElement, VectorType};
 use krummi::{
-    Column, Error, ErrorKind, ProjectedRow, Projection, Schema, SchemaDifference, SizeSubject,
-    Store, StoreOptions, TableMode, TableRow, ValueRule,
+    Column, ColumnRead, Error, ErrorKind, ProjectedRow, Projection, Schema, SchemaDifference,
+    SizeSubject, Store, StoreOptions, TableMode, TableRow, ValueRule,
 };
 use support::*;
 
@@ -207,6 +208,50 @@ fn read<'t>(
     .unwrap_or(Value::Null)
 }
 
+/// The value of the column at `at` of `row`, of type `ty`, read by position as `Option<T>` (LT3 of the typed reads
+/// PRD), with `T` the type that reads `ty`, as a [`Value`]; [`Value::Null`] for a null. Reading it as `T` gives the same
+/// value, or fails with the misuse of a null (LT4).
+fn read_by_position<'t>(row: &ProjectedRow<'_, 't>, at: usize, ty: ColumnType) -> Value<'t> {
+    macro_rules! get {
+        ($read:ty, $variant:ident) => {{
+            let value = row.get::<Option<$read>>(at).unwrap();
+            match row.get::<$read>(at) {
+                Ok(read) => assert_eq!(Some(read), value, "position {at} as T"),
+                Err(error) => {
+                    assert!(value.is_none(), "position {at}: {error}");
+                    assert_eq!(error.kind(), ErrorKind::Misuse);
+                }
+            }
+            value.map(Value::$variant)
+        }};
+    }
+    match ty {
+        ColumnType::Bool => get!(bool, Bool),
+        ColumnType::I8 => get!(i8, I8),
+        ColumnType::I16 => get!(i16, I16),
+        ColumnType::I32 => get!(i32, I32),
+        ColumnType::I64 => get!(i64, I64),
+        ColumnType::U8 => get!(u8, U8),
+        ColumnType::U16 => get!(u16, U16),
+        ColumnType::U32 => get!(u32, U32),
+        ColumnType::U64 => get!(u64, U64),
+        ColumnType::F32 => get!(f32, F32),
+        ColumnType::F64 => get!(f64, F64),
+        ColumnType::Decimal { .. } => get!(Decimal, Decimal),
+        ColumnType::String => get!(Text, String),
+        ColumnType::Bytes => get!(Bytes, Bytes),
+        ColumnType::Date => get!(Date, Date),
+        ColumnType::Time => get!(Time, Time),
+        ColumnType::Timestamp => get!(Timestamp, Timestamp),
+        ColumnType::Duration => get!(Duration, Duration),
+        ColumnType::Uuid(_) => get!(Uuid, Uuid),
+        ColumnType::Ulid => get!(Ulid, Ulid),
+        ColumnType::Vector(_) => get!(Vector, Vector),
+        ColumnType::Json => get!(JsonDocument, Json),
+    }
+    .unwrap_or(Value::Null)
+}
+
 /// The text, bytes or vector a value borrows, if it borrows one.
 fn borrowed<'v>(value: &'v Value<'_>) -> Option<&'v [u8]> {
     match value {
@@ -218,7 +263,8 @@ fn borrowed<'v>(value: &'v Value<'_>) -> Option<&'v [u8]> {
 
 /// AC-PY1 and AC-PY2 on `row`: each column of `projection`, whose live columns in schema order are `schema`, gives
 /// what reading the column by its position gives, null included, borrowing the same text, bytes and vectors; and a
-/// `string` column prepared as bytes gives its bytes.
+/// `string` column prepared as bytes gives its bytes. With AC-LT1 and AC-LT3 of the typed reads PRD: the same by
+/// position in the projection's list, as `T` and `Option<T>`.
 fn reads_as_by_position(
     projection: &Projection<'_>,
     names: &[&str],
@@ -231,9 +277,17 @@ fn reads_as_by_position(
         let by_position = row.value(position).unwrap();
         let projected = read(projection, &bound, at, schema[position].1);
         assert_eq!(projected, by_position, "column {name}");
+        let typed = read_by_position(&bound, at, schema[position].1);
+        assert_eq!(typed, by_position, "column {name} by position");
         if let Some(bytes) = borrowed(&by_position) {
             let projected = borrowed(&projected).expect("borrowed as by its position");
             assert_eq!(projected.as_ptr(), bytes.as_ptr(), "column {name}: no copy");
+            let typed = borrowed(&typed).expect("borrowed by position");
+            assert_eq!(
+                typed.as_ptr(),
+                bytes.as_ptr(),
+                "column {name}: no copy by position"
+            );
         }
         if schema[position].1 == ColumnType::String {
             let as_bytes = bound.get(&projection.column::<TextBytes>(at).unwrap());
@@ -243,6 +297,8 @@ fn reads_as_by_position(
                 text.as_deref().map(str::as_bytes),
                 "column {name} as bytes"
             );
+            let by_position = bound.get::<Option<TextBytes>>(at).unwrap();
+            assert_eq!(by_position, as_bytes, "column {name} as bytes by position");
         }
     }
 }
@@ -1266,7 +1322,8 @@ fn ac_py8_the_store_keeps_at_most_1024_projections() {
 }
 
 /// AC-PY10: a copied row, read after the next change of its transaction, gives what reading its columns by position
-/// gives, and its text and bytes outlive the copied row; bound to a projection of another schema it fails.
+/// gives, and its text and bytes outlive the copied row; bound to a projection of another schema it fails. With AC-LT3
+/// of the typed reads PRD: also read by position.
 #[test]
 fn ac_py10_a_copied_row_reads_its_own_copies() {
     stores(|store, _| {
@@ -1283,16 +1340,22 @@ fn ac_py10_a_copied_row_reads_its_own_copies() {
         let name = projection.column::<Text>(0).unwrap();
         let id = projection.column::<i64>(1).unwrap();
         let bytes = projection.column::<TextBytes>(0).unwrap();
-        let (text, raw) = {
+        let (text, raw, at_text, at_raw) = {
             let bound = projection.bind(&copied).unwrap();
             assert_eq!(bound.get(&id), copied.i64(0));
             assert_eq!(bound.get(&name), copied.text(1));
-            (bound.get(&name).unwrap(), bound.get(&bytes).unwrap())
+            assert_eq!(bound.get::<i64>(1).ok(), copied.i64(0));
+            (
+                bound.get(&name).unwrap(),
+                bound.get(&bytes).unwrap(),
+                bound.get::<Text>(0).unwrap(),
+                bound.get::<Option<TextBytes>>(0).unwrap().unwrap(),
+            )
         };
         drop(copied);
         assert_eq!(
-            (&*text, &*raw),
-            ("n2", &b"n2"[..]),
+            (&*text, &*raw, &*at_text, &*at_raw),
+            ("n2", &b"n2"[..], "n2", &b"n2"[..]),
             "they outlive the copied row"
         );
         let copied = write
@@ -1333,4 +1396,91 @@ fn ac_py12_a_reopened_store_reads_with_projections() {
         .chain(values.iter().map(|(name, _)| *name))
         .collect();
     check_lists!(read, table, [&names[..]]);
+}
+
+/// The data of a typed read that failed, which must be of the class misuse (LT4 of the typed reads PRD).
+fn column_read(error: Error) -> ColumnRead {
+    assert_eq!(error.kind(), ErrorKind::Misuse, "{error}");
+    match error {
+        Error::ColumnRead(read) => *read,
+        other => panic!("not a column read: {other}"),
+    }
+}
+
+/// The data of a read of `column`, of type `found`, as `requested`.
+fn other_type(column: &str, requested: &str, found: &str) -> ColumnRead {
+    ColumnRead::OtherType {
+        column: column.into(),
+        requested: requested.into(),
+        found: found.into(),
+    }
+}
+
+/// AC-LT4 of the typed reads PRD, on a row bound to a projection in a write transaction: a position past the list
+/// (as `T` and as `Option<T>`), another type (an `i32` as `i64`, a JSON as text, `bytes` as text, also as `Option` and
+/// over a null) and a null as `T` fail with misuse and their data, in the order of LT4; then the other columns read and
+/// the transaction commits.
+#[test]
+fn ac_lt4_a_typed_read_by_position_fails_with_misuse() {
+    stores(|store, _| {
+        let schema = Schema::new(
+            vec![
+                Column::new("id", ColumnType::I64).not_null(),
+                Column::new("n", ColumnType::I32),
+                Column::new("doc", ColumnType::Json),
+                Column::new("raw", ColumnType::Bytes),
+            ],
+            &["id"],
+        );
+        let mut write = store.write().unwrap();
+        let table = write
+            .open_table_with("t", TableMode::CreateNew(&schema))
+            .unwrap();
+        let row = [
+            ("id", Value::I64(1)),
+            ("doc", Value::Json(Json::new("{\"a\":1}"))),
+            ("raw", Value::Bytes(vec![1, 2].into())),
+        ];
+        write.insert_row(&table, &row).unwrap();
+        let projection = write
+            .projection(&table, &["raw", "n", "doc", "id"])
+            .unwrap();
+        let read = write.get_row(&table, &[Value::I64(1)]).unwrap().unwrap();
+        let bound = projection.bind(&read).unwrap();
+        let out = ColumnRead::OutOfRange {
+            position: 4,
+            columns: 4,
+        };
+        assert_eq!(column_read(bound.get::<i64>(4).unwrap_err()), out);
+        assert_eq!(column_read(bound.get::<Option<i64>>(4).unwrap_err()), out);
+        let wrong = other_type("n", "i64", "i32");
+        assert_eq!(column_read(bound.get::<i64>(1).unwrap_err()), wrong);
+        assert_eq!(column_read(bound.get::<Option<i64>>(1).unwrap_err()), wrong);
+        let json = other_type("doc", "string", "json");
+        assert_eq!(column_read(bound.get::<Text>(2).unwrap_err()), json);
+        let bytes = other_type("raw", "string", "bytes");
+        assert_eq!(
+            column_read(bound.get::<Option<Text>>(0).unwrap_err()),
+            bytes
+        );
+        let null = ColumnRead::Null {
+            column: "n".into(),
+            requested: "i32".into(),
+        };
+        let error = bound.get::<i32>(1).unwrap_err();
+        assert!(
+            error.to_string().contains("column n is null, read as i32"),
+            "{error}"
+        );
+        assert_eq!(column_read(error), null);
+        assert_eq!(bound.get::<Option<i32>>(1).unwrap(), None);
+        assert_eq!(bound.get::<i64>(3).unwrap(), 1);
+        assert_eq!(&*bound.get::<Bytes>(0).unwrap(), &[1, 2]);
+        drop(read);
+        write.insert_row(&table, &[("id", Value::I64(2))]).unwrap();
+        write.commit().unwrap();
+        let read = store.read().unwrap();
+        let table = read.open_table("t").unwrap();
+        assert_eq!(read.row_count(&table).unwrap(), 2, "the write committed");
+    });
 }

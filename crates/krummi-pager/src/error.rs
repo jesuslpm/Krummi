@@ -433,6 +433,28 @@ pub enum Error {
     /// An error of a query: of its document, its statement or its execution, with the data of the error object of
     /// the queries (CS10 of the queries PRD); its class is [`QueryError::class`].
     Query(Box<QueryError>),
+    /// See [`ErrorKind::Misuse`]: a column of a row read as a type, by its position or with a prepared column of a
+    /// statement, that the row cannot give (LT4 and LT5 of the typed reads PRD).
+    ColumnRead(Box<ColumnRead>),
+}
+
+/// What a typed read of a column could not do (LT4 of the typed reads PRD), the data of an [`Error::ColumnRead`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ColumnRead {
+    /// A position past the columns, of which there are `columns`.
+    OutOfRange { position: usize, columns: usize },
+    /// The column `column` read as `requested`, a type other than its own, `found`.
+    OtherType {
+        column: Box<str>,
+        requested: Box<str>,
+        found: Box<str>,
+    },
+    /// A null value of the column `column` read as `requested`, a type without nulls.
+    Null {
+        column: Box<str>,
+        requested: Box<str>,
+    },
 }
 
 impl Error {
@@ -462,6 +484,7 @@ impl Error {
             }
             Error::InvalidSchema { .. } => ErrorKind::InvalidSchema,
             Error::Query(query) => query.class,
+            Error::ColumnRead(_) => ErrorKind::Misuse,
         }
     }
 
@@ -637,6 +660,7 @@ impl Error {
                 index: index.clone(),
             },
             Error::Query(query) => Error::Query(Box::new(query.duplicate())),
+            Error::ColumnRead(read) => Error::ColumnRead(read.clone()),
         }
     }
 
@@ -867,6 +891,20 @@ impl fmt::Display for Error {
                 write!(f, " of {}: {text}", store_name(folder))
             }
             Error::Query(query) => fmt::Display::fmt(query, f),
+            Error::ColumnRead(read) => match &**read {
+                ColumnRead::OutOfRange { position, columns } => write!(
+                    f,
+                    "misuse: position {position} is past the {columns} columns of the row"
+                ),
+                ColumnRead::OtherType {
+                    column,
+                    requested,
+                    found,
+                } => write!(f, "misuse: column {column} is {found}, read as {requested}"),
+                ColumnRead::Null { column, requested } => {
+                    write!(f, "misuse: column {column} is null, read as {requested}")
+                }
+            },
         }
     }
 }

@@ -6,8 +6,10 @@
 //! (PY1), and stays tied to the table and the schema that opening sees. From it, a [`ProjectedColumn`] is obtained for
 //! each position of the list with the type it is read as (PY2, [`ReadAs`]); a row read by key or scanned, or a copied
 //! row, is bound to the projection and read column by column with them (PY3), with the same values as reading the
-//! column by its position. The store keeps up to [`MAX_PROJECTIONS`] projections in memory, shared by all its
-//! transactions and threads, until it closes (PY5).
+//! column by its position. A bound row is also read by the position of a column in the list, asking for its type,
+//! `get::<T>(at)`, which fails with a null, or `get::<Option<T>>(at)` (LT3 and LT4 of the typed reads PRD). The store
+//! keeps up to [`MAX_PROJECTIONS`] projections in memory, shared by all its transactions and threads, until it closes
+//! (PY5).
 //!
 //! ```
 //! use krummi::table::projection::Text;
@@ -35,6 +37,9 @@
 //! let row = projection.bind(&row)?;
 //! assert_eq!(row.get(&name).as_deref(), Some("one"));
 //! assert_eq!(row.get(&id), Some(1));
+//! // By position in the list, with the null in the type:
+//! assert_eq!(row.get::<i64>(1)?, 1);
+//! assert_eq!(row.get::<Option<Text>>(0)?.as_deref(), Some("one"));
 //! # Ok::<(), krummi::Error>(())
 //! ```
 //!
@@ -62,7 +67,7 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use krummi_pager::{Error, Result, SchemaDifference, ValueRule};
+use krummi_pager::{ColumnRead, Error, Result, SchemaDifference, ValueRule};
 
 use super::catalog::{ReadTable, WriteTable};
 use super::json::Json;
@@ -472,17 +477,26 @@ impl<'s> Projection<'s> {
     }
 }
 
-impl<'t> ProjectedRow<'_, 't> {
-    /// The value of `column` in the row, or `None` for a null (PY3): the value reading the column by its position
-    /// gives, as `T`. Panics if `column` is of another projection, or of the same columns in another order: a fault
-    /// of the program.
+impl<'p, 't> ProjectedRow<'p, 't> {
+    /// A column of the row, read as a type (LT1 of the typed reads PRD): `index` is a position of the projection's
+    /// list with the type asked for, `get::<T>(at)` or `get::<Option<T>>(at)` ([`Positional`]), or a prepared column,
+    /// `get(&column)`.
+    ///
+    /// By position, `T` gives the value and `Option<T>` also `None` for a null (LT3); a position past the list, a type
+    /// that is not the column's (a `string` is also read as [`TextBytes`]) and a null read as `T` fail, in that order,
+    /// with [`Error::ColumnRead`], of the class misuse, without effect (LT4). With a prepared column it gives the value
+    /// or `None` for a null (PY3), and panics if the column is of another projection, or of the same columns in
+    /// another order: a fault of the program.
     #[inline]
-    pub fn get<T: ReadAs>(&self, column: &ProjectedColumn<T>) -> Option<T::Output<'t>> {
-        let list = &self.prepared.key;
-        if !Arc::ptr_eq(&column.key, list) && *column.key != **list {
-            panic!("the prepared column is of another projection");
-        }
-        let planned = &self.plan[column.at];
+    pub fn get<W: Typed>(&self, index: impl ColumnIndex<'t, Self, W>) -> W::Output<'t> {
+        index.read(self)
+    }
+
+    /// The value of the column at `at` of the projection's list as `T`, a type that column accepts, or `None` for a
+    /// null.
+    #[inline]
+    fn read<T: ReadAs>(&self, at: usize) -> Option<T::Output<'t>> {
+        let planned = &self.plan[at];
         let ty = &planned.ty;
         let value = match self.row {
             Bound::Row {
@@ -511,6 +525,26 @@ impl<'t> ProjectedRow<'_, 't> {
             Value::Null => None,
             value => Some(T::value(value)),
         }
+    }
+
+    /// The value of the column at `at` of the projection's list as `W`, by position (LT3, LT4).
+    #[inline]
+    fn by_position<W: Positional>(&self, at: usize) -> W::Output<'t> {
+        let positions = &self.prepared.key.positions;
+        let Some(&position) = positions.get(at) else {
+            return W::fail(out_of_range(at, positions.len()));
+        };
+        let column = &self.prepared.reader.columns[position];
+        if !<W::Read as ReadAs>::accepts(&column.ty) {
+            return W::fail(other_type(
+                &column.name,
+                <W::Read as ReadAs>::NAME,
+                &column.ty,
+            ));
+        }
+        W::finish(self.read::<W::Read>(at), || {
+            null(&column.name, <W::Read as ReadAs>::NAME)
+        })
     }
 
     /// The value of the column at `at` in the projection's list, as [`TableRow::value`] reads it by its position.
@@ -664,8 +698,134 @@ fn prepare<'s>(
     })
 }
 
-mod sealed {
+pub(crate) mod sealed {
     pub trait Sealed {}
+    pub trait Index {}
+}
+
+/// What a typed read of a column asks for (LT1 of the typed reads PRD): a type by position, `T` or `Option<T>`
+/// ([`Positional`]), or the type of a prepared column ([`ByColumn`]); `Output` is what the read gives.
+pub trait Typed: sealed::Sealed {
+    type Output<'t>;
+}
+
+/// A type read by position (LT3 of the typed reads PRD): `T`, a [`ReadAs`] type, gives its value and fails with a
+/// null; `Option<T>` gives `None` for a null. Both fail as [`Error::ColumnRead`] says.
+pub trait Positional: Typed {
+    /// The type the column is read as.
+    #[doc(hidden)]
+    type Read: ReadAs;
+    /// What the read gives for `value`, the column's value or `None` for a null, which `null` makes an error of.
+    #[doc(hidden)]
+    fn finish<'t>(
+        value: Option<<Self::Read as ReadAs>::Output<'t>>,
+        null: impl FnOnce() -> Error,
+    ) -> Self::Output<'t>;
+    /// The read failing with `error`.
+    #[doc(hidden)]
+    fn fail<'t>(error: Error) -> Self::Output<'t>;
+}
+
+impl<T: ReadAs> Typed for T {
+    type Output<'t> = Result<T::Output<'t>>;
+}
+
+impl<T: ReadAs> Positional for T {
+    type Read = T;
+
+    #[inline]
+    fn finish<'t>(value: Option<T::Output<'t>>, null: impl FnOnce() -> Error) -> Self::Output<'t> {
+        value.ok_or_else(null)
+    }
+
+    #[inline]
+    fn fail<'t>(error: Error) -> Self::Output<'t> {
+        Err(error)
+    }
+}
+
+impl<T: ReadAs> sealed::Sealed for Option<T> {}
+
+impl<T: ReadAs> Typed for Option<T> {
+    type Output<'t> = Result<Option<T::Output<'t>>>;
+}
+
+impl<T: ReadAs> Positional for Option<T> {
+    type Read = T;
+
+    #[inline]
+    fn finish<'t>(value: Option<T::Output<'t>>, _: impl FnOnce() -> Error) -> Self::Output<'t> {
+        Ok(value)
+    }
+
+    #[inline]
+    fn fail<'t>(error: Error) -> Self::Output<'t> {
+        Err(error)
+    }
+}
+
+/// The type of a prepared column, read as its value or `None` for a null (PY3): what `get(&column)` asks for.
+pub struct ByColumn<T: ReadAs>(PhantomData<fn() -> T>);
+
+impl<T: ReadAs> sealed::Sealed for ByColumn<T> {}
+
+impl<T: ReadAs> Typed for ByColumn<T> {
+    type Output<'t> = Option<T::Output<'t>>;
+}
+
+/// What a typed read of a row `R` reads (LT1 of the typed reads PRD): a position or a prepared column, giving `W`'s
+/// output for `'o`.
+pub trait ColumnIndex<'o, R: ?Sized, W: Typed>: sealed::Index {
+    #[doc(hidden)]
+    fn read(self, row: &R) -> W::Output<'o>;
+}
+
+impl sealed::Index for usize {}
+
+impl<'t, W: Positional> ColumnIndex<'t, ProjectedRow<'_, 't>, W> for usize {
+    #[inline]
+    fn read(self, row: &ProjectedRow<'_, 't>) -> W::Output<'t> {
+        row.by_position::<W>(self)
+    }
+}
+
+impl<T: ReadAs> sealed::Index for &ProjectedColumn<T> {}
+
+impl<'t, T: ReadAs> ColumnIndex<'t, ProjectedRow<'_, 't>, ByColumn<T>> for &ProjectedColumn<T> {
+    #[inline]
+    fn read(self, row: &ProjectedRow<'_, 't>) -> Option<T::Output<'t>> {
+        let list = &row.prepared.key;
+        if !Arc::ptr_eq(&self.key, list) && *self.key != **list {
+            panic!("the prepared column is of another projection");
+        }
+        row.read::<T>(self.at)
+    }
+}
+
+/// The error of a typed read of a position past the `columns` columns of a row (LT4 of the typed reads PRD).
+#[cold]
+pub(crate) fn out_of_range(position: usize, columns: usize) -> Error {
+    Error::ColumnRead(Box::new(ColumnRead::OutOfRange { position, columns }))
+}
+
+/// The error of a typed read of the column `column`, of type `found`, as `requested` (LT4 of the typed reads PRD).
+#[cold]
+pub(crate) fn other_type(column: &str, requested: &str, found: &ColumnType) -> Error {
+    Error::ColumnRead(Box::new(ColumnRead::OtherType {
+        column: column.into(),
+        requested: requested.into(),
+        found: found.to_string().into(),
+    }))
+}
+
+/// The error of a typed read of a null of the column `column` as `requested`, a type without nulls (LT4 of the typed
+/// reads PRD).
+#[cold]
+pub(crate) fn null(column: &str, requested: &str) -> Error {
+    Error::ColumnRead(Box::new(ColumnRead::Null {
+        column: column.into(),
+        requested: requested.into(),
+    }))
 }
 
 /// A type a column is read as, with a [`ProjectedColumn`] or a typed read of [`TableRow`] (PY2): the column's Rust
