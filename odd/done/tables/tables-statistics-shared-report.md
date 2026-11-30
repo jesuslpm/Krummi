@@ -1,7 +1,7 @@
 # Estadísticas compartidas por todo el almacén: verificadas, en la rama sin fusionar
 
 Informe de cierre de `tables-statistics-shared` (2026-11-30). Enfoque de ejecución: ODD.
-Fuente de producto: [tables-statistics-shared.prd.md](../../docs/prd/krummi/tables/tables-statistics-shared.prd.md)
+Fuente de producto: [tables-statistics-shared.prd.md](../../../docs/prd/krummi/tables/tables-statistics-shared.prd.md)
 (EC1–EC9). Documento de ejecución: [tables-statistics-shared.md](tables-statistics-shared.md).
 
 Rama `feat/queries-single-table` del worktree `C:\wt\krummi-queries-single-table`, sin fusionar en `main` y sin subir.
@@ -32,9 +32,9 @@ este informe.
   - **RDD:** cinco revisiones aprobadas (sección *Revisiones RDD*).
   - **Revisión cruzada de Codex:** seis rondas sobre `13d7898..HEAD`. En la ronda 5 aprobó: R1–R4 verificados
     resueltos, sin preguntas de producto. La ronda 6 aprobó la corrección posterior.
-  - Documentos: [informe](../../docs/reviews/tables-statistics-shared/2026-11-29-code.md),
-    [seguimientos](../../docs/reviews/tables-statistics-shared/2026-11-29-code-06.md) (`-02` a `-06`) y
-    [resoluciones](../../docs/reviews/tables-statistics-shared/2026-11-29-code-resolutions.md).
+  - Documentos: [informe](../../../docs/reviews/tables-statistics-shared/2026-11-29-code.md),
+    [seguimientos](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-06.md) (`-02` a `-06`) y
+    [resoluciones](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-resolutions.md).
 - **Hallazgos corregidos por el camino:**
   - **Verificador:** una lectura que se desenrollaba dejaba esperando a sus esperadores. El guardia `Unwinding` lo
     corrige (`2667c62`).
@@ -80,7 +80,7 @@ N11 compara W1–W32 de una sola carga contra la base `9179f5f` (`scripts/bench/
 base, con medianas.
 
 - **Una ronda de W1–W32 en `a2d24cd`:**
-  - Windows: [work/ab-windows.md](../../work/ab-windows.md).
+  - Windows: [work/ab-windows.md](../../../work/ab-windows.md).
   - Linux: `work/runner/20261129T175515.991Z-a2d24cd8c645-run`.
 - **Diez rondas de las cargas fuera de ±3 % y de W23–W32 en `a2d24cd`:**
   - Windows: entre 0,953 (W1) y 1,045 (W31).
@@ -88,7 +88,7 @@ base, con medianas.
   - W10 es una carga solo de árboles que el cambio no alcanza, con 1,042 en Windows: ruido.
 - **W23–W32 en `06d7fda`:**
   - Linux, una ronda: entre 0,985 y 1,039.
-  - Windows, cinco rondas ([work/ab-windows-final.md](../../work/ab-windows-final.md)): entre 0,944 (W27) y 1,042
+  - Windows, cinco rondas ([work/ab-windows-final.md](../../../work/ab-windows-final.md)): entre 0,944 (W27) y 1,042
     (W31). La ronda única previa daba hasta 0,925 en W29; con cinco rondas, W29 queda en 0,998.
   - W27 es una lectura por clave que el cambio no alcanza. Ninguna de sus rondas de la rama es más lenta que la más
     lenta de la base: ruido.

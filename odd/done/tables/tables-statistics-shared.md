@@ -1,6 +1,6 @@
 # tables-statistics-shared — execution
 
-Objective: implement the PRD [tables-statistics-shared.prd.md](../../docs/prd/krummi/tables/tables-statistics-shared.prd.md)
+Objective: implement the PRD [tables-statistics-shared.prd.md](../../../docs/prd/krummi/tables/tables-statistics-shared.prd.md)
 (statistics shared by the whole store). Branch `feat/queries-single-table`, base `13d7898`. Delivery: `ask-on-risk`, local
 work-unit commits only. Runner: `cargo test --workspace`; Linux through `scripts/runner/Invoke-Linux.ps1`.
 
@@ -118,8 +118,8 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   per execution 271,468 rows/s (base 149,733, ×1.81), with every execution in one read 478,653 (base 461,728); W33/W26
   0.60, W34/W27 0.32, W35/W32 0.83 (base 0.84), the covered query 774,858 (base 779,652).
 - **L13** — Codex code review R1 of `13d7898..c0f02fe`
-  ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code.md),
-  [resolutions](../../docs/reviews/tables-statistics-shared/2026-11-29-code-resolutions.md)): `findings`, R1 blocker
+  ([report](../../../docs/reviews/tables-statistics-shared/2026-11-29-code.md),
+  [resolutions](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-resolutions.md)): `findings`, R1 blocker
   (a failed durable commit shared what it analyzed), R2 major (an equality of columns sampled again over its own
   statistics) and R3 major (no fallback when memory runs out while sharing), all reproduced with a failing test and
   fixed: `de3436c` (R1), `4b76bf2` (R2), `3b59690` (R3). Checks at `3b59690`: fmt and clippy clean, `cargo test
@@ -132,7 +132,7 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
   (`krummi-tx/src/transaction.rs:622-624`, E3), so nothing reads them before the wait succeeds.
   R3-late-share-emptied-untested (SUGGESTION): fixed, `3a492c73` adds the emptied table to
   `a_durable_commit_shares_late_behind_later_commits`.
-- **L15** — Codex follow-up R2 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-02.md)):
+- **L15** — Codex follow-up R2 ([report](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-02.md)):
   `findings`. R1 and R2 verified resolved, the L14 dismissal confirmed. R3 still open (the fallback copied and grew a
   map with no reservation), and R4 new, a regression of `de3436c` (a late durable share brought back statistics that a
   later emptying of an empty table removed, with equal counters). Both reproduced and fixed: `a7fee8e` (R4, the late
@@ -149,19 +149,19 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
 
   `3d16f8f` assessed medium, `under_budget`: it is pending for the last-slice review. Checks at `3d16f8f`: fmt and
   clippy clean, `cargo test --workspace` 1519/0/38.
-- **L17** — Codex follow-up R3 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-03.md)):
+- **L17** — Codex follow-up R3 ([report](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-03.md)):
   `findings`. R4 is verified resolved. R3 is still open: when both the sharing and the own map's reservation failed,
   the sample was lost. Fixed in `4bccad6`: the room for the own statistics is reserved before sharing, so a sharing that
   runs out of memory keeps the sample with no allocation. Checks at `4bccad6`: fmt and clippy clean, `cargo test
   --workspace` 1520/0/38.
-- **L18** — Codex follow-up R4 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-04.md)):
+- **L18** — Codex follow-up R4 ([report](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-04.md)):
   `findings`. R3 was still open: an early reservation that failed lost the sample, and a write skipped keeping a shared
   sample that was too small for it, a regression of `4bccad6`. Fixed in `877f36e`: the room for the own statistics is
   reserved before the sample and counted with the other samples in progress (`OwnStatistics`), so keeping a sample
   never allocates. Default taken (EC6, ST3): an estimate that cannot reserve that room fails with out of memory before
   sampling, the failure the parent PRD gives a sample without memory, and in a write it is the write's failure (T11).
   Checks at `877f36e`: fmt and clippy clean, `cargo test --workspace` 1521/0/38.
-- **L19** — Codex follow-up R5 ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-05.md)):
+- **L19** — Codex follow-up R5 ([report](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-05.md)):
   `approved`, R3 verified resolved, no open findings and no product questions. The loop ends after five rounds, with R1
   to R4 verified resolved.
 - **L20** — Last-slice RDD review of `e941738..5df733c` (lineage `review-e5b9826978bf6d42`), risk medium, consent
@@ -173,13 +173,13 @@ Routes: inline, no Writer trigger (one behavior, one edit surface).
     `ac_ec6_a_write_without_room_to_keep_a_sample_fails` (out of memory, no sample, the commit fails).
   - R3-concurrent-room-untested (SUGGESTION): left as a follow-up. The accounting of two rooms at once is pinned by
     `ac_ec6_a_sample_keeps_its_room_before_sharing`, and the race between two threads by Codex's probe in
-    [round 5](../../docs/reviews/tables-statistics-shared/2026-11-29-code-05.md).
+    [round 5](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-05.md).
 - **L21** — Checks at `251c4e6`: fmt and clippy clean, `cargo test --workspace` 1522/0/38. RDD review of
   `5df733c..87f8845` (lineage `review-e5c23b6b99eda916`), risk medium, consent granted, lenses resilience and
   reliability: approved and acknowledged. Its one finding, R3-row-count-first-untested (SUGGESTION, no test makes a
   write's row count fail), is left as a follow-up: that count reads the write's live state, which has no fault hook.
   Codex follow-up R6 over `7881209..87f8845`
-  ([report](../../docs/reviews/tables-statistics-shared/2026-11-29-code-06.md)): `approved`.
+  ([report](../../../docs/reviews/tables-statistics-shared/2026-11-29-code-06.md)): `approved`.
 - **L22** — The fixes after `a2d24cd` change the sampling and the durable commit, so EC9 and the table loads are
   measured again at the final commit, one round of W23–W32 on each machine and `query_overhead --completa` on Linux.
 - **L23** — Final measurements at `06d7fda` (the code of `251c4e6`).
