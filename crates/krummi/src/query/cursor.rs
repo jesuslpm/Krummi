@@ -254,8 +254,9 @@ impl<'t> Cursor<'t> {
                     skip,
                     remaining,
                 } => {
-                    // Each row is read into the row at its place in the previous batch, while there is one, so that
-                    // a table row takes that one's place without building another (`Source::next_into`).
+                    // Each row is read in its place in the batch (`Source::next_into`): into the row of the previous
+                    // batch there, whose place a table row takes without building another, or into an empty place,
+                    // so that no row moves.
                     let mut filled = 0;
                     let mut more = true;
                     while filled < self.batch_rows {
@@ -263,13 +264,10 @@ impl<'t> Cursor<'t> {
                             more = false;
                             break;
                         }
-                        let found = match self.rows.get_mut(filled) {
-                            Some(slot) => source.next_into(&mut self.control, slot),
-                            None => source
-                                .next(&mut self.control)
-                                .map(|row| row.map(|row| self.rows.push(row)).is_some()),
-                        };
-                        if !found? {
+                        if filled == self.rows.len() {
+                            self.rows.push(RawRow::Owned(Vec::new()));
+                        }
+                        if !source.next_into(&mut self.control, &mut self.rows[filled])? {
                             more = false;
                             break;
                         }
