@@ -179,6 +179,9 @@ En este documento, un **árbol** es una colección con nombre de entradas ordena
 - *B3: las secuencias comparten el catálogo como las tablas; la lista de tipos de árbol no cambia (E14).*
 - *B7: la precedencia de E17 de 7.1 vale para las operaciones de tablas y secuencias.*
 
+*Anotación del 2026-11-30 desde la lectura tipada ([queries-typed-rows.prd.md](../queries/queries-typed-rows.prd.md), LT4, LT5): B7: los
+usos incorrectos de la lectura tipada de las filas son errores de validación pública: no invalidan la transacción.*
+
 ### Estado de partida
 
 Verificado el 2026-10-24 en el código y en la referencia de Voron que recoge el padre:

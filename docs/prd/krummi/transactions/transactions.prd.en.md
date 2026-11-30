@@ -134,6 +134,10 @@ reads end.*
 *Annotation of 2026-11-28 from the single-table queries ([queries-single-table.prd.md](../queries/queries-single-table.prd.md), CU19;
 Spanish authoritative): T4: the timeout class also covers the expired deadline of a query execution.*
 
+*Annotation of 2026-11-30 from the typed reads ([queries-typed-rows.prd.md](../queries/queries-typed-rows.prd.md), LT4, LT5; Spanish
+authoritative): T11: the misuse errors of the typed reads of rows are not internal misuses: they do not invalidate
+the transaction, which can commit.*
+
 ### Starting state
 
 Verified on 2026-10-22:

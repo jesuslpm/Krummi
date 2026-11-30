@@ -69,6 +69,12 @@ authoritative): whether module 17's queries use the projections is fixed by 17.1
 *Annotation of 2026-11-28 from the single-table queries ([queries-single-table.prd.md](../queries/queries-single-table.prd.md), CU13;
 Spanish authoritative): queries do not take any of the projections the store keeps for the application (PY5).*
 
+*Annotation of 2026-11-30 from the typed reads ([queries-typed-rows.prd.md](../queries/queries-typed-rows.prd.md), LT1–LT4, LT10; Spanish
+authoritative): PY2, PY3, *Validations and messages* and *Out of scope*: a row bound to a projection is also read by
+position, with the null in the type (`T` fails on a null, `Option<T>` gives `None`) and the misuse errors of LT4;
+prepared columns do not change. PY7: W33 to W35 read their rows with prepared columns of their statement, obtained
+outside the measured time with the statement.*
+
 ### Starting state
 
 - A row that is read or traversed is read column by column, by the name or the position of the column among the live

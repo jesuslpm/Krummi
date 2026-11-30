@@ -135,6 +135,10 @@ K7 y Salida: tres cargas nuevas con umbral, W33 `consulta-lecturas`, W34 `consul
 dicen `no aplica`, y «Krummi cumple N de 32 umbrales» pasa a contar 35. K4 y K11: empiezan en el almacén de su
 referencia y su ejecución reducida tiene las cantidades de esa referencia.*
 
+*Anotación del 2026-11-30 desde la lectura tipada ([queries-typed-rows.prd.md](../queries/queries-typed-rows.prd.md), LT10): K7: W33 a W35
+leen sus filas con columnas preparadas de su sentencia, como W26 y W27 con una proyección, pero las obtienen fuera
+del tiempo medido, con la sentencia.*
+
 ### Estado de partida
 
 Verificado el 2026-11-03 en el repositorio y en las fuentes públicas de cada motor:

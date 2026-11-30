@@ -46,6 +46,12 @@ fija lo que la celda *Fija* de 17.1 le encarga. El estado de partida técnico so
 | CU23 | **Pruebas**: AC-CS1 con 10.000 consultas generadas con la semilla 17, escrita en la prueba; el fuzzing de AC-CS3 es una prueba de propiedades con 100.000 documentos mutados, que fija por número de casos lo que el padre pedía por tiempo; AC-CS7 y AC-CU9 simulan versiones con un gancho de pruebas que cambia la versión del lector; AC-CU17 detiene el muestreo con el gancho de 7.3 (AC-N8); AC-CU8 altera el desbordamiento con un gancho de pruebas. |
 | CU24 | **Diferencias con el diseño**: frente al documento 11, `count` y `offset` son `u64` (su ejemplo usaba `u32`); las fechas e instantes solo tienen la forma de los años 0001 a 9999 y `duration` el dominio de E8, no el de un `i64`; un `string` o unos `bytes` se aceptan de cualquier tamaño, no solo hasta el máximo de su columna (CU6); las claves de orden llevan `nulls`; un parámetro no usado es un error; y hay un quinto tipo de documento, `store/1` (cambia CS3, que decía cuatro). Frente al documento 4, la API fluida no normaliza (CU7). |
 
+*Anotación del 2026-11-30 desde la lectura tipada ([queries-typed-rows.prd.md](queries-typed-rows.prd.md)): CU9: la sentencia
+describe también las columnas de su resultado, como el cursor, con el resultado de su último enlace (LT5). CU15 y
+*Salida*: las filas de un lote se leen también como tipos de Rust, por posición o con columnas preparadas de la
+sentencia (LT1–LT6). *Validaciones y mensajes*: las situaciones de uso incorrecto de LT4 y LT5. CU22: W33 a W35 leen
+sus filas con columnas preparadas de su sentencia (LT10).*
+
 ### Formas de los valores
 
 | Tipo | Forma que escribe Krummi | También acepta | Rechaza (todo lo demás; por ejemplo) |

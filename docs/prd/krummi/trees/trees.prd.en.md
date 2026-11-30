@@ -176,6 +176,10 @@ their name and their type; and the **type** of a tree is normal, multi-value or 
 - *B3: sequences share the catalog like tables; the list of tree types does not change (E14).*
 - *B7: the precedence of E17 of 7.1 applies to table and sequence operations.*
 
+*Annotation of 2026-11-30 from the typed reads ([queries-typed-rows.prd.md](../queries/queries-typed-rows.prd.md), LT4, LT5; Spanish
+authoritative): B7: the misuse errors of the typed reads of rows are public validation errors: they do not
+invalidate the transaction.*
+
 ### Starting state
 
 Verified on 2026-10-24 in the code and in the Voron reference collected by the parent:

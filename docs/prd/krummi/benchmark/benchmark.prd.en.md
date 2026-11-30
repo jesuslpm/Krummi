@@ -138,6 +138,10 @@ Spanish authoritative): K7 and Output: three new loads with a threshold, W33 `co
 against Voron; the other engines say `no aplica`, and "Krummi cumple N de 32 umbrales" counts 35. K4 and K11: they
 start from their reference's store and their reduced run has that reference's quantities.*
 
+*Annotation of 2026-11-30 from the typed reads ([queries-typed-rows.prd.md](../queries/queries-typed-rows.prd.md), LT10; Spanish
+authoritative): K7: W33 to W35 read their rows with prepared columns of their statement, like W26 and W27 with a
+projection, but obtain them outside the measured time, with the statement.*
+
 ### Starting state
 
 Verified on 2026-11-03 in the repository and in the public sources of each engine:

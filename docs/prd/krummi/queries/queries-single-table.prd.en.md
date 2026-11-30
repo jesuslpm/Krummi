@@ -50,6 +50,12 @@ except where this PRD declares otherwise (CU24). What changes or refines earlier
 | CU23 | **Tests**: AC-CS1 with 10,000 generated queries with seed 17, written in the test; the fuzzing of AC-CS3 is a property test with 100,000 mutated documents, which fixes by number of cases what the parent asked for by time; AC-CS7 and AC-CU9 simulate versions with a test hook that changes the reader's version; AC-CU17 stops the sampling with the hook of 7.3 (AC-N8); AC-CU8 alters the spilling with a test hook. |
 | CU24 | **Differences with the design**: compared with document 11, `count` and `offset` are `u64` (its example used `u32`); dates and instants only have the form of the years 0001 to 9999 and `duration` the domain of E8, not that of an `i64`; a `string` or some `bytes` are accepted of any size, not only up to the maximum of their column (CU6); the order keys carry `nulls`; an unused parameter is an error; and there is a fifth document type, `store/1` (it changes CS3, which said four). Compared with document 4, the fluent API does not normalize (CU7). |
 
+*Annotation of 2026-11-30 from the typed reads ([queries-typed-rows.prd.md](queries-typed-rows.prd.md); Spanish authoritative):
+CU9: the statement also describes the columns of its result, like the cursor, with the result of its last binding
+(LT5). CU15 and *Output*: the rows of a batch are also read as Rust types, by position or with prepared columns of
+the statement (LT1–LT6). *Validations and messages*: the misuse situations of LT4 and LT5. CU22: W33 to W35 read
+their rows with prepared columns of their statement (LT10).*
+
 ### Forms of values
 
 | Type | Form Krummi writes | Also accepts | Rejects (everything else; for example) |

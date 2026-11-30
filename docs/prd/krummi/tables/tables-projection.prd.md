@@ -64,6 +64,12 @@ módulo 17 fijarán si las usan»: lo fija 17.1 de las consultas.*
 *Anotación del 2026-11-28 desde las consultas de una tabla ([queries-single-table.prd.md](../queries/queries-single-table.prd.md), CU13):
 las consultas no ocupan las proyecciones que el almacén guarda para la aplicación (PY5).*
 
+*Anotación del 2026-11-30 desde la lectura tipada ([queries-typed-rows.prd.md](../queries/queries-typed-rows.prd.md), LT1–LT4, LT10):
+PY2, PY3, *Validaciones y mensajes* y *Fuera de alcance*: una fila ligada a una proyección se lee también por
+posición, con el nulo en el tipo (`T` falla con un nulo, `Option<T>` da `None`) y los errores de uso incorrecto de
+LT4; las columnas preparadas no cambian. PY7: W33 a W35 leen sus filas con columnas preparadas de su sentencia,
+obtenidas fuera del tiempo medido con la sentencia.*
+
 ### Estado de partida
 
 - Una fila leída o recorrida se lee columna a columna, por el nombre o la posición de la columna entre las columnas
