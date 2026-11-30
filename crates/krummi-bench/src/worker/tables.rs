@@ -290,14 +290,6 @@ pub(super) fn run(cx: &Context) -> Result<()> {
 const COLUMNS: usize = 6;
 /// The names of the columns of [`schema`], in their order.
 const COLUMN_NAMES: [&str; COLUMNS] = ["id", "n", "x", "ts", "flag", "name"];
-/// The position of `id` in [`COLUMN_NAMES`], the column the ranges of W34 start from.
-const ID_AT: usize = 0;
-/// The position of `ts` in [`COLUMN_NAMES`], the column the ranges of W35 start from.
-const TS_AT: usize = 3;
-const _: () = assert!(
-    matches!(COLUMN_NAMES[ID_AT].as_bytes(), b"id")
-        && matches!(COLUMN_NAMES[TS_AT].as_bytes(), b"ts")
-);
 
 /// The schema of the table of every table load, with its key of `kind`.
 fn schema(kind: KeyKind) -> Schema {

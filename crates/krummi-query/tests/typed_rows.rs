@@ -80,10 +80,47 @@ fn column_read(error: Error) -> ColumnRead {
     }
 }
 
-/// Reads every column of every row of `cursor` by position, as `T` and `Option<T>`, and checks that each gives the
-/// value [`Row::value`] gives, null included, borrowing the same text, bytes and vectors it borrows, and that a
-/// `string` is also read as its bytes (AC-LT1 to AC-LT3). Returns the rows read.
-fn check(cursor: &mut Cursor<'_>) -> usize {
+/// The value of the column at `at` of `row`, of type `ty`, read with a column of `statement` prepared as the type that
+/// reads `ty` (LT5), as a [`Value`]; [`Value::Null`] for a null.
+fn prepared<'c>(statement: &Statement, row: &Row<'c, '_>, at: usize, ty: ColumnType) -> Value<'c> {
+    macro_rules! get {
+        ($read:ty, $variant:ident) => {
+            row.get(&statement.column::<$read>(at).unwrap())
+                .map(Value::$variant)
+        };
+    }
+    match ty {
+        ColumnType::Bool => get!(bool, Bool),
+        ColumnType::I8 => get!(i8, I8),
+        ColumnType::I16 => get!(i16, I16),
+        ColumnType::I32 => get!(i32, I32),
+        ColumnType::I64 => get!(i64, I64),
+        ColumnType::U8 => get!(u8, U8),
+        ColumnType::U16 => get!(u16, U16),
+        ColumnType::U32 => get!(u32, U32),
+        ColumnType::U64 => get!(u64, U64),
+        ColumnType::F32 => get!(f32, F32),
+        ColumnType::F64 => get!(f64, F64),
+        ColumnType::Decimal { .. } => get!(Decimal, Decimal),
+        ColumnType::String => get!(Text, String),
+        ColumnType::Bytes => get!(Bytes, Bytes),
+        ColumnType::Date => get!(Date, Date),
+        ColumnType::Time => get!(Time, Time),
+        ColumnType::Timestamp => get!(Timestamp, Timestamp),
+        ColumnType::Duration => get!(Duration, Duration),
+        ColumnType::Uuid(_) => get!(Uuid, Uuid),
+        ColumnType::Ulid => get!(Ulid, Ulid),
+        ColumnType::Vector(_) => get!(Vector, Vector),
+        ColumnType::Json => get!(JsonDocument, Json),
+    }
+    .unwrap_or(Value::Null)
+}
+
+/// Reads every column of every row of `cursor`, an execution of `statement`, by position, as `T` and `Option<T>`, and
+/// with a prepared column of `statement`, and checks that each gives the value [`Row::value`] gives, null included,
+/// borrowing the same text, bytes and vectors it borrows, and that a `string` is also read as its bytes (AC-LT1 to
+/// AC-LT3). Returns the rows read.
+fn check(statement: &Statement, cursor: &mut Cursor<'_>) -> usize {
     let types: Vec<_> = cursor.columns().iter().map(|c| c.ty).collect();
     let mut rows = 0;
     loop {
@@ -96,6 +133,8 @@ fn check(cursor: &mut Cursor<'_>) -> usize {
                 let dynamic = row.value(at).unwrap();
                 let value = typed(&row, at, *ty);
                 assert_eq!(value, dynamic, "column {at}");
+                let with_column = prepared(statement, &row, at, *ty);
+                assert_eq!(with_column, dynamic, "column {at}, prepared");
                 if let Some(bytes) = borrowed(&dynamic) {
                     let read = borrowed(&value).expect("borrowed as the dynamic value");
                     assert_eq!(
@@ -298,7 +337,7 @@ fn ac_lt1_every_column_reads_by_position_as_its_dynamic_value() {
     let mut cursor = statement
         .execute(&read, &statement.args(), &ExecuteOptions::default())
         .unwrap();
-    assert_eq!(check(&mut cursor), 4);
+    assert_eq!(check(&statement, &mut cursor), 4);
     for size in [1u32, 3] {
         let options = ExecuteOptions {
             batch_rows: Some(size),
@@ -307,7 +346,7 @@ fn ac_lt1_every_column_reads_by_position_as_its_dynamic_value() {
         let mut cursor = statement
             .execute(&read, &statement.args(), &options)
             .unwrap();
-        assert_eq!(check(&mut cursor), 4, "batches of {size}");
+        assert_eq!(check(&statement, &mut cursor), 4, "batches of {size}");
     }
     drop(cursor);
     drop(read);
@@ -323,7 +362,11 @@ fn ac_lt1_every_column_reads_by_position_as_its_dynamic_value() {
     let mut cursor = statement
         .execute(&write, &statement.args(), &ExecuteOptions::default())
         .unwrap();
-    assert_eq!(check(&mut cursor), 4, "in a write that changed a row");
+    assert_eq!(
+        check(&statement, &mut cursor),
+        4,
+        "in a write that changed a row"
+    );
 }
 
 /// AC-LT2 and AC-LT3: the entries of an index that covers the query (a key column, copied, and included columns,
@@ -349,7 +392,7 @@ fn ac_lt2_every_kind_of_row_reads_by_position() {
         let mut cursor = covered
             .execute_alternative(&read, &args, &options, alternative)
             .unwrap();
-        assert_eq!(check(&mut cursor), 4, "{}", path.description);
+        assert_eq!(check(&covered, &mut cursor), 4, "{}", path.description);
     }
     let sorted = prepare(
         &read,
@@ -358,7 +401,7 @@ fn ac_lt2_every_kind_of_row_reads_by_position() {
     let mut cursor = sorted
         .execute(&read, &sorted.args(), &ExecuteOptions::default())
         .unwrap();
-    assert_eq!(check(&mut cursor), 4, "sorted in memory");
+    assert_eq!(check(&sorted, &mut cursor), 4, "sorted in memory");
     for filter in ["-100", "100"] {
         let aggregates = prepare(
             &read,
@@ -379,7 +422,7 @@ fn ac_lt2_every_kind_of_row_reads_by_position() {
             .execute(&read, &args, &ExecuteOptions::default())
             .unwrap();
         assert_eq!(
-            check(&mut cursor),
+            check(&aggregates, &mut cursor),
             1,
             "aggregates over the rows from {filter}"
         );
@@ -430,7 +473,7 @@ fn ac_lt2_the_rows_of_a_spilled_sort_read_by_position() {
     let mut cursor = statement
         .execute(&read, &statement.args(), &options)
         .unwrap();
-    assert_eq!(check(&mut cursor), ROWS as usize);
+    assert_eq!(check(&statement, &mut cursor), ROWS as usize);
 }
 
 /// AC-LT4: by position, a position equal to the number of columns (as `T` and `Option<T>`), another type (an `i32` as
@@ -687,4 +730,199 @@ fn ac_lt5_a_prepared_column_of_a_statement_reads_its_rows() {
     );
     drop(cursor);
     write.commit().unwrap();
+}
+
+/// AC-LT1: a key of a `ulid`, a `uuid` in the SQL Server order, a `decimal`, a `date` and a `ci` text reads by position
+/// and with prepared columns as its dynamic values.
+#[test]
+fn ac_lt1_key_columns_of_every_kind_read_by_position() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let decimal = ColumnType::Decimal {
+        precision: 10,
+        scale: 2,
+    };
+    let schema = Schema::new(
+        vec![
+            Column::new("l", ColumnType::Ulid).not_null(),
+            Column::new("u", ColumnType::Uuid(UuidOrder::SqlServer)).not_null(),
+            Column::new("d", decimal).not_null(),
+            Column::new("day", ColumnType::Date).not_null(),
+            Column::new("name", ColumnType::String)
+                .not_null()
+                .with_collation(Collation::Ci),
+            Column::new("v", ColumnType::I32),
+        ],
+        &["l", "u", "d", "day", "name"],
+    );
+    let mut write = store.write().unwrap();
+    let table = write
+        .open_table_with("k", TableMode::CreateNew(&schema))
+        .unwrap();
+    for i in 0..5u8 {
+        let row = [
+            ("l", Value::Ulid(Ulid([i; 16]))),
+            ("u", Value::Uuid(Uuid([i + 1; 16]))),
+            (
+                "d",
+                Value::Decimal(Decimal {
+                    mantissa: i128::from(i) * 101 - 202,
+                    scale: 2,
+                }),
+            ),
+            ("day", Value::Date(19_000 + i32::from(i))),
+            ("name", support::s(&format!("Nombre {i}"))),
+            ("v", Value::I32(i32::from(i))),
+        ];
+        write.insert_row(&table, &row).unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let statement = prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"k","params":[],"root":{"op":"scan"}}"#,
+    );
+    let mut cursor = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .unwrap();
+    assert_eq!(check(&statement, &mut cursor), 5);
+}
+
+/// AC-LT4: a `string` read as `Bytes`, `bytes` read as `TextBytes`, an aggregate read as another type and an aggregate
+/// that is null over no rows read as `T` fail with misuse and the data of LT4, the aggregate named by its `as`.
+#[test]
+fn ac_lt4_text_bytes_and_aggregates_read_as_another_type_fail() {
+    let store = typed_store();
+    let read = store.read().unwrap();
+    let statement = prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"project","columns":["text_v","raw_v"],"input":{"op":"scan"}}}"#,
+    );
+    let mut cursor = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .unwrap();
+    let batch = cursor.next_batch().unwrap();
+    let row = batch.row(0).unwrap();
+    let other = |column: &str, requested: &str, found: &str| ColumnRead::OtherType {
+        column: column.into(),
+        requested: requested.into(),
+        found: found.into(),
+    };
+    assert_eq!(
+        column_read(row.get::<Bytes>(0).unwrap_err()),
+        other("text_v", "bytes", "string")
+    );
+    assert_eq!(
+        column_read(row.get::<TextBytes>(1).unwrap_err()),
+        other("raw_v", "string", "bytes")
+    );
+    let sum = prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"}],"root":{"op":"aggregate","aggregates":[{"fn":"sum","col":"i32_v","as":"s"}],"input":{"op":"filter","predicate":{"op":"ge","col":"i32_v","value":{"param":0}},"input":{"op":"scan"}}}}"#,
+    );
+    let mut args = sum.args();
+    args.set(0, Value::I32(1_000)).unwrap();
+    let mut cursor = sum
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    let batch = cursor.next_batch().unwrap();
+    let row = batch.row(0).unwrap();
+    assert_eq!(
+        column_read(row.get::<i32>(0).unwrap_err()),
+        other("s", "i32", "i64")
+    );
+    assert_eq!(
+        column_read(row.get::<i64>(0).unwrap_err()),
+        ColumnRead::Null {
+            column: "s".into(),
+            requested: "i64".into(),
+        },
+        "a sum over no rows is null"
+    );
+    assert_eq!(row.get::<Option<i64>>(0).unwrap(), None);
+}
+
+/// Statically, that `T` can be shared and sent between threads.
+fn send_and_sync<T: Send + Sync>() {}
+
+/// AC-LT5: a prepared column can be used from any thread and does not keep the store open; it serves a statement whose
+/// result differs only in which columns admit nulls, and panics with one whose column at a position has another
+/// `decimal` scale or collation, under the same names.
+#[test]
+fn ac_lt5_a_prepared_column_compares_the_whole_result() {
+    send_and_sync::<krummi_query::PreparedColumn<i32>>();
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let table = |name: &str, scale: u8, collation: Collation, nullable: bool| {
+        let mut d = Column::new(
+            "d",
+            ColumnType::Decimal {
+                precision: 10,
+                scale,
+            },
+        );
+        if !nullable {
+            d = d.not_null();
+        }
+        let schema = Schema::new(
+            vec![
+                Column::new("id", ColumnType::I64).not_null(),
+                d,
+                Column::new("s", ColumnType::String).with_collation(collation),
+            ],
+            &["id"],
+        );
+        (name.to_owned(), schema)
+    };
+    let tables = [
+        table("a", 2, Collation::Ci, true),
+        table("b", 2, Collation::Ci, false),
+        table("c", 3, Collation::Ci, true),
+        table("e", 2, Collation::CiAi, true),
+    ];
+    let mut write = store.write().unwrap();
+    for (name, schema) in &tables {
+        let t = write
+            .open_table_with(name, TableMode::CreateNew(schema))
+            .unwrap();
+        let row = [
+            ("id", Value::I64(1)),
+            (
+                "d",
+                Value::Decimal(Decimal {
+                    mantissa: 5,
+                    scale: if name == "c" { 3 } else { 2 },
+                }),
+            ),
+            ("s", support::s("x")),
+        ];
+        write.insert_row(&t, &row).unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let scan = |name: &str| {
+        prepare(
+            &read,
+            &format!(
+                r#"{{"krummi":"query/1","table":"{name}","params":[],"root":{{"op":"scan"}}}}"#
+            ),
+        )
+    };
+    let a = scan("a");
+    let d = a.column::<Decimal>(1).unwrap();
+    let reads = |statement: &Statement| {
+        let mut cursor = statement
+            .execute(&read, &statement.args(), &ExecuteOptions::default())
+            .unwrap();
+        let batch = cursor.next_batch().unwrap();
+        let row = batch.row(0).unwrap();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| row.get(&d).is_some())).ok()
+    };
+    assert_eq!(reads(&a), Some(true));
+    assert_eq!(reads(&scan("b")), Some(true), "nullability does not count");
+    assert_eq!(reads(&scan("c")), None, "another decimal scale");
+    assert_eq!(reads(&scan("e")), None, "another collation");
+    let kept = a.column::<i64>(0).unwrap();
+    drop(a);
+    drop(read);
+    store.close().unwrap();
+    let _ = kept;
 }
