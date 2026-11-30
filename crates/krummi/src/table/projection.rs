@@ -853,6 +853,8 @@ impl<'t, C: sealed::Prepared + ?Sized> ColumnIndex<'t, ProjectedRow<'_, 't>, ByC
     }
 }
 
+// The same by mutable reference: a generic argument gets no coercion from `&mut` to `&`, so without it
+// `get(&mut column)`, which the earlier signature took, would no longer compile.
 impl<'t, C: sealed::Prepared + ?Sized> ColumnIndex<'t, ProjectedRow<'_, 't>, ByColumn<C::Of>>
     for &mut C
 {
