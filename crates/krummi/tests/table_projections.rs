@@ -1451,10 +1451,15 @@ fn ac_lt4_a_typed_read_by_position_fails_with_misuse() {
             position: 4,
             columns: 4,
         };
-        assert_eq!(column_read(bound.get::<i64>(4).unwrap_err()), out);
+        let error = bound.get::<i64>(4).unwrap_err();
+        let message = "misuse: position 4 is past the 4 columns of the row";
+        assert_eq!(error.to_string(), message);
+        assert_eq!(column_read(error), out);
         assert_eq!(column_read(bound.get::<Option<i64>>(4).unwrap_err()), out);
         let wrong = other_type("n", "i64", "i32");
-        assert_eq!(column_read(bound.get::<i64>(1).unwrap_err()), wrong);
+        let error = bound.get::<i64>(1).unwrap_err();
+        assert_eq!(error.to_string(), "misuse: column n is i32, read as i64");
+        assert_eq!(column_read(error), wrong);
         assert_eq!(column_read(bound.get::<Option<i64>>(1).unwrap_err()), wrong);
         let json = other_type("doc", "string", "json");
         assert_eq!(column_read(bound.get::<Text>(2).unwrap_err()), json);
