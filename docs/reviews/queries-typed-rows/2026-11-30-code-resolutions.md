@@ -72,3 +72,34 @@ translation).
   an exception to «siguen como hoy» only in those two ways of writing the call; *Fuera de alcance* refers to it. The
   English translation carries the same annotation.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-11-30 (verification, round 3)
+
+Review record: [2026-11-30-code-03.md](2026-11-30-code-03.md), follow-up of `ddc9cd5a..9920e616`, wrapper status
+`findings` (R1 open), thread `01a22e3c-88f8-7bd2-af95-751dab4f484c`; telemetry: coordinator `gpt-6.1-sol` / `high`,
+reviewer `krummi-review` `gpt-6.1-sol` / `high`. Verdict, quoted: "Changes requested: R1 remains open for call forms
+outside the LT9 exception."
+
+- R1: "**Status: partially resolved; still open for call forms outside the new exception.**" The annotation covers
+  the explicit type and the reference to a reference; `row.get(&column)` with `column` a `Box` or an `Arc` of a
+  prepared column, and `row.get(column)` with a `&mut`, still fail with E0277.
+
+### R1 — major: existing prepared projection reads no longer compile (the remaining call forms)
+
+- Disposition: fixed.
+- Evidence (RED): the projection test with rows of older versions (`crates/krummi/tests/table_projections.rs`, the
+  test that calls `reads_as_by_position` on six rows) now also reads a prepared column as `get(&by_ref)` with
+  `by_ref = &column`, `get(&boxed)`, `get(&shared)` (an `Arc`) and `get(&mut owned)`; before the fix the test target
+  failed to compile with four E0277 (`&&ProjectedColumn<i32>`, `&Box<…>`, `&Arc<…>`, `&mut ProjectedColumn<i32>`:
+  `ColumnIndex<'_, ProjectedRow<'_, '_>, _>` is not satisfied).
+- Fix (`357305fa`, note in `2c5e5d59`): a sealed `Prepared` trait, implemented for `ProjectedColumn<T>` and for every
+  `D: Deref` whose target is `Prepared`, at any depth; `ColumnIndex` for `&C` and `&mut C` over it, both reading through
+  one inline `ProjectedRow::prepared_read` (the other-projection panic unchanged). The earlier `&ProjectedColumn<T>`
+  parameter took any deref coercion; the new impls take any chain of `Deref` pointers and a mutable reference. Only
+  the two forms LT9's annotation names stay broken (`get::<T>(&column)` already was by LT1, and `&&column` now
+  compiles again).
+- Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` passed;
+  `cargo test --workspace` at `357305fa`: 1539 passed, 0 failed, 38 ignored. RDD of `9920e616..357305fa` (risk,
+  readability, reliability, item 3 escalated): approved, lineage `review-45d8a21cbfd6d3c5`; its suggestion
+  (R2-dup-mut-impl, say why the `&mut` impl exists) applied in `2c5e5d59`.
+- Status: claimed fixed, unverified until a follow-up review.

@@ -147,3 +147,8 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   questions after the loop).
 - **L19 (user, R1).** «Excepción a LT9 (Recomendado)»: LT9 and *Fuera de alcance* annotated (PRD and translation); R1
   recorded as fixed by the annotation, for Codex to verify.
+- **L20 (Codex R3, code).** [Round 3](../../docs/reviews/queries-typed-rows/2026-11-30-code-03.md): R1 partially resolved
+  by the annotation; `&Box`, `&Arc` and `&mut` call forms still broken → fixed in `357305fa` (sealed `Prepared` over
+  `Deref` chains, `ColumnIndex` for `&C` and `&mut C`), RED as four E0277 in `table_projections`. RDD (risk,
+  readability, reliability, item 3): approved, lineage `review-45d8a21cbfd6d3c5`; R2-dup-mut-impl applied in
+  `2c5e5d59`. Kubuntu cycles of W34/W35 and N11 of W26, W27, W31, W32 at `357305fa` running.
