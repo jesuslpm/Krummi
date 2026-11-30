@@ -647,3 +647,54 @@ fn a_batch_read_into_the_previous_one_gives_every_row_of_every_schema_version() 
         assert_eq!(rows(&mut cursor), expected, "the scan in batches of {size}");
     }
 }
+
+#[test]
+fn a_batch_read_into_the_previous_one_gives_the_rows_of_a_compound_key() {
+    // A key of two columns keeps where each starts, so a row of the previous batch cannot take the next one's key and
+    // bytes: each row is decoded again, from both ends and in batches of several sizes.
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("a", ColumnType::I64).not_null(),
+            Column::new("b", ColumnType::String).not_null(),
+            Column::new("n", ColumnType::I32),
+        ],
+        &["a", "b"],
+    );
+    let expected: Vec<Vec<Value<'static>>> = (0..12i64)
+        .map(|i| {
+            vec![
+                Value::I64(i / 4),
+                support::s(&format!("k{i:02}")),
+                Value::I32(i as i32),
+            ]
+        })
+        .collect();
+    let mut write = store.write().unwrap();
+    let t = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    for row in &expected {
+        let row = [
+            ("a", row[0].clone()),
+            ("b", row[1].clone()),
+            ("n", row[2].clone()),
+        ];
+        write.insert_row(&t, &row).unwrap();
+    }
+    write.commit().unwrap();
+    const ORDERED: &str = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"sort","keys":[{"col":"a","desc":DESC},{"col":"b","desc":DESC}],"input":{"op":"scan"}}}"#;
+    let read = store.read().unwrap();
+    for desc in [false, true] {
+        let statement = prepare(&store, &ORDERED.replace("DESC", &desc.to_string()));
+        let mut wanted = expected.clone();
+        if desc {
+            wanted.reverse();
+        }
+        for size in [1u32, 3, 64] {
+            let mut cursor =
+                (statement.execute(&read, &statement.args(), &with_batch(size))).unwrap();
+            assert_eq!(rows(&mut cursor), wanted, "desc {desc}, batches of {size}");
+        }
+    }
+}
