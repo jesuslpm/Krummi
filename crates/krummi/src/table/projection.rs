@@ -487,14 +487,15 @@ impl<'p, 't> ProjectedRow<'p, 't> {
     /// with [`Error::ColumnRead`], of the class misuse, without effect (LT4). With a prepared column it gives the value
     /// or `None` for a null (PY3), and panics if the column is of another projection, or of the same columns in
     /// another order: a fault of the program.
-    #[inline]
+    #[inline(always)]
     pub fn get<W: Typed>(&self, index: impl ColumnIndex<'t, Self, W>) -> W::Output<'t> {
         index.read(self)
     }
 
     /// The value of the column at `at` of the projection's list as `T`, a type that column accepts, or `None` for a
-    /// null.
-    #[inline]
+    /// null. Always inlined, as the prepared read was before it was shared: out of line, W27 took about 9 % more
+    /// cycles on Kubuntu (typed reads PRD, its execution's log).
+    #[inline(always)]
     pub(crate) fn read<T: ReadAs>(&self, at: usize) -> Option<T::Output<'t>> {
         let planned = &self.plan[at];
         let ty = &planned.ty;
@@ -813,7 +814,7 @@ impl<'t, W: Positional> ColumnIndex<'t, ProjectedRow<'_, 't>, W> for usize {
 impl<T: ReadAs> sealed::Index for &ProjectedColumn<T> {}
 
 impl<'t, T: ReadAs> ColumnIndex<'t, ProjectedRow<'_, 't>, ByColumn<T>> for &ProjectedColumn<T> {
-    #[inline]
+    #[inline(always)]
     fn read(self, row: &ProjectedRow<'_, 't>) -> Option<T::Output<'t>> {
         let list = &row.prepared.key;
         if !Arc::ptr_eq(&self.key, list) && *self.key != **list {
