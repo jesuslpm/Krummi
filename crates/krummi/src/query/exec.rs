@@ -282,7 +282,7 @@ pub(crate) enum RowView<'r, 't> {
 
 impl<'r> RowView<'r, '_> {
     /// The value of the column at `at`, as [`Columns::value`] gives it.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn value(&self, at: usize) -> Value<'r> {
         match self {
             RowView::Projected(projected) => projected.value(at),

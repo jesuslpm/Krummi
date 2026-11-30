@@ -514,7 +514,7 @@ impl<'t> ProjectedRow<'_, 't> {
     }
 
     /// The value of the column at `at` in the projection's list, as [`TableRow::value`] reads it by its position.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn value(&self, at: usize) -> Value<'t> {
         let planned = &self.plan[at];
         match self.row {
