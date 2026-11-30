@@ -97,3 +97,13 @@ Route: inline; the tasks share `cursor.rs`/`exec.rs` and depend on each other, s
   compound key read into the previous batch, now `a_batch_read_into_the_previous_one_gives_the_rows_of_a_compound_key`
   (`0358d23f`); advisory: an empty place can stay in the batch on an error, cleared by the error path. RDD of the
   run's range assessed `high` with item 3 escalated.
+- **L10 (RDD reviews).** (1) `83e6bd7a..6ce0dda7`, lenses risk, resilience, reliability, item 3 escalated (shared scan
+  code under the public `next_row`): approved, lineage `review-9b788201c369a3d8`. Findings: R3-stream-error-stale-slots
+  (WARNING, informational) — dismissed: any `fill` error clears the rows and sets `Failed` at once
+  (`crates/krummi/src/query/cursor.rs:220-223`), and `crates/krummi-query/tests/execution.rs:101-104` fails a later
+  batch of a stream; R3-keyed-point-and-index-reuse-untested (SUGGESTION) — fixed by
+  `a_batch_read_into_the_previous_one_gives_the_rows_of_every_keyed_path` (`7a561719`). (2) `6ce0dda7..7a561719`,
+  lens reliability: approved, lineage `review-8ca7a931dd89c4a3`; R3-missing-and-null-keys and R3-shadowed-path
+  (SUGGESTION) — fixed in `40fe96b2`. (3) `7a561719..40fe96b2`, lens reliability: approved, lineage
+  `review-23152de3d5e89730`; R3-001 (SUGGESTION: the test does not assert that its chosen keys have a null `name`) —
+  left as a follow-up.
