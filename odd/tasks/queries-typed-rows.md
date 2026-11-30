@@ -101,3 +101,35 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   `ColumnIndex` and the shared `ProjectedRow::read`, which with three callers was no longer inlined into W27's loop.
   Windows N11 at `cf42d9c2` stopped (it measured the regression). Fix `7bb13a04`: `get`, `read` and the prepared
   column's `ColumnIndex::read` `#[inline(always)]`. Re-measuring W34/W35 cycles and N11 of W26, W27, W31, W32.
+- **L11 (fix measured).** Kubuntu, base `755f4385` against `095554a9`
+  (`work/runner/20261130T135502.495Z-095554a9b7f9-run`): cycles, 3 rounds: W34 query 36,587 to 37,924 → 28,180 to
+  30,372 Mcycles (−22 %), its direct W27 side 13,415 to 13,760 → 13,432 to 13,838 (unchanged); W35 query 195,398 to
+  196,809 → 187,237 to 188,203 (−4 %), direct W32 equal. N11, five rounds (`ab-w26-w32.md`): W26 1.005, W27 1.011,
+  W31 1.009, W32 0.997, none slower than the base's slowest round. Windows N11 relaunched at `095554a9`.
+- **L12 (RDD).** `755f4385..26f35ab6`, lenses risk, readability, reliability, item 3 escalated: approved, lineage
+  `review-525cfc4fea6f6d26`. Advisory: R2-001 (SUGGESTION, `statement.rs` `serves` mixes `&&` and `||`) and R2-002
+  (SUGGESTION, the bench's `match` on a bool) — fixed in the next commit; R3-display-unasserted (SUGGESTION, the
+  `ColumnRead` messages) — the out-of-range and other-type messages asserted in the next commit; R2-003 (SUGGESTION,
+  the typed read helper repeated in two test crates) — kept: separate test crates share no support module;
+  R3-ac-lt8-unmeasured (WARNING) — Windows N11 running, recorded at close; R3-get-signature-source-break (WARNING,
+  `ProjectedRow::get`'s generic signature no longer takes a turbofish `get::<T>(&column)` or `&&column`) — no such
+  caller in the repo, docs or guides; reported in the closing report as a known limit of the item-3 change.
+- **L13 (Windows N11 at `095554a9`).** Base `755f4385`; one round of W1–W32 (`work/ab-typed-windows.md`, 14:31 to
+  14:57) and five of W23–W32 (`work/ab-typed-windows-w23-w32.md`, 14:57 to 16:33). The round of W1–W32 gives the
+  branch 0.23 to 0.33 in every load from W19 on but W20, W22, W26, W27, while the five rounds give W23, W24, W28, W29,
+  W30 0.984 to 1.026: the single round was disturbed. Five rounds: W27 0.981, W25 0.943, W31 0.923, W32 0.883, W26
+  0.523 (its median of the base 833 ns/op, of the branch 1,594, with a base round as slow: bimodal in both). Default
+  taken (N11: more rounds for the loads more than 3 % apart): fixes `a6945fdc` and `f4a27d99` committed, then five
+  rounds of W1, W3, W4, W6, W10, W16, W17, W19, W21, W25, W26, W31, W32 at `f4a27d99` (`work/ab-typed-windows-recheck.md`).
+- **L14 (RDD, last slice).** `26f35ab6..f4a27d99`, lenses readability, reliability: approved, lineage
+  `review-a2dbd7422047a7e7`, acknowledged. Advisory: R2-001 (SUGGESTION, the comment in `serves` leaves its two cases
+  implicit) — fixed in `775ec6e4` (comment only).
+- **L15 (Windows recheck at `f4a27d99`).** Five rounds, 16:36 to 18:02 (`work/ab-typed-windows-recheck.md`): W1 0.961,
+  W3 1.032, W4 0.997, W6 1.080, W10 1.027, W17 1.058, W19 0.924 (1 of 5 slower than the base's slowest), W21 1.062,
+  W25 0.931 (0 of 5), W26 0.986, W31 1.147, W32 1.005; W16 0.828 (3 of 5). W16 measures opening and closing a copied
+  store (32 ms/op on Windows, 1 ms on Kubuntu, where it gave 1.010): the run changes no opening code (the pager only
+  gains an error variant). Ten rounds of W16 alone (`work/ab-typed-windows-w16.md`).
+- **L16 (W16 on Windows).** Ten rounds, 18:02 to 18:10: 0.914, 2 of 10 slower than the base's slowest (medians 23.9 and
+  26.2 ms/op). A/A, the base binary against itself, ten rounds (`work/ab-typed-windows-w16-aa.md`): 1.086, medians 30.3
+  and 27.9 ms/op. The same binary differs by 9 % and its medians move from 24 to 30 ms between sessions: W16 on Windows
+  is file-system noise of ±9 %, so 0.914 is within it. AC-LT8: no regression in W1–W32 on Windows or Kubuntu.

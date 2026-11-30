@@ -16,3 +16,12 @@
 2026-11-30T13:55:00+00:00	bg-start	acceptance	Linux A/B inline
 2026-11-30T14:24:52+00:00	bg-end	acceptance	Linux A/B inline
 2026-11-30T14:25:14+00:00	bg-start	acceptance	N11 Windows
+2026-11-30T16:33:59+00:00	bg-end	acceptance	N11 Windows
+2026-11-30T16:35:00+00:00	mark	fix	T5
+2026-11-30T16:36:39+00:00	bg-start	acceptance	N11 Windows recheck
+2026-11-30T18:02:32+00:00	bg-end	acceptance	N11 Windows recheck
+2026-11-30T18:02:55+00:00	bg-start	acceptance	N11 Windows W16
+2026-11-30T18:10:19+00:00	bg-end	acceptance	N11 Windows W16
+2026-11-30T18:10:34+00:00	bg-start	acceptance	N11 Windows W16 A/A
+2026-11-30T18:18:23+00:00	bg-end	acceptance	N11 Windows W16 A/A
+2026-11-30T18:18:38+00:00	mark	checks	T6
