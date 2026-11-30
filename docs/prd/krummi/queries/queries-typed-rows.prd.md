@@ -36,7 +36,7 @@ todos llevan su anotación (*Anotaciones a otros PRD*).
 | LT6 | **Valores y préstamos**: leer una columna, de cualquier forma, da el mismo valor, con la misma normalización (N4, E7) y los mismos préstamos y vidas que hoy: en una consulta, los de leerla como valor dinámico (*Salida* de 17.1, con IX8 y JS5), que vive como mucho lo que su lote; en una proyección, los de su columna preparada (PY3). Leer una columna no la consume: leerla otra vez, de cualquier forma válida, da el mismo valor. |
 | LT7 | **Contenido de la fila**: la lectura tipada sigue PY6 (L1, L2), también en las entradas de los índices (IX8): no comprueba el contenido de la fila. |
 | LT8 | **Sin efecto en la ejecución**: leer columnas, de cualquier forma, no cambia las filas examinadas, los presupuestos ni el estado del cursor (CU15, CU16). |
-| LT9 | **Lo que ya existe**: leer una columna de una consulta como valor dinámico, leer todos los valores de una fila, el número de columnas, las columnas preparadas de las proyecciones y las lecturas de columnas de las filas por nombre o posición del esquema (E11) siguen como hoy. |
+| LT9 | **Lo que ya existe**: leer una columna de una consulta como valor dinámico, leer todos los valores de una fila, el número de columnas, las columnas preparadas de las proyecciones y las lecturas de columnas de las filas por nombre o posición del esquema (E11) siguen como hoy. **Anotación (2026-11-30, decisión del usuario tras R1 de la revisión de Codex del código):** la lectura con una columna preparada de una proyección sigue con la misma llamada sin el tipo escrito (`row.get(&columna)`), los mismos valores y las mismas reglas; como la misma operación lee también por posición (LT1, *Salida*), dejan de compilar la llamada con el tipo escrito (`row.get::<T>(&columna)`) y la que pasa una referencia a la referencia de la columna. Es una excepción a «siguen como hoy» solo en esas dos formas de escribir la llamada. |
 | LT10 | **Banco** (usuario: «Sí, con lectura tipada»): W33, W34 y W35 leen cada columna de cada fila con una columna preparada de su sentencia, y calculan la misma suma de comprobación que su referencia, con las mismas columnas. Las columnas preparadas se obtienen con la sentencia, fuera del tiempo medido como ella (CU22); a diferencia de W26 y W27, que preparan su proyección dentro del tiempo medido (PY7). Las cargas, sus datos, sus referencias y el umbral de 0,80 no cambian; no queda una variante que lea valores dinámicos. |
 
 ### Estado de partida
@@ -116,7 +116,7 @@ no cambian su salida (LT9). El informe del banco no cambia de forma.
 - Columnas preparadas con el nulo en el tipo: leen el valor o nulo, como PY3.
 - Columnas preparadas de una consulta obtenidas del cursor en lugar de la sentencia.
 - Quitar o cambiar la lectura como valor dinámico, las columnas preparadas de las proyecciones y las lecturas de E11
-  (LT9).
+  (LT9), salvo las dos formas de escribir la llamada que anota LT9.
 - La lectura tipada de las filas leídas o recorridas sin proyección (E11), de las entradas de un índice leídas por la
   aplicación (IX8) y de los valores fuera de las filas del cursor y de las filas ligadas a una proyección: la
   explicación (17.2), los documentos JSON, la línea de órdenes (módulo 12), la interfaz C y el binding C# (módulo 18).

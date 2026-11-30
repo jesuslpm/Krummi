@@ -38,7 +38,7 @@ annotation (*Annotations to other PRDs*).
 | LT6 | **Values and borrows**: reading a column, in any way, gives the same value, with the same normalization (N4, E7) and the same borrows and lifetimes as today: in a query, those of reading it as a dynamic value (*Output* of 17.1, with IX8 and JS5), which lives at most as long as its batch; in a projection, those of its prepared column (PY3). Reading a column does not consume it: reading it again, in any valid way, gives the same value. |
 | LT7 | **Content of the row**: the typed read follows PY6 (L1, L2), also on the entries of the indexes (IX8): it does not check the content of the row. |
 | LT8 | **No effect on the execution**: reading columns, in any way, does not change the rows examined, the budgets or the state of the cursor (CU15, CU16). |
-| LT9 | **What already exists**: reading a column of a query as a dynamic value, reading all the values of a row, the number of columns, the prepared columns of projections and the reads of columns of rows by name or position of the schema (E11) remain as today. |
+| LT9 | **What already exists**: reading a column of a query as a dynamic value, reading all the values of a row, the number of columns, the prepared columns of projections and the reads of columns of rows by name or position of the schema (E11) remain as today. **Annotation (2026-11-30, user decision after R1 of the Codex code review):** the read with a prepared column of a projection keeps the same call without the written type (`row.get(&column)`), the same values and the same rules; since the same operation also reads by position (LT1, *Output*), the call with the written type (`row.get::<T>(&column)`) and the one that passes a reference to the column's reference no longer compile. It is an exception to "remain as today" only in those two ways of writing the call. |
 | LT10 | **Benchmark** (user: «Sí, con lectura tipada»): W33, W34 and W35 read each column of each row with a prepared column of their statement, and compute the same checksum as their reference, with the same columns. The prepared columns are obtained with the statement, outside the time measured as it (CU22); unlike W26 and W27, which prepare their projection inside the measured time (PY7). The loads, their data, their references and the 0.80 threshold do not change; no variant that reads dynamic values remains. |
 
 ### Starting state
@@ -118,7 +118,7 @@ that already exist do not change their output (LT9). The benchmark report does n
 - Prepared columns with the null in the type: they read the value or null, like PY3.
 - Prepared columns of a query obtained from the cursor instead of the statement.
 - Removing or changing the read as a dynamic value, the prepared columns of projections and the reads of E11
-  (LT9).
+  (LT9), except the two ways of writing the call that LT9 annotates.
 - The typed read of rows read or traversed without projection (E11), of the entries of an index read by the
   application (IX8) and of the values outside the rows of the cursor and the rows tied to a projection: the
   explanation (17.2), the JSON documents, the command line (module 12), the C interface and the C# binding (module 18).
