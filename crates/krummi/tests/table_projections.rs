@@ -480,7 +480,12 @@ fn ac_py2_older_rows_read_their_defaults_and_nulls() {
         let n = projection.column::<i32>(2).unwrap();
         let (by_ref, boxed, shared) = (&n, Box::new(n.clone()), std::sync::Arc::new(n.clone()));
         let mut owned = n.clone();
-        assert_eq!(bound.get(&by_ref), Some(7), "&&column");
+        #[allow(
+            clippy::needless_borrows_for_generic_args,
+            reason = "the reference to a reference is the call form checked"
+        )]
+        let through_two = bound.get(&by_ref);
+        assert_eq!(through_two, Some(7), "&&column");
         assert_eq!(bound.get(&boxed), Some(7), "&Box");
         assert_eq!(bound.get(&shared), Some(7), "&Arc");
         assert_eq!(bound.get(&mut owned), Some(7), "&mut");
