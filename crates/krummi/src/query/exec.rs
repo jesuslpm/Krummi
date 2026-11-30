@@ -248,7 +248,8 @@ impl Columns {
     }
 
     /// The value of the column at `at` as `T`, a type that column accepts, or `None` for a null: the value
-    /// [`value`](Self::value) gives (LT6 of the typed reads PRD), read without it for a table row.
+    /// [`value`](Self::value) gives (LT6 of the typed reads PRD), read without it for a table row and an index entry,
+    /// whose stored text read as its bytes is not decoded (L2, LT7).
     #[inline]
     pub(crate) fn read<'r, T: ReadAs>(
         &self,
@@ -257,6 +258,9 @@ impl Columns {
     ) -> Option<T::Output<'r>> {
         match (self, row) {
             (Columns::Table(columns), RawRow::Table(row)) => columns.read::<T>(row, at),
+            (Columns::Entry(map), RawRow::Entry(entry)) => {
+                entry.read::<T>(map[at]).expect("a column of the entry")
+            }
             _ => from_value::<T>(self.value(row, at)),
         }
     }

@@ -22,6 +22,7 @@ use std::cmp::Reverse;
 use std::convert::Infallible;
 
 use super::json::{FORM_TEXT_V1, Json};
+use super::projection::ReadAs;
 use super::value::{
     ColumnType, Decimal, Value, fits_precision, is_of_type, stored_in_domain, vector_norm,
 };
@@ -622,6 +623,18 @@ impl<'r> Row<'_, 'r> {
         match self.column_bytes(position) {
             Ok(Some(bytes)) => read_stored(&self.layout.columns[position].ty, bytes),
             Ok(None) => Value::Null,
+            Err(RowDamaged) => panic!("{MALFORMED}"),
+        }
+    }
+
+    /// The value of the column at `position` as `T`, a type that column accepts, or `None` for a null: [`Row::read`]'s,
+    /// from the column's stored bytes, so that a text read as its bytes is not decoded (L2; LT6 of the typed reads
+    /// PRD).
+    #[inline]
+    pub(crate) fn read_as<T: ReadAs>(&self, position: usize) -> Option<T::Output<'r>> {
+        match self.column_bytes(position) {
+            Ok(Some(bytes)) => Some(T::stored(&self.layout.columns[position].ty, bytes)),
+            Ok(None) => None,
             Err(RowDamaged) => panic!("{MALFORMED}"),
         }
     }

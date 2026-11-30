@@ -472,6 +472,27 @@ fn add_entry(store: &Store, name: &str, key: &[u8], value: &[u8]) {
     write.commit().unwrap();
 }
 
+/// Rewrites the value of the entry `key` of the index `name` of the table `t` with `change` applied to its bytes, in a
+/// write that commits: written through the tree, so its page's integrity holds.
+fn alter_entry(store: &Store, name: &str, key: &[u8], change: impl FnOnce(&mut Vec<u8>)) {
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    let at = (write.table_schema(&table).unwrap().indexes().iter())
+        .position(|index| index.name == name)
+        .unwrap();
+    let root = index_root(&write, name);
+    let mut value = krummi_tree::get(&write.inner, root, key)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    change(&mut value);
+    let update = krummi_tree::set(&mut write.inner, root, key, &value).unwrap();
+    let state = write.tables.get_mut().get_mut(table.id).unwrap();
+    state.index_roots[at] = update.root;
+    state.dirty = true;
+    write.commit().unwrap();
+}
+
 /// The key of the entry of `ix_n` for `n` and the primary key `id`.
 fn n_entry(n: i32, id: i64) -> Vec<u8> {
     let column = KeyColumn {
@@ -482,6 +503,25 @@ fn n_entry(n: i32, id: i64) -> Vec<u8> {
         collation: crate::table::collation::Collation::Binary,
     };
     encode_entry(&[column], &[Value::I32(n)], &id_key(id)).unwrap()
+}
+
+/// AC-LT6 with LT7 of the typed reads PRD (IX8): the entry of the row `BAD` of an index on `n` that includes `s`, its
+/// included text altered as [`bad_text_store`] alters the row's, read through a query of `n` and `s` that the index
+/// covers: its text read as text panics, and read as bytes gives them as they are.
+#[test]
+fn ac_lt6_a_covered_query_reads_an_included_text_that_is_not_utf8_as_its_bytes() {
+    use super::projection_tests::bad_text_query_reads;
+    use crate::query::{ColumnRef, Place};
+
+    let store = indexed_store(&on_n().with_included(&["s"]));
+    alter_entry(&store, "ix_n", &n_entry(50, BAD), |bytes| {
+        *bytes.last_mut().unwrap() = 0xFF
+    });
+    let column = |name: &str, order| ColumnRef {
+        name: name.into(),
+        at: Place::new(format!("/root/columns/{order}"), order),
+    };
+    bad_text_query_reads(&store, Some(vec![column("n", 0), column("s", 1)]), 0, 1);
 }
 
 /// AC-IX13 (IX12, L2): malformed entries in a page whose integrity holds come from a scan without error, the other

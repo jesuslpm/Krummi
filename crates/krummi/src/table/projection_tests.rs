@@ -39,11 +39,23 @@ fn bad_text_projected(projection: &crate::Projection<'_>, row: &TableRow<'_>) {
 /// columns of its statement: its text read as text panics, and read as bytes gives them as they are.
 #[test]
 fn ac_lt6_a_query_reads_a_text_that_is_not_utf8_as_its_bytes() {
+    let store = bad_text_store();
+    bad_text_query_reads(&store, None, 0, 2);
+}
+
+/// AC-LT6 on a query of the table `t` of `store` that gives the columns `project`, or all: the row `BAD`, whose column
+/// `n_or_id` is `BAD`'s `n` or `id` and whose column `text` is its text, reads that text by position and with prepared
+/// columns of its statement: as text it panics, as bytes it gives them as they are.
+pub(super) fn bad_text_query_reads(
+    store: &Store,
+    project: Option<Vec<crate::query::ColumnRef>>,
+    n_or_id: usize,
+    text: usize,
+) {
     use crate::query::{Chain, ExecuteOptions, Output, PrepareLimits, Query, Statement};
 
-    let store = bad_text_store();
     let read = store.read().unwrap();
-    let scan = Query {
+    let query = Query {
         table: "t".into(),
         bind: None,
         params: Vec::new(),
@@ -52,14 +64,14 @@ fn ac_lt6_a_query_reads_a_text_that_is_not_utf8_as_its_bytes() {
             output: Output::Rows {
                 sort: None,
                 limit: None,
-                project: None,
+                project,
             },
         },
     };
-    let statement = Statement::prepare(&read, scan, "", &PrepareLimits::default()).unwrap();
-    let (text, bytes) = (
-        statement.column::<Text>(2).unwrap(),
-        statement.column::<TextBytes>(2).unwrap(),
+    let statement = Statement::prepare(&read, query, "", &PrepareLimits::default()).unwrap();
+    let (as_text, as_bytes) = (
+        statement.column::<Text>(text).unwrap(),
+        statement.column::<TextBytes>(text).unwrap(),
     );
     let mut cursor = statement
         .execute(&read, &statement.args(), &ExecuteOptions::default())
@@ -71,14 +83,29 @@ fn ac_lt6_a_query_reads_a_text_that_is_not_utf8_as_its_bytes() {
             break;
         }
         for row in batch.iter() {
-            if row.get::<i64>(0).unwrap() != BAD {
+            let bad = match row.value(n_or_id) {
+                Some(Value::I64(id)) => id == BAD,
+                Some(Value::I32(n)) => i64::from(n) == BAD * 10,
+                other => panic!("an id or an n: {other:?}"),
+            };
+            if !bad {
                 continue;
             }
             found = true;
-            assert!(panics(|| row.get::<Text>(2)), "as text by position");
-            assert!(panics(|| row.get(&text)), "as text with a prepared column");
-            assert_eq!(row.get::<TextBytes>(2).unwrap().as_ref(), &b"row\xFF"[..]);
-            assert_eq!(row.get(&bytes).as_deref(), Some(&b"row\xFF"[..]));
+            assert!(panics(|| row.get::<Text>(text)), "as text by position");
+            assert!(
+                panics(|| row.get(&as_text)),
+                "as text with a prepared column"
+            );
+            assert_eq!(
+                row.get::<TextBytes>(text).unwrap().as_ref(),
+                &b"row\xFF"[..]
+            );
+            assert_eq!(
+                row.get::<Option<TextBytes>>(text).unwrap().as_deref(),
+                Some(&b"row\xFF"[..])
+            );
+            assert_eq!(row.get(&as_bytes).as_deref(), Some(&b"row\xFF"[..]));
         }
     }
     assert!(found, "the row read");

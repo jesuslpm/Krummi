@@ -112,7 +112,9 @@ use super::catalog::{ReadTable, WriteTable};
 use super::index::{EntryLayout, SchemaIndex};
 use super::index_key::{decode_entry_value, index_range};
 use super::key::{KeyColumn, KeyError, KeyRange, MAX_KEY};
+use super::projection::{ReadAs, from_value};
 use super::ranges::{ReadIndexRows, Scan, Through, WriteIndexRows, interval};
+use super::row::Row;
 use super::rows::write_key;
 use super::schema::TableSchema;
 use super::value::Value;
@@ -225,6 +227,20 @@ impl<'t> IndexEntry<'t> {
         })
     }
 
+    /// The value of its column at `position` as `T`, a type that column accepts, or `None` for a null: the value
+    /// [`value`](Self::value) gives, except that an included column is read from its stored bytes, so that a text read
+    /// as its bytes is not decoded (L2; LT6, LT7 of the typed reads PRD).
+    ///
+    /// # Panics
+    ///
+    /// As [`value`](Self::value), for a malformed entry (IX12, L2).
+    pub(crate) fn read<T: ReadAs>(&self, position: usize) -> Option<Option<T::Output<'t>>> {
+        Some(match *self.columns.places.get(position)? {
+            Place::Included(i) => self.included_row().read_as::<T>(i),
+            _ => from_value::<T>(self.value(position)?),
+        })
+    }
+
     /// The value of its column at `position` as [`value`](Self::value) gives it, except that a `ci` or `ci_ai` key
     /// text is the one the entry's value holds, borrowing the page instead of copied: what a query measures before it
     /// admits the copy (CS8 of the queries PRD). The other key columns' values are decoded copies, which the key's size
@@ -239,15 +255,16 @@ impl<'t> IndexEntry<'t> {
         Some(match *self.columns.places.get(position)? {
             Place::Key(i) => self.element(i),
             Place::Primary(i) => self.element(self.columns.layout.key.len() + i),
-            Place::Included(i) => (
-                false,
-                (self.columns.layout.included.as_ref())
-                    .expect("an index with included columns")
-                    .row(self.included)
-                    .unwrap_or_else(|_| panic!("{MALFORMED}"))
-                    .read(i),
-            ),
+            Place::Included(i) => (false, self.included_row().read(i)),
         })
+    }
+
+    /// Its included columns, as a row.
+    fn included_row(&self) -> Row<'_, 't> {
+        (self.columns.layout.included.as_ref())
+            .expect("an index with included columns")
+            .row(self.included)
+            .unwrap_or_else(|_| panic!("{MALFORMED}"))
     }
 
     /// The value of the element at `at` of its key, decoded into a copy, or, for a `ci` or `ci_ai` text, the text as
