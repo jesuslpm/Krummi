@@ -722,12 +722,9 @@ fn a_batch_read_into_the_previous_one_gives_the_rows_of_every_keyed_path() {
     };
     const KEYS: &str = r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}}],"root":{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}}"#;
     const THROUGH: &str = r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"}],"root":{"op":"sort","keys":[{"col":"n"},{"col":"id"}],"input":{"op":"filter","predicate":{"op":"ge","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}"#;
-    let keys = [40i64, 3, 17, 5, 59, 22, 9];
-    let mut by_key: Vec<_> = keys.iter().map(|&id| row(id)).collect();
-    by_key.sort_by_key(|r| match r[0] {
-        Value::I64(id) => id,
-        _ => unreachable!(),
-    });
+    // A key without a row, a key twice, and keys whose `name` is null.
+    let keys = [40i64, 3, 17, 1000, 5, 59, 17, 22, 14, 9, 49];
+    let by_key: Vec<_> = [3i64, 5, 9, 14, 17, 22, 40, 49, 59].map(row).to_vec();
     let mut through: Vec<_> = (0..60).filter(|id| id % 10 >= 8).map(row).collect();
     through.sort_by_key(|r| match (&r[1], &r[0]) {
         (Value::I32(n), Value::I64(id)) => (*n, *id),
@@ -750,7 +747,7 @@ fn a_batch_read_into_the_previous_one_gives_the_rows_of_every_keyed_path() {
             considered.iter().any(|c| c.description.contains(path)),
             "{considered:?}"
         );
-        for (alternative, path) in considered.iter().enumerate() {
+        for (alternative, considered) in considered.iter().enumerate() {
             for size in [1u32, 3, 64] {
                 let options = with_batch(size);
                 let mut cursor =
@@ -759,7 +756,7 @@ fn a_batch_read_into_the_previous_one_gives_the_rows_of_every_keyed_path() {
                     &rows(&mut cursor),
                     wanted,
                     "{}, batches of {size}",
-                    path.description
+                    considered.description
                 );
             }
         }
