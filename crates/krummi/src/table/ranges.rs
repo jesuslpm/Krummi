@@ -56,6 +56,7 @@
 //! drop(rows);
 //! ```
 
+use std::borrow::Cow;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
@@ -179,30 +180,13 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
         })
     }
 
-    /// The next row from the front into `current`, the row it gave last, as [`Scan::refill`] does, or a new one at
-    /// the first: `false` at the end and after a failure; a failure is returned once.
-    #[inline]
-    fn lend(&mut self, current: &mut Option<TableRow<'t>>) -> Result<bool> {
-        match current {
-            Some(row) => self.refill(|entries| entries.next(), row),
-            None => match self.row(|entries| entries.next()) {
-                Some(row) => {
-                    *current = Some(row?);
-                    Ok(true)
-                }
-                None => Ok(false),
-            },
-        }
-    }
-
-    /// The row of the entry that `step` takes from an end of the scan, into `row`, a row read before, whose place it
-    /// takes without building another row when it can ([`Reader::decode_into`]): `false` at the end and after a
-    /// failure, with `row` unchanged; a failure is returned once.
+    /// The row of the entry that `step` takes from an end of the scan, decoded in `slot` ([`Slot`]): `false` at the end
+    /// and after a failure, with `slot` unchanged; a failure is returned once.
     #[inline]
     fn refill(
         &mut self,
         step: impl FnOnce(&mut krummi_tree::Range<'t, S>) -> Option<Result<(&'t [u8], &'t [u8])>>,
-        row: &mut TableRow<'t>,
+        slot: &mut impl Slot<'t>,
     ) -> Result<bool> {
         if self.failed {
             return Ok(false);
@@ -229,10 +213,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
             rows_root: self.rows_root,
             history: self.history,
         };
-        if let Err(error) = self
-            .reader
-            .decode_into(self.tx, table, &mut self.versions, entry, row)
-        {
+        if let Err(error) = slot.decode(self.reader, self.tx, table, &mut self.versions, entry) {
             self.failed = true;
             return Err(error);
         }
@@ -264,13 +245,61 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
                 self.tx,
                 table,
                 &mut self.versions,
-                std::borrow::Cow::Borrowed(key),
+                Cow::Borrowed(key),
                 bytes,
                 false,
             )
         });
         self.failed = row.is_err();
         Some(row)
+    }
+}
+
+/// Where a scan decodes the row of an entry, without moving it: a row read before, whose place it takes without
+/// building another row when it can ([`Reader::decode_into`]), or the place of a scan's first lent row.
+trait Slot<'t> {
+    fn decode<S: PageSource + ?Sized>(
+        &mut self,
+        reader: &'t Arc<Reader>,
+        tx: &'t S,
+        table: At<'_>,
+        versions: &mut Versions<'t>,
+        entry: (&'t [u8], &'t [u8]),
+    ) -> Result<()>;
+}
+
+impl<'t> Slot<'t> for TableRow<'t> {
+    #[inline(always)]
+    fn decode<S: PageSource + ?Sized>(
+        &mut self,
+        reader: &'t Arc<Reader>,
+        tx: &'t S,
+        table: At<'_>,
+        versions: &mut Versions<'t>,
+        entry: (&'t [u8], &'t [u8]),
+    ) -> Result<()> {
+        reader.decode_into(tx, table, versions, entry, self)
+    }
+}
+
+impl<'t> Slot<'t> for Option<TableRow<'t>> {
+    #[inline(always)]
+    fn decode<S: PageSource + ?Sized>(
+        &mut self,
+        reader: &'t Arc<Reader>,
+        tx: &'t S,
+        table: At<'_>,
+        versions: &mut Versions<'t>,
+        (key, bytes): (&'t [u8], &'t [u8]),
+    ) -> Result<()> {
+        match self {
+            Some(row) => reader.decode_into(tx, table, versions, (key, bytes), row),
+            None => {
+                *self =
+                    Some(reader.decode(tx, table, versions, Cow::Borrowed(key), bytes, false)?);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -349,7 +378,7 @@ macro_rules! rows_iterator {
             /// one holder for every row. `Ok(None)` at the end and after a failure; a failure is returned once.
             #[inline]
             pub fn next_row(&mut self) -> Result<Option<&TableRow<'t>>> {
-                Ok(if self.0.lend(&mut self.1)? {
+                Ok(if self.0.refill(|entries| entries.next(), &mut self.1)? {
                     self.1.as_ref()
                 } else {
                     None
