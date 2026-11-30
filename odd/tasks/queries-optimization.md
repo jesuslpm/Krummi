@@ -107,3 +107,15 @@ Route: inline; the tasks share `cursor.rs`/`exec.rs` and depend on each other, s
   (SUGGESTION) — fixed in `40fe96b2`. (3) `7a561719..40fe96b2`, lens reliability: approved, lineage
   `review-23152de3d5e89730`; R3-001 (SUGGESTION: the test does not assert that its chosen keys have a null `name`) —
   left as a follow-up.
+- **L11 (N11 and its fix).** N11 on Kubuntu, base `83e6bd7a` against `0358d23f`
+  (`work/runner/20261130T072328.722Z-0358d23f7335-run`): one round of W1–W32 (`ab-all.md`), all within ±3 % but W1
+  0.828, W4 1.054, W7 1.130, W8 1.058, W18 1.063, W31 0.956 and W32 0.905; five rounds of W23–W32
+  (`ab-w23-w32.md`): W31 0.951 and W32 0.979 with the branch slower than the base's slowest round in 4 of 5, W27 0.974.
+  Cause: the public `next_row` took a scan's first row from `Scan::row` and moved it through `Option<Result<…>>`
+  into its place, where the base decoded it there; W31 looks up one row per scan. Fix `e0480dcd`: `Scan::refill`
+  decodes into a `Slot`, a `TableRow` read before or the scan's `Option` for its first row, as the base did. Six
+  rounds of W1, W26–W29, W31, W32 (`work/runner/20261130T082232.565Z-e0480dcd2017-run`): W1 1.015, W26 1.025, W27
+  0.995, W28 0.980, W29 1.014, W31 1.053, W32 0.984, each within ±3 % (W28 slower than the base's slowest round in 2
+  of 6, W32 in 1). W4, W7, W8 and W18 (faster) and W1 are loads of trees the change does not reach. RDD of
+  `40fe96b2..e0480dcd`, lenses risk and reliability, item 3 escalated: approved, no findings, lineage
+  `review-b1f989974f264386`.
