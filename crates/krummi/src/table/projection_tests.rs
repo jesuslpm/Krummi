@@ -8,7 +8,8 @@ use crate::table::value::{ColumnType, Value};
 use crate::{Column, Store, StoreOptions, TableMode, TableRow};
 
 /// AC-PY9 on the row `BAD` of [`bad_text_store`], bound to a projection of its three columns: the others give their
-/// values, the text prepared as text panics and prepared as bytes gives them as they are (L2).
+/// values, the text prepared as text panics and prepared as bytes gives them as they are (L2). With AC-LT6 of the
+/// typed reads PRD: the same by position.
 fn bad_text_projected(projection: &crate::Projection<'_>, row: &TableRow<'_>) {
     let bound = projection.bind(row).unwrap();
     assert_eq!(bound.get(&projection.column::<i64>(0).unwrap()), Some(BAD));
@@ -21,6 +22,66 @@ fn bad_text_projected(projection: &crate::Projection<'_>, row: &TableRow<'_>) {
             .as_deref(),
         Some(&b"row\xFF"[..])
     );
+    assert_eq!(bound.get::<i64>(0).unwrap(), BAD);
+    assert!(panics(|| bound.get::<Text>(2)), "as text by position");
+    assert!(
+        panics(|| bound.get::<Option<Text>>(2)),
+        "as Option<Text> by position"
+    );
+    assert_eq!(
+        bound.get::<TextBytes>(2).unwrap().as_ref(),
+        &b"row\xFF"[..],
+        "as bytes by position"
+    );
+}
+
+/// AC-LT6 of the typed reads PRD: the row `BAD` of [`bad_text_store`] read by a query, by position and with prepared
+/// columns of its statement: its text read as text panics, and read as bytes gives them as they are.
+#[test]
+fn ac_lt6_a_query_reads_a_text_that_is_not_utf8_as_its_bytes() {
+    use crate::query::{Chain, ExecuteOptions, Output, PrepareLimits, Query, Statement};
+
+    let store = bad_text_store();
+    let read = store.read().unwrap();
+    let scan = Query {
+        table: "t".into(),
+        bind: None,
+        params: Vec::new(),
+        chain: Chain {
+            filter: None,
+            output: Output::Rows {
+                sort: None,
+                limit: None,
+                project: None,
+            },
+        },
+    };
+    let statement = Statement::prepare(&read, scan, "", &PrepareLimits::default()).unwrap();
+    let (text, bytes) = (
+        statement.column::<Text>(2).unwrap(),
+        statement.column::<TextBytes>(2).unwrap(),
+    );
+    let mut cursor = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .unwrap();
+    let mut found = false;
+    loop {
+        let batch = cursor.next_batch().unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for row in batch.iter() {
+            if row.get::<i64>(0).unwrap() != BAD {
+                continue;
+            }
+            found = true;
+            assert!(panics(|| row.get::<Text>(2)), "as text by position");
+            assert!(panics(|| row.get(&text)), "as text with a prepared column");
+            assert_eq!(row.get::<TextBytes>(2).unwrap().as_ref(), &b"row\xFF"[..]);
+            assert_eq!(row.get(&bytes).as_deref(), Some(&b"row\xFF"[..]));
+        }
+    }
+    assert!(found, "the row read");
 }
 
 /// AC-PY9: a row whose text is not UTF-8, in a page whose integrity holds, read by its key and scanned, in a read and in
