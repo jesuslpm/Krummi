@@ -39,7 +39,7 @@ use krummi::{
     ReadTable, ReadTransaction, Schema, TableMode, TableRow, WriteTable, WriteTransaction,
 };
 
-use krummi_query::{Row as QueryRow, Statement};
+use krummi_query::{PreparedColumn, Row as QueryRow, Statement};
 
 use super::{Context, Measured, check_count, check_sum, hex, missing, timed};
 use crate::engines::{self, Result, Tree, cause};
@@ -471,11 +471,12 @@ pub fn read_index_ranges(
 }
 
 /// Runs the read-only load of `cx` with `body(store, statement)`: in a query load, `statement` is `document` prepared
-/// once when the store opens, outside every measured time (CU22); in its reference, `None`.
+/// once when the store opens, with its columns, outside every measured time (CU22, LT10 of the typed reads PRD); in its
+/// reference, `None`.
 fn read_measured(
     cx: &Context,
     document: &str,
-    mut body: impl FnMut(&krummi::Store, Option<&Statement>) -> Result<Measured>,
+    mut body: impl FnMut(&krummi::Store, Option<&QueryStatement>) -> Result<Measured>,
 ) -> Result<()> {
     let query = cx.load.is_query();
     cx.read_only_prepared::<Krummi, _>(
@@ -496,9 +497,22 @@ pub const RANGES: &str = r#"{"krummi":"query/1","table":"table","params":[{"type
 /// up to the parameter 1, as [`read_index_ranges`] reads them from `ix_ts`.
 pub const INDEX_RANGES: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"timestamp"},{"type":"u64"}],"root":{"op":"limit","count":{"param":1},"input":{"op":"sort","keys":[{"col":"ts"},{"col":"id"}],"input":{"op":"filter","predicate":{"op":"ge","col":"ts","value":{"param":0}},"input":{"op":"scan"}}}}}"#;
 
-/// `document` prepared in a read of its own. Its result must have the columns of [`schema`] in their order, which
-/// [`query_checksum`] reads by position.
-pub fn prepare(store: &krummi::Store, document: &str) -> Result<Statement> {
+/// A statement of a query load with the columns of [`schema`] prepared from it, which [`query_checksum`] reads (LT10
+/// of the typed reads PRD).
+#[derive(Debug)]
+pub struct QueryStatement {
+    pub statement: Statement,
+    id: PreparedColumn<Ulid>,
+    n: PreparedColumn<i64>,
+    x: PreparedColumn<f64>,
+    ts: PreparedColumn<Timestamp>,
+    flag: PreparedColumn<bool>,
+    name: PreparedColumn<TextBytes>,
+}
+
+/// `document` prepared in a read of its own, with its columns. Its result must have the columns of [`schema`] in their
+/// order.
+pub fn prepare(store: &krummi::Store, document: &str) -> Result<QueryStatement> {
     let tx = store.read().map_err(cause)?;
     let statement = krummi_query::prepare(&tx, document).map_err(cause)?;
     let names: Vec<String> = statement.columns().into_iter().map(|c| c.name).collect();
@@ -507,18 +521,33 @@ pub fn prepare(store: &krummi::Store, document: &str) -> Result<Statement> {
             "la consulta da las columnas {names:?} y se esperaban {COLUMN_NAMES:?}"
         ));
     }
-    Ok(statement)
+    // Each column takes the position of its own name in the result.
+    let at = |name| {
+        COLUMN_NAMES
+            .iter()
+            .position(|n| *n == name)
+            .expect("a listed column")
+    };
+    Ok(QueryStatement {
+        id: statement.column(at("id")).map_err(cause)?,
+        n: statement.column(at("n")).map_err(cause)?,
+        x: statement.column(at("x")).map_err(cause)?,
+        ts: statement.column(at("ts")).map_err(cause)?,
+        flag: statement.column(at("flag")).map_err(cause)?,
+        name: statement.column(at("name")).map_err(cause)?,
+        statement,
+    })
 }
 
 /// Executes `statement` in `tx` with `args` and reads every row of its cursor, by batches: the number of rows and the
 /// sum of their checksums ([`query_checksum`]), after `first` has checked the first row, if there is one.
 pub fn run_query(
     tx: &ReadTransaction<'_>,
-    statement: &Statement,
+    statement: &QueryStatement,
     args: &krummi_query::Args,
     first: impl FnOnce(&QueryRow<'_, '_>) -> Result<()>,
 ) -> Result<(u64, u64)> {
-    let mut cursor = statement
+    let mut cursor = (statement.statement)
         .execute(tx, args, &krummi_query::ExecuteOptions::default())
         .map_err(cause)?;
     let mut first = Some(first);
@@ -532,7 +561,7 @@ pub fn run_query(
             if let Some(first) = first.take() {
                 first(&row)?;
             }
-            sum = sum.wrapping_add(query_checksum(&row)?);
+            sum = sum.wrapping_add(query_checksum(&row, statement)?);
             count += 1;
         }
     }
@@ -542,11 +571,11 @@ pub fn run_query(
 /// key, which must give exactly one row, as [`read_by_key`] does directly.
 pub fn query_by_key(
     store: &krummi::Store,
-    statement: &Statement,
+    statement: &QueryStatement,
     keys: &[[u8; ID_LEN]],
 ) -> Result<u64> {
     let tx = store.read().map_err(cause)?;
-    let mut args = statement.args();
+    let mut args = statement.statement.args();
     let mut sum = 0u64;
     for key in keys {
         args.set(0, ulid(key)).map_err(cause)?;
@@ -562,57 +591,65 @@ pub fn query_by_key(
 /// W34: [`read_ranges`] with `statement` ([`RANGES`]) executed from each of `starts`.
 pub fn query_ranges(
     store: &krummi::Store,
-    statement: &Statement,
+    statement: &QueryStatement,
     starts: &[[u8; ID_LEN]],
     range_len: u64,
 ) -> Result<(u64, u64)> {
-    query_from(store, statement, starts, range_len, ID_AT, ulid, |start| {
-        missing(start)
-    })
+    let starts_at =
+        |row: &QueryRow<'_, '_>, start: &[u8; ID_LEN]| row.get(&statement.id) == Some(Ulid(*start));
+    query_from(
+        store,
+        statement,
+        starts,
+        range_len,
+        ulid,
+        starts_at,
+        |start| missing(start),
+    )
 }
 
 /// W35: [`read_index_ranges`] with `statement` ([`INDEX_RANGES`]) executed from each of `starts`, values of `ts` in
 /// microseconds.
 pub fn query_index_ranges(
     store: &krummi::Store,
-    statement: &Statement,
+    statement: &QueryStatement,
     starts: &[i64],
     range_len: u64,
 ) -> Result<(u64, u64)> {
     let timestamp = |ts: &i64| Value::Timestamp(*ts);
+    let starts_at = |row: &QueryRow<'_, '_>, ts: &i64| row.get(&statement.ts) == Some(*ts);
     query_from(
         store,
         statement,
         starts,
         range_len,
-        TS_AT,
         timestamp,
+        starts_at,
         |ts| missing_ts(*ts),
     )
 }
 
 /// The number of rows read and the sum of their checksums of `statement` executed, in one read, from each of `starts`
 /// as its parameter 0 (`value(start)`) with `range_len` as its parameter 1: each must give at least one row, the first
-/// with that value in its column `at`, or it fails with `missing(start)`.
+/// one that `starts_at` the start, or it fails with `missing(start)`.
 fn query_from<T>(
     store: &krummi::Store,
-    statement: &Statement,
+    statement: &QueryStatement,
     starts: &[T],
     range_len: u64,
-    at: usize,
     value: impl Fn(&T) -> Value<'static>,
+    starts_at: impl Fn(&QueryRow<'_, '_>, &T) -> bool,
     missing: impl Fn(&T) -> String,
 ) -> Result<(u64, u64)> {
     let tx = store.read().map_err(cause)?;
-    let mut args = statement.args();
+    let mut args = statement.statement.args();
     let (mut count, mut sum) = (0u64, 0u64);
     for start in starts {
-        let from = value(start);
-        args.set(0, from.clone()).map_err(cause)?;
+        args.set(0, value(start)).map_err(cause)?;
         args.set(1, Value::U64(range_len)).map_err(cause)?;
-        let first = |row: &QueryRow<'_, '_>| match row.value(at) {
-            Some(found) if found == from => Ok(()),
-            _ => Err(missing(start)),
+        let first = |row: &QueryRow<'_, '_>| match starts_at(row, start) {
+            true => Ok(()),
+            false => Err(missing(start)),
         };
         let (read, checksum) = run_query(&tx, statement, &args, first)?;
         if read == 0 {
@@ -624,21 +661,19 @@ fn query_from<T>(
     Ok((count, sum))
 }
 
-/// The checksum of a row of a query's result with the columns of [`schema`] in their order: the one [`checksum`]
-/// gives for the same row of the table.
-fn query_checksum(row: &QueryRow<'_, '_>) -> Result<u64> {
-    let value = |at| row.value(at);
-    if row.len() == COLUMNS
-        && let (
-            Some(Value::Ulid(id)),
-            Some(Value::I64(n)),
-            Some(Value::F64(x)),
-            Some(Value::Timestamp(ts)),
-            Some(Value::Bool(flag)),
-            Some(Value::String(name)),
-        ) = (value(0), value(1), value(2), value(3), value(4), value(5))
-    {
-        return Ok(table_data::checksum(&id.0, n, x, ts, flag, name.as_bytes()));
+/// The checksum of a row of a query's result with the columns of [`schema`] in their order, read with the prepared
+/// columns of `statement` (LT10 of the typed reads PRD): the one [`checksum`] gives for the same row of the table.
+fn query_checksum(row: &QueryRow<'_, '_>, statement: &QueryStatement) -> Result<u64> {
+    let s = statement;
+    if let (Some(id), Some(n), Some(x), Some(ts), Some(flag), Some(name)) = (
+        row.get(&s.id),
+        row.get(&s.n),
+        row.get(&s.x),
+        row.get(&s.ts),
+        row.get(&s.flag),
+        row.get(&s.name),
+    ) {
+        return Ok(table_data::checksum(&id.0, n, x, ts, flag, &name));
     }
     Err(format!(
         "la fila de la consulta no tiene las columnas de la tabla: {:?}",
@@ -1071,7 +1106,8 @@ mod tests {
     }
 
     /// The rows `statement` examines executed once with `args`, read to the end.
-    fn examined(store: &krummi::Store, statement: &Statement, args: &[Value<'_>]) -> u64 {
+    fn examined(store: &krummi::Store, statement: &QueryStatement, args: &[Value<'_>]) -> u64 {
+        let statement = &statement.statement;
         let tx = store.read().unwrap();
         let mut values = statement.args();
         for (at, value) in args.iter().enumerate() {

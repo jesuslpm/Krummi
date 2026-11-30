@@ -167,12 +167,12 @@ fn sqlite_rows<P: rusqlite::Params>(
 /// Krummi's fourth query: `statement` ([`N_INTERVALS`]) executed in one read with each of `intervals`.
 fn krummi_n_intervals(
     store: &Store,
-    statement: &krummi_query::Statement,
+    statement: &tables::QueryStatement,
     intervals: &[(i64, i64)],
 ) -> Result<(u64, u64)> {
     let fail = |e: krummi::Error| e.to_string();
     let tx = store.read().map_err(fail)?;
-    let mut args = statement.args();
+    let mut args = statement.statement.args();
     let (mut count, mut sum) = (0u64, 0u64);
     for &(low, high) in intervals {
         args.set(0, Value::I64(low)).map_err(fail)?;
