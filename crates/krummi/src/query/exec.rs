@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use krummi_pager::{Detail, ErrorKind, QueryError};
 
-use crate::table::projection::RowColumns;
+use crate::table::projection::{ProjectedRow, RowColumns};
 use crate::table::value::{ColumnType, Decimal, Value};
 use crate::table::{IndexEntry, TableRow};
 use crate::{Error, Result};
@@ -247,6 +247,18 @@ impl Columns {
         }
     }
 
+    /// `row` ready to read several of its columns: a table row is bound to the statement's columns once, instead of at
+    /// each column (R1 of the query optimization review).
+    #[inline]
+    pub(crate) fn view<'r, 't>(&'r self, row: &'r RawRow<'t>) -> RowView<'r, 't> {
+        if let (Columns::Table(columns), RawRow::Table(table_row)) = (self, row)
+            && let Some(projected) = columns.bind(table_row)
+        {
+            return RowView::Projected(projected);
+        }
+        RowView::Other(self, row)
+    }
+
     /// The value of the column at `at` as [`value`](Self::value) gives it, without the copy an index entry makes of a
     /// `ci` or `ci_ai` key text: for measuring a row before admitting it (CS8).
     #[inline]
@@ -256,6 +268,25 @@ impl Columns {
                 entry.value_held(map[at]).expect("a column of the entry")
             }
             _ => self.value(row, at),
+        }
+    }
+}
+
+/// A raw row ready to read its columns, from [`Columns::view`]: the values are those [`Columns::value`] gives.
+pub(crate) enum RowView<'r, 't> {
+    /// A table row bound to the statement's columns.
+    Projected(ProjectedRow<'r, 't>),
+    /// Any other row, or a table row of another schema, read column by column.
+    Other(&'r Columns, &'r RawRow<'t>),
+}
+
+impl<'r> RowView<'r, '_> {
+    /// The value of the column at `at`, as [`Columns::value`] gives it.
+    #[inline]
+    pub(crate) fn value(&self, at: usize) -> Value<'r> {
+        match self {
+            RowView::Projected(projected) => projected.value(at),
+            RowView::Other(columns, row) => columns.value(row, at),
         }
     }
 }
@@ -272,16 +303,16 @@ impl Predicate<'_> {
     /// Whether the predicate is true for `row`; unknown is not true.
     #[inline]
     pub(crate) fn passes(&self, columns: &Columns, row: &RawRow<'_>) -> bool {
-        self.eval(self.pred, columns, row) == Some(true)
+        self.eval(self.pred, &columns.view(row)) == Some(true)
     }
 
-    fn eval(&self, pred: &Pred, columns: &Columns, row: &RawRow<'_>) -> Option<bool> {
+    fn eval(&self, pred: &Pred, row: &RowView<'_, '_>) -> Option<bool> {
         match pred {
             Pred::Cmp { op, col, param } => {
                 let Arg::Scalar(p) = &self.args[*param] else {
                     unreachable!("a scalar parameter")
                 };
-                let v = columns.value(row, *col);
+                let v = row.value(*col);
                 let ord = compare(&self.kinds[*col], &v, p)?;
                 Some(match op {
                     CmpOp::Eq => ord == Ordering::Equal,
@@ -298,7 +329,7 @@ impl Predicate<'_> {
                 if list.is_empty() {
                     return Some(false);
                 }
-                let v = columns.value(row, *col);
+                let v = row.value(*col);
                 if v == Value::Null {
                     return None;
                 }
@@ -308,12 +339,12 @@ impl Predicate<'_> {
                         .is_ok(),
                 )
             }
-            Pred::IsNull { col } => Some(columns.value(row, *col) == Value::Null),
-            Pred::Not(arg) => self.eval(arg, columns, row).map(|b| !b),
+            Pred::IsNull { col } => Some(row.value(*col) == Value::Null),
+            Pred::Not(arg) => self.eval(arg, row).map(|b| !b),
             Pred::And(args) => {
                 let mut unknown = false;
                 for arg in args {
-                    match self.eval(arg, columns, row) {
+                    match self.eval(arg, row) {
                         Some(false) => return Some(false),
                         None => unknown = true,
                         Some(true) => {}
@@ -324,7 +355,7 @@ impl Predicate<'_> {
             Pred::Or(args) => {
                 let mut unknown = false;
                 for arg in args {
-                    match self.eval(arg, columns, row) {
+                    match self.eval(arg, row) {
                         Some(true) => return Some(true),
                         None => unknown = true,
                         Some(false) => {}

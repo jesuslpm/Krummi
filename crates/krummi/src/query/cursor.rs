@@ -12,7 +12,7 @@ use crate::{Error, Result};
 use super::access::TableAccess;
 use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
 use super::compare::ColumnKind;
-use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow};
+use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow, RowView};
 use super::plan::Source;
 use super::sort::{Sorter, SpillPlace};
 
@@ -388,9 +388,8 @@ impl<'c, 't> Batch<'c, 't> {
     /// The row at `at`.
     pub fn row(&self, at: usize) -> Option<Row<'c, 't>> {
         self.rows.get(at).map(|raw| Row {
-            raw,
+            view: self.columns.view(raw),
             map: self.map,
-            columns: self.columns,
         })
     }
 
@@ -402,9 +401,8 @@ impl<'c, 't> Batch<'c, 't> {
 
 /// A row of a batch: its values in the order of the result's columns.
 pub struct Row<'c, 't> {
-    raw: &'c RawRow<'t>,
+    view: RowView<'c, 't>,
     map: &'c [usize],
-    columns: &'c Columns,
 }
 
 impl<'c> Row<'c, '_> {
@@ -421,7 +419,7 @@ impl<'c> Row<'c, '_> {
     /// or a sort that spilled to disk is a copy that the cursor owns.
     pub fn value(&self, at: usize) -> Option<Value<'c>> {
         let at = *self.map.get(at)?;
-        Some(self.columns.value(self.raw, at))
+        Some(self.view.value(at))
     }
 
     /// Every value, in the order of the result's columns.

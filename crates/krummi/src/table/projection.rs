@@ -515,7 +515,7 @@ impl<'t> ProjectedRow<'_, 't> {
 
     /// The value of the column at `at` in the projection's list, as [`TableRow::value`] reads it by its position.
     #[inline]
-    fn value(&self, at: usize) -> Value<'t> {
+    pub(crate) fn value(&self, at: usize) -> Value<'t> {
         let planned = &self.plan[at];
         match self.row {
             Bound::Row {
@@ -560,10 +560,10 @@ impl fmt::Debug for RowColumns {
 }
 
 impl RowColumns {
-    /// The value of the live column at `position` of `row`, as [`TableRow::value`] gives it. A row of another schema
-    /// than the first one read, which a compiled statement never reads, is read by its position.
+    /// `row` bound to every live column, in schema order, so that reading several of its columns binds it once; `None`
+    /// for a row of another schema than the first one read, which a compiled statement never reads.
     #[inline]
-    pub(crate) fn value<'t>(&self, row: &TableRow<'t>, position: usize) -> Value<'t> {
+    pub(crate) fn bind<'p, 't>(&'p self, row: &'p TableRow<'t>) -> Option<ProjectedRow<'p, 't>> {
         let prepared = self.0.get_or_init(|| {
             let key = ListKey {
                 schema: row.reader.schema,
@@ -571,7 +571,14 @@ impl RowColumns {
             };
             Prepared::new(Arc::new(key), None, row.reader.shared(), false)
         });
-        match prepared.bind(row) {
+        prepared.bind(row)
+    }
+
+    /// The value of the live column at `position` of `row`, as [`TableRow::value`] gives it. A row of another schema
+    /// than the first one read is read by its position.
+    #[inline]
+    pub(crate) fn value<'t>(&self, row: &TableRow<'t>, position: usize) -> Value<'t> {
+        match self.bind(row) {
             Some(projected) => projected.value(position),
             None => row.value(position).expect("a live column"),
         }
