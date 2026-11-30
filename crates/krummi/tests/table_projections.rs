@@ -475,6 +475,15 @@ fn ac_py2_older_rows_read_their_defaults_and_nulls() {
             Some("dflt")
         );
         assert_eq!(bound.get(&projection.column::<f64>(0).unwrap()), None);
+        // LT9 with its annotation (R1 of the Codex code review): a prepared column reached through a reference, a
+        // `Box`, an `Arc` or a mutable reference reads as before, the coercions the earlier `get(&column)` took.
+        let n = projection.column::<i32>(2).unwrap();
+        let (by_ref, boxed, shared) = (&n, Box::new(n.clone()), std::sync::Arc::new(n.clone()));
+        let mut owned = n.clone();
+        assert_eq!(bound.get(&by_ref), Some(7), "&&column");
+        assert_eq!(bound.get(&boxed), Some(7), "&Box");
+        assert_eq!(bound.get(&shared), Some(7), "&Arc");
+        assert_eq!(bound.get(&mut owned), Some(7), "&mut");
         // The nullable fixed-width `z`, null and not null, in a row of an older version (3 and 5) and of the current
         // one (6 and 4), read from its byte range and null bit (R3-002 of the second RDD review).
         let z = projection.column::<f64>(0).unwrap();

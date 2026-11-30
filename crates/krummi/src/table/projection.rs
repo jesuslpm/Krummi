@@ -721,8 +721,36 @@ fn prepare<'s>(
 }
 
 pub(crate) mod sealed {
+    use super::{ProjectedColumn, ReadAs};
+
     pub trait Sealed {}
     pub trait Index {}
+
+    /// A prepared column of a projection, or what dereferences to one, at any depth: what the earlier
+    /// `get(&ProjectedColumn<T>)` took by deref coercion (LT9 of the typed reads PRD and its annotation).
+    pub trait Prepared {
+        type Of: ReadAs;
+        fn column(&self) -> &ProjectedColumn<Self::Of>;
+    }
+
+    impl<T: ReadAs> Prepared for ProjectedColumn<T> {
+        type Of = T;
+        #[inline(always)]
+        fn column(&self) -> &ProjectedColumn<T> {
+            self
+        }
+    }
+
+    impl<D: std::ops::Deref + ?Sized> Prepared for D
+    where
+        D::Target: Prepared,
+    {
+        type Of = <D::Target as Prepared>::Of;
+        #[inline(always)]
+        fn column(&self) -> &ProjectedColumn<Self::Of> {
+            (**self).column()
+        }
+    }
 }
 
 /// What a typed read of a column asks for (LT1 of the typed reads PRD): a type by position, `T` or `Option<T>`
@@ -811,16 +839,42 @@ impl<'t, W: Positional> ColumnIndex<'t, ProjectedRow<'_, 't>, W> for usize {
     }
 }
 
-impl<T: ReadAs> sealed::Index for &ProjectedColumn<T> {}
+impl<C: sealed::Prepared + ?Sized> sealed::Index for &C {}
+impl<C: sealed::Prepared + ?Sized> sealed::Index for &mut C {}
 
-impl<'t, T: ReadAs> ColumnIndex<'t, ProjectedRow<'_, 't>, ByColumn<T>> for &ProjectedColumn<T> {
+// A prepared column by reference, also through a reference, a `Box`, an `Arc` or another pointer to it, or by mutable
+// reference: the calls the earlier `get(&ProjectedColumn<T>)` took (LT9 and its annotation).
+impl<'t, C: sealed::Prepared + ?Sized> ColumnIndex<'t, ProjectedRow<'_, 't>, ByColumn<C::Of>>
+    for &C
+{
     #[inline(always)]
-    fn read(self, row: &ProjectedRow<'_, 't>) -> Option<T::Output<'t>> {
-        let list = &row.prepared.key;
-        if !Arc::ptr_eq(&self.key, list) && *self.key != **list {
+    fn read(self, row: &ProjectedRow<'_, 't>) -> Option<<C::Of as ReadAs>::Output<'t>> {
+        row.prepared_read(self.column())
+    }
+}
+
+impl<'t, C: sealed::Prepared + ?Sized> ColumnIndex<'t, ProjectedRow<'_, 't>, ByColumn<C::Of>>
+    for &mut C
+{
+    #[inline(always)]
+    fn read(self, row: &ProjectedRow<'_, 't>) -> Option<<C::Of as ReadAs>::Output<'t>> {
+        row.prepared_read(self.column())
+    }
+}
+
+impl<'t> ProjectedRow<'_, 't> {
+    /// The value of `column` in this row: [`ProjectedRow::get`] with a prepared column.
+    ///
+    /// # Panics
+    ///
+    /// When `column` is of a projection of another list (PY3).
+    #[inline(always)]
+    fn prepared_read<T: ReadAs>(&self, column: &ProjectedColumn<T>) -> Option<T::Output<'t>> {
+        let list = &self.prepared.key;
+        if !Arc::ptr_eq(&column.key, list) && *column.key != **list {
             panic!("the prepared column is of another projection");
         }
-        row.read::<T>(self.at)
+        self.read::<T>(column.at)
     }
 }
 
