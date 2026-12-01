@@ -158,3 +158,5 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   «Ampliar la excepción (Recomendado)»; LT9 annotated again in `1f180640`. Kubuntu at `357305fa`
   (`work/runner/20261130T205906.929Z-357305fa8903-run`): W34 direct side unchanged (13,622 to 13,678 Mcycles), query
   28,165 to 28,610 (base 36,409 to 37,661); N11 W26 1.011, W27 1.023, W31 0.998, W32 1.053.
+- **L22 (Codex R5, code).** [Round 5](../../docs/reviews/queries-typed-rows/2026-12-01-code.md): `approved`; R1 and R3
+  verified resolved, R2 verified in round 2. The loop ends after five rounds.

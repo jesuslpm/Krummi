@@ -40,3 +40,5 @@
 2026-11-30T21:19:13+00:00	mark	wait	R1 mutable reference question
 2026-11-30T21:30:25+00:00	bg-end	acceptance	A/B cycles R1 fix
 2026-12-01T05:38:43+00:00	mark	fix	codex-R4
+2026-12-01T05:39:21+00:00	bg-start	review	codex-R5
+2026-12-01T05:42:25+00:00	bg-end	review	codex-R5

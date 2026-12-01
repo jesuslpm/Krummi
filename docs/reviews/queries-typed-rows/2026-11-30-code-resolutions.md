@@ -142,3 +142,10 @@ Artifact versions: `0afb302c` (R3), `1f180640` (R1 annotation).
 Kubuntu, base `755f4385` (`work/runner/20261130T205906.929Z-357305fa8903-run`): cycles, 3 rounds, W34 direct (W27
 side) 13,602 to 14,801 → 13,622 to 13,678, query 36,409 to 37,661 → 28,165 to 28,610 Mcycles; N11 five rounds: W26
 1.011, W27 1.023, W31 0.998, W32 1.053.
+
+## 2026-12-01 (verification, round 5)
+
+Review record: [2026-12-01-code.md](2026-12-01-code.md), follow-up of `276535c2..04a44ed8`, wrapper status `approved`,
+thread `01a2301d-6da6-73c0-9799-0845733654e8`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer
+`krummi-review` `gpt-6.1-sol` / `high`. Verdict, quoted: "Approved: R1 and R3 are verified resolved; no findings
+remain open in the requested scope."
