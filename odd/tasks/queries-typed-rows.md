@@ -33,8 +33,8 @@ Out of scope: the PRD's *Fuera de alcance*.
 | T2 | S3, S2 | inline | done | `05ab5a0d` (L5) |
 | T3 | S4 | inline | done | `e843a65c` (L6) |
 | T4 | S5 | inline | done | `257816d5` (L7) |
-| T5 | S6 | inline | in progress | `cf42d9c2` (L8) |
-| T6 | S7 | inline | pending | |
+| T5 | S6 | inline | done | `cf42d9c2`, `7bb13a04` (L8, L10, L11, L13–L16) |
+| T6 | S7 | inline | done | RDD L12, L14, L17, L20, L23; Codex L17–L22; [closing report](queries-typed-rows-report.md) |
 
 Route: inline; the tasks share the read trait and the error, so no Writer trigger holds.
 
@@ -164,3 +164,5 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   acknowledged. Advisory: R2-lt9-stale-first-annotation (SUGGESTION, LT9's first annotation reads as current where the
   second reverses it) — the superseded part marked; R3-reborrow-coverage (SUGGESTION, no test of two reads through one
   `&mut` with a reborrow) — test added. Both in the next two commits (a test and a wording change).
+- **L24 (close).** Final checks at `880227f2`: fmt and clippy exit 0, `cargo test --workspace` 1539 passed, 0 failed,
+  38 ignored. [Closing report](queries-typed-rows-report.md).
