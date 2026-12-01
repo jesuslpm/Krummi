@@ -160,3 +160,7 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   28,165 to 28,610 (base 36,409 to 37,661); N11 W26 1.011, W27 1.023, W31 0.998, W32 1.053.
 - **L22 (Codex R5, code).** [Round 5](../../docs/reviews/queries-typed-rows/2026-12-01-code.md): `approved`; R1 and R3
   verified resolved, R2 verified in round 2. The loop ends after five rounds.
+- **L23 (RDD, last slice).** `276535c2..` (readability, reliability): approved, lineage `review-44bdd65f6779d9e2`,
+  acknowledged. Advisory: R2-lt9-stale-first-annotation (SUGGESTION, LT9's first annotation reads as current where the
+  second reverses it) — the superseded part marked; R3-reborrow-coverage (SUGGESTION, no test of two reads through one
+  `&mut` with a reborrow) — test added. Both in the next two commits (a test and a wording change).
