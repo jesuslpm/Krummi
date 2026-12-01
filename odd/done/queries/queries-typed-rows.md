@@ -1,6 +1,6 @@
 # Typed reads of query and projection rows
 
-Objective: implement [queries-typed-rows.prd.md](../../docs/prd/krummi/queries/queries-typed-rows.prd.md) (LT1–LT10,
+Objective: implement [queries-typed-rows.prd.md](../../../docs/prd/krummi/queries/queries-typed-rows.prd.md) (LT1–LT10,
 AC-LT1–AC-LT8). Branch `feat/queries-single-table`, base `755f4385`. Delivery `ask-on-risk`. Runner:
 `cargo test --workspace`; measurements on Kubuntu and Windows (N11). Estimate 5–8 h; start 2026-11-30 12:23:54 (`date`).
 
@@ -133,32 +133,32 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   26.2 ms/op). A/A, the base binary against itself, ten rounds (`work/ab-typed-windows-w16-aa.md`): 1.086, medians 30.3
   and 27.9 ms/op. The same binary differs by 9 % and its medians move from 24 to 30 ms between sessions: W16 on Windows
   is file-system noise of ±9 %, so 0.914 is within it. AC-LT8: no regression in W1–W32 on Windows or Kubuntu.
-- **L17 (Codex R1, code).** [Report](../../docs/reviews/queries-typed-rows/2026-11-30-code.md),
-  [resolutions](../../docs/reviews/queries-typed-rows/2026-11-30-code-resolutions.md): status `findings`. R1 (major,
+- **L17 (Codex R1, code).** [Report](../../../docs/reviews/queries-typed-rows/2026-11-30-code.md),
+  [resolutions](../../../docs/reviews/queries-typed-rows/2026-11-30-code-resolutions.md): status `findings`. R1 (major,
   `get::<T>(&column)` and `&&column` no longer compile) → pending, a product decision asked after the loop; R2 (major,
   an included text read as `TextBytes` through a covered query decoded first) → fixed in `3d10cc01` with its RED test.
   RDD of `fe2ff00d..3d10cc01` (risk, reliability, `high_risk`): approved, lineage `review-822b0fffdd599ab1`; advisory
   R3-001 (WARNING, `IndexEntry::read` reads only included columns from their bytes; key texts are still decoded) —
   kept: IX8 makes key values decoded copies and IX12 leaves what a malformed key gives to the implementation; R3-002
   (SUGGESTION, `Row::read_as`) — its text was not kept by the review helper, not acted on.
-- **L18 (Codex R2, code).** [Follow-up](../../docs/reviews/queries-typed-rows/2026-11-30-code-02.md): status `findings`;
+- **L18 (Codex R2, code).** [Follow-up](../../../docs/reviews/queries-typed-rows/2026-11-30-code-02.md): status `findings`;
   R2 verified resolved, R1 still open with the product question "¿Se autoriza una excepción a LT9 para romper la
   compatibilidad de la API anterior de proyecciones?". The loop stops on it: asked to the user (project rule: product
   questions after the loop).
 - **L19 (user, R1).** «Excepción a LT9 (Recomendado)»: LT9 and *Fuera de alcance* annotated (PRD and translation); R1
   recorded as fixed by the annotation, for Codex to verify.
-- **L20 (Codex R3, code).** [Round 3](../../docs/reviews/queries-typed-rows/2026-11-30-code-03.md): R1 partially resolved
+- **L20 (Codex R3, code).** [Round 3](../../../docs/reviews/queries-typed-rows/2026-11-30-code-03.md): R1 partially resolved
   by the annotation; `&Box`, `&Arc` and `&mut` call forms still broken → fixed in `357305fa` (sealed `Prepared` over
   `Deref` chains, `ColumnIndex` for `&C` and `&mut C`), RED as four E0277 in `table_projections`. RDD (risk,
   readability, reliability, item 3): approved, lineage `review-45d8a21cbfd6d3c5`; R2-dup-mut-impl applied in
   `2c5e5d59`. Kubuntu cycles of W34/W35 and N11 of W26, W27, W31, W32 at `357305fa` running.
-- **L21 (Codex R4, code; user).** [Round 4](../../docs/reviews/queries-typed-rows/2026-11-30-code-04.md): R1 open for
+- **L21 (Codex R4, code; user).** [Round 4](../../../docs/reviews/queries-typed-rows/2026-11-30-code-04.md): R1 open for
   reusing a `&mut` prepared column (E0382), R3 (minor) Clippy fails on the test's `&by_ref` — my earlier "clippy
   passed" was masked by a pipe to `tail`. R3 fixed in `0afb302c` (local `allow` with reason). R1: the user chose
   «Ampliar la excepción (Recomendado)»; LT9 annotated again in `1f180640`. Kubuntu at `357305fa`
   (`work/runner/20261130T205906.929Z-357305fa8903-run`): W34 direct side unchanged (13,622 to 13,678 Mcycles), query
   28,165 to 28,610 (base 36,409 to 37,661); N11 W26 1.011, W27 1.023, W31 0.998, W32 1.053.
-- **L22 (Codex R5, code).** [Round 5](../../docs/reviews/queries-typed-rows/2026-12-01-code.md): `approved`; R1 and R3
+- **L22 (Codex R5, code).** [Round 5](../../../docs/reviews/queries-typed-rows/2026-12-01-code.md): `approved`; R1 and R3
   verified resolved, R2 verified in round 2. The loop ends after five rounds.
 - **L23 (RDD, last slice).** `276535c2..` (readability, reliability): approved, lineage `review-44bdd65f6779d9e2`,
   acknowledged. Advisory: R2-lt9-stale-first-annotation (SUGGESTION, LT9's first annotation reads as current where the

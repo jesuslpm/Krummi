@@ -1,7 +1,7 @@
 # Lectura tipada de las filas: entregada y verificada, en la rama sin fusionar
 
 Informe de cierre de `queries-typed-rows` (2026-12-01). Enfoque de ejecución: ODD.
-Fuente de producto: [queries-typed-rows.prd.md](../../docs/prd/krummi/queries/queries-typed-rows.prd.md).
+Fuente de producto: [queries-typed-rows.prd.md](../../../docs/prd/krummi/queries/queries-typed-rows.prd.md).
 Documento de ejecución: [queries-typed-rows.md](queries-typed-rows.md).
 
 El trabajo quedó en la rama `feat/queries-single-table`, en el worktree `C:\wt\krummi-queries-single-table`, sin
@@ -44,9 +44,9 @@ fusionar y sin subir nada. La base de la corrida es `755f4385`. El último commi
     sin cubrir se convirtieron en pruebas en `095554a9`.
   - Hubo siete revisiones RDD, todas aprobadas.
   - Codex aprobó en la quinta ronda:
-    [informe](../../docs/reviews/queries-typed-rows/2026-11-30-code.md),
-    [resoluciones](../../docs/reviews/queries-typed-rows/2026-11-30-code-resolutions.md),
-    [aprobación](../../docs/reviews/queries-typed-rows/2026-12-01-code.md).
+    [informe](../../../docs/reviews/queries-typed-rows/2026-11-30-code.md),
+    [resoluciones](../../../docs/reviews/queries-typed-rows/2026-11-30-code-resolutions.md),
+    [aprobación](../../../docs/reviews/queries-typed-rows/2026-12-01-code.md).
 - **Hallazgos corregidos en el camino.**
   - **Regresión de W27 (N11 0,914).** La lectura preparada compartida dejó de alinearse en línea en el bucle de W27.
     Se corrigió con `#[inline(always)]` en `7bb13a04` y W27 volvió a 1,011.
