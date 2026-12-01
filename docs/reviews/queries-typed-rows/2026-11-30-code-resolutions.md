@@ -103,3 +103,42 @@ outside the LT9 exception."
   readability, reliability, item 3 escalated): approved, lineage `review-45d8a21cbfd6d3c5`; its suggestion
   (R2-dup-mut-impl, say why the `&mut` impl exists) applied in `2c5e5d59`.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-12-01 (verification, round 4, and fixes)
+
+Review record: [2026-11-30-code-04.md](2026-11-30-code-04.md), follow-up of `9920e616..276535c2`, wrapper status
+`findings` (R1, R3 open), thread `01a22e4f-3c25-75c0-a842-7c142e3ff8b5`; telemetry: coordinator `gpt-6.1-sol` /
+`high`, reviewer `krummi-review` `gpt-6.1-sol` / `high`. Verdict, quoted: "Changes requested: R1 remains partially
+unresolved; R3 introduces a required Clippy check failure."
+
+Artifact versions: `0afb302c` (R3), `1f180640` (R1 annotation).
+
+### R1 — major: reusing a mutable reference to a prepared column no longer compiles
+
+- Disposition: fixed (requirement annotated by the user's decision; no code change).
+- Evidence: the finding is correct: `get` takes its index by value, so a `&mut ProjectedColumn<T>` binding moves into
+  the first call (E0382 on the second), where the earlier concrete `&ProjectedColumn<T>` parameter reborrowed it. No
+  generic signature reborrows its argument. The user, asked whether to extend LT9's exception or give the position read
+  another name, chose «Ampliar la excepción (Recomendado)». LT9 carries a second dated annotation: the reference to a
+  reference compiles again, also through other pointers; reusing the same mutable reference without reborrowing it
+  (`row.get(&*columna)` is the way to write it) no longer compiles; the two forms of the exception are the written type
+  and that one. *Fuera de alcance* ("salvo las dos formas de escribir la llamada que anota LT9") stays accurate.
+- Status: claimed fixed, unverified until a follow-up review.
+
+### R3 — minor: the added compatibility test fails the required Clippy gate
+
+- Disposition: fixed.
+- Evidence: reproduced: `cargo clippy --workspace --all-targets -- -D warnings` failed with
+  `needless_borrows_for_generic_args` at `table_projections.rs:483`. The earlier resolution recorded Clippy as passed
+  because its exit status was masked by a pipe to `tail`; that claim was wrong.
+- Fix (`0afb302c`): the read through a reference to a reference is a `let` with a local
+  `#[allow(clippy::needless_borrows_for_generic_args, reason = "the reference to a reference is the call form
+  checked")]`, so the test keeps the call form. `cargo clippy --workspace --all-targets -- -D warnings`: exit 0 (status
+  of clippy itself); `cargo test -p krummi --test table_projections`: 12 passed.
+- Status: claimed fixed, unverified until a follow-up review.
+
+### Performance of the R1 fix (`357305fa`)
+
+Kubuntu, base `755f4385` (`work/runner/20261130T205906.929Z-357305fa8903-run`): cycles, 3 rounds, W34 direct (W27
+side) 13,602 to 14,801 → 13,622 to 13,678, query 36,409 to 37,661 → 28,165 to 28,610 Mcycles; N11 five rounds: W26
+1.011, W27 1.023, W31 0.998, W32 1.053.

@@ -152,3 +152,9 @@ Route: inline; the tasks share the read trait and the error, so no Writer trigge
   `Deref` chains, `ColumnIndex` for `&C` and `&mut C`), RED as four E0277 in `table_projections`. RDD (risk,
   readability, reliability, item 3): approved, lineage `review-45d8a21cbfd6d3c5`; R2-dup-mut-impl applied in
   `2c5e5d59`. Kubuntu cycles of W34/W35 and N11 of W26, W27, W31, W32 at `357305fa` running.
+- **L21 (Codex R4, code; user).** [Round 4](../../docs/reviews/queries-typed-rows/2026-11-30-code-04.md): R1 open for
+  reusing a `&mut` prepared column (E0382), R3 (minor) Clippy fails on the test's `&by_ref` — my earlier "clippy
+  passed" was masked by a pipe to `tail`. R3 fixed in `0afb302c` (local `allow` with reason). R1: the user chose
+  «Ampliar la excepción (Recomendado)»; LT9 annotated again in `1f180640`. Kubuntu at `357305fa`
+  (`work/runner/20261130T205906.929Z-357305fa8903-run`): W34 direct side unchanged (13,622 to 13,678 Mcycles), query
+  28,165 to 28,610 (base 36,409 to 37,661); N11 W26 1.011, W27 1.023, W31 0.998, W32 1.053.
