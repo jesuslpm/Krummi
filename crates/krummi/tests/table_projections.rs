@@ -489,6 +489,10 @@ fn ac_py2_older_rows_read_their_defaults_and_nulls() {
         assert_eq!(bound.get(&boxed), Some(7), "&Box");
         assert_eq!(bound.get(&shared), Some(7), "&Arc");
         assert_eq!(bound.get(&mut owned), Some(7), "&mut");
+        // Reading again through one mutable reference takes a reborrow (LT9's second annotation).
+        let reused = &mut owned;
+        assert_eq!(bound.get(&*reused), Some(7), "&*reused, once");
+        assert_eq!(bound.get(&*reused), Some(7), "&*reused, again");
         // The nullable fixed-width `z`, null and not null, in a row of an older version (3 and 5) and of the current
         // one (6 and 4), read from its byte range and null bit (R3-002 of the second RDD review).
         let z = projection.column::<f64>(0).unwrap();
