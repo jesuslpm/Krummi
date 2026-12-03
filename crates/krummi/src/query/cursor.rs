@@ -17,7 +17,7 @@ use super::access::TableAccess;
 use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
 use super::compare::ColumnKind;
 use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow};
-use super::plan::{ExecSource, Source};
+use super::plan::Source;
 use super::sort::{Sorter, SpillPlace};
 
 /// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
@@ -30,7 +30,7 @@ const FIRST_BATCH_RESERVE: u64 = 255;
 enum Stage<'t> {
     /// Rows from the source, filtered, skipped and counted as they come, in the source's order.
     Stream {
-        source: ExecSource<'t>,
+        source: Box<dyn Source<'t> + 't>,
         skip: u64,
         remaining: u64,
     },
@@ -88,7 +88,7 @@ pub(crate) struct Execution<'t> {
     pub args: Vec<Arg>,
     /// The list of each `in` of the predicate, normalized for its column (CU7); `None` for a null list.
     pub lists: Vec<Option<Vec<Value<'static>>>>,
-    pub source: ExecSource<'t>,
+    pub source: Box<dyn Source<'t> + 't>,
     /// How the source's rows hold their columns.
     pub columns: Columns,
     /// Whether the source gives the rows in the order of the sort keys, so that no sort is needed.
@@ -132,7 +132,7 @@ impl<'t> Cursor<'t> {
         let (stage, map) = match &bound.output {
             BoundOutput::Aggregate(aggregates) => (
                 Stage::ToAggregate {
-                    source: exec.source.into_dyn(),
+                    source: exec.source,
                     row_count: exec.row_count,
                 },
                 (0..aggregates.len()).collect(),
@@ -171,7 +171,7 @@ impl<'t> Cursor<'t> {
                     );
                     (
                         Stage::ToSort {
-                            source: exec.source.into_dyn(),
+                            source: exec.source,
                             sorter: Box::new(sorter),
                             skip,
                             remaining,
@@ -262,32 +262,42 @@ impl<'t> Cursor<'t> {
                     skip,
                     remaining,
                 } => {
-                    // The source's type is matched once per batch, so that a keyed scan's batch reads it without a
-                    // virtual call per row.
-                    let columns = &self.columns;
-                    let keep = |row: &RawRow<'t>| passes(columns, row);
-                    let (control, rows, batch_rows) =
-                        (&mut self.control, &mut self.rows, self.batch_rows);
-                    let more = match source {
-                        ExecSource::Keyed(source) => fill_stream(
-                            &mut **source,
-                            control,
-                            rows,
-                            batch_rows,
-                            skip,
-                            remaining,
-                            keep,
-                        )?,
-                        ExecSource::Other(source) => fill_stream(
-                            &mut **source,
-                            control,
-                            rows,
-                            batch_rows,
-                            skip,
-                            remaining,
-                            keep,
-                        )?,
-                    };
+                    // Each row is read in its place in the batch (`Source::next_into`): into the row of the previous
+                    // batch there, whose place a table row takes without building another, or into a vacant place,
+                    // so that no row moves. A vacant place never stays in the batch: the batch ends at the last row
+                    // filled.
+                    let mut filled = 0;
+                    let mut more = true;
+                    while filled < self.batch_rows {
+                        if *remaining == 0 {
+                            more = false;
+                            break;
+                        }
+                        if filled == self.rows.len() {
+                            self.rows.push(RawRow::Vacant);
+                        }
+                        if !source.next_into(&mut self.control, &mut self.rows[filled])? {
+                            more = false;
+                            break;
+                        }
+                        if !passes(&self.columns, &self.rows[filled]) {
+                            continue;
+                        }
+                        if *skip > 0 {
+                            *skip -= 1;
+                            continue;
+                        }
+                        *remaining -= 1;
+                        filled += 1;
+                        if filled == 1 && self.rows.len() == 1 {
+                            // The first row of the cursor: room for the rest of its first batch at once, so that the
+                            // batch does not grow by steps; bounded, so that a large limit or a sparse result does
+                            // not allocate in proportion.
+                            let rest = (*remaining).min((self.batch_rows - 1) as u64);
+                            self.rows.reserve(rest.min(FIRST_BATCH_RESERVE) as usize);
+                        }
+                    }
+                    self.rows.truncate(filled);
                     if !more {
                         self.stage = Stage::Done;
                     }
@@ -515,56 +525,4 @@ impl std::fmt::Debug for Row<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.values()).finish()
     }
-}
-
-/// Reads the next batch of a stream from `source` into `rows`: its rows that `keep` accepts, skipped and counted with
-/// `skip` and `remaining`. Generic over the source, so that a keyed scan is read without a virtual call per row.
-/// `false` when the stream ended.
-#[inline]
-fn fill_stream<'t, S: Source<'t> + ?Sized>(
-    source: &mut S,
-    control: &mut Control,
-    rows: &mut Vec<RawRow<'t>>,
-    batch_rows: usize,
-    skip: &mut u64,
-    remaining: &mut u64,
-    keep: impl Fn(&RawRow<'t>) -> bool,
-) -> Result<bool> {
-    // Each row is read in its place in the batch (`Source::next_into`): into the row of the previous
-    // batch there, whose place a table row takes without building another, or into a vacant place,
-    // so that no row moves. A vacant place never stays in the batch: the batch ends at the last row
-    // filled.
-    let mut filled = 0;
-    let mut more = true;
-    while filled < batch_rows {
-        if *remaining == 0 {
-            more = false;
-            break;
-        }
-        if filled == rows.len() {
-            rows.push(RawRow::Vacant);
-        }
-        if !source.next_into(control, &mut rows[filled])? {
-            more = false;
-            break;
-        }
-        if !keep(&rows[filled]) {
-            continue;
-        }
-        if *skip > 0 {
-            *skip -= 1;
-            continue;
-        }
-        *remaining -= 1;
-        filled += 1;
-        if filled == 1 && rows.len() == 1 {
-            // The first row of the cursor: room for the rest of its first batch at once, so that the
-            // batch does not grow by steps; bounded, so that a large limit or a sparse result does
-            // not allocate in proportion.
-            let rest = (*remaining).min((batch_rows - 1) as u64);
-            rows.reserve(rest.min(FIRST_BATCH_RESERVE) as usize);
-        }
-    }
-    rows.truncate(filled);
-    Ok(more)
 }

@@ -57,23 +57,6 @@ pub(crate) trait Source<'t> {
     }
 }
 
-/// The source of an execution: a keyed scan, whose type a cursor's stream knows so that it reads it without a virtual
-/// call per row, or any other source.
-pub(crate) enum ExecSource<'t> {
-    Keyed(Box<KeyedScan<'t>>),
-    Other(Box<dyn Source<'t> + 't>),
-}
-
-impl<'t> ExecSource<'t> {
-    /// The source behind a virtual call, for the stages that read it once.
-    pub(crate) fn into_dyn(self) -> Box<dyn Source<'t> + 't> {
-        match self {
-            ExecSource::Keyed(source) => source,
-            ExecSource::Other(source) => source,
-        }
-    }
-}
-
 /// The next row of `source` that [`Source::next_into`] gives, for a source that implements it.
 fn next_by_slot<'t>(
     source: &mut impl Source<'t>,
@@ -1348,7 +1331,7 @@ enum Current<'t> {
 }
 
 /// The rows of a keyed path: its lookups by key, or its ranges one after another.
-pub(crate) struct KeyedScan<'t> {
+struct KeyedScan<'t> {
     table: Rc<dyn TableAccess<'t> + 't>,
     index: Option<Arc<str>>,
     covering: bool,
@@ -1363,7 +1346,6 @@ impl<'t> Source<'t> for KeyedScan<'t> {
         next_by_slot(self, control)
     }
 
-    #[inline]
     fn next_into(&mut self, control: &mut Control, slot: &mut RawRow<'t>) -> Result<bool> {
         loop {
             let found = match &mut self.current {
@@ -1522,7 +1504,7 @@ fn keyed_source<'t>(
     ranges: Ranges,
     table: &Rc<dyn TableAccess<'t> + 't>,
     rows: &Arc<RowColumns>,
-) -> (Box<KeyedScan<'t>>, Columns) {
+) -> (Box<dyn Source<'t> + 't>, Columns) {
     let columns = match &k.covering {
         Some(map) => Columns::Entry(map.clone()),
         None => Columns::Table(Arc::clone(rows)),
@@ -1545,44 +1527,50 @@ pub(crate) fn source<'t>(
     candidates: &Candidates,
     table: Rc<dyn TableAccess<'t> + 't>,
     rows: &Arc<RowColumns>,
-) -> (ExecSource<'t>, Columns) {
+) -> (Box<dyn Source<'t> + 't>, Columns) {
     let mut ranges = chosen.ranges.into_iter();
-    let mut keyed = |k| {
-        let (source, columns) = keyed_source(k, ranges.next().expect("its ranges"), &table, rows);
-        (source as Box<dyn Source<'t> + 't>, columns)
-    };
     let key = || candidates.primary.clone();
-    let source: Box<dyn Source<'t> + 't> = match &candidates.list[chosen.at].access {
-        Access::Keyed(k) => {
-            let (source, columns) =
-                keyed_source(k, ranges.next().expect("its ranges"), &table, rows);
-            return (ExecSource::Keyed(source), columns);
+    match &candidates.list[chosen.at].access {
+        Access::FullScan { reverse } => (
+            Box::new(FullScan {
+                table,
+                reverse: *reverse,
+                rows: None,
+            }),
+            Columns::Table(Arc::clone(rows)),
+        ),
+        Access::Keyed(k) => keyed_source(k, ranges.next().expect("its ranges"), &table, rows),
+        Access::Union(ks) => {
+            let sources = ks
+                .iter()
+                .map(|k| keyed_source(k, ranges.next().expect("its ranges"), &table, rows))
+                .collect();
+            (
+                Box::new(Union {
+                    sources,
+                    at: 0,
+                    seen: HashSet::new(),
+                    key: key(),
+                }),
+                Columns::Table(Arc::clone(rows)),
+            )
         }
         Access::Intersect(a, b) => {
-            let first = keyed(a);
-            let (second, second_columns) = keyed(b);
-            let source = Intersect {
-                first: Some(first),
-                second,
-                second_columns: second_columns.clone(),
-                keys: HashSet::new(),
-                key: key(),
-            };
-            return (ExecSource::Other(Box::new(source)), second_columns);
+            let first = keyed_source(a, ranges.next().expect("its ranges"), &table, rows);
+            let (second, second_columns) =
+                keyed_source(b, ranges.next().expect("its ranges"), &table, rows);
+            (
+                Box::new(Intersect {
+                    first: Some(first),
+                    second,
+                    second_columns: second_columns.clone(),
+                    keys: HashSet::new(),
+                    key: key(),
+                }),
+                second_columns,
+            )
         }
-        Access::Union(ks) => Box::new(Union {
-            sources: ks.iter().map(&mut keyed).collect(),
-            at: 0,
-            seen: HashSet::new(),
-            key: key(),
-        }),
-        Access::FullScan { reverse } => Box::new(FullScan {
-            table: Rc::clone(&table),
-            reverse: *reverse,
-            rows: None,
-        }),
-    };
-    (ExecSource::Other(source), Columns::Table(Arc::clone(rows)))
+    }
 }
 
 /// Whether the aggregates are all `count(*)` without a filter, which the table's row count answers.
