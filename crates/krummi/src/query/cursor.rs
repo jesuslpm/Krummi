@@ -23,7 +23,7 @@ use super::sort::{Sorter, SpillPlace};
 /// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
 pub(crate) type SortedRows<'t> = Box<dyn Iterator<Item = Result<RawRow<'t>>> + 't>;
 
-/// The most rows a cursor makes room for at once after the first row of its first batch, beyond that row.
+/// The most rows a cursor with a limit makes room for at once after the first row of its first batch, beyond that row.
 const FIRST_BATCH_RESERVE: u64 = 255;
 
 /// What a cursor does at its next read.
@@ -268,6 +268,7 @@ impl<'t> Cursor<'t> {
                     // filled.
                     let mut filled = 0;
                     let mut more = true;
+                    let limited = *remaining < u64::MAX;
                     while filled < self.batch_rows {
                         if *remaining == 0 {
                             more = false;
@@ -289,10 +290,11 @@ impl<'t> Cursor<'t> {
                         }
                         *remaining -= 1;
                         filled += 1;
-                        if filled == 1 && self.rows.len() == 1 {
-                            // The first row of the cursor: room for the rest of its first batch at once, so that the
-                            // batch does not grow by steps; bounded, so that a large limit or a sparse result does
-                            // not allocate in proportion.
+                        if limited && filled == 1 && self.rows.len() == 1 {
+                            // The first row of a cursor with a limit: room for the rest of its first batch at once,
+                            // so that the batch does not grow by steps. Bounded, so that a large limit does not
+                            // allocate in proportion; and only with a limit, so that a lookup without one (one row,
+                            // or few) does not allocate a batch it does not fill.
                             let rest = (*remaining).min((self.batch_rows - 1) as u64);
                             self.rows.reserve(rest.min(FIRST_BATCH_RESERVE) as usize);
                         }
