@@ -24,7 +24,7 @@ use super::limits::{
 };
 use super::model::{Expr, Output, ParamType, Query, ScalarType};
 use super::plan::{
-    Candidates, Considered, Planning, Source, candidates, choose, counts_rows, source,
+    Candidates, Considered, ExecSource, Planning, Source, candidates, choose, counts_rows, source,
 };
 use super::sort::SpillPlace;
 
@@ -458,7 +458,7 @@ impl Statement {
                 (source, columns, ordered, filter)
             }
             None => (
-                empty_source(),
+                ExecSource::Other(empty_source()),
                 Columns::Table(Arc::clone(&compiled.rows)),
                 true,
                 true,
