@@ -217,6 +217,8 @@ pub(crate) enum RawRow<'t> {
     Owned(Vec<Value<'static>>),
     /// The one row of the aggregates, in the order of the result's columns.
     Aggregate(Vec<Value<'static>>),
+    /// A slot of a batch that holds no row yet: what a source reads a row into. It is never read.
+    Vacant,
 }
 
 /// How the execution finds the value of a column of the table, by its position in the schema, in a raw row; in the
@@ -244,6 +246,7 @@ impl Columns {
             }
             (_, RawRow::Owned(values) | RawRow::Aggregate(values)) => values[at].reborrow(),
             (Columns::Table(_), RawRow::Entry(_)) => unreachable!("entries come with their map"),
+            (_, RawRow::Vacant) => unreachable!("a vacant slot holds no row"),
         }
     }
 

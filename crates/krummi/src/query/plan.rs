@@ -62,7 +62,7 @@ fn next_by_slot<'t>(
     source: &mut impl Source<'t>,
     control: &mut Control,
 ) -> Result<Option<RawRow<'t>>> {
-    let mut row = RawRow::Owned(Vec::new());
+    let mut row = RawRow::Vacant;
     Ok(source.next_into(control, &mut row)?.then_some(row))
 }
 

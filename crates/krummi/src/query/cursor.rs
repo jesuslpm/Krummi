@@ -260,8 +260,9 @@ impl<'t> Cursor<'t> {
                     remaining,
                 } => {
                     // Each row is read in its place in the batch (`Source::next_into`): into the row of the previous
-                    // batch there, whose place a table row takes without building another, or into an empty place,
-                    // so that no row moves.
+                    // batch there, whose place a table row takes without building another, or into a vacant place,
+                    // so that no row moves. A vacant place never stays in the batch: the batch ends at the last row
+                    // filled.
                     let mut filled = 0;
                     let mut more = true;
                     while filled < self.batch_rows {
@@ -270,7 +271,7 @@ impl<'t> Cursor<'t> {
                             break;
                         }
                         if filled == self.rows.len() {
-                            self.rows.push(RawRow::Owned(Vec::new()));
+                            self.rows.push(RawRow::Vacant);
                         }
                         if !source.next_into(&mut self.control, &mut self.rows[filled])? {
                             more = false;
