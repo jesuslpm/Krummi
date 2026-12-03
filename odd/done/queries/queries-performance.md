@@ -7,7 +7,7 @@ through `scripts/runner/Invoke-Linux.ps1`. No PRD: optimization with no product 
 
 ## Specs
 
-Source: [docs/reviews/queries-performance/2026-12-03-code.md](../../docs/reviews/queries-performance/2026-12-03-code.md).
+Source: [docs/reviews/queries-performance/2026-12-03-code.md](../../../docs/reviews/queries-performance/2026-12-03-code.md).
 
 - **S1 (R1).** "Experiment with a private unit `Vacant` slot initialized directly in the vector, retaining the existing
   in-place refill for occupied slots." "No vacant row may become observable on end, filter rejection, error or
@@ -85,7 +85,7 @@ other's measurements, so no writer trigger fires.
   so they are not re-measured.
 - **L6 (RDD).** Range `bb9bc640..fe59117d` (T1, T2, T3, its revert and T2's fix), lenses resilience and reliability:
   approved, no findings, lineage `review-3bcfbfaad86f0c58`, acknowledged (authority burned).
-- **L7 (Codex, code).** [Round 1](../../docs/reviews/queries-performance/2026-12-03-code-02.md) of `bb9bc640..b870e566`:
+- **L7 (Codex, code).** [Round 1](../../../docs/reviews/queries-performance/2026-12-03-code-02.md) of `bb9bc640..b870e566`:
   `approved`, no findings, no open questions; thread `01a23d2b-edbe-7620-813f-2402c1fb3a24`, coordinator and reviewer
   `gpt-6.1-sol` / `high`. It reran fmt, clippy and the workspace suite (passed). The loop ends after one round.
 - **L8 (close).** Closing report: [queries-performance-report.md](queries-performance-report.md). Active 1 h 18 min

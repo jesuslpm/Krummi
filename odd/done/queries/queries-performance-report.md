@@ -2,7 +2,7 @@
 
 Informe de cierre de `queries-performance` (2026-12-03). Enfoque de ejecución: ODD.
 Origen: sin PRD (optimización sin cambio de producto); propuestas del
-[análisis de Codex](../../docs/reviews/queries-performance/2026-12-03-code.md). Documento de ejecución:
+[análisis de Codex](../../../docs/reviews/queries-performance/2026-12-03-code.md). Documento de ejecución:
 [queries-performance.md](queries-performance.md).
 
 En la rama `feat/queries-single-table`, último commit de código `fe59117d`. Sin fusionar y sin publicar.
@@ -28,7 +28,7 @@ En la rama `feat/queries-single-table`, último commit de código `fe59117d`. Si
   13.306 a 14.354 en todas las variantes, que comparten su código; con su media, W34 ÷ W27 pasa de alrededor de
   0,49 a 0,51. W1–W32 no se volvieron a medir: no usan `crate::query`, lo único que cambian estos commits.
 - **Revisiones:** RDD del tramo completo, aprobada sin hallazgos. Codex aprobó en la primera ronda, sin hallazgos ni
-  preguntas ([informe](../../docs/reviews/queries-performance/2026-12-03-code-02.md)); repitió `fmt`, `clippy` y la
+  preguntas ([informe](../../../docs/reviews/queries-performance/2026-12-03-code-02.md)); repitió `fmt`, `clippy` y la
   suite.
 - **Hallazgos corregidos por el camino:**
   - **T2 hacía W33 un 7,6 % más lenta** (31.937 / 32.211 frente a 29.727 / 29.826). W33 no tiene límite, así que
