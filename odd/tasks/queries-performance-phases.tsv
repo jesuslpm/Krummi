@@ -1,3 +1,21 @@
 2026-12-03T17:25:43+00:00	mark	wait	estimate
 2026-12-03T17:25:43+00:00	start	plan	
 2026-12-03T17:26:34+00:00	mark	implement	T1
+2026-12-03T17:30:52+00:00	mark	implement	T2
+2026-12-03T17:33:28+00:00	mark	implement	T3
+2026-12-03T17:37:48+00:00	bg-start	acceptance	Kubuntu A/B T1-T3
+2026-12-03T17:37:48+00:00	bg-start	checks	suite 1f4493cf
+2026-12-03T17:41:09+00:00	bg-end	acceptance	Kubuntu A/B T1-T3
+2026-12-03T17:41:23+00:00	bg-start	acceptance	Kubuntu A/B T1-T3 rerun
+2026-12-03T17:44:28+00:00	bg-end	acceptance	Kubuntu A/B T1-T3 rerun
+2026-12-03T17:45:05+00:00	bg-start	acceptance	Kubuntu A/B T1-T3 rerun 2
+2026-12-03T17:47:58+00:00	bg-end	acceptance	Kubuntu A/B T1-T3 rerun 2
+2026-12-03T17:48:07+00:00	bg-start	acceptance	Kubuntu A/B T1-T3 rerun 3
+2026-12-03T17:52:28+00:00	bg-end	checks	suite 1f4493cf
+2026-12-03T18:08:49+00:00	bg-end	acceptance	Kubuntu A/B T1-T3 rerun 3
+2026-12-03T18:09:17+00:00	mark	fix	T2
+2026-12-03T18:12:02+00:00	bg-start	acceptance	Kubuntu A/B T1-T2fix
+2026-12-03T18:12:15+00:00	bg-start	checks	suite fe59117d
+2026-12-03T18:25:20+00:00	bg-end	checks	suite fe59117d
+2026-12-03T18:28:39+00:00	bg-end	acceptance	Kubuntu A/B T1-T2fix
+2026-12-03T18:29:11+00:00	mark	review	T6

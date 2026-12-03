@@ -36,12 +36,12 @@ Out of scope: the open product question of the report (a lending or visitor API,
 
 | ID | Specs | Route | Status | Commit / evidence |
 |---|---|---|---|---|
-| T1 | S1 | inline | pending | |
-| T2 | S2 | inline | pending | |
-| T3 | S3 | inline | pending | |
-| T4 | S4 | inline | pending | |
-| T5 | S5 | inline | pending | |
-| T6 | S6 | inline | pending | |
+| T1 | S1 | inline | done | `c6197f26`; W34 −1.6 % (L4, L5) |
+| T2 | S2 | inline | done | `d0a46606`, fix `fe59117d`; W34 −3.2 % over T1 (L5) |
+| T3 | S3 | inline | dropped | `1f4493cf`, reverted in `505ddae4` (L4) |
+| T4 | S4 | inline | dropped | not tried: T3 did not pay (L4) |
+| T5 | S5 | inline | done | `work/runner/20261203T181204.709Z-fe59117df2a4-run` (L5) |
+| T6 | S6 | inline | in progress | |
 
 Route evidence: each unit is under about 100 changed lines in `crates/krummi/src/query`, and they depend on each
 other's measurements, so no writer trigger fires.
@@ -54,3 +54,34 @@ other's measurements, so no writer trigger fires.
   (`cursor.rs:192`) and fills one batch of up to 256 rows (`limits.rs:81`) with a limit of 100, so every row takes a
   fresh slot. The three experiments are committed one by one and then measured together in one runner session
   against `bb9bc640`, each commit against its parent; one that does not pay is reverted.
+- **L3 (T1-T3).** T1 `c6197f26`: `RawRow::Vacant`, pushed for a fresh slot and used by `next_by_slot`; `Columns::value`
+  has it unreachable; the batch is truncated at the last row filled, so a vacant slot never stays. T2 `d0a46606`: after
+  the first row of the cursor's first batch, `reserve` of `min(remaining, batch_rows - 1, 255)`; default taken: a cap
+  of 255 (the rest of a default batch, about 24 KB), not 100, so that it is not tuned to W34's limit; the batch's
+  capacity is not part of any budget (no `capacity()` in `query/`). No test: the capacity is not observable through the
+  public interface. T3 `1f4493cf`: `ExecSource { Keyed(Box<KeyedScan>), Other(Box<dyn Source>) }` from `plan::source`;
+  the stream stage matches it once per batch and calls a generic `fill_stream` with the loop unchanged;
+  `KeyedScan::next_into` `#[inline]`; sort and aggregate stages take `into_dyn()`. Each: fmt, clippy (own exit status)
+  and `krummi-query` 121 passed. RDD assess of `bb9bc640..c6197f26`: medium, `under_budget`. T4 waits for T3's
+  measurement: if removing the outer call does not pay, the inner one is not tried.
+- **L4 (first measurement).** Kubuntu, `work/runner/20261203T174809.627Z-1f4493cf98f1-run` (two earlier attempts ended
+  with status 141: `perf report`'s SIGPIPE under `pipefail`, in the auxiliary top report; tolerated). Query Mcycles,
+  variants rotated in each round, six repetitions: W34 base 28,173 / 28,198 / 36,136 (an outlier), T1 28,105 / 27,549 /
+  27,746, T2 27,180 / 26,890 / 26,828, T3 27,495 / 27,509 / 27,280; W35 base 187,613 / 187,198, T1 188,707 / 187,545, T2
+  186,030 / 185,321, T3 185,912 / 186,473; W33 base 29,727 / 29,826, T1 29,733 / 29,524, T2 31,937 / 32,211, T3 33,189 /
+  32,502. Direct sides within 13,364 to 14,316 (W27), 165,219 to 168,169 (W32), 18,453 to 19,025 (W26). T3 is slower
+  than T2 in each of the three W34 rounds (1.2 to 2.3 %): reverted in `505ddae4`, and T4 is not tried. T2 made W33
+  7.6 % slower: W33 has no limit, so `remaining` is `u64::MAX` and each lookup reserved 255 rows for one; fixed in
+  `fe59117d` (reserve only for a cursor with a limit). fmt, clippy and `krummi-query` 121 passed at `fe59117d`; suite
+  at `1f4493cf`: 1539 passed, 0 failed, 38 ignored. Re-measuring base, T1 and `fe59117d`.
+- **L5 (second measurement).** Kubuntu, `work/runner/20261203T181204.709Z-fe59117df2a4-run`, base `bb9bc640`, T1
+  `c6197f26` and `fe59117d` (T1 and the fixed T2), rotated in each round. Query Mcycles: W34 base 28,505 / 27,935 /
+  28,291, T1 27,593 / 27,909 / 27,893 (−1.6 %, as in L4), `fe59117d` 26,999 / 26,841 / 26,869 (−4.7 % over the base,
+  −3.2 % over T1; each round below the base's fastest); the direct W27 side 13,306 to 14,354 in all builds (same code),
+  mean 13,807, so W34 ÷ W27 goes from about 0.49 to 0.51. W35 base 187,570 / 188,344, T1 187,427 / 187,963, `fe59117d`
+  188,025 / 187,311: unchanged. W33 base 30,064 / 30,102 / 29,814, T1 29,604 / 29,851 / 30,477, `fe59117d` 29,662 /
+  30,421 / 29,995: unchanged, so the fix removed T2's regression. Suite at `fe59117d`: 1539 passed, 0 failed, 38
+  ignored. W1–W32 do not use `crate::query`, which is all these commits change (`git diff --stat bb9bc640..fe59117d`),
+  so they are not re-measured.
+- **L6 (RDD).** Range `bb9bc640..fe59117d` (T1, T2, T3, its revert and T2's fix), lenses resilience and reliability:
+  approved, no findings, lineage `review-3bcfbfaad86f0c58`, acknowledged (authority burned).
