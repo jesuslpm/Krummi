@@ -41,7 +41,7 @@ Out of scope: the open product question of the report (a lending or visitor API,
 | T3 | S3 | inline | dropped | `1f4493cf`, reverted in `505ddae4` (L4) |
 | T4 | S4 | inline | dropped | not tried: T3 did not pay (L4) |
 | T5 | S5 | inline | done | `work/runner/20261203T181204.709Z-fe59117df2a4-run` (L5) |
-| T6 | S6 | inline | in progress | RDD L6, Codex L7 |
+| T6 | S6 | inline | done | RDD L6, Codex L7, [closing report](queries-performance-report.md) |
 
 Route evidence: each unit is under about 100 changed lines in `crates/krummi/src/query`, and they depend on each
 other's measurements, so no writer trigger fires.
@@ -88,3 +88,5 @@ other's measurements, so no writer trigger fires.
 - **L7 (Codex, code).** [Round 1](../../docs/reviews/queries-performance/2026-12-03-code-02.md) of `bb9bc640..b870e566`:
   `approved`, no findings, no open questions; thread `01a23d2b-edbe-7620-813f-2402c1fb3a24`, coordinator and reviewer
   `gpt-6.1-sol` / `high`. It reran fmt, clippy and the workspace suite (passed). The loop ends after one round.
+- **L8 (close).** Closing report: [queries-performance-report.md](queries-performance-report.md). Active 1 h 18 min
+  against 4 to 6 h. Branch left unmerged and unpushed.

@@ -19,3 +19,7 @@
 2026-12-03T18:25:20+00:00	bg-end	checks	suite fe59117d
 2026-12-03T18:28:39+00:00	bg-end	acceptance	Kubuntu A/B T1-T2fix
 2026-12-03T18:29:11+00:00	mark	review	T6
+2026-12-03T18:30:10+00:00	bg-start	review	codex-R1
+2026-12-03T18:43:54+00:00	bg-end	review	codex-R1
+2026-12-03T18:44:13+00:00	mark	close	T6
+2026-12-03T18:44:13+00:00	end		
