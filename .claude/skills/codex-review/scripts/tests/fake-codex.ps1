@@ -57,14 +57,15 @@ switch ($mode) {
         Save-Report
         New-Item -ItemType Directory -Force -Path (Join-Path $repo '.claude') | Out-Null
         Set-Content -LiteralPath (Join-Path $repo '.claude/settings.local.json') -Value '{}'
-        Add-Content -LiteralPath (Join-Path $repo '.atl/skill-registry.md') -Value 'edited'
+        Set-Content -LiteralPath (Join-Path $repo '.atl/other.md') -Value 'new'
         Write-Answer $true @()
     }
     'ignored' {
         Save-Report
         New-Item -ItemType Directory -Force -Path (Join-Path $repo 'target') | Out-Null
         Set-Content -LiteralPath (Join-Path $repo 'target/build.bin') -Value 'artifact'
-        # The skill registry's cache: a fingerprint of the skills that tools rewrite when the skills change.
+        # The skill registry and its cache, which Gentle AI generates again when the skills change.
+        Add-Content -LiteralPath (Join-Path $repo '.atl/skill-registry.md') -Value 'generated again'
         Set-Content -LiteralPath (Join-Path $repo '.atl/.skill-registry.cache.json') -Value '{"fingerprint":"new"}'
         Write-Answer $true @()
     }
