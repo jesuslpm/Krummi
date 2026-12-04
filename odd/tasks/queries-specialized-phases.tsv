@@ -21,3 +21,7 @@
 2026-12-04T13:07:15+00:00	bg-start	review	codex-R1
 2026-12-04T13:22:43+00:00	bg-end	review	codex-R1
 2026-12-04T13:23:09+00:00	mark	fix	Codex R1 R2
+2026-12-04T13:25:55+00:00	bg-start	checks	suite 6fc0126b
+2026-12-04T13:36:30+00:00	bg-end	acceptance	Kubuntu N11
+2026-12-04T13:39:01+00:00	bg-end	checks	suite 6fc0126b
+2026-12-04T13:39:09+00:00	mark	review	T4
