@@ -187,6 +187,10 @@ Es un cambio incompatible de la API de Rust: `next_batch`, `Batch` y `batch_rows
 
 ## Pendiente (no bloquea)
 
+- **Resuelto después del cierre: el N11 de Kubuntu.** La corrida que seguía sola terminó a las 11:50 UTC del 2026-12-04
+  (`work/runner/20261204T090718.805Z-33c6db42e2f7-run`). Diez rondas, rama ÷ base en operaciones por segundo: W1 0,978,
+  W4 0,996, W5 1,002, W6 0,987, W9 0,989, W10 1,012, W19 1,125, W22 1,006, W26 0,990, W31 1,006 y W32 1,007. Ninguna pierde
+  más de un 2,2 %, y la pérdida de W26 no se repite. Los dos puntos siguientes quedan como estaban al cerrar.
 - **N11 incompleto en Kubuntu.** Faltan las diez rondas de las once cargas que se apartaron más de un 3 % en la pasada
   única: W1, W4, W5, W6, W9, W10, W19, W22, W26, W31 y W32. Ninguna usa el módulo de consultas. La corrida sigue sola en
   la máquina y sus resultados quedarán en `work/runner/`.
