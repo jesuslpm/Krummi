@@ -280,6 +280,76 @@ impl<'t> Cursor<'t> {
             self.started = true;
             self.control.check()?;
         }
+        // The stages apart: what the others need must not weigh on the stream, whose reads are the most frequent.
+        match self.stage {
+            Stage::Stream { .. } => self.advance_stream(),
+            Stage::Point { .. } => self.advance_point(),
+            _ => self.advance_other(),
+        }
+    }
+
+    /// [`advance`](Self::advance) in the stage [`Stage::Stream`].
+    fn advance_stream(&mut self) -> Result<bool> {
+        let Stage::Stream {
+            source,
+            skip,
+            remaining,
+        } = &mut self.stage
+        else {
+            unreachable!("the stage just matched")
+        };
+        let predicate = (self.bound.predicate.as_ref())
+            .filter(|_| self.filter)
+            .map(|pred| Predicate {
+                pred,
+                kinds: &self.kinds,
+                args: &self.args,
+                lists: &self.lists,
+            });
+        // Each row is read in the place of the previous one (`Source::next_into`), which a table row takes without
+        // building another; the execution examines only the rows it needs (CF3).
+        while *remaining > 0 && source.next_into(&mut self.control, &mut self.current)? {
+            if !(predicate.as_ref()).is_none_or(|p| p.passes(&self.columns, &self.current)) {
+                continue;
+            }
+            if *skip > 0 {
+                *skip -= 1;
+                continue;
+            }
+            *remaining -= 1;
+            return Ok(true);
+        }
+        self.stage = Stage::Done;
+        Ok(false)
+    }
+
+    /// [`advance`](Self::advance) in the stage [`Stage::Point`].
+    #[inline(never)]
+    fn advance_point(&mut self) -> Result<bool> {
+        let Stage::Point {
+            key,
+            read,
+            skip,
+            remaining,
+        } = &mut self.stage
+        else {
+            unreachable!("the stage just matched")
+        };
+        if *remaining > 0
+            && !std::mem::replace(read, true)
+            && let Some(row) = look_up(&*self.table, key, &self.args, &mut self.control)?
+            && *skip == 0
+        {
+            self.current = RawRow::Table(row);
+            return Ok(true);
+        }
+        self.stage = Stage::Done;
+        Ok(false)
+    }
+
+    /// [`advance`](Self::advance) in the stages of a sort and of aggregates.
+    #[inline(never)]
+    fn advance_other(&mut self) -> Result<bool> {
         let predicate = (self.bound.predicate.as_ref())
             .filter(|_| self.filter)
             .map(|pred| Predicate {
@@ -293,51 +363,6 @@ impl<'t> Cursor<'t> {
         };
         loop {
             match &mut self.stage {
-                Stage::Stream {
-                    source,
-                    skip,
-                    remaining,
-                } => {
-                    // Each row is read in the place of the previous one (`Source::next_into`), which a table row
-                    // takes without building another; the execution examines only the rows it needs (CF3).
-                    loop {
-                        if *remaining == 0 {
-                            self.stage = Stage::Done;
-                            return Ok(false);
-                        }
-                        if !source.next_into(&mut self.control, &mut self.current)? {
-                            self.stage = Stage::Done;
-                            return Ok(false);
-                        }
-                        if !passes(&self.columns, &self.current) {
-                            continue;
-                        }
-                        if *skip > 0 {
-                            *skip -= 1;
-                            continue;
-                        }
-                        *remaining -= 1;
-                        return Ok(true);
-                    }
-                }
-                Stage::Point {
-                    key,
-                    read,
-                    skip,
-                    remaining,
-                } => {
-                    if *remaining > 0
-                        && !std::mem::replace(read, true)
-                        && let Some(row) =
-                            look_up(&*self.table, key, &self.args, &mut self.control)?
-                        && *skip == 0
-                    {
-                        self.current = RawRow::Table(row);
-                        return Ok(true);
-                    }
-                    self.stage = Stage::Done;
-                    return Ok(false);
-                }
                 Stage::ToSort { .. } => {
                     let Stage::ToSort {
                         mut source,
@@ -431,6 +456,9 @@ impl<'t> Cursor<'t> {
                             false
                         }
                     });
+                }
+                Stage::Stream { .. } | Stage::Point { .. } => {
+                    unreachable!("each has its own function")
                 }
                 Stage::Done | Stage::Failed => return Ok(false),
             }
