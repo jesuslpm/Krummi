@@ -16,9 +16,10 @@ import subprocess
 import sys
 import time
 
-LOADS = [f"W{i}" for i in range(1, 33) if i != 13]
+LOADS = [f"W{i}" for i in range(1, 36) if i != 13]
+# The load each one starts from (`Load::start` in `workload.rs`): W33 and W34 in W23's store, W35 in W30's (CU22).
 AFTER = {"W18": "W17", "W20": "W19", "W22": "W21", "W26": "W23", "W27": "W23", "W28": "W23", "W29": "W23",
-         "W31": "W30", "W32": "W30"}
+         "W31": "W30", "W32": "W30", "W33": "W23", "W34": "W23", "W35": "W30"}
 EMPTY = {"W1", "W2", "W3", "W17", "W19", "W21", "W23", "W24", "W25", "W30"}
 
 
