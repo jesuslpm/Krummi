@@ -27,3 +27,7 @@ R2 open), thread `01a2412a-a71c-71f0-820c-90cc9134aa44`; telemetry: coordinator 
 - Fix: `Candidates::lookup` takes the statement's budget of planning; with zero, a list that is not certainly the best leaves
   the choice to `choose`. One key at most, and the rows of a limit in their order, are still certain, as there.
 - Status: claimed fixed, unverified until a follow-up review.
+
+Checks before the follow-up, at `6fc0126b`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D
+warnings`, exit 0 each; both regression tests pass; `cargo test --workspace` 1563 passed, 0 failed, 38 ignored. RDD of
+`36e3861b..HEAD` (reliability, resilience): approved, no findings, lineage `review-9692d96f0ef9369c`.
