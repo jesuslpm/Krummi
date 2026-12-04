@@ -12,6 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use krummi_tx::LayoutEvent;
 
 use super::index_key::encode_entry;
+use super::index_scan::Look;
 use super::key::KeyColumn;
 use super::malformed_tests::{
     BAD, ROWS, alter, bad_text_store, damaged_page, id_key, panics, row_page, store_with, stored,
@@ -683,12 +684,11 @@ fn a_collated_column_keeps_its_original_text_once() {
     write.abort();
 }
 
-/// The rows of an index in the order of the table are read without walking the table's tree for each: their scan reads
-/// each leaf of both trees about once, from either end, in a read and in a write, while through an index in another
-/// order it goes on reading several pages for each row.
-#[test]
-fn a_scan_of_rows_in_the_order_of_the_table_reads_each_of_its_leaves_once() {
-    const ROWS: i64 = 5_000;
+/// The rows of [`ordered_store`].
+const ORDERED: i64 = 5_000;
+
+/// A table of [`ORDERED`] rows with an index in its order, `ix_seq`, and another in no order, `ix_rnd`.
+fn ordered_store() -> Store {
     let schema = Schema::new(
         vec![
             Column::new("id", ColumnType::I64).not_null(),
@@ -701,11 +701,11 @@ fn a_scan_of_rows_in_the_order_of_the_table_reads_each_of_its_leaves_once() {
     let text = "x".repeat(100);
     let store = store_with(
         &schema,
-        (0..ROWS).map(|id| {
+        (0..ORDERED).map(|id| {
             vec![
                 ("id", Value::I64(id)),
                 ("seq", Value::I64(id)),
-                ("rnd", Value::I64(id * 1_777 % ROWS)),
+                ("rnd", Value::I64(id * 1_777 % ORDERED)),
                 ("text", Value::String(text.clone().into())),
             ]
         }),
@@ -717,23 +717,75 @@ fn a_scan_of_rows_in_the_order_of_the_table_reads_each_of_its_leaves_once() {
         (write.create_index(&table, &index, IndexMode::CreateNew)).unwrap();
     }
     write.commit().unwrap();
+    store
+}
+
+/// The rows of an index in the order of the table are read without walking the table's tree for each: their scan reads
+/// each leaf of both trees about once, from either end, in a read and in a write, while through an index in another
+/// order it goes on reading several pages for each row.
+#[test]
+fn a_scan_of_rows_in_the_order_of_the_table_reads_each_of_its_leaves_once() {
+    let store = ordered_store();
     macro_rules! pages {
         ($tx:ident, $index:literal) => {{
             let table = $tx.open_table("t").unwrap();
             let scan = || $tx.index_rows(&table, $index, &[], ..).unwrap();
             let start = $tx.inner.pages_read();
-            assert_eq!(scan().map(Result::unwrap).count() as i64, ROWS);
+            assert_eq!(scan().map(Result::unwrap).count() as i64, ORDERED);
             let forward = $tx.inner.pages_read() - start;
-            assert_eq!(scan().rev().map(Result::unwrap).count() as i64, ROWS);
+            assert_eq!(scan().rev().map(Result::unwrap).count() as i64, ORDERED);
             [forward, $tx.inner.pages_read() - start - forward]
         }};
     }
     let read = store.read().unwrap();
     let write = store.write().unwrap();
     for pages in [pages!(read, "ix_seq"), pages!(write, "ix_seq")] {
-        assert!(pages.iter().all(|p| *p < ROWS as u64 / 10), "{pages:?}");
+        assert!(pages.iter().all(|p| *p < ORDERED as u64 / 10), "{pages:?}");
     }
     for pages in [pages!(read, "ix_rnd"), pages!(write, "ix_rnd")] {
-        assert!(pages.iter().all(|p| *p > ROWS as u64), "{pages:?}");
+        assert!(pages.iter().all(|p| *p > ORDERED as u64), "{pages:?}");
     }
+}
+
+/// The look of the planner at an index tells whether it follows the order of the table, from either end, in a read and in
+/// a write; with one in no order it ends after a few entries, since the pages it reads are of no use for the query.
+#[test]
+fn a_look_at_an_index_tells_its_order_and_ends_soon_without_one() {
+    let store = ordered_store();
+    macro_rules! look {
+        ($tx:ident, $index:literal, $reverse:literal) => {{
+            let table = $tx.open_table("t").unwrap();
+            let mut look = Look::default();
+            let start = $tx.inner.pages_read();
+            let looked = $tx.look_at_index(&table, $index, &[], .., $reverse, &mut look);
+            looked.unwrap();
+            assert!(look.is_over());
+            (look.follows(), $tx.inner.pages_read() - start)
+        }};
+    }
+    let read = store.read().unwrap();
+    let write = store.write().unwrap();
+    for (follows, _) in [
+        look!(read, "ix_seq", false),
+        look!(read, "ix_seq", true),
+        look!(write, "ix_seq", false),
+        look!(write, "ix_seq", true),
+    ] {
+        assert_eq!(follows, Some(true));
+    }
+    for (follows, pages) in [
+        look!(read, "ix_rnd", false),
+        look!(read, "ix_rnd", true),
+        look!(write, "ix_rnd", false),
+        look!(write, "ix_rnd", true),
+    ] {
+        assert_eq!(follows, Some(false));
+        assert!(pages < 20, "{pages} pages");
+    }
+    // Without entries there is nothing to tell.
+    let table = read.open_table("t").unwrap();
+    let mut look = Look::default();
+    let none = Value::I64(ORDERED)..;
+    (read.look_at_index(&table, "ix_seq", &[], none, false, &mut look)).unwrap();
+    assert_eq!(look.follows(), None);
 }

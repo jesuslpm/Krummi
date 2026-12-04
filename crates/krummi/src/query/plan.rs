@@ -24,7 +24,7 @@ use crate::Result;
 use crate::table::key::KeyColumn;
 use crate::table::projection::RowColumns;
 use crate::table::value::{ColumnType, Decimal, Value};
-use crate::table::{Condition, Direction, Nulls, TableSchema};
+use crate::table::{Condition, Direction, Look, Nulls, TableSchema};
 
 use super::access::{Entries, Rows, TableAccess};
 use super::bind::{Bound as BoundQuery, BoundOutput, Pred};
@@ -1099,10 +1099,9 @@ const FETCH: f64 = 13.5;
 /// As [`FETCH`], of an index whose first entries follow the order of the table, and of one whose do not.
 const NEAR_FETCH: f64 = 2.5;
 const FAR_FETCH: f64 = 24.5;
-/// Entries of an index the planner looks at to tell [`NEAR_FETCH`] from [`FAR_FETCH`], and the cost from which a query is
-/// worth that look: 20 times that of their rows.
-const LOOK: usize = 32;
-const LOOK_FROM: f64 = 20.0 * LOOK as f64 * (ENTRY + FAR_FETCH);
+/// The cost from which a query is worth a [`Look`] at its index, to tell [`NEAR_FETCH`] from [`FAR_FETCH`]: 20 times that
+/// of the rows of a whole one.
+const LOOK_FROM: f64 = 20.0 * Look::STEPS as f64 * (ENTRY + FAR_FETCH);
 const SORT: f64 = 0.05;
 
 /// What the planner chose and what it considered, for the test hook (AC-CS1, AC-CU15).
@@ -1459,21 +1458,18 @@ fn looked_cost(
     if best < LOOK_FROM || total(near) >= best || total(far) < best || !planning.allow()? {
         return Ok(read);
     }
-    let (mut steps, mut together) = (0, 0);
-    for prefix in r.prefixes.iter().take(LOOK) {
+    let mut look = Look::default();
+    for prefix in r.prefixes.iter().take(Look::STEPS) {
         let (lower, upper) = (r.lower.as_ref(), r.upper.as_ref());
-        let (s, n) =
-            table.index_follows(index, prefix, lower, upper, k.reverse, LOOK + 1 - steps)?;
-        steps += s;
-        together += n;
-        if steps >= LOOK {
+        table.look_at_index(index, prefix, lower, upper, k.reverse, &mut look)?;
+        if look.is_over() {
             break;
         }
     }
-    Ok(match steps {
-        0 => read,
-        _ if 2 * together > steps => near,
-        _ => far,
+    Ok(match look.follows() {
+        None => read,
+        Some(true) => near,
+        Some(false) => far,
     })
 }
 

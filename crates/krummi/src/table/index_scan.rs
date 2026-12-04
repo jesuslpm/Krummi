@@ -436,40 +436,66 @@ impl Folder<'_> {
     }
 }
 
-/// Rows between two of an index in neighbour leaves of the table that still count as together.
-const BETWEEN: usize = 2;
+/// What a look at the first entries of the intervals of an index found: how many steps from one entry to the next lead to
+/// a row that is together with the one before in the table, and how many to one far from it. Not part of the interface.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Look {
+    near: usize,
+    far: usize,
+}
 
-/// How many steps there are between the first `entries` entries of the interval `found` of the index tree at `root`, from
-/// its end if `reverse`, and how many of them lead to rows that are together in the tree at `rows_root`, without reading
-/// the rows. An entry that does not split as one ends the look: the scan that reads it tells its damage.
-fn follow<S: PageSource + ?Sized>(
-    tx: &S,
-    root: u64,
-    rows_root: u64,
-    found: &Found,
-    reverse: bool,
-    entries: usize,
-) -> Result<(usize, usize)> {
-    let mut range = krummi_tree::Range::new(tx, root, super::ranges::interval(&found.range))?;
-    let (mut steps, mut near) = (0, 0);
-    let mut last = None;
-    for _ in 0..entries {
-        let entry = if reverse {
-            range.next_back()
-        } else {
-            range.next()
-        };
-        let Some(entry) = entry else { break };
-        let Some((_, primary)) = split_entry(&found.key, entry?.0) else {
-            break;
-        };
-        let place = krummi_tree::place_of(tx, rows_root, primary)?;
-        if let Some(last) = last.replace(place) {
-            steps += 1;
-            near += usize::from(place.is_near(last, BETWEEN));
-        }
+impl Look {
+    /// The steps of a whole look.
+    pub(crate) const STEPS: usize = 32;
+    /// How many more steps far than near end a look before: each reads a page of the table that a query which then reads
+    /// the whole table does not want, while those of an index in its order are the first ones the query reads.
+    const FAR: usize = 4;
+    /// Rows between two in neighbour leaves of the table that still are together.
+    const BETWEEN: usize = 2;
+
+    /// Whether it took every step it needs.
+    pub(crate) fn is_over(&self) -> bool {
+        self.near + self.far >= Self::STEPS || self.far >= self.near + Self::FAR
     }
-    Ok((steps, near))
+
+    /// Whether the index follows the order of the table; `None` without a step to tell it.
+    pub(crate) fn follows(&self) -> Option<bool> {
+        (self.near + self.far > 0).then_some(self.near > self.far)
+    }
+
+    /// Goes on with the first entries of the interval `found` of the index tree at `root`, from its end if `reverse`,
+    /// and where their rows are in the tree at `rows_root`, without reading the rows. An entry that does not split as one
+    /// ends the interval: the scan that reads it tells its damage.
+    fn take<S: PageSource + ?Sized>(
+        &mut self,
+        tx: &S,
+        root: u64,
+        rows_root: u64,
+        found: &Found,
+        reverse: bool,
+    ) -> Result<()> {
+        let mut range = krummi_tree::Range::new(tx, root, interval(&found.range))?;
+        let mut last = None;
+        while !self.is_over() {
+            let entry = if reverse {
+                range.next_back()
+            } else {
+                range.next()
+            };
+            let Some(entry) = entry else { break };
+            let Some((_, primary)) = split_entry(&found.key, entry?.0) else {
+                break;
+            };
+            let place = krummi_tree::place_of(tx, rows_root, primary)?;
+            match last.replace(place) {
+                Some(last) if place.is_near(last, Self::BETWEEN) => self.near += 1,
+                Some(_) => self.far += 1,
+                None => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The scans of an index of a read transaction (IX8, IX9). Each fails, in this order (IX10), with
@@ -523,17 +549,17 @@ impl ReadTransaction<'_> {
         ))
     }
 
-    /// How the first `entries` entries of an interval of an index, from its end if `reverse`, follow the order of the
-    /// table, for the planner of queries ([`follow`]). Fails as [`index_rows`](Self::index_rows).
-    pub(crate) fn index_follows<'v>(
+    /// Goes on with `look` at an interval of an index, from its end if `reverse`, for the planner of queries. Fails as
+    /// [`index_rows`](Self::index_rows).
+    pub(crate) fn look_at_index<'v>(
         &self,
         table: &ReadTable<'_>,
         index: &str,
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
         reverse: bool,
-        entries: usize,
-    ) -> Result<(usize, usize)> {
+        look: &mut Look,
+    ) -> Result<()> {
         self.folder.check_index_name(index)?;
         self.check_table(table)?;
         let found = self.folder.find_index(
@@ -545,7 +571,7 @@ impl ReadTransaction<'_> {
             bounds.end_bound(),
         )?;
         let root = table.index_roots[found.at];
-        follow(&self.inner, root, table.rows_root, &found, reverse, entries)
+        look.take(&self.inner, root, table.rows_root, &found, reverse)
     }
 
     /// A scan of the entries of the index `index` of `table` in the interval of `prefix` and `bounds` (see the module's
@@ -617,17 +643,16 @@ impl WriteTransaction<'_> {
         ))
     }
 
-    /// How the first entries of an interval of an index follow the order of the table, as
-    /// [`ReadTransaction::index_follows`] tells it.
-    pub(crate) fn index_follows<'v>(
+    /// Goes on with `look` at an interval of an index, as [`ReadTransaction::look_at_index`].
+    pub(crate) fn look_at_index<'v>(
         &self,
         table: &WriteTable<'_>,
         index: &str,
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
         reverse: bool,
-        entries: usize,
-    ) -> Result<(usize, usize)> {
+        look: &mut Look,
+    ) -> Result<()> {
         self.folder.check_index_name(index)?;
         let state = self.live_table(table)?;
         let found = self.folder.find_index(
@@ -639,7 +664,7 @@ impl WriteTransaction<'_> {
             bounds.end_bound(),
         )?;
         let root = state.index_roots[found.at];
-        follow(&self.inner, root, state.rows_root, &found, reverse, entries)
+        look.take(&self.inner, root, state.rows_root, &found, reverse)
     }
 
     /// The entries of an interval of an index, as [`ReadTransaction::index_entries`] gives them.

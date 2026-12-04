@@ -60,6 +60,8 @@ pub use filter::FilterCondition;
 pub use index::{
     IndexDefinition, IndexKey, IndexMode, SchemaIndex, SchemaIndexColumn, SchemaIndexKey,
 };
+#[doc(hidden)]
+pub use index_scan::Look;
 pub use index_scan::{IndexEntry, ReadIndexEntries, WriteIndexEntries};
 pub use key::{Direction, Nulls};
 #[doc(hidden)]

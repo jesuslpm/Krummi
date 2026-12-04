@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::table::value::Value;
 use crate::table::{
-    Condition, Estimate, IndexEntry, ReadTable, RefillRows, TableRow, TableSchema, WriteTable,
+    Condition, Estimate, IndexEntry, Look, ReadTable, RefillRows, TableRow, TableSchema, WriteTable,
 };
 use crate::{ReadTransaction, Result, WriteTransaction};
 
@@ -100,18 +100,16 @@ pub trait TableAccess<'t> {
         reverse: bool,
     ) -> Result<Entries<'t>>;
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate>;
-    /// Among the steps between the first `entries` entries of an interval of an index, how many there are and how many
-    /// lead to rows that are together in the table.
-    #[allow(clippy::too_many_arguments)]
-    fn index_follows(
+    /// Goes on with `look` at an interval of an index.
+    fn look_at_index(
         &self,
         index: &str,
         prefix: &[Value<'_>],
         lower: Bound<&Value<'_>>,
         upper: Bound<&Value<'_>>,
         reverse: bool,
-        entries: usize,
-    ) -> Result<(usize, usize)>;
+        look: &mut Look,
+    ) -> Result<()>;
 }
 
 /// Bounds as the scans take them.
@@ -200,17 +198,17 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
         self.tx.estimate(&self.table, condition)
     }
-    fn index_follows(
+    fn look_at_index(
         &self,
         index: &str,
         prefix: &[Value<'_>],
         lower: Bound<&Value<'_>>,
         upper: Bound<&Value<'_>>,
         reverse: bool,
-        entries: usize,
-    ) -> Result<(usize, usize)> {
+        look: &mut Look,
+    ) -> Result<()> {
         let bounds = Bounds(lower, upper);
-        (self.tx).index_follows(&self.table, index, prefix, bounds, reverse, entries)
+        (self.tx).look_at_index(&self.table, index, prefix, bounds, reverse, look)
     }
 }
 
@@ -306,17 +304,17 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
         self.tx.estimate(&self.table, condition)
     }
-    fn index_follows(
+    fn look_at_index(
         &self,
         index: &str,
         prefix: &[Value<'_>],
         lower: Bound<&Value<'_>>,
         upper: Bound<&Value<'_>>,
         reverse: bool,
-        entries: usize,
-    ) -> Result<(usize, usize)> {
+        look: &mut Look,
+    ) -> Result<()> {
         let bounds = Bounds(lower, upper);
-        (self.tx).index_follows(&self.table, index, prefix, bounds, reverse, entries)
+        (self.tx).look_at_index(&self.table, index, prefix, bounds, reverse, look)
     }
 }
 
