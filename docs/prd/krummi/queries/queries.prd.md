@@ -102,6 +102,10 @@ en una que todavía ve el estado anterior.
   falla con no encontrado, y no con esquema distinto, cuando el documento no lleva `bind` (CU13); las formas de los
   valores `json` pasan a 17.3 y 17.4.*
 
+*Anotación del 2026-12-04 desde el cursor de una fila ([queries-row-cursor.prd.md](queries-row-cursor.prd.md)): la definición de cursor, *Flujo*, paso 3, y
+*Salida*: la aplicación lee el cursor fila a fila, no por lotes (CF1). Fila de 17.2 del reparto: la explicación da por
+operador las filas, el tiempo, la memoria y el desbordamiento, sin lotes (CF8).*
+
 ### Estado de partida
 
 Verificado el 2026-11-28 en el código, en los PRD de los ascendientes y en los documentos de diseño. *Anotación del

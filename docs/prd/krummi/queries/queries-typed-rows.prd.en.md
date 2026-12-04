@@ -41,6 +41,13 @@ annotation (*Annotations to other PRDs*).
 | LT9 | **What already exists**: reading a column of a query as a dynamic value, reading all the values of a row, the number of columns, the prepared columns of projections and the reads of columns of rows by name or position of the schema (E11) remain as today. **Annotation (2026-11-30, user decision after R1 of the Codex code review):** the read with a prepared column of a projection keeps the same call without the written type (`row.get(&column)`), the same values and the same rules; since the same operation also reads by position (LT1, *Output*), the call with the written type (`row.get::<T>(&column)`) and the one that passes a reference to the column's reference (the latter, superseded by the annotation of 2026-12-01) no longer compile. It is an exception to "remain as today" only in those two ways of writing the call. **Annotation (2026-12-01, user decision after the fourth round of the Codex code review):** the call that passes a reference to the column's reference compiles again, also through other pointers to the column; the one that passes the same mutable reference to the column again without reborrowing it no longer compiles (`row.get(column)` twice with `column` a mutable reference; written `row.get(&*column)`). The two forms of the exception are the call with the written type and that one. |
 | LT10 | **Benchmark** (user: «Sí, con lectura tipada»): W33, W34 and W35 read each column of each row with a prepared column of their statement, and compute the same checksum as their reference, with the same columns. The prepared columns are obtained with the statement, outside the time measured as it (CU22); unlike W26 and W27, which prepare their projection inside the measured time (PY7). The loads, their data, their references and the 0.80 threshold do not change; no variant that reads dynamic values remains. |
 
+*Annotation of 2026-12-04 from the one-row cursor ([queries-row-cursor.prd.md](queries-row-cursor.prd.md); Spanish original): LT1, LT4, LT6 and LT8: «a row of a
+batch of the cursor» becomes «the row the cursor lends», «the batch» and «the following batches» become «the cursor»
+and «the following rows», and a borrowed value lives until the cursor's next read (CF6). AC-LT3: a value used after
+the cursor's next read does not compile. AC-LT4: «Given a batch» becomes «Given a row of the cursor», and «the
+following batches» becomes «the following rows». AC-LT7: «its batches» becomes «its rows». *Out of scope*: «a whole
+column of a batch» becomes «a whole column of several rows».*
+
 ### Starting state
 
 Verified on 2026-11-30 in the code:

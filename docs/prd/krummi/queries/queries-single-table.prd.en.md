@@ -56,6 +56,15 @@ CU9: the statement also describes the columns of its result, like the cursor, wi
 the statement (LT1–LT6). *Validations and messages*: the misuse situations of LT4 and LT5. CU22: W33 to W35 read
 their rows with prepared columns of their statement (LT10).*
 
+*Annotation of 2026-12-04 from the one-row cursor ([queries-row-cursor.prd.md](queries-row-cursor.prd.md); Spanish original): CU15: the cursor lends one row at a
+time, which is read until the cursor's next read, and there are no batches (CF1, CF2, CF3). CU16: there is no batch
+size; cancellation is checked on every read and time on the first and every 1,024 rows; budgets fail when passed, as
+before (CF4, CF5). CU24: the one-row cursor and that of module 18 are differences from design documents 4, 6, 8 and
+11 (CF8). *Flow*, step 4, and *Validations and messages*: rows are read one at a time and the batch size outside its
+range disappears. AC-CU11: rows are read one at a time, without the batches of 1, 256 and 65,536 or the sizes 0 and
+65,537 (AC-CF1, AC-CF3, AC-CF5). The annotation of 2026-11-30: the rows read as Rust types are those the cursor
+lends (CF6).*
+
 ### Forms of values
 
 | Type | Form Krummi writes | Also accepts | Rejects (everything else; for example) |

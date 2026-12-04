@@ -103,6 +103,10 @@ authoritative):*
   fails with not found, not with different schema, when the document carries no `bind` (CU13); the forms of `json`
   values move to 17.3 and 17.4.*
 
+*Annotation of 2026-12-04 from the one-row cursor ([queries-row-cursor.prd.md](queries-row-cursor.prd.md); Spanish original): the definition of cursor, *Flow*,
+step 3, and *Output*: the application reads the cursor one row at a time, not in batches (CF1). Row 17.2 of the split:
+the explanation gives per operator the rows, time, memory and spill, without batches (CF8).*
+
 ### Starting state
 
 Verified on 2026-11-28 in the code, in the PRDs of the ancestry and in the design documents. *Annotation of

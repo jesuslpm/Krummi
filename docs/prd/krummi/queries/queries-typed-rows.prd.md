@@ -39,6 +39,13 @@ todos llevan su anotación (*Anotaciones a otros PRD*).
 | LT9 | **Lo que ya existe**: leer una columna de una consulta como valor dinámico, leer todos los valores de una fila, el número de columnas, las columnas preparadas de las proyecciones y las lecturas de columnas de las filas por nombre o posición del esquema (E11) siguen como hoy. **Anotación (2026-11-30, decisión del usuario tras R1 de la revisión de Codex del código):** la lectura con una columna preparada de una proyección sigue con la misma llamada sin el tipo escrito (`row.get(&columna)`), los mismos valores y las mismas reglas; como la misma operación lee también por posición (LT1, *Salida*), dejan de compilar la llamada con el tipo escrito (`row.get::<T>(&columna)`) y la que pasa una referencia a la referencia de la columna (esta última, sustituida por la anotación de 2026-12-01). Es una excepción a «siguen como hoy» solo en esas dos formas de escribir la llamada. **Anotación (2026-12-01, decisión del usuario tras la cuarta ronda de la revisión de Codex del código):** la llamada que pasa una referencia a la referencia de la columna vuelve a compilar, también a través de otros punteros a la columna; deja de compilar, en cambio, la que pasa otra vez la misma referencia mutable a la columna sin volver a prestarla (`row.get(columna)` dos veces con `columna` una referencia mutable; se escribe `row.get(&*columna)`). Las dos formas de la excepción son la llamada con el tipo escrito y esa. |
 | LT10 | **Banco** (usuario: «Sí, con lectura tipada»): W33, W34 y W35 leen cada columna de cada fila con una columna preparada de su sentencia, y calculan la misma suma de comprobación que su referencia, con las mismas columnas. Las columnas preparadas se obtienen con la sentencia, fuera del tiempo medido como ella (CU22); a diferencia de W26 y W27, que preparan su proyección dentro del tiempo medido (PY7). Las cargas, sus datos, sus referencias y el umbral de 0,80 no cambian; no queda una variante que lea valores dinámicos. |
 
+*Anotación del 2026-12-04 desde el cursor de una fila ([queries-row-cursor.prd.md](queries-row-cursor.prd.md)): LT1, LT4, LT6 y LT8: «una fila de un lote del
+cursor» pasa a ser «la fila que presta el cursor», «el lote» y «los lotes siguientes», «el cursor» y «las filas
+siguientes», y un valor prestado vive hasta la siguiente lectura del cursor (CF6). AC-LT3: un valor usado después de
+la siguiente lectura del cursor no compila. AC-LT4: «Dado un lote» pasa a «Dada una fila del cursor», y «los lotes
+siguientes» a «las filas siguientes». AC-LT7: «sus lotes» pasa a «sus filas». *Fuera de alcance*: «una columna entera
+de un lote» pasa a «una columna entera de varias filas».*
+
 ### Estado de partida
 
 Verificado el 2026-11-30 en el código:

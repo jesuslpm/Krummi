@@ -52,6 +52,15 @@ describe también las columnas de su resultado, como el cursor, con el resultado
 sentencia (LT1–LT6). *Validaciones y mensajes*: las situaciones de uso incorrecto de LT4 y LT5. CU22: W33 a W35 leen
 sus filas con columnas preparadas de su sentencia (LT10).*
 
+*Anotación del 2026-12-04 desde el cursor de una fila ([queries-row-cursor.prd.md](queries-row-cursor.prd.md)): CU15: el cursor presta una fila cada vez, que
+se lee hasta la siguiente lectura del cursor, y no hay lotes (CF1, CF2, CF3). CU16: no hay tamaño de lote; la
+cancelación se comprueba en cada lectura y el tiempo en la primera y cada 1.024 filas; los presupuestos fallan al
+pasarlos, como antes (CF4, CF5). CU24: el cursor de una fila y el del módulo 18 son diferencias con los documentos de
+diseño 4, 6, 8 y 11 (CF8). *Flujo*, paso 4, y *Validaciones y mensajes*: se lee fila a fila y desaparece el tamaño de
+lote fuera de su intervalo. AC-CU11: se lee fila a fila, sin los lotes de 1, 256 y 65.536 ni los tamaños 0 y 65.537
+(AC-CF1, AC-CF3, AC-CF5). La anotación del 2026-11-30: las filas que se leen como tipos de Rust son las que presta el
+cursor (CF6).*
+
 ### Formas de los valores
 
 | Tipo | Forma que escribe Krummi | También acepta | Rechaza (todo lo demás; por ejemplo) |
