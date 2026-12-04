@@ -123,3 +123,7 @@ cases. T3: guides and design notes. T4: measurement against `702f69d5` (the last
 - **L7 (T4, Kubuntu N11).** `work/runner/20261204T073628.745Z-f5f8785c13c7-run/ab-w33-w35.md`, base `702f69d5` against
   `f5f8785c` (same production code as `9bf4d905`), five rounds: W33 970.8 → 946.0 ns/op (1.026), W34 85.1 → 72.7 (1.170),
   W35 612.5 → 592.5 (1.034); no round of the branch slower than the base's slowest. AC-CF6 holds on both machines.
+- **L8 (RDD, last slice).** `1b7c8d0b..f45a0e4f` (T2, T3, the bench script and the logs), lenses reliability and
+  readability: approved, lineage `review-e8373c06a73a87c7`, acknowledged. R3-001 SUGGESTION (the new hooks' `with_cell`
+  does not reset its cell if the closure panics): not applied; it is the pattern of the existing hooks and only matters
+  after a test has already failed, on a thread shared by tests.
