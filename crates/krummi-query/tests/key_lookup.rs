@@ -297,6 +297,85 @@ fn the_limits_the_cancellation_and_the_errors_show_in_the_same_reads() {
     }
 }
 
+/// Keys of other types than `i64`: those of a fixed size, which the lookup takes, and a text, which it leaves to the
+/// general path also when no key can be so long.
+#[test]
+fn keys_of_every_kind_are_looked_up() {
+    use krummi_query::Ulid;
+    let long = "x".repeat(3_000);
+    let cases: [(ColumnType, &str, Vec<Value<'static>>, Vec<Value<'static>>); 4] = [
+        (
+            ColumnType::Ulid,
+            "ulid",
+            (1..4).map(|i| Value::Ulid(Ulid([i; 16]))).collect(),
+            vec![Value::Ulid(Ulid([9; 16]))],
+        ),
+        (
+            ColumnType::Timestamp,
+            "timestamp",
+            (-1..2).map(Value::Timestamp).collect(),
+            vec![Value::Timestamp(50)],
+        ),
+        (
+            ColumnType::U8,
+            "u8",
+            [0, 7, 255].map(Value::U8).to_vec(),
+            vec![Value::U8(8)],
+        ),
+        (
+            ColumnType::String,
+            "string",
+            ["", "a", "ab"].map(s).to_vec(),
+            vec![s("b"), s(&long)],
+        ),
+    ];
+    let options = ExecuteOptions::default();
+    for (ty, name, present, absent) in cases {
+        let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+        let columns = vec![
+            Column::new("id", ty).not_null(),
+            Column::new("n", ColumnType::I32),
+        ];
+        let mut write = store.write().unwrap();
+        let t = write
+            .open_table_with("t", TableMode::CreateNew(&Schema::new(columns, &["id"])))
+            .unwrap();
+        for (n, key) in present.iter().enumerate() {
+            let row = [("id", key.clone()), ("n", Value::I32(n as i32))];
+            write.insert_row(&t, &row).unwrap();
+        }
+        write.commit().unwrap();
+        let read = store.read().unwrap();
+        let one = krummi_query::prepare(&read, BY_ID.replace("i64", name)).unwrap();
+        let find = |key: &Value<'static>| {
+            same(
+                &one,
+                &read,
+                &args(&one, std::slice::from_ref(key)),
+                &options,
+            )
+        };
+        for (n, key) in present.iter().enumerate() {
+            assert_eq!(find(key), [[key.clone(), Value::I32(n as i32)]], "{name}");
+        }
+        for key in &absent {
+            assert!(find(key).is_empty(), "{name}");
+        }
+        let doc = format!(
+            r#"{{"krummi":"query/1","table":"t","params":[{{"type":"list","element":{{"type":"{name}"}}}}],"root":{{"op":"filter","predicate":{{"op":"in","col":"id","values":{{"param":0}}}},"input":{{"op":"scan"}}}}}}"#
+        );
+        let list = krummi_query::prepare(&read, doc).unwrap();
+        let mut all: Vec<_> = present.iter().chain(&absent).rev().cloned().collect();
+        for wanted in [present.len(), 0] {
+            let mut values = list.args();
+            values.set_list(0, Some(all)).unwrap();
+            let got = same(&list, &read, &values, &options);
+            assert_eq!(got.len(), wanted, "{name}");
+            all = absent.clone();
+        }
+    }
+}
+
 /// The query of the rows whose `id` is in a list, with `root` in the place of `FILTER` and more parameters.
 fn listed(tx: &dyn QueryTx, params: &str, root: &str) -> Statement {
     let filter = r#"{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}"#;

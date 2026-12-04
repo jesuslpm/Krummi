@@ -273,7 +273,7 @@ fn key_lookup(bound: &BoundQuery, candidates: &[Candidate], at: usize) -> Option
 impl Candidates {
     /// The lookup by the primary key that an execution with these values makes, when the query is one and [`choose`]
     /// would choose it: always for one key at most, or with the rows of a limit in their order; for more, when it costs
-    /// less than the full scan.
+    /// less than the full scan. It decides as [`choose`] does, whose rules it has to follow.
     pub(crate) fn lookup(
         &self,
         bound: &BoundQuery,
@@ -296,6 +296,7 @@ impl Candidates {
             return Ok(Some(lookup));
         }
         let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
+        // `key_lookup` takes a list only against the full scan, the first candidate.
         let scan = table.row_count()? as f64 * ROW;
         let scan = total_cost(scan, limit, sorted, self.list[0].ordered);
         let keyed = total_cost(keys as f64 * LOOKUP, limit, sorted, lookup.ordered);
@@ -1199,6 +1200,7 @@ pub(crate) fn choose(
     let kinds = &bound.kinds;
     let limit = row_limit(bound, args);
     let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
+    // `Candidates::lookup` repeats the rules below for a lookup by the primary key: change them together.
     // Whether the keyed candidate `c`, with these ranges, is certainly the best: no row, one row by its primary key or
     // at most one by a unique index's key that parameters fix (a null one gives no range), or the rows of the limit
     // in the order asked for with nothing left to filter.
