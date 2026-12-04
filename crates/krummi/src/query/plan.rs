@@ -1096,12 +1096,12 @@ const LOOKUP: f64 = 4.0;
 /// memory: an entry and its row cost about 3 rows read in sequence when the index follows that order, since the scan keeps
 /// the last leaf of the table, and about 25 when it does not.
 const FETCH: f64 = 13.5;
-/// As [`FETCH`], of an index whose first entries follow the order of the table, and of one whose do not.
+/// As [`FETCH`], of an index whose entries at both ends follow the order of the table, and of one whose do not.
 const NEAR_FETCH: f64 = 2.5;
 const FAR_FETCH: f64 = 24.5;
-/// The cost from which a query is worth a [`Look`] at its index, to tell [`NEAR_FETCH`] from [`FAR_FETCH`]: 20 times that
-/// of the rows of a whole one.
-const LOOK_FROM: f64 = 20.0 * Look::STEPS as f64 * (ENTRY + FAR_FETCH);
+/// The cost from which a query is worth a [`Look`] at each end of its index, to tell [`NEAR_FETCH`] from [`FAR_FETCH`]:
+/// 20 times that of their rows.
+const LOOK_FROM: f64 = 20.0 * 2.0 * Look::STEPS as f64 * (ENTRY + FAR_FETCH);
 const SORT: f64 = 0.05;
 
 /// What the planner chose and what it considered, for the test hook (AC-CS1, AC-CU15).
@@ -1323,45 +1323,24 @@ pub(crate) fn choose(
                         None if planning.work >= planning.budget && i > 0 => continue,
                         None => {
                             let total = |read| total_cost(read, limit, sorted, c.ordered);
+                            let columns = &bound.columns;
+                            let r = &options[i].1;
+                            let mut cost =
+                                |k, r| keyed_cost(k, r, table, columns, rows, &mut *planning);
                             let read = match &c.access {
                                 Access::FullScan { .. } => rows * ROW,
                                 Access::Keyed(k) => {
-                                    let r = &options[i].1[0];
-                                    let columns = &bound.columns;
-                                    let read = keyed_cost(k, r, table, columns, rows, planning)?;
-                                    looked_cost(k, r, table, read, best.1, total, planning)?
+                                    let read = cost(k, &r[0])?;
+                                    looked_cost(k, &r[0], table, read, best.1, total, planning)?
                                 }
                                 Access::Union(ks) => {
                                     let mut sum = 0.0;
-                                    for (k, r) in ks.iter().zip(&options[i].1) {
-                                        sum += keyed_cost(
-                                            k,
-                                            r,
-                                            table,
-                                            &bound.columns,
-                                            rows,
-                                            planning,
-                                        )?;
+                                    for (k, r) in ks.iter().zip(r) {
+                                        sum += cost(k, r)?.0;
                                     }
                                     sum
                                 }
-                                Access::Intersect(a, b) => {
-                                    keyed_cost(
-                                        a,
-                                        &options[i].1[0],
-                                        table,
-                                        &bound.columns,
-                                        rows,
-                                        planning,
-                                    )? + keyed_cost(
-                                        b,
-                                        &options[i].1[1],
-                                        table,
-                                        &bound.columns,
-                                        rows,
-                                        planning,
-                                    )?
-                                }
+                                Access::Intersect(a, b) => cost(a, &r[0])?.0 + cost(b, &r[1])?.0,
                             };
                             total(read)
                         }
@@ -1412,7 +1391,8 @@ fn needs_filter(candidates: &Candidates, at: usize, ranges: &[Ranges]) -> bool {
     }
 }
 
-/// The cost of reading a keyed path: its lookups or its rows, and for an index the row of each entry unless it covers.
+/// The cost of reading a keyed path: its lookups or its rows, and for an index the row of each entry unless it covers; and
+/// how many of those rows it counts, each at [`FETCH`].
 fn keyed_cost(
     k: &Keyed,
     r: &Ranges,
@@ -1420,57 +1400,59 @@ fn keyed_cost(
     columns: &[super::bind::BoundColumn],
     rows: f64,
     planning: &mut Planning<'_>,
-) -> Result<f64> {
-    if r.prefixes.is_empty() {
-        return Ok(0.0);
-    }
-    if r.points {
-        return Ok(r.prefixes.len() as f64 * LOOKUP);
+) -> Result<(f64, f64)> {
+    let starts = r.prefixes.len() as f64 * LOOKUP;
+    if r.prefixes.is_empty() || r.points {
+        return Ok((starts, 0.0));
     }
     let n = estimate_rows(k, r, table, columns, rows, planning)?;
-    let per = match (k.index, &k.covering) {
-        (None, _) => ROW,
-        (Some(_), Some(_)) => ENTRY,
-        (Some(_), None) => ENTRY + FETCH,
-    };
-    Ok(r.prefixes.len() as f64 * LOOKUP + n * per)
+    Ok(match (k.index, &k.covering) {
+        (None, _) => (starts + n * ROW, 0.0),
+        (Some(_), Some(_)) => (starts + n * ENTRY, 0.0),
+        (Some(_), None) => (starts + n * (ENTRY + FETCH), n),
+    })
 }
 
-/// `read`, the cost that [`keyed_cost`] gave for a keyed path, with that of the rows of its index as its first entries
-/// tell it, when that decides whether its `total` is less than `best`, the cheapest before it: with about 4 % to a third
-/// of the rows against the full scan. Otherwise it looks at nothing.
+/// `read`, the cost that [`keyed_cost`] gave for a keyed path that fetches `fetched` rows, with what their fetches cost as
+/// the entries at both ends of its index tell it, when that decides whether its `total` is less than `best`, the cheapest
+/// before it: with about 4 % to a third of the rows against the full scan. Otherwise it looks at nothing. Both ends,
+/// because an index may follow the order of the table only in a part, as that of the date of the last change does in the
+/// rows that never changed.
 fn looked_cost(
     k: &Keyed,
     r: &Ranges,
     table: &dyn TableAccess<'_>,
-    read: f64,
+    (read, fetched): (f64, f64),
     best: f64,
     total: impl Fn(f64) -> f64,
     planning: &mut Planning<'_>,
 ) -> Result<f64> {
-    let (Some(index), None, false) = (&k.index_name, &k.covering, r.points) else {
+    let Some(index) = &k.index_name else {
         return Ok(read);
     };
-    let starts = r.prefixes.len() as f64 * LOOKUP;
-    let rows = (read - starts) / (ENTRY + FETCH);
-    let with = |fetch: f64| starts + rows * (ENTRY + fetch);
-    let (near, far) = (with(NEAR_FETCH), with(FAR_FETCH));
+    let near = read - fetched * (FETCH - NEAR_FETCH);
+    let far = read + fetched * (FAR_FETCH - FETCH);
     if best < LOOK_FROM || total(near) >= best || total(far) < best || !planning.allow()? {
         return Ok(read);
     }
-    let mut look = Look::default();
-    for prefix in r.prefixes.iter().take(Look::STEPS) {
-        let (lower, upper) = (r.lower.as_ref(), r.upper.as_ref());
-        table.look_at_index(index, prefix, lower, upper, k.reverse, &mut look)?;
-        if look.is_over() {
-            break;
+    for end in [false, true] {
+        let mut look = Look::default();
+        for at in 0..r.prefixes.len().min(Look::STEPS) {
+            let at = if end { r.prefixes.len() - 1 - at } else { at };
+            let (lower, upper) = (r.lower.as_ref(), r.upper.as_ref());
+            let reverse = k.reverse != end;
+            table.look_at_index(index, &r.prefixes[at], lower, upper, reverse, &mut look)?;
+            if look.is_over() {
+                break;
+            }
+        }
+        match look.follows() {
+            Some(true) => {}
+            Some(false) => return Ok(far),
+            None => return Ok(read),
         }
     }
-    Ok(match look.follows() {
-        None => read,
-        Some(true) => near,
-        Some(false) => far,
-    })
+    Ok(near)
 }
 
 // --- Sources ---

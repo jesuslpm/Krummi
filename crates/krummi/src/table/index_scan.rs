@@ -436,7 +436,7 @@ impl Folder<'_> {
     }
 }
 
-/// What a look at the first entries of the intervals of an index found: how many steps from one entry to the next lead to
+/// What a look at the entries of one end of the intervals of an index found: how many steps from one entry to the next lead to
 /// a row that is together with the one before in the table, and how many to one far from it. Not part of the interface.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -447,7 +447,7 @@ pub struct Look {
 
 impl Look {
     /// The steps of a whole look.
-    pub(crate) const STEPS: usize = 32;
+    pub(crate) const STEPS: usize = 16;
     /// How many more steps far than near end a look before: each reads a page of the table that a query which then reads
     /// the whole table does not want, while those of an index in its order are the first ones the query reads.
     const FAR: usize = 4;
