@@ -27,7 +27,9 @@ use krummi_query::{Args, ExecuteOptions, ExecutionLimits, Statement, Text};
 type Result<T> = std::result::Result<T, String>;
 
 /// The fractions of the table, per mille.
-const FRACTIONS: [u64; 13] = [1, 3, 5, 10, 20, 30, 50, 70, 100, 130, 160, 200, 250];
+const FRACTIONS: [u64; 19] = [
+    1, 3, 5, 10, 20, 30, 50, 70, 100, 130, 160, 200, 250, 300, 350, 400, 500, 600, 700,
+];
 
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
