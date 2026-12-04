@@ -1,0 +1,9 @@
+error[E0499]: cannot borrow `cursor` as mutable more than once at a time
+  --> tests/ui/a_row_outlives_the_next_read.rs:16:17
+   |
+15 |     let row = cursor.next().unwrap().unwrap();
+   |               ------ first mutable borrow occurs here
+16 |     let _next = cursor.next();
+   |                 ^^^^^^ second mutable borrow occurs here
+17 |     let _ = row.len();
+   |             --- first borrow later used here

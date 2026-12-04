@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `cursor` as immutable because it is also borrowed as mutable
+  --> tests/ui/the_cursor_is_not_used_while_a_row_is_lent.rs:16:13
+   |
+15 |     let row = cursor.next().unwrap().unwrap();
+   |               ------ mutable borrow occurs here
+16 |     let _ = cursor.columns();
+   |             ^^^^^^ immutable borrow occurs here
+17 |     let _ = row.len();
+   |             --- mutable borrow later used here

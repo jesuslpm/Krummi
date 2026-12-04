@@ -1,0 +1,5 @@
+error[E0599]: no method named `next_batch` found for struct `krummi_query::Cursor<'t>` in the current scope
+  --> tests/ui/reading_by_batches_does_not_compile.rs:14:20
+   |
+14 |     let _ = cursor.next_batch();
+   |                    ^^^^^^^^^^ method not found in `krummi_query::Cursor<'_>`

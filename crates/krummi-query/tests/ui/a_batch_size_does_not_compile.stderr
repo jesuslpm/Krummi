@@ -1,0 +1,7 @@
+error[E0560]: struct `ExecuteOptions` has no field named `batch_rows`
+ --> tests/ui/a_batch_size_does_not_compile.rs:6:9
+  |
+6 |         batch_rows: Some(256),
+  |         ^^^^^^^^^^ `ExecuteOptions` does not have this field
+  |
+  = note: available fields are: `limits`, `cancel`

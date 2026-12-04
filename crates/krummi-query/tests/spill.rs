@@ -125,7 +125,7 @@ fn ac_cu8_cancelling_or_dropping_a_spilled_cursor_removes_its_files() {
         ..small()
     };
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
-    assert!(!cursor.next().unwrap().is_none());
+    assert!(cursor.next().unwrap().is_some());
     assert!(sort_files(tmp.path()).is_some());
     cancel.cancel();
     assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Cancelled);
@@ -133,7 +133,7 @@ fn ac_cu8_cancelling_or_dropping_a_spilled_cursor_removes_its_files() {
     drop(cursor);
     assert_eq!(sort_files(tmp.path()), None);
     let mut cursor = statement.execute(&read, &args, &small()).unwrap();
-    assert!(!cursor.next().unwrap().is_none());
+    assert!(cursor.next().unwrap().is_some());
     drop(cursor);
     assert_eq!(sort_files(tmp.path()), None);
 }
@@ -147,8 +147,8 @@ fn ac_cu8_two_executions_and_an_index_creation_spill_at_once_each_removing_only_
     let args = statement.args();
     let mut a = statement.execute(&read, &args, &small()).unwrap();
     let mut b = statement.execute(&read, &args, &small()).unwrap();
-    assert!(!a.next().unwrap().is_none());
-    assert!(!b.next().unwrap().is_none());
+    assert!(a.next().unwrap().is_some());
+    assert!(b.next().unwrap().is_some());
     let both = sort_files(tmp.path()).unwrap();
     // An index created meanwhile, with its own sort, removes only its own files.
     krummi::table::testing::with_sort_memory(64 << 10, || {

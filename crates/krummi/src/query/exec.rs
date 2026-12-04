@@ -119,7 +119,11 @@ impl Control {
         if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(cancelled());
         }
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+        #[cfg(feature = "test-hooks")]
+        let passed = testing::deadline_passed(self.examined);
+        #[cfg(not(feature = "test-hooks"))]
+        let passed = false;
+        if passed || self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(timed_out(self.budgets.deadline_ms.unwrap_or_default()));
         }
         Ok(())
@@ -130,7 +134,15 @@ impl Control {
     pub(crate) fn examine(&mut self) -> Result<()> {
         self.examined += 1;
         #[cfg(feature = "test-hooks")]
-        testing::examined(self.examined);
+        {
+            testing::examined(self.examined);
+            if testing::store_fails(self.examined) {
+                return Err(self.store_error(Error::Io {
+                    folder: std::path::PathBuf::new(),
+                    source: std::io::Error::other("an error of the store injected by a test"),
+                }));
+            }
+        }
         if self.rows_limit.is_some_and(|limit| self.examined > limit) {
             self.check()?;
             return Err(exceeded(
@@ -527,6 +539,10 @@ pub mod testing {
     thread_local! {
         static AT: At = const { RefCell::new(None) };
         static SORTED_AT: At = const { RefCell::new(None) };
+        /// The row whose examination fails with an error of the store, and the row from which the deadline has passed;
+        /// 0 for none.
+        static FAIL_AT: Cell<u64> = const { Cell::new(0) };
+        static EXPIRE_AT: Cell<u64> = const { Cell::new(0) };
         /// The rows the sort of the last execution moved, those since its last check, and the most between two.
         static SORTED: Cell<u64> = const { Cell::new(0) };
         static UNCHECKED: Cell<u64> = const { Cell::new(0) };
@@ -552,6 +568,38 @@ pub mod testing {
     /// Runs `f`, cancelling `token` when the sort of an execution of this thread moves its row number `rows`.
     pub fn with_cancel_at_sorted<R>(rows: u64, token: CancelToken, f: impl FnOnce() -> R) -> R {
         with(&SORTED_AT, rows, token, f)
+    }
+
+    /// Runs `f`, failing an execution of this thread with an input/output error of the store when it examines its row
+    /// number `rows` (AC-CF3 of the one-row cursor PRD).
+    pub fn with_store_error_at<R>(rows: u64, f: impl FnOnce() -> R) -> R {
+        with_cell(&FAIL_AT, rows, f)
+    }
+
+    /// Runs `f`, with the deadline of an execution of this thread passed once it has examined its row number `rows`,
+    /// whenever the execution checks it next (AC-CF3 of the one-row cursor PRD).
+    pub fn with_deadline_at<R>(rows: u64, f: impl FnOnce() -> R) -> R {
+        with_cell(&EXPIRE_AT, rows, f)
+    }
+
+    fn with_cell<R>(
+        hook: &'static std::thread::LocalKey<Cell<u64>>,
+        rows: u64,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        hook.set(rows);
+        let result = f();
+        hook.set(0);
+        result
+    }
+
+    pub(super) fn store_fails(n: u64) -> bool {
+        FAIL_AT.get() == n
+    }
+
+    pub(super) fn deadline_passed(n: u64) -> bool {
+        let at = EXPIRE_AT.get();
+        at != 0 && n >= at
     }
 
     fn with<R>(

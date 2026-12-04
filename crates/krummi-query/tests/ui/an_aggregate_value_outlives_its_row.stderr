@@ -1,0 +1,9 @@
+error[E0499]: cannot borrow `cursor` as mutable more than once at a time
+  --> tests/ui/an_aggregate_value_outlives_its_row.rs:16:17
+   |
+15 |     let kept = cursor.next().unwrap().unwrap().value(0).unwrap();
+   |                ------ first mutable borrow occurs here
+16 |     let _next = cursor.next();
+   |                 ^^^^^^ second mutable borrow occurs here
+17 |     drop(kept);
+   |          ---- first borrow later used here
