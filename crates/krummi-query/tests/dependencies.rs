@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
-/// The names of the crates in the normal dependency tree of `package`, on every target.
+/// The names of the crates in the normal dependency tree of `package`, on every target. `--locked` and not `--offline`:
+/// a machine that has only built for its own target lacks the crates of the others, which Cargo then downloads.
 fn tree(package: &str) -> BTreeSet<String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -18,7 +19,7 @@ fn tree(package: &str) -> BTreeSet<String> {
     let output = Command::new(cargo)
         .args([
             "tree",
-            "--offline",
+            "--locked",
             "--edges",
             "normal",
             "--target",
