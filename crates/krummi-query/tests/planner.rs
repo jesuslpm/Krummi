@@ -616,3 +616,72 @@ fn lists_past_the_planners_prefix_limit_keep_the_filter() {
         80
     );
 }
+
+/// An index that does not cover the query reads its rows one by one from the table, and stops paying near 7 % of them
+/// (measured with the example `planner_crossover` of the benchmark); one that covers it, or the rows of a limit, do not.
+#[test]
+fn an_index_that_does_not_cover_the_query_is_read_up_to_seven_per_cent_of_the_rows() {
+    const ROWS: i64 = 20_000;
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::I64).not_null(),
+            Column::new("w", ColumnType::I64).not_null(),
+        ],
+        &["id"],
+    );
+    let mut write = store.write().unwrap();
+    let t = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..ROWS {
+        // `v` is a permutation of `id`.
+        let row = [
+            ("id", Value::I64(id)),
+            ("v", Value::I64((id * 7_919) % ROWS)),
+            ("w", Value::I64(id % 3)),
+        ];
+        write.insert_row(&t, &row).unwrap();
+    }
+    let ix = IndexDefinition::new("ix_v", vec![IndexKey::new("v")]);
+    write.create_index(&t, &ix, IndexMode::CreateNew).unwrap();
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let chosen = |params: &str, root: &str, below: i64, more: &[Value<'static>]| {
+        let doc = format!(
+            r#"{{"krummi":"query/1","table":"t","params":[{{"type":"i64"}}{params}],"root":{root}}}"#
+        );
+        let statement = krummi_query::prepare(&read, doc).unwrap();
+        let mut args = statement.args();
+        args.set(0, Value::I64(below)).unwrap();
+        for (at, value) in more.iter().enumerate() {
+            args.set(at + 1, value.clone()).unwrap();
+        }
+        let considered = statement.considered(&read, &args).unwrap();
+        let chosen = considered.into_iter().find(|c| c.chosen).unwrap();
+        chosen.description
+    };
+    let filter = r#"{"op":"filter","predicate":{"op":"lt","col":"v","value":{"param":0}},"input":{"op":"scan"}}"#;
+    let percent = |p: i64| ROWS * p / 100;
+    for (p, path) in [
+        (1, "index ix_v"),
+        (5, "index ix_v"),
+        (10, "full scan"),
+        (20, "full scan"),
+        (30, "full scan"),
+    ] {
+        assert_eq!(chosen("", filter, percent(p), &[]), path, "{p} %");
+    }
+    // Covered by the entries: it costs less than the table whatever it keeps.
+    let covered = format!(r#"{{"op":"project","columns":["v","id"],"input":{filter}}}"#);
+    for p in [1, 10, 30, 90] {
+        let path = chosen("", &covered, percent(p), &[]);
+        assert_eq!(path, "index ix_v entries", "{p} %");
+    }
+    // The rows of a limit, with another condition that the index does not hold.
+    let limited = r#"{"op":"limit","count":{"param":2},"input":{"op":"filter","predicate":{"op":"and","args":[{"op":"lt","col":"v","value":{"param":0}},{"op":"eq","col":"w","value":{"param":1}}]},"input":{"op":"scan"}}}"#;
+    let params = r#",{"type":"i64"},{"type":"u64"}"#;
+    let more = [Value::I64(1), Value::U64(1_000)];
+    assert_eq!(chosen(params, limited, percent(2), &more), "index ix_v");
+}

@@ -332,10 +332,11 @@ fn row_limit(bound: &BoundQuery, args: &[Arg]) -> Option<u64> {
 }
 
 /// The cost of a candidate that costs `read` to read whole: less when a limit stops it, and more when its rows have to be
-/// `sorted` and it does not give them `ordered`.
+/// `sorted` and it does not give them `ordered`. The rows of the limit cost what those of an index that does not cover the
+/// query, so that a path with fewer rows than the limit still wins over reading the table until it is reached.
 fn total_cost(read: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
     let read = match limit {
-        Some(l) if ordered || !sorted => read.min(l as f64 * LOOKUP + LOOKUP),
+        Some(l) if ordered || !sorted => read.min(l as f64 * (ENTRY + FETCH) + LOOKUP),
         _ => read,
     };
     if sorted && !ordered {
@@ -1090,6 +1091,12 @@ fn key_order(column: &KeyColumn, a: &Value<'_>, b: &Value<'_>) -> Ordering {
 const ROW: f64 = 1.0;
 const ENTRY: f64 = 0.5;
 const LOOKUP: f64 = 4.0;
+/// The row of each entry of an index that does not cover the query. Measured with the example `planner_crossover` of the
+/// benchmark: with the pages in memory, an entry and its row cost about 10 rows read in sequence when the index follows
+/// the order of the table and about 25 when it does not. The planner does not tell the two apart, so it stops using the
+/// index near 7 % of the rows, between both crossovers (about 11 % and 4.5 %). Rows with 1,500 bytes of text instead of
+/// 75 raise them only to about 15 % and 7 %.
+const FETCH: f64 = 13.5;
 const SORT: f64 = 0.05;
 
 /// What the planner chose and what it considered, for the test hook (AC-CS1, AC-CU15).
@@ -1420,7 +1427,7 @@ fn keyed_cost(
     let per = match (k.index, &k.covering) {
         (None, _) => ROW,
         (Some(_), Some(_)) => ENTRY,
-        (Some(_), None) => ENTRY + LOOKUP,
+        (Some(_), None) => ENTRY + FETCH,
     };
     Ok(r.prefixes.len() as f64 * LOOKUP + n * per)
 }

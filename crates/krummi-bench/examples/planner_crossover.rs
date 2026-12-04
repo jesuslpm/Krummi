@@ -1,8 +1,8 @@
 //! Where reading the rows of a query through an index that does not cover it stops being faster than reading the whole
-//! table, to compare it with the costs of the planner (`ROW`, `ENTRY` and `LOOKUP` of `krummi/src/query/plan.rs`).
+//! table, to compare it with the costs of the planner (`ROW`, `ENTRY`, `LOOKUP` and `FETCH` of `krummi/src/query/plan.rs`).
 //!
-//! `cargo run --release -p krummi-bench --example planner_crossover -- <folder> cargar [--filas <n>]` creates a store with
-//! one table `t`, whose rows have the size of the benchmark's, with the primary key `id` from 0 on and two more columns
+//! `cargo run --release -p krummi-bench --example planner_crossover -- <folder> cargar [--filas <n>] [--texto <n>]` creates a
+//! store with one table `t`, whose rows have a text of `--texto` bytes (that of the benchmark's by default), with the primary key `id` from 0 on and two more columns
 //! with the same values, each with an index: `seq`, equal to `id`, so that its index and the table have the same order;
 //! and `rnd`, a permutation of it, so that its index gives the rows of the table in no order.
 //!
@@ -33,7 +33,7 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn load(store: &Store, rows: u64) -> Result<()> {
+fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
     let schema = Schema::new(
         vec![
             Column::new("id", ColumnType::I64).not_null(),
@@ -45,7 +45,7 @@ fn load(store: &Store, rows: u64) -> Result<()> {
         &["id"],
     );
     let order = table_data::order(table_data::W26, rows);
-    let name = "n".repeat(table_data::NAME_LEN);
+    let name = "n".repeat(text_len);
     for batch in order.chunks(10_000).enumerate() {
         let mut write = store.write().map_err(text)?;
         let table = write
@@ -203,8 +203,17 @@ fn main() -> Result<()> {
     };
     let open = || Store::open(PathBuf::from(folder), &StoreOptions::default()).map_err(text);
     let store = match rest {
-        ["cargar"] => open().and_then(|s| load(&s, 1_000_000).map(|()| s))?,
-        ["cargar", "--filas", n] => open().and_then(|s| load(&s, number(n)?).map(|()| s))?,
+        ["cargar", options @ ..] => {
+            let (mut rows, mut text_len) = (1_000_000, table_data::NAME_LEN);
+            for option in options.chunks(2) {
+                match option {
+                    ["--filas", n] => rows = number(n)?,
+                    ["--texto", n] => text_len = number(n)? as usize,
+                    other => return Err(format!("opción desconocida: {}", other.join(" "))),
+                }
+            }
+            open().and_then(|s| load(&s, rows, text_len).map(|()| s))?
+        }
         ["medir"] => open().and_then(|s| measure(&s, 5).map(|()| s))?,
         ["medir", "--repeticiones", n] => {
             open().and_then(|s| measure(&s, number(n)?.max(1) as usize).map(|()| s))?
