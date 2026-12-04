@@ -479,6 +479,7 @@ impl ReadTransaction<'_> {
         let through = Through {
             root: table.index_roots[found.at],
             key: found.key,
+            near: krummi_tree::Near::default(),
         };
         Ok(ReadIndexRows(
             Scan::new(&self.inner, reader, table.at(), &found.range, through)?,
@@ -547,6 +548,7 @@ impl WriteTransaction<'_> {
         let through = Through {
             root: state.index_roots[found.at],
             key: found.key,
+            near: krummi_tree::Near::default(),
         };
         Ok(WriteIndexRows(
             Scan::new(&self.inner, reader, state.at(), &found.range, through)?,

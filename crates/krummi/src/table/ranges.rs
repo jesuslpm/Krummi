@@ -73,7 +73,7 @@ use crate::{ReadTransaction, WriteTransaction};
 /// A scan of the rows of a range of a table's primary key, or of an interval of one of its indexes: `L` leads from
 /// each entry of the scanned tree to its row. Each scan is compiled for its own `L`, so the scans of the primary key
 /// pay nothing for those through an index.
-pub(super) struct Scan<'t, S: PageSource + ?Sized, L: Locate> {
+pub(super) struct Scan<'t, S: PageSource + ?Sized, L: Locate<'t>> {
     tx: &'t S,
     /// The entries of the rows tree in the range, or those of the index's tree in the interval.
     entries: krummi_tree::Range<'t, S>,
@@ -87,42 +87,38 @@ pub(super) struct Scan<'t, S: PageSource + ?Sized, L: Locate> {
     failed: bool,
     /// How the scan reaches the row of each entry.
     locator: L,
-    /// The leaf of the rows tree where `locator` read the last row.
-    near: krummi_tree::Near<'t>,
 }
 
 /// How a scan of rows reaches the row of each entry of the tree it scans.
-pub(super) trait Locate {
+pub(super) trait Locate<'t> {
     /// The root of the tree the scan steps through, given that of the table's rows.
     fn root(&self, rows_root: u64) -> u64;
 
     /// The primary key and the stored row of `entry`, an entry of the scanned tree, read from the rows tree at
     /// `rows_root` when the entry is not the row itself.
-    fn locate<'t, S: PageSource + ?Sized>(
-        &self,
+    fn locate<S: PageSource + ?Sized>(
+        &mut self,
         tx: &'t S,
         rows_root: u64,
         entry: (&'t [u8], &'t [u8]),
-        near: &mut krummi_tree::Near<'t>,
     ) -> Result<(&'t [u8], &'t [u8])>;
 }
 
 /// The scan of a range of the primary key: each entry of the rows tree is its row.
 pub(super) struct PrimaryKey;
 
-impl Locate for PrimaryKey {
+impl<'t> Locate<'t> for PrimaryKey {
     #[inline(always)]
     fn root(&self, rows_root: u64) -> u64 {
         rows_root
     }
 
     #[inline(always)]
-    fn locate<'t, S: PageSource + ?Sized>(
-        &self,
+    fn locate<S: PageSource + ?Sized>(
+        &mut self,
         _: &'t S,
         _: u64,
         entry: (&'t [u8], &'t [u8]),
-        _: &mut krummi_tree::Near<'t>,
     ) -> Result<(&'t [u8], &'t [u8])> {
         Ok(entry)
     }
@@ -130,12 +126,14 @@ impl Locate for PrimaryKey {
 
 /// The index a scan of rows goes through (IX8 of the secondary indexes PRD): the root of its tree and its key columns,
 /// whose entries end with the primary key of their rows.
-pub(super) struct Through {
+pub(super) struct Through<'t> {
     pub(super) root: u64,
     pub(super) key: Vec<KeyColumn>,
+    /// The leaf of the rows tree where the scan read the last row.
+    pub(super) near: krummi_tree::Near<'t>,
 }
 
-impl Locate for Through {
+impl<'t> Locate<'t> for Through<'t> {
     #[inline]
     fn root(&self, _: u64) -> u64 {
         self.root
@@ -144,15 +142,14 @@ impl Locate for Through {
     /// The row the key of `entry` ends with. An entry whose row is not there, or whose key does not split into the
     /// index's elements and a primary key, is damage of the index page that holds it (IX12).
     #[inline]
-    fn locate<'t, S: PageSource + ?Sized>(
-        &self,
+    fn locate<S: PageSource + ?Sized>(
+        &mut self,
         tx: &'t S,
         rows_root: u64,
         entry: (&'t [u8], &'t [u8]),
-        near: &mut krummi_tree::Near<'t>,
     ) -> Result<(&'t [u8], &'t [u8])> {
         if let Some((_, primary)) = split_entry(&self.key, entry.0)
-            && let Some(row) = krummi_tree::get_near(tx, rows_root, primary, near)?
+            && let Some(row) = krummi_tree::get_near(tx, rows_root, primary, &mut self.near)?
         {
             return Ok((primary, row));
         }
@@ -163,7 +160,7 @@ impl Locate for Through {
     }
 }
 
-impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
+impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
     /// A scan of the rows of `table` in `range`, of the tree that `locator` scans.
     pub(super) fn new(
         tx: &'t S,
@@ -182,7 +179,6 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
             versions: Versions::default(),
             failed: false,
             locator,
-            near: krummi_tree::Near::default(),
         })
     }
 
@@ -207,10 +203,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
                 return Err(error);
             }
         };
-        let entry = match self
-            .locator
-            .locate(self.tx, self.rows_root, entry, &mut self.near)
-        {
+        let entry = match self.locator.locate(self.tx, self.rows_root, entry) {
             Ok(entry) => entry,
             Err(error) => {
                 self.failed = true;
@@ -241,9 +234,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
         }
         // As in `lend`, the step's entry is matched before it is located, so no joined `Result` holds it.
         let row = match step(&mut self.entries)? {
-            Ok(entry) => self
-                .locator
-                .locate(self.tx, self.rows_root, entry, &mut self.near),
+            Ok(entry) => self.locator.locate(self.tx, self.rows_root, entry),
             Err(error) => Err(error),
         }
         .and_then(|(key, bytes)| {
@@ -344,14 +335,14 @@ pub struct WriteRows<'t>(
 /// [`ReadTransaction::index_rows`]: a double-ended iterator of rows in the index's order (IX8), as [`ReadRows`] in
 /// everything else.
 pub struct ReadIndexRows<'t>(
-    pub(super) Scan<'t, krummi_tx::ReadTransaction<'t>, Through>,
+    pub(super) Scan<'t, krummi_tx::ReadTransaction<'t>, Through<'t>>,
     pub(super) Option<TableRow<'t>>,
 );
 
 /// A scan of the rows of an interval of one of a table's indexes in a write transaction, from
 /// [`WriteTransaction::index_rows`], as [`WriteRows`] in everything else.
 pub struct WriteIndexRows<'t>(
-    pub(super) Scan<'t, krummi_tx::WriteTransaction<'t>, Through>,
+    pub(super) Scan<'t, krummi_tx::WriteTransaction<'t>, Through<'t>>,
     pub(super) Option<TableRow<'t>>,
 );
 
