@@ -28,10 +28,10 @@ planner's costs (queued apart); any change of the API.
 
 | ID | Specs | Route | Status | Commit / evidence |
 |---|---|---|---|---|
-| T1 | S2, S5 | inline | measuring | `174e1b4e`, `ed7874ca` |
-| T2 | S3, S5 | inline | measuring | `730a6900` (measurement), `503c5257` |
-| T3 | S4, S5 | inline | pending | only if T2 pays |
-| T4 | S6 | inline | pending | |
+| T1 | S2, S5 | inline | done | `174e1b4e`, `ed7874ca`; L3, L6 |
+| T2 | S3, S5 | inline | done | `730a6900` (measurement), `503c5257`, `ee8df98b`; L6 |
+| T3 | S4, S5 | inline | dropped | not written: the profile leaves it about 1.3 % (L7) |
+| T4 | S6 | inline | in progress | |
 
 ## Log
 
@@ -55,3 +55,18 @@ planner's costs (queued apart); any change of the API.
   list, already sorted and without repeated values, which `ranges` sorted again encoding two keys per comparison; the
   execution no longer copies the list twice; against the full scan it chooses with the planner's costs, now in functions
   that `choose` shares. Five tests more. `krummi-query` 142 passed.
+- **L6 (T1 and T2 measured).** Kubuntu, cycles of the query side in Mcycles
+  (`work/runner/20261204T120944.482Z-503c525755cc-run`): the base `1be012bf`, its copy (A/A), `ed7874ca` (T1 and the split
+  stages) and `503c5257` (T2), rotated. Means of five rounds: W33 29,837 (A/A 29,909), 25,390, 25,511 (-14.5 %; query/direct
+  0.632 → 0.722); W34 25,158 (A/A 24,236), 23,073, 24,231: L3's regression is gone, but the same binary under another name
+  differs by 3 to 4 % in every round, so smaller differences of W34 say nothing; W35, two rounds, 183,192 (180,872),
+  179,793, 179,977. Lists, three rounds of `ed7874ca` against `503c5257`: 1 key 30,526 → 25,514 (-16.4 %), 10 keys 29,374 →
+  20,066 (-31.7 %), 100 keys 29,012 → 19,476 (-32.9 %). With 100 keys, `choose` was 30 % of the cycles before and is gone.
+- **L7 (T3 dropped).** In the profile of one-key lists at `ed7874ca`, `choose`, `ranges` and the source are about 10 % of
+  30,526 Mcycles over 6 million executions, some 500 cycles each. W34 makes 600,000 executions: about 300 Mcycles of 24,231,
+  1.3 %, and 3 % if the whole of `execute` cost nothing. Both are within what W34 varies by the name of the file.
+- **L8 (RDD).** `33c6db42..36e3861b`, assess high, lenses reliability, resilience and readability: approved, lineage
+  `review-df312bff199009ff`, acknowledged. R4-001 and R3-001 WARNING (keys of variable length and past the maximum, untested):
+  the lookup takes only types of a fixed size; pinned by `keys_of_every_kind_are_looked_up` in `ee8df98b`. R2-001 SUGGESTION
+  (`Candidates::lookup` repeats the rules of `choose` without saying so): comments in both, in `ee8df98b`. Suite at
+  `503c5257`: 1560 passed, 0 failed, 38 ignored.

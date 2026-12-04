@@ -11,3 +11,7 @@
 2026-12-04T12:07:12+00:00	bg-end	acceptance	Kubuntu cycles of id = ?
 2026-12-04T12:09:41+00:00	bg-start	acceptance	Kubuntu cycles split and lists
 2026-12-04T12:09:56+00:00	mark	acceptance	T2
+2026-12-04T12:09:57+00:00	bg-start	checks	suite T2
+2026-12-04T12:24:29+00:00	bg-end	checks	suite T2
+2026-12-04T12:32:19+00:00	bg-start	acceptance	Windows lists bench plan
+2026-12-04T12:41:34+00:00	bg-end	acceptance	Kubuntu cycles split and lists
