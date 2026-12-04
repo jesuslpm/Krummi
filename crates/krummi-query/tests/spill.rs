@@ -91,18 +91,18 @@ fn ac_cu8_a_sort_past_its_memory_spills_and_removes_its_files() {
     let statement = krummi_query::prepare(&read, BY_K).unwrap();
     let args = statement.args();
     let mut cursor = statement.execute(&read, &args, &small()).unwrap();
-    assert_eq!(cursor.next_batch().unwrap().len(), 256);
+    assert!(cursor.next().unwrap().is_some());
     let files = sort_files(tmp.path()).expect("the sort spilled");
     assert!(
         !files.is_empty() && files.iter().all(|f| f.starts_with("query.")),
         "{files:?}"
     );
     let mut all = rows(&mut cursor);
-    assert_eq!(all.len() as i64, ROWS - 256);
+    assert_eq!(all.len() as i64, ROWS - 1);
     drop(cursor);
     assert_eq!(sort_files(tmp.path()), None);
     all.truncate(3);
-    assert_eq!(ks(&all), [ROWS - 257, ROWS - 258, ROWS - 259]);
+    assert_eq!(ks(&all), [ROWS - 2, ROWS - 3, ROWS - 4]);
     // With enough memory, no file.
     let mut cursor = statement
         .execute(&read, &args, &ExecuteOptions::default())
@@ -125,18 +125,15 @@ fn ac_cu8_cancelling_or_dropping_a_spilled_cursor_removes_its_files() {
         ..small()
     };
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
-    assert!(!cursor.next_batch().unwrap().is_empty());
+    assert!(!cursor.next().unwrap().is_none());
     assert!(sort_files(tmp.path()).is_some());
     cancel.cancel();
-    assert_eq!(
-        cursor.next_batch().err().unwrap().kind(),
-        ErrorKind::Cancelled
-    );
-    assert_eq!(cursor.next_batch().err().unwrap().kind(), ErrorKind::Misuse);
+    assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Cancelled);
+    assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Misuse);
     drop(cursor);
     assert_eq!(sort_files(tmp.path()), None);
     let mut cursor = statement.execute(&read, &args, &small()).unwrap();
-    assert!(!cursor.next_batch().unwrap().is_empty());
+    assert!(!cursor.next().unwrap().is_none());
     drop(cursor);
     assert_eq!(sort_files(tmp.path()), None);
 }
@@ -150,8 +147,8 @@ fn ac_cu8_two_executions_and_an_index_creation_spill_at_once_each_removing_only_
     let args = statement.args();
     let mut a = statement.execute(&read, &args, &small()).unwrap();
     let mut b = statement.execute(&read, &args, &small()).unwrap();
-    assert!(!a.next_batch().unwrap().is_empty());
-    assert!(!b.next_batch().unwrap().is_empty());
+    assert!(!a.next().unwrap().is_none());
+    assert!(!b.next().unwrap().is_none());
     let both = sort_files(tmp.path()).unwrap();
     // An index created meanwhile, with its own sort, removes only its own files.
     krummi::table::testing::with_sort_memory(64 << 10, || {
@@ -206,7 +203,7 @@ fn ac_cu8_ac_cu13_an_altered_spill_fails_with_io_and_the_write_still_commits() {
         let statement = krummi_query::prepare(&write, BY_K).unwrap();
         let args = statement.args();
         let mut cursor = statement.execute(&write, &args, &small()).unwrap();
-        cursor.next_batch().err().unwrap()
+        cursor.next().err().unwrap()
     });
     assert_eq!(error.kind(), ErrorKind::Io);
     assert_eq!(error.query().unwrap().path.as_deref(), Some("/root"));
@@ -248,7 +245,7 @@ fn ac_cu8_a_temporary_store_fails_past_its_memory_without_files() {
     .unwrap();
     let args = statement.args();
     let mut cursor = statement.execute(&read, &args, &small()).unwrap();
-    let error = cursor.next_batch().err().unwrap();
+    let error = cursor.next().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     let q = error.query().unwrap();
     assert_eq!(q.path.as_deref(), Some("/root"));
@@ -293,7 +290,7 @@ fn ac_cs6_a_spill_past_its_budget_fails_at_the_sort_and_removes_its_files() {
         ..ExecuteOptions::default()
     };
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
-    let error = cursor.next_batch().err().unwrap();
+    let error = cursor.next().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     let q = error.query().unwrap();
     assert_eq!(q.found, Some(krummi::Detail::text("spill_bytes")));

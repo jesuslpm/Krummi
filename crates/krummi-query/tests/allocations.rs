@@ -41,7 +41,7 @@ fn failure(
     let (error, counted) = ALLOCATOR.count(|| {
         let mut cursor = statement.execute(read, args, options)?;
         loop {
-            if cursor.next_batch()?.is_empty() {
+            if cursor.next()?.is_none() {
                 return Ok(());
             }
         }
@@ -312,7 +312,7 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
     });
     let (error, counted) = ALLOCATOR.count(|| {
         let mut cursor = sort.execute_alternative(&read, &args, &options, entries)?;
-        cursor.next_batch().map(|_| ())
+        cursor.next().map(|_| ())
     });
     let error = error.expect_err("the budget fails");
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);

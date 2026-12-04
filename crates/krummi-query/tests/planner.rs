@@ -314,8 +314,8 @@ fn ac_cu12_a_path_through_an_index_counts_its_entries_and_their_rows() {
         .execute_alternative(&read, &args, &limited(2 * matching - 1), at)
         .unwrap();
     let error = loop {
-        match cursor.next_batch() {
-            Ok(batch) if batch.is_empty() => panic!("the budget passes"),
+        match cursor.next() {
+            Ok(None) => panic!("the budget passes"),
             Ok(_) => {}
             Err(error) => break error,
         }

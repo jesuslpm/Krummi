@@ -77,9 +77,6 @@ const DEADLINE_MS: Budget = Budget {
 
 /// The JSON nesting ceiling of a document: a ceiling, not a budget (the table of limits).
 pub const JSON_NESTING: u32 = 128;
-/// The rows of a cursor's batches by default, and their bounds (CU15).
-pub const DEFAULT_BATCH_ROWS: u32 = 256;
-pub const MAX_BATCH_ROWS: u32 = 65_536;
 
 /// The budgets of reading and planning a document. A budget left `None` takes the store's, and the store's left
 /// `None` takes its default.
@@ -275,29 +272,9 @@ impl CancelToken {
     }
 }
 
-/// The options of an execution: its budgets, its batches' rows and its cancellation token.
+/// The options of an execution: its budgets and its cancellation token.
 #[derive(Debug, Clone, Default)]
 pub struct ExecuteOptions {
     pub limits: ExecutionLimits,
-    /// The most rows of a batch, 1 to 65,536; 256 when `None` (CU15).
-    pub batch_rows: Option<u32>,
     pub cancel: Option<CancelToken>,
-}
-
-impl ExecuteOptions {
-    /// The rows of a batch, or invalid options naming the bounds.
-    pub(crate) fn batch(&self) -> Result<u32> {
-        let rows = self.batch_rows.unwrap_or(DEFAULT_BATCH_ROWS);
-        if (1..=MAX_BATCH_ROWS).contains(&rows) {
-            Ok(rows)
-        } else {
-            Err(QueryError::new(
-                ErrorKind::InvalidOptions,
-                format!("a batch of {rows} rows is outside 1 to {MAX_BATCH_ROWS}"),
-            )
-            .expected(Detail::text(format!("1 to {MAX_BATCH_ROWS}")))
-            .found(Detail::text(rows.to_string()))
-            .into())
-        }
-    }
 }

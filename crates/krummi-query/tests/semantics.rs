@@ -405,14 +405,8 @@ fn aggregate(
     let statement = krummi_query::prepare(&read, &doc)?;
     let args = statement.args();
     let mut cursor = statement.execute(&read, &args, &ExecuteOptions::default())?;
-    let batch = cursor.next_batch()?;
-    Ok(batch
-        .row(0)
-        .unwrap()
-        .values()
-        .into_iter()
-        .map(Value::into_owned)
-        .collect())
+    let row = cursor.next()?.expect("the row of the aggregates");
+    Ok(row.values().into_iter().map(Value::into_owned).collect())
 }
 
 #[test]
@@ -628,7 +622,7 @@ fn ac_cu7_sums_and_averages_at_the_extremes_and_their_overflows() {
         let mut cursor = statement
             .execute(&read, &args, &ExecuteOptions::default())
             .unwrap();
-        cursor.next_batch().err().unwrap()
+        cursor.next().err().unwrap()
     };
     let all_u = r#"{"krummi":"query/1","table":"x","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"sum","col":"u","as":"over"}],"input":{"op":"scan"}}}"#;
     for error in [

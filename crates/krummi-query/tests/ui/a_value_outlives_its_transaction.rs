@@ -15,8 +15,7 @@ fn main() {
         .unwrap();
         let args = statement.args();
         let mut cursor = statement.execute(&read, &args, &Default::default()).unwrap();
-        let batch = cursor.next_batch().unwrap();
-        kept = batch.row(0).unwrap().value(0).unwrap();
+        kept = cursor.next().unwrap().unwrap().value(0).unwrap();
     }
     drop(kept);
 }

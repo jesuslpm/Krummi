@@ -123,39 +123,34 @@ fn prepared<'c>(statement: &Statement, row: &Row<'c, '_>, at: usize, ty: ColumnT
 fn check(statement: &Statement, cursor: &mut Cursor<'_>) -> usize {
     let types: Vec<_> = cursor.columns().iter().map(|c| c.ty).collect();
     let mut rows = 0;
-    loop {
-        let batch = cursor.next_batch().unwrap();
-        if batch.is_empty() {
-            return rows;
-        }
-        for row in batch.iter() {
-            for (at, ty) in types.iter().enumerate() {
-                let dynamic = row.value(at).unwrap();
-                let value = typed(&row, at, *ty);
-                assert_eq!(value, dynamic, "column {at}");
-                let with_column = prepared(statement, &row, at, *ty);
-                assert_eq!(with_column, dynamic, "column {at}, prepared");
-                if let Some(bytes) = borrowed(&dynamic) {
-                    let read = borrowed(&value).expect("borrowed as the dynamic value");
-                    assert_eq!(
-                        read.as_ptr(),
-                        bytes.as_ptr(),
-                        "column {at}: the same memory"
-                    );
-                }
-                if *ty == ColumnType::String {
-                    let text = row.get::<Option<Text>>(at).unwrap();
-                    let bytes = row.get::<Option<TextBytes>>(at).unwrap();
-                    assert_eq!(
-                        bytes.as_deref(),
-                        text.as_deref().map(str::as_bytes),
-                        "column {at} as bytes"
-                    );
-                }
+    while let Some(row) = cursor.next().unwrap() {
+        for (at, ty) in types.iter().enumerate() {
+            let dynamic = row.value(at).unwrap();
+            let value = typed(&row, at, *ty);
+            assert_eq!(value, dynamic, "column {at}");
+            let with_column = prepared(statement, &row, at, *ty);
+            assert_eq!(with_column, dynamic, "column {at}, prepared");
+            if let Some(bytes) = borrowed(&dynamic) {
+                let read = borrowed(&value).expect("borrowed as the dynamic value");
+                assert_eq!(
+                    read.as_ptr(),
+                    bytes.as_ptr(),
+                    "column {at}: the same memory"
+                );
             }
-            rows += 1;
+            if *ty == ColumnType::String {
+                let text = row.get::<Option<Text>>(at).unwrap();
+                let bytes = row.get::<Option<TextBytes>>(at).unwrap();
+                assert_eq!(
+                    bytes.as_deref(),
+                    text.as_deref().map(str::as_bytes),
+                    "column {at} as bytes"
+                );
+            }
         }
+        rows += 1;
     }
+    rows
 }
 
 /// A vector column type.
@@ -338,16 +333,6 @@ fn ac_lt1_every_column_reads_by_position_as_its_dynamic_value() {
         .execute(&read, &statement.args(), &ExecuteOptions::default())
         .unwrap();
     assert_eq!(check(&statement, &mut cursor), 4);
-    for size in [1u32, 3] {
-        let options = ExecuteOptions {
-            batch_rows: Some(size),
-            ..ExecuteOptions::default()
-        };
-        let mut cursor = statement
-            .execute(&read, &statement.args(), &options)
-            .unwrap();
-        assert_eq!(check(&statement, &mut cursor), 4, "batches of {size}");
-    }
     drop(cursor);
     drop(read);
     let mut write = store.write().unwrap();
@@ -412,8 +397,7 @@ fn ac_lt2_every_kind_of_row_reads_by_position() {
         let mut cursor = aggregates
             .execute(&read, &args, &ExecuteOptions::default())
             .unwrap();
-        let batch = cursor.next_batch().unwrap();
-        let row = batch.row(0).unwrap();
+        let row = cursor.next().unwrap().unwrap();
         assert!(
             row.get::<Option<u64>>(0).unwrap().is_some(),
             "count is never null"
@@ -478,7 +462,7 @@ fn ac_lt2_the_rows_of_a_spilled_sort_read_by_position() {
 
 /// AC-LT4: by position, a position equal to the number of columns (as `T` and `Option<T>`), another type (an `i32` as
 /// `i64`, a JSON as text, `bytes` as text, as `Option` and over a null) and a null as `T` fail with misuse and their
-/// data, in the order of LT4; then the other columns of the row and the next batches read, and a write commits.
+/// data, in the order of LT4; then the other columns of the row and the next rows read, and a write commits.
 #[test]
 fn ac_lt4_a_typed_read_of_a_query_row_fails_with_misuse() {
     let store = typed_store();
@@ -487,16 +471,15 @@ fn ac_lt4_a_typed_read_of_a_query_row_fails_with_misuse() {
         &write,
         r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"project","columns":["k1","i32_n","doc_v","raw_v"],"input":{"op":"sort","keys":[{"col":"k1","desc":true}],"input":{"op":"scan"}}}}"#,
     );
-    let options = ExecuteOptions {
-        batch_rows: Some(3),
-        ..ExecuteOptions::default()
-    };
+    let options = ExecuteOptions::default();
     {
         let mut cursor = statement
             .execute(&write, &statement.args(), &options)
             .unwrap();
-        let batch = cursor.next_batch().unwrap();
-        let null_row = batch.row(2).unwrap();
+        let first = cursor.next().unwrap().unwrap();
+        assert_eq!(first.get::<i32>(1).unwrap(), -32);
+        assert!(cursor.next().unwrap().is_some());
+        let null_row = cursor.next().unwrap().unwrap();
         assert_eq!(null_row.get::<i64>(0).unwrap(), 2, "the row with nulls");
         let out = ColumnRead::OutOfRange {
             position: 4,
@@ -544,10 +527,9 @@ fn ac_lt4_a_typed_read_of_a_query_row_fails_with_misuse() {
         assert_eq!(column_read(error), null);
         assert_eq!(null_row.get::<Option<i32>>(1).unwrap(), None);
         assert_eq!(&*null_row.get::<Bytes>(3).unwrap(), &[1, 0, 2]);
-        assert_eq!(batch.row(0).unwrap().get::<i32>(1).unwrap(), -32);
-        let next = cursor.next_batch().unwrap();
-        assert_eq!(next.len(), 1);
-        assert_eq!(next.row(0).unwrap().get::<i64>(0).unwrap(), 1);
+        let next = cursor.next().unwrap().unwrap();
+        assert_eq!(next.get::<i64>(0).unwrap(), 1);
+        assert!(cursor.next().unwrap().is_none());
     }
     let table = write.open_table("t").unwrap();
     write
@@ -562,38 +544,29 @@ fn ac_lt4_a_typed_read_of_a_query_row_fails_with_misuse() {
     );
 }
 
-/// AC-LT7: reading every column of every row by position changes neither the rows examined nor the batches nor the end.
+/// AC-LT7: reading every column of every row by position changes neither the rows examined nor the rows nor the end.
 #[test]
 fn ac_lt7_typed_reads_do_not_change_the_execution() {
     let store = typed_store();
     let read = store.read().unwrap();
     let statement = prepare(&read, ALL);
-    let options = ExecuteOptions {
-        batch_rows: Some(3),
-        ..ExecuteOptions::default()
-    };
+    let options = ExecuteOptions::default();
     let run = |reading: bool| {
         let mut cursor = statement
             .execute(&read, &statement.args(), &options)
             .unwrap();
         let types: Vec<_> = cursor.columns().iter().map(|c| c.ty).collect();
-        let mut sizes = Vec::new();
-        loop {
-            let batch = cursor.next_batch().unwrap();
-            sizes.push(batch.len());
-            if batch.is_empty() {
-                break;
-            }
+        let mut count = 0;
+        while let Some(row) = cursor.next().unwrap() {
+            count += 1;
             if reading {
-                for row in batch.iter() {
-                    for (at, ty) in types.iter().enumerate() {
-                        typed(&row, at, *ty);
-                    }
+                for (at, ty) in types.iter().enumerate() {
+                    typed(&row, at, *ty);
                 }
             }
         }
-        assert!(cursor.next_batch().unwrap().is_empty());
-        (sizes, cursor.rows_examined())
+        assert!(cursor.next().unwrap().is_none());
+        (count, cursor.rows_examined())
     };
     assert_eq!(run(true), run(false));
 }
@@ -644,15 +617,19 @@ fn ac_lt5_a_prepared_column_of_a_statement_reads_its_rows() {
         let mut cursor = all
             .execute(&read, &all.args(), &ExecuteOptions::default())
             .unwrap();
-        let batch = cursor.next_batch().unwrap();
-        for row in batch.iter() {
+        let mut at = 0;
+        while let Some(row) = cursor.next().unwrap() {
             assert_eq!(row.get(&number), Some(-32));
             assert_eq!(
                 row.get(&text).as_deref(),
                 row.get::<Option<TextBytes>>(text_n).unwrap().as_deref()
             );
+            if at == 1 {
+                assert_eq!(row.get(&text), None, "the row with nulls");
+            }
+            at += 1;
         }
-        assert_eq!(batch.row(1).unwrap().get(&text), None, "the row with nulls");
+        assert!(at > 1);
     }
     let bound = krummi_query::validate(
         &read,
@@ -682,8 +659,7 @@ fn ac_lt5_a_prepared_column_of_a_statement_reads_its_rows() {
     let mut cursor = aggregates
         .execute(&read, &aggregates.args(), &ExecuteOptions::default())
         .unwrap();
-    let batch = cursor.next_batch().unwrap();
-    let row = batch.row(0).unwrap();
+    let row = cursor.next().unwrap().unwrap();
     assert_eq!((row.get(&n), row.get(&average)), (Some(4), Some(-32.0)));
     assert!(
         panics(|| {
@@ -698,9 +674,9 @@ fn ac_lt5_a_prepared_column_of_a_statement_reads_its_rows() {
     let mut cursor = again
         .execute(&write, &again.args(), &ExecuteOptions::default())
         .unwrap();
-    let batch = cursor.next_batch().unwrap();
+    let row = cursor.next().unwrap().unwrap();
     assert_eq!(
-        batch.row(0).unwrap().get(&decimal),
+        row.get(&decimal),
         Some(Decimal {
             mantissa: -12_345,
             scale: 2
@@ -714,8 +690,7 @@ fn ac_lt5_a_prepared_column_of_a_statement_reads_its_rows() {
     let mut cursor = all
         .execute(&write, &all.args(), &ExecuteOptions::default())
         .unwrap();
-    let batch = cursor.next_batch().unwrap();
-    let row = batch.row(0).unwrap();
+    let row = cursor.next().unwrap().unwrap();
     assert!(
         panics(|| {
             row.get(&number);
@@ -800,8 +775,7 @@ fn ac_lt4_text_bytes_and_aggregates_read_as_another_type_fail() {
     let mut cursor = statement
         .execute(&read, &statement.args(), &ExecuteOptions::default())
         .unwrap();
-    let batch = cursor.next_batch().unwrap();
-    let row = batch.row(0).unwrap();
+    let row = cursor.next().unwrap().unwrap();
     let other = |column: &str, requested: &str, found: &str| ColumnRead::OtherType {
         column: column.into(),
         requested: requested.into(),
@@ -824,8 +798,7 @@ fn ac_lt4_text_bytes_and_aggregates_read_as_another_type_fail() {
     let mut cursor = sum
         .execute(&read, &args, &ExecuteOptions::default())
         .unwrap();
-    let batch = cursor.next_batch().unwrap();
-    let row = batch.row(0).unwrap();
+    let row = cursor.next().unwrap().unwrap();
     assert_eq!(
         column_read(row.get::<i32>(0).unwrap_err()),
         other("s", "i32", "i64")
@@ -912,8 +885,7 @@ fn ac_lt5_a_prepared_column_compares_the_whole_result() {
         let mut cursor = statement
             .execute(&read, &statement.args(), &ExecuteOptions::default())
             .unwrap();
-        let batch = cursor.next_batch().unwrap();
-        let row = batch.row(0).unwrap();
+        let row = cursor.next().unwrap().unwrap();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| row.get(&d).is_some())).ok()
     };
     assert_eq!(reads(&a), Some(true));

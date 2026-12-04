@@ -544,19 +544,14 @@ pub fn run_query(
         .map_err(cause)?;
     let mut first = Some(first);
     let (mut count, mut sum) = (0u64, 0u64);
-    loop {
-        let batch = cursor.next_batch().map_err(cause)?;
-        if batch.is_empty() {
-            return Ok((count, sum));
+    while let Some(row) = cursor.next().map_err(cause)? {
+        if let Some(first) = first.take() {
+            first(&row)?;
         }
-        for row in batch.iter() {
-            if let Some(first) = first.take() {
-                first(&row)?;
-            }
-            sum = sum.wrapping_add(query_checksum(&row, statement)?);
-            count += 1;
-        }
+        sum = sum.wrapping_add(query_checksum(&row, statement)?);
+        count += 1;
     }
+    Ok((count, sum))
 }
 
 /// W33: the sum of the checksums of the rows of `keys`, each read by executing `statement` ([`READ_BY_KEY`]) with its
@@ -1110,7 +1105,7 @@ mod tests {
         }
         let options = krummi_query::ExecuteOptions::default();
         let mut cursor = statement.execute(&tx, &values, &options).unwrap();
-        while !cursor.next_batch().unwrap().is_empty() {}
+        while cursor.next().unwrap().is_some() {}
         cursor.rows_examined()
     }
 

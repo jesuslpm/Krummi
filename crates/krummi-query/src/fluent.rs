@@ -28,8 +28,10 @@
 //! );
 //! let read = store.read()?;
 //! let mut cursor = query.run(&read, &Default::default())?;
-//! let batch = cursor.next_batch()?;
-//! let ids: Vec<Value> = batch.iter().map(|row| row.value(0).unwrap().into_owned()).collect();
+//! let mut ids: Vec<Value> = Vec::new();
+//! while let Some(row) = cursor.next()? {
+//!     ids.push(row.value(0).unwrap().into_owned());
+//! }
 //! assert_eq!(ids, [Value::I64(7), Value::I64(4)]);
 //! # Ok::<(), krummi::Error>(())
 //! ```

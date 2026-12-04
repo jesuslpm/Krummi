@@ -12,7 +12,7 @@ agents. Queries of several tables, writes, grouping and explicit plans come in l
 1. Build a query with `krummi_query::fluent` (or write its `query/1` document).
 2. Run it in a read or a write transaction with `query.run(&tx, &options)`, or prepare it once with
    `krummi_query::prepare(&tx, document)` and execute the statement many times with new values.
-3. Read the cursor's batches with `next_batch()` until one is empty.
+3. Read the cursor's rows with `next()`, one at a time, until it gives none.
 
 ```rust
 use krummi::table::value::{ColumnType, Value};
@@ -48,14 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let read = store.read()?;
     let mut cursor = query.run(&read, &Default::default())?;
     let mut found = Vec::new();
-    loop {
-        let batch = cursor.next_batch()?;
-        if batch.is_empty() {
-            break;
-        }
-        for row in batch.iter() {
-            found.push((row.value(0).unwrap().into_owned(), row.value(1).unwrap().into_owned()));
-        }
+    while let Some(row) = cursor.next()? {
+        found.push((row.value(0).unwrap().into_owned(), row.value(1).unwrap().into_owned()));
     }
     assert_eq!(found, [(Value::I64(3), Value::I32(75)), (Value::I64(1), Value::I32(40))]);
     Ok(())
@@ -154,8 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for n in [3, 7] {
         args.set(0, Value::I32(n))?;
         let mut cursor = statement.execute(&read, &args, &Default::default())?;
-        let batch = cursor.next_batch()?;
-        let row = batch.row(0).unwrap();
+        let row = cursor.next()?.unwrap();
         assert_eq!(row.value(0), Some(Value::U64(10)));
         assert_eq!(row.value(1), Some(Value::I64((0..10).map(|k| 10 * k + i64::from(n)).sum())));
     }
@@ -179,18 +172,24 @@ transaction sees the changes the write made before it.
 
 ## The cursor
 
-`next_batch()` returns up to 256 rows (or the `batch_rows` of the options, 1 to 65,536); a batch may have fewer rows
-without being the last, and an empty batch is the end. The errors of the execution come with the reads: a read that
-fails returns none of its batch's rows, the earlier batches' rows were valid, and every read after a failure or a
-cancellation fails with misuse. `cursor.columns()` describes the result's columns: name, type, whether they may be null
-and, for text, the collation. Dropping a cursor ends its execution.
+`next()` lends the next row, like `sqlite3_step` or a .NET `DataReader`, and `None` is the end; every read after the
+end gives `None` again. The row is readable, as many times as needed, until the cursor's next read: while it is lent,
+the cursor is not used, and code that reads the row, or uses a value borrowed from it, after the next read does not
+compile. To keep a borrowed value longer, copy it (`into_owned()`, or the owned types). The execution examines only
+the rows it needs to reach the row it lends, so `rows_examined()` after a row counts those. The errors of the execution
+come with the reads: a read that fails lends no row, the rows lent before were valid, and every read after a failure
+or a cancellation fails with misuse. `cursor.columns()` describes the result's columns: name, type, whether they may be
+null and, for text, the collation; call it before a read or once done with the row. Dropping a cursor ends its
+execution.
 
 A row gives each column as a dynamic value with `row.value(at)`, or as a Rust type by its position in the result:
 `row.get::<T>(at)` gives the value and fails if it is null, and `row.get::<Option<T>>(at)` gives `None` for a null. `T`
 is one of the types projections read with (see the [rows guide](rows.md#projections)), re-exported by `krummi_query`:
 the column's own type, with no conversion; a `string` is also read as `TextBytes`. A position past the columns, another
 type and a null read as `T` fail with misuse (`Error::ColumnRead`), in that order, and change nothing: the next columns
-and batches read as before. The values are those of `row.value(at)`, borrowed or copied as they are.
+and rows read as before. The values are those of `row.value(at)`, borrowed or copied as they are: a text, bytes, vector
+or JSON value borrows the row, until the cursor's next read; a number, a date or another fixed-size value is the
+application's own copy.
 
 ```rust
 use krummi::table::value::{ColumnType, Value};
@@ -218,10 +217,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#,
     )?;
     let mut cursor = statement.execute(&read, &statement.args(), &ExecuteOptions::default())?;
-    let batch = cursor.next_batch()?;
-    let (first, second) = (batch.row(0).unwrap(), batch.row(1).unwrap());
+    let first = cursor.next()?.unwrap();
     assert_eq!(first.get::<i64>(0)?, 1);
     assert_eq!(first.get::<Text>(1)?, "Ana");
+    let second = cursor.next()?.unwrap();
     assert_eq!(second.get::<Option<Text>>(1)?, None);
     assert_eq!(second.get::<Text>(1).unwrap_err().kind(), ErrorKind::Misuse);
     assert_eq!(second.get::<i32>(0).unwrap_err().kind(), ErrorKind::Misuse);
@@ -266,15 +265,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (id, name) = (statement.column::<i64>(0)?, statement.column::<Text>(1)?);
     let mut cursor = statement.execute(&read, &statement.args(), &ExecuteOptions::default())?;
     let mut total = 0;
-    loop {
-        let batch = cursor.next_batch()?;
-        if batch.is_empty() {
-            break;
-        }
-        for row in batch.iter() {
-            total += row.get(&id).unwrap_or(0);
-            assert!(row.get(&name).is_some_and(|n| n.starts_with('n')));
-        }
+    while let Some(row) = cursor.next()? {
+        total += row.get(&id).unwrap_or(0);
+        assert!(row.get(&name).is_some_and(|n| n.starts_with('n')));
     }
     assert_eq!(total, 6);
     Ok(())
@@ -297,8 +290,9 @@ default), and of the elements of an `in` list (10,000); documents have budgets o
 Set them for the store in `StoreOptions::queries`, for one document with `prepare_with`, and for one execution in
 `ExecuteOptions::limits`; a budget above its hard maximum fails with invalid options naming it and its maximum. A sort
 past its memory spills to files of its own in the store's `krummi.sort` folder, which it removes when it ends; a
-temporary store, which cannot spill, fails with limit exceeded. An execution notices its budgets, its deadline and its
-cancellation at each batch and every 1,024 rows; cancel it from any thread with a `CancelToken`:
+temporary store, which cannot spill, fails with limit exceeded. A budget fails where it is passed: the row examined
+past it, or the memory or spill that would pass it. An execution notices its cancellation at every read of the cursor,
+and its deadline at the first read and every 1,024 rows; cancel it from any thread with a `CancelToken`:
 
 ```rust
 use krummi::table::value::{ColumnType, Value};
@@ -325,8 +319,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut cursor = statement.execute(&read, &args, &options)?;
     let error = loop {
-        match cursor.next_batch() {
-            Ok(batch) => assert!(!batch.is_empty()),
+        match cursor.next() {
+            Ok(row) => assert!(row.is_some()),
             Err(error) => break error,
         }
     };
@@ -336,9 +330,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = CancelToken::new();
     let options = ExecuteOptions { cancel: Some(cancel.clone()), ..Default::default() };
     let mut cursor = statement.execute(&read, &args, &options)?;
-    cursor.next_batch()?;
+    assert!(cursor.next()?.is_some());
     cancel.cancel();
-    assert_eq!(cursor.next_batch().unwrap_err().kind(), ErrorKind::Cancelled);
+    assert_eq!(cursor.next().unwrap_err().kind(), ErrorKind::Cancelled);
     Ok(())
 }
 ```

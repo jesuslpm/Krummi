@@ -355,7 +355,6 @@ impl Statement {
         if args.values.iter().any(Option::is_none) {
             return Err(misuse(tx, "a parameter of the statement has no value"));
         }
-        let batch_rows = options.batch()?;
         let budgets = tx.queries().budgets(&options.limits)?;
         // The deadline counts from here, before the statement is bound to the catalog: only checks of the call in
         // memory come before it.
@@ -476,7 +475,6 @@ impl Statement {
             filter,
             row_count,
             control,
-            batch_rows: batch_rows as usize,
             // Only a sort spills.
             spill: tx.folder().filter(|_| sorts).map(|folder| SpillPlace {
                 folder: folder.to_path_buf(),

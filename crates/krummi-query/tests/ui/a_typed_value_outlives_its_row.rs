@@ -1,5 +1,5 @@
-// AC-LT3 of the typed reads PRD: a text read by position borrows its batch, as the dynamic value does, so using it
-// after the next batch does not compile.
+// AC-LT3 of the typed reads PRD and AC-CF2 of the one-row cursor PRD: a text read by position borrows its row, as the
+// dynamic value does, so using it after the cursor's next read does not compile.
 use krummi::{Store, StoreOptions};
 use krummi_query::Text;
 
@@ -13,8 +13,8 @@ fn main() {
     .unwrap();
     let args = statement.args();
     let mut cursor = statement.execute(&read, &args, &Default::default()).unwrap();
-    let batch = cursor.next_batch().unwrap();
-    let kept = batch.row(0).unwrap().get::<Text>(0).unwrap();
-    let _next = cursor.next_batch();
+    let row = cursor.next().unwrap().unwrap();
+    let kept = row.get::<Text>(0).unwrap();
+    let _next = cursor.next();
     drop(kept);
 }

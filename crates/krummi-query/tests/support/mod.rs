@@ -55,15 +55,10 @@ pub fn numbers(rows: i64) -> Store {
 /// Every row of a cursor, its values owned.
 pub fn rows(cursor: &mut Cursor<'_>) -> Vec<Vec<Value<'static>>> {
     let mut out = Vec::new();
-    loop {
-        let batch = cursor.next_batch().unwrap();
-        if batch.is_empty() {
-            return out;
-        }
-        for row in batch.iter() {
-            out.push(row.values().into_iter().map(Value::into_owned).collect());
-        }
+    while let Some(row) = cursor.next().unwrap() {
+        out.push(row.values().into_iter().map(Value::into_owned).collect());
     }
+    out
 }
 
 /// The rows of `statement` with `args` in a new read transaction of `store`.

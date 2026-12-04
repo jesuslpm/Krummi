@@ -61,17 +61,11 @@ fn by_n(
         let mut cursor = statement
             .execute(&tx, &args, &ExecuteOptions::default())
             .map_err(|e| e.to_string())?;
-        loop {
-            let batch = cursor.next_batch().map_err(|e| e.to_string())?;
-            if batch.is_empty() {
-                break;
+        while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
+            if row.value(1) != Some(Value::I64(n)) {
+                return Err(format!("la consulta {load} no dio la fila de n = {n}"));
             }
-            for row in batch.iter() {
-                if row.value(1) != Some(Value::I64(n)) {
-                    return Err(format!("la consulta {load} no dio la fila de n = {n}"));
-                }
-                rows += 1;
-            }
+            rows += 1;
         }
     }
     if rows != values.len() as u64 {

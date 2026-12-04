@@ -33,8 +33,8 @@ use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
 pub use krummi::query::{
-    Args, Batch, CancelToken, Cursor, ExecuteOptions, ExecutionLimits, PrepareLimits,
-    PreparedColumn, Query, QueryLimits, ResultColumn, Row, Statement,
+    Args, CancelToken, Cursor, ExecuteOptions, ExecutionLimits, PrepareLimits, PreparedColumn,
+    Query, QueryLimits, ResultColumn, Row, Statement,
 };
 /// The types a column of a row is read as (LT2 of the typed reads PRD), and what a typed read asks for.
 pub use krummi::table::projection::{

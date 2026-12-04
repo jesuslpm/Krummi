@@ -14,5 +14,5 @@ fn main() {
     let args = statement.args();
     let mut cursor = statement.execute(&write, &args, &Default::default()).unwrap();
     write.insert_row(&table, &[("id", Value::I64(1))]).unwrap();
-    let _ = cursor.next_batch();
+    let _ = cursor.next();
 }

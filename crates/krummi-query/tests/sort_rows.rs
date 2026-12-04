@@ -108,20 +108,14 @@ fn borrowed_ids(read: &krummi::ReadTransaction<'_>, cursor: &mut Cursor<'_>) -> 
     let table = read.open_table("t").unwrap();
     let mut ids = Vec::new();
     let mut borrowed = 0;
-    loop {
-        let batch = cursor.next_batch().unwrap();
-        if batch.is_empty() {
-            break;
-        }
-        for row in batch.iter() {
-            let pad = row.value(0).unwrap();
-            let id = id_of(&row.value(1).unwrap());
-            let stored = read.get_row(&table, &[Value::I64(id)]).unwrap().unwrap();
-            let direct = stored.get("pad").unwrap();
-            assert_eq!(pad, direct, "row {id}");
-            borrowed += usize::from(text_ptr(&pad) == text_ptr(&direct));
-            ids.push(id);
-        }
+    while let Some(row) = cursor.next().unwrap() {
+        let pad = row.value(0).unwrap();
+        let id = id_of(&row.value(1).unwrap());
+        let stored = read.get_row(&table, &[Value::I64(id)]).unwrap().unwrap();
+        let direct = stored.get("pad").unwrap();
+        assert_eq!(pad, direct, "row {id}");
+        borrowed += usize::from(text_ptr(&pad) == text_ptr(&direct));
+        ids.push(id);
     }
     assert!(
         borrowed * 2 > ids.len(),
@@ -180,16 +174,15 @@ fn ac_cu8_a_sort_that_spills_gives_the_rows_of_its_projection() {
     for count in [None, Some(3_000)] {
         let (statement, args) = by_k(&read, count);
         let mut cursor = statement.execute(&read, &args, &options).unwrap();
-        let first = cursor.next_batch().unwrap().len();
+        assert!(cursor.next().unwrap().is_some());
         assert!(spilled(tmp.path()), "{count:?}: the sort spilled");
-        assert_eq!(first, 256);
-        // The rest of the rows, then the first batch's again, to compare them all.
+        // The rest of the rows, then all of them again, to compare them all.
         let rest = rows(&mut cursor);
         drop(cursor);
         let mut cursor = statement.execute(&read, &args, &options).unwrap();
         let mut all = rows(&mut cursor);
         drop(cursor);
-        assert_eq!(all.len(), first + rest.len());
+        assert_eq!(all.len(), 1 + rest.len());
         let mut expected = expected_ids();
         expected.truncate(count.map_or(usize::MAX, |c| c as usize));
         let ids: Vec<i64> = all.iter().map(|r| id_of(&r[1])).collect();
@@ -202,10 +195,10 @@ fn ac_cu8_a_sort_that_spills_gives_the_rows_of_its_projection() {
 }
 
 /// The rows of the scan of [`sort_5120`]: examined and pushed, they are 10 checks exactly, so that only the sort's own
-/// checks can notice a cancellation between the end of the scan and the first batch's 256 rows.
+/// checks can notice a cancellation between the end of the scan and its first row.
 const SCANNED: i64 = 5_120;
 
-/// The first batch of a sort of `SCANNED` rows, with a token cancelled when the sort has moved `cancel_at` rows: its
+/// The first row of a sort of `SCANNED` rows, with a token cancelled when the sort has moved `cancel_at` rows: its
 /// error, if any, and the rows examined.
 fn sort_5120(cancel_at: Option<u64>) -> (Option<ErrorKind>, u64) {
     let store = numbers(SCANNED);
@@ -224,7 +217,7 @@ fn sort_5120(cancel_at: Option<u64>) -> (Option<ErrorKind>, u64) {
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
     let error =
         krummi::query::testing::with_cancel_at_sorted(cancel_at.unwrap_or(0), cancel, || {
-            cursor.next_batch().err().map(|e| e.kind())
+            cursor.next().err().map(|e| e.kind())
         });
     (error, cursor.rows_examined())
 }

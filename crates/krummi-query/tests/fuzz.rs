@@ -238,8 +238,8 @@ fn ac_cs3_mutated_documents_never_panic_and_fail_with_their_classes() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || match krummi_query::execute(&read, &text, &options) {
                     Ok(mut cursor) => loop {
-                        match cursor.next_batch() {
-                            Ok(b) if b.is_empty() => return Ok(true),
+                        match cursor.next() {
+                            Ok(None) => return Ok(true),
                             Ok(_) => {}
                             Err(e) => return Err(e),
                         }

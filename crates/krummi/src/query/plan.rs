@@ -44,8 +44,8 @@ pub(crate) trait Source<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>>;
 
     /// The next row, as [`next`](Self::next) gives it, into `slot`, a row the source gave before: a table row takes
-    /// the place of the one `slot` holds without building another when it can, so that a batch read again into the
-    /// rows of the previous one moves no row. `false` at the end, with `slot` unchanged.
+    /// the place of the one `slot` holds without building another when it can, so that the cursor's next row moves
+    /// no row. `false` at the end, with `slot` unchanged.
     fn next_into(&mut self, control: &mut Control, slot: &mut RawRow<'t>) -> Result<bool> {
         Ok(match self.next(control)? {
             Some(row) => {

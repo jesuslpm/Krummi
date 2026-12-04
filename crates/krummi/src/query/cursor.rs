@@ -1,5 +1,5 @@
-//! The cursor of an execution (CU15 of the single-table queries PRD): the stages that a read advances, and the
-//! batches and rows it hands out.
+//! The cursor of an execution (CU15 of the single-table queries PRD; the one-row cursor PRD): the stages that a read
+//! advances, and the row it lends.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,9 +22,6 @@ use super::sort::{Sorter, SpillPlace};
 
 /// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
 pub(crate) type SortedRows<'t> = Box<dyn Iterator<Item = Result<RawRow<'t>>> + 't>;
-
-/// The most rows a cursor with a limit makes room for at once after the first row of its first batch, beyond that row.
-const FIRST_BATCH_RESERVE: u64 = 255;
 
 /// What a cursor does at its next read.
 enum Stage<'t> {
@@ -58,14 +55,16 @@ enum Stage<'t> {
     Failed,
 }
 
-/// A cursor over the rows of an execution (CU15): it borrows its transaction and returns its rows in batches of up to
-/// the size the execution asked for. A batch may have fewer rows without being the last; an empty batch is the end,
-/// and every read after the end is empty again. A failed read returns no row of its batch, and every read after a
-/// failure or a cancellation fails with misuse. Dropping the cursor ends the execution and removes what it spilled.
+/// A cursor over the rows of an execution (CU15; CF1, CF2 of the one-row cursor PRD): it borrows its transaction and
+/// lends its rows one at a time, each until its next read. A read without a row is the end, and every read after the
+/// end is the end again. A failed read lends no row, and every read after a failure or a cancellation fails with
+/// misuse. Dropping the cursor ends the execution and removes what it spilled.
 pub struct Cursor<'t> {
     result: Arc<[ResultColumn]>,
-    batch_rows: usize,
     control: Control,
+    /// Whether the cursor was read: its first read checks the cancellation and the deadline, the others only the
+    /// cancellation (CF4).
+    started: bool,
     stage: Stage<'t>,
     bound: Arc<Bound>,
     args: Vec<Arg>,
@@ -75,7 +74,8 @@ pub struct Cursor<'t> {
     columns: Columns,
     /// Whether the source's rows are filtered with the predicate.
     filter: bool,
-    rows: Vec<RawRow<'t>>,
+    /// The row the cursor lends, read in place of the previous one; vacant before the first.
+    current: RawRow<'t>,
     /// The position of each result column in the rows of the current stage.
     map: Arc<[usize]>,
     /// The table, which the source's lookups use; dropped after the stages, which borrow it.
@@ -98,7 +98,6 @@ pub(crate) struct Execution<'t> {
     /// For aggregates that are all `count(*)` without a filter: the table's row count, examining no rows.
     pub row_count: Option<u64>,
     pub control: Control,
-    pub batch_rows: usize,
     pub spill: Option<SpillPlace>,
 }
 
@@ -183,8 +182,8 @@ impl<'t> Cursor<'t> {
         };
         Cursor {
             result: Arc::clone(&bound.result),
-            batch_rows: exec.batch_rows,
             control: exec.control,
+            started: false,
             stage,
             bound,
             args: exec.args,
@@ -192,7 +191,7 @@ impl<'t> Cursor<'t> {
             kinds,
             columns: exec.columns,
             filter: exec.filter,
-            rows: Vec::new(),
+            current: RawRow::Vacant,
             map,
             _table: table,
         }
@@ -208,12 +207,13 @@ impl<'t> Cursor<'t> {
         self.control.examined
     }
 
-    /// The next batch of rows; an empty one at the end.
-    pub fn next_batch(&mut self) -> Result<Batch<'_, 't>> {
-        // A stream reads its batch into the rows of the previous one (`fill`).
-        if !matches!(self.stage, Stage::Stream { .. }) {
-            self.rows.clear();
-        }
+    /// The next row, which the cursor lends until its next read; `None` at the end (CF1, CF2 of the one-row cursor
+    /// PRD). While the row is lent, the cursor is not used.
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "a lending read: the row borrows the cursor, which `Iterator::next` cannot express"
+    )]
+    pub fn next(&mut self) -> Result<Option<Row<'_, 't>>> {
         match self.stage {
             Stage::Failed => {
                 return Err(Error::Misuse {
@@ -221,29 +221,34 @@ impl<'t> Cursor<'t> {
                     reason: "the cursor failed or was cancelled",
                 });
             }
-            Stage::Done => return Ok(self.batch()),
+            Stage::Done => return Ok(None),
             _ => {}
         }
-        if let Err(error) = self.fill() {
-            self.rows.clear();
-            self.stage = Stage::Failed;
-            return Err(error);
+        match self.advance() {
+            Ok(true) => Ok(Some(Row {
+                result: &self.result,
+                raw: &self.current,
+                map: &self.map,
+                columns: &self.columns,
+            })),
+            Ok(false) => Ok(None),
+            Err(error) => {
+                self.current = RawRow::Vacant;
+                self.stage = Stage::Failed;
+                Err(error)
+            }
         }
-        Ok(self.batch())
     }
 
-    fn batch(&self) -> Batch<'_, 't> {
-        Batch {
-            result: &self.result,
-            rows: &self.rows,
-            map: &self.map,
-            columns: &self.columns,
+    /// Reads the next row into `current`: `false` at the end, with the stage done.
+    fn advance(&mut self) -> Result<bool> {
+        // The cancellation at every read; the deadline at the first, and then with the work (CF4).
+        if self.started {
+            self.control.check_cancel()?;
+        } else {
+            self.started = true;
+            self.control.check()?;
         }
-    }
-
-    /// Fills `rows` with the next batch.
-    fn fill(&mut self) -> Result<()> {
-        self.control.check()?;
         let predicate = (self.bound.predicate.as_ref())
             .filter(|_| self.filter)
             .map(|pred| Predicate {
@@ -262,26 +267,18 @@ impl<'t> Cursor<'t> {
                     skip,
                     remaining,
                 } => {
-                    // Each row is read in its place in the batch (`Source::next_into`): into the row of the previous
-                    // batch there, whose place a table row takes without building another, or into a vacant place,
-                    // so that no row moves. A vacant place never stays in the batch: the batch ends at the last row
-                    // filled.
-                    let mut filled = 0;
-                    let mut more = true;
-                    let limited = *remaining < u64::MAX;
-                    while filled < self.batch_rows {
+                    // Each row is read in the place of the previous one (`Source::next_into`), which a table row
+                    // takes without building another; the execution examines only the rows it needs (CF3).
+                    loop {
                         if *remaining == 0 {
-                            more = false;
-                            break;
+                            self.stage = Stage::Done;
+                            return Ok(false);
                         }
-                        if filled == self.rows.len() {
-                            self.rows.push(RawRow::Vacant);
+                        if !source.next_into(&mut self.control, &mut self.current)? {
+                            self.stage = Stage::Done;
+                            return Ok(false);
                         }
-                        if !source.next_into(&mut self.control, &mut self.rows[filled])? {
-                            more = false;
-                            break;
-                        }
-                        if !passes(&self.columns, &self.rows[filled]) {
+                        if !passes(&self.columns, &self.current) {
                             continue;
                         }
                         if *skip > 0 {
@@ -289,21 +286,8 @@ impl<'t> Cursor<'t> {
                             continue;
                         }
                         *remaining -= 1;
-                        filled += 1;
-                        if limited && filled == 1 && self.rows.len() == 1 {
-                            // The first row of a cursor with a limit: room for the rest of its first batch at once,
-                            // so that the batch does not grow by steps. Bounded, so that a large limit does not
-                            // allocate in proportion; and only with a limit, so that a lookup without one (one row,
-                            // or few) does not allocate a batch it does not fill.
-                            let rest = (*remaining).min((self.batch_rows - 1) as u64);
-                            self.rows.reserve(rest.min(FIRST_BATCH_RESERVE) as usize);
-                        }
+                        return Ok(true);
                     }
-                    self.rows.truncate(filled);
-                    if !more {
-                        self.stage = Stage::Done;
-                    }
-                    return Ok(());
                 }
                 Stage::ToSort { .. } => {
                     let Stage::ToSort {
@@ -332,26 +316,24 @@ impl<'t> Cursor<'t> {
                     rows,
                     skip,
                     remaining,
-                } => {
-                    while self.rows.len() < self.batch_rows {
-                        if *remaining == 0 {
-                            self.stage = Stage::Done;
-                            return Ok(());
-                        }
-                        let Some(row) = rows.next().transpose()? else {
-                            self.stage = Stage::Done;
-                            return Ok(());
-                        };
-                        self.control.tick()?;
-                        if *skip > 0 {
-                            *skip -= 1;
-                            continue;
-                        }
-                        *remaining -= 1;
-                        self.rows.push(row);
+                } => loop {
+                    if *remaining == 0 {
+                        self.stage = Stage::Done;
+                        return Ok(false);
                     }
-                    return Ok(());
-                }
+                    let Some(row) = rows.next().transpose()? else {
+                        self.stage = Stage::Done;
+                        return Ok(false);
+                    };
+                    self.control.tick()?;
+                    if *skip > 0 {
+                        *skip -= 1;
+                        continue;
+                    }
+                    *remaining -= 1;
+                    self.current = row;
+                    return Ok(true);
+                },
                 Stage::ToAggregate { .. } => {
                     let Stage::ToAggregate {
                         mut source,
@@ -390,52 +372,24 @@ impl<'t> Cursor<'t> {
                     self.stage = Stage::Aggregated(Some(row));
                 }
                 Stage::Aggregated(row) => {
-                    match row.take() {
-                        Some(row) => self.rows.push(RawRow::Aggregate(row)),
-                        None => self.stage = Stage::Done,
-                    }
-                    return Ok(());
+                    return Ok(match row.take() {
+                        Some(row) => {
+                            self.current = RawRow::Aggregate(row);
+                            true
+                        }
+                        None => {
+                            self.stage = Stage::Done;
+                            false
+                        }
+                    });
                 }
-                Stage::Done | Stage::Failed => return Ok(()),
+                Stage::Done | Stage::Failed => return Ok(false),
             }
         }
     }
 }
 
-/// A batch of rows of a cursor: up to the batch size the execution asked for; empty at the end.
-pub struct Batch<'c, 't> {
-    result: &'c [ResultColumn],
-    rows: &'c [RawRow<'t>],
-    map: &'c [usize],
-    columns: &'c Columns,
-}
-
-impl<'c, 't> Batch<'c, 't> {
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// The row at `at`.
-    pub fn row(&self, at: usize) -> Option<Row<'c, 't>> {
-        self.rows.get(at).map(|raw| Row {
-            result: self.result,
-            raw,
-            map: self.map,
-            columns: self.columns,
-        })
-    }
-
-    /// Its rows, in order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = Row<'c, 't>> + '_ {
-        (0..self.rows.len()).map(|at| self.row(at).expect("in the batch"))
-    }
-}
-
-/// A row of a batch: its values in the order of the result's columns.
+/// The row a cursor lends: its values in the order of the result's columns, until the cursor's next read (CF1).
 pub struct Row<'c, 't> {
     result: &'c [ResultColumn],
     raw: &'c RawRow<'t>,
@@ -514,12 +468,6 @@ impl<'c, 't, W: Positional> ColumnIndex<'c, Row<'c, 't>, W> for usize {
     #[inline]
     fn read(self, row: &Row<'c, 't>) -> W::Output<'c> {
         row.by_position::<W>(self)
-    }
-}
-
-impl std::fmt::Debug for Batch<'_, '_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
     }
 }
 

@@ -93,7 +93,10 @@ fn ac_cu10_execute_checks_store_values_options_catalog_count_and_lists_in_this_o
     let mut args = statement.args();
     // Several failures at once: the first of CU14's order wins.
     let bad_options = ExecuteOptions {
-        batch_rows: Some(0),
+        limits: krummi::query::ExecutionLimits {
+            memory_bytes: Some(u64::MAX),
+            ..Default::default()
+        },
         ..ExecuteOptions::default()
     };
     let kind =

@@ -30,8 +30,8 @@ fn a_documents_budget_takes_the_place_of_the_callers_and_the_callers_stays_other
     // Without limits in the document, the caller's budget of rows examined holds.
     let mut cursor = krummi_query::execute(&read, execution(""), &caller).unwrap();
     let error = loop {
-        match cursor.next_batch() {
-            Ok(b) if b.is_empty() => panic!("the budget did not hold"),
+        match cursor.next() {
+            Ok(None) => panic!("the budget did not hold"),
             Ok(_) => {}
             Err(e) => break e,
         }

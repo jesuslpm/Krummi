@@ -77,36 +77,30 @@ pub(super) fn bad_text_query_reads(
         .execute(&read, &statement.args(), &ExecuteOptions::default())
         .unwrap();
     let mut found = false;
-    loop {
-        let batch = cursor.next_batch().unwrap();
-        if batch.is_empty() {
-            break;
+    while let Some(row) = cursor.next().unwrap() {
+        let bad = match row.value(n_or_id) {
+            Some(Value::I64(id)) => id == BAD,
+            Some(Value::I32(n)) => i64::from(n) == BAD * 10,
+            other => panic!("an id or an n: {other:?}"),
+        };
+        if !bad {
+            continue;
         }
-        for row in batch.iter() {
-            let bad = match row.value(n_or_id) {
-                Some(Value::I64(id)) => id == BAD,
-                Some(Value::I32(n)) => i64::from(n) == BAD * 10,
-                other => panic!("an id or an n: {other:?}"),
-            };
-            if !bad {
-                continue;
-            }
-            found = true;
-            assert!(panics(|| row.get::<Text>(text)), "as text by position");
-            assert!(
-                panics(|| row.get(&as_text)),
-                "as text with a prepared column"
-            );
-            assert_eq!(
-                row.get::<TextBytes>(text).unwrap().as_ref(),
-                &b"row\xFF"[..]
-            );
-            assert_eq!(
-                row.get::<Option<TextBytes>>(text).unwrap().as_deref(),
-                Some(&b"row\xFF"[..])
-            );
-            assert_eq!(row.get(&as_bytes).as_deref(), Some(&b"row\xFF"[..]));
-        }
+        found = true;
+        assert!(panics(|| row.get::<Text>(text)), "as text by position");
+        assert!(
+            panics(|| row.get(&as_text)),
+            "as text with a prepared column"
+        );
+        assert_eq!(
+            row.get::<TextBytes>(text).unwrap().as_ref(),
+            &b"row\xFF"[..]
+        );
+        assert_eq!(
+            row.get::<Option<TextBytes>>(text).unwrap().as_deref(),
+            Some(&b"row\xFF"[..])
+        );
+        assert_eq!(row.get(&as_bytes).as_deref(), Some(&b"row\xFF"[..]));
     }
     assert!(found, "the row read");
 }

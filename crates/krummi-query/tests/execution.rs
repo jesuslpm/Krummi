@@ -25,13 +25,6 @@ fn prepare(store: &Store, doc: &str) -> Statement {
     krummi_query::prepare(&read, doc).unwrap()
 }
 
-fn with_batch(rows: u32) -> ExecuteOptions {
-    ExecuteOptions {
-        batch_rows: Some(rows),
-        ..ExecuteOptions::default()
-    }
-}
-
 fn limits(limits: ExecutionLimits) -> ExecuteOptions {
     ExecuteOptions {
         limits,
@@ -40,48 +33,32 @@ fn limits(limits: ExecutionLimits) -> ExecuteOptions {
 }
 
 #[test]
-fn ac_cu11_batches_of_1_256_and_65536_rows_the_end_and_the_bounds() {
+fn ac_cf1_the_cursor_lends_every_row_one_at_a_time_and_then_the_end() {
     let store = numbers(70_000);
     let statement = prepare(&store, SCAN);
     let args = statement.args();
     let read = store.read().unwrap();
-    for size in [1u32, 256, 65_536] {
-        let mut cursor = statement.execute(&read, &args, &with_batch(size)).unwrap();
-        let mut total = 0;
-        let mut batches = 0;
-        loop {
-            let batch = cursor.next_batch().unwrap();
-            if batch.is_empty() {
-                break;
-            }
-            assert!(batch.len() <= size as usize);
-            total += batch.len();
-            batches += 1;
-            if size == 1 && batches == 300 {
-                break;
-            }
-        }
-        if size == 1 {
-            assert_eq!(total, 300);
-            continue;
-        }
-        assert_eq!(total, 70_000, "{size}");
-        // After the end, every read says it ended.
-        for _ in 0..3 {
-            assert!(cursor.next_batch().unwrap().is_empty());
-        }
+    let mut cursor = (statement.execute(&read, &args, &ExecuteOptions::default())).unwrap();
+    let mut total = 0;
+    while let Some(row) = cursor.next().unwrap() {
+        assert_eq!(row.len(), 3);
+        total += 1;
     }
-    for size in [0, 65_537] {
-        let error = statement
-            .execute(&read, &args, &with_batch(size))
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), ErrorKind::InvalidOptions, "{size}");
+    assert_eq!(total, 70_000);
+    // After the end, every read says it ended.
+    for _ in 0..3 {
+        assert!(cursor.next().unwrap().is_none());
     }
+    // A cursor dropped after some of its rows.
+    let mut cursor = (statement.execute(&read, &args, &ExecuteOptions::default())).unwrap();
+    for _ in 0..300 {
+        assert!(cursor.next().unwrap().is_some());
+    }
+    drop(cursor);
 }
 
 #[test]
-fn ac_cu11_ac_cu16_after_an_error_or_a_cancellation_every_read_is_misuse_and_a_late_cancel_does_nothing()
+fn ac_cf2_ac_cu16_after_an_error_or_a_cancellation_every_read_is_misuse_and_a_late_cancel_does_nothing()
  {
     let store = numbers(5_000);
     let statement = prepare(&store, SCAN);
@@ -98,10 +75,12 @@ fn ac_cu11_ac_cu16_after_an_error_or_a_cancellation_every_read_is_misuse_and_a_l
             }),
         )
         .unwrap();
-    assert_eq!(cursor.next_batch().unwrap().len(), 256);
-    let error = cursor.next_batch().err().unwrap();
+    for _ in 0..300 {
+        assert!(cursor.next().unwrap().is_some());
+    }
+    let error = cursor.next().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
-    assert_eq!(cursor.next_batch().err().unwrap().kind(), ErrorKind::Misuse);
+    assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Misuse);
     // A cancellation.
     let cancel = CancelToken::new();
     let options = ExecuteOptions {
@@ -109,13 +88,12 @@ fn ac_cu11_ac_cu16_after_an_error_or_a_cancellation_every_read_is_misuse_and_a_l
         ..ExecuteOptions::default()
     };
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
-    assert_eq!(cursor.next_batch().unwrap().len(), 256);
+    for _ in 0..256 {
+        assert!(cursor.next().unwrap().is_some());
+    }
     cancel.cancel();
-    assert_eq!(
-        cursor.next_batch().err().unwrap().kind(),
-        ErrorKind::Cancelled
-    );
-    assert_eq!(cursor.next_batch().err().unwrap().kind(), ErrorKind::Misuse);
+    assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Cancelled);
+    assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Misuse);
     // A cancellation after the end does nothing; the same token cancels every execution that has it.
     let late = CancelToken::new();
     let options = ExecuteOptions {
@@ -126,11 +104,8 @@ fn ac_cu11_ac_cu16_after_an_error_or_a_cancellation_every_read_is_misuse_and_a_l
     assert_eq!(rows(&mut done).len(), 5_000);
     let mut other = statement.execute(&read, &args, &options).unwrap();
     late.cancel();
-    assert!(done.next_batch().unwrap().is_empty());
-    assert_eq!(
-        other.next_batch().err().unwrap().kind(),
-        ErrorKind::Cancelled
-    );
+    assert!(done.next().unwrap().is_none());
+    assert_eq!(other.next().err().unwrap().kind(), ErrorKind::Cancelled);
 }
 
 #[test]
@@ -171,7 +146,7 @@ fn ac_cu12_a_deadline_already_past_and_a_token_already_cancelled() {
             }),
         )
         .unwrap();
-    let error = cursor.next_batch().err().unwrap();
+    let error = cursor.next().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Timeout);
     assert_eq!(error.query().unwrap().path, None);
     let cancel = CancelToken::new();
@@ -200,10 +175,10 @@ fn ac_cu12_rows_examined_at_n_ends_and_at_n_minus_1_fails_at_the_scan() {
         })
     };
     let mut cursor = statement.execute(&read, &args, &budget(N)).unwrap();
-    assert!(cursor.next_batch().unwrap().is_empty());
+    assert!(cursor.next().unwrap().is_none());
     assert_eq!(cursor.rows_examined(), N);
     let mut cursor = statement.execute(&read, &args, &budget(N - 1)).unwrap();
-    let error = cursor.next_batch().err().unwrap();
+    let error = cursor.next().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     let q = error.query().unwrap();
     assert_eq!(q.path.as_deref(), Some("/root/input"));
@@ -226,24 +201,17 @@ fn ac_cu12_cancellation_wins_over_the_deadline_and_the_budget_at_the_same_check(
             ..ExecutionLimits::default()
         },
         cancel: Some(cancel.clone()),
-        ..ExecuteOptions::default()
     };
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
     cancel.cancel();
-    assert_eq!(
-        cursor.next_batch().err().unwrap().kind(),
-        ErrorKind::Cancelled
-    );
+    assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Cancelled);
     // Without the cancellation, the deadline wins over the budget.
     let options = ExecuteOptions {
         cancel: None,
         ..options
     };
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
-    assert_eq!(
-        cursor.next_batch().err().unwrap().kind(),
-        ErrorKind::Timeout
-    );
+    assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Timeout);
 }
 
 #[test]
@@ -259,9 +227,8 @@ fn ac_cu12_a_filter_that_drops_every_row_notices_a_cancellation_within_1024_rows
         ..ExecuteOptions::default()
     };
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
-    let error = krummi::query::testing::with_cancel_at(5_000, cancel, || {
-        cursor.next_batch().err().unwrap()
-    });
+    let error =
+        krummi::query::testing::with_cancel_at(5_000, cancel, || cursor.next().err().unwrap());
     assert_eq!(error.kind(), ErrorKind::Cancelled);
     assert!(
         (5_000..=5_000 + 1_024).contains(&cursor.rows_examined()),
@@ -444,7 +411,7 @@ fn ac_cs5_sixteen_threads_execute_one_statement_with_their_own_values() {
                             }),
                         )
                         .unwrap();
-                    assert_eq!(cursor.next_batch().err().unwrap().kind(), ErrorKind::LimitExceeded);
+                    assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::LimitExceeded);
                 }
             })
         })
@@ -531,7 +498,6 @@ fn ac_cu17_an_execution_waits_for_a_sample_and_fails_when_its_deadline_or_token_
                 ..ExecutionLimits::default()
             },
             cancel: Some(cancel),
-            ..ExecuteOptions::default()
         };
         let started = std::time::Instant::now();
         let error = statement.execute(&read, &args, &options).err().unwrap();
@@ -570,10 +536,10 @@ fn versioned_rows() -> Vec<Vec<Value<'static>>> {
 }
 
 #[test]
-fn a_batch_read_into_the_previous_one_gives_every_row_of_every_schema_version() {
-    // A stream reads each batch into the rows of the previous one; rows of two schema versions alternate in key
+fn a_row_read_into_the_previous_one_gives_every_row_of_every_schema_version() {
+    // A stream reads each row into the place of the previous one; rows of two schema versions alternate in key
     // order, so that a row of each takes the place of one of the other, with a filter and an offset that read rows
-    // into a place they leave, from both ends and in batches of several sizes: every row as the table has it.
+    // into a place they leave, from both ends: every row as the table has it.
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
     let schema = Schema::new(
         vec![
@@ -634,24 +600,22 @@ fn a_batch_read_into_the_previous_one_gives_every_row_of_every_schema_version() 
             .skip(offset as usize)
             .take(count as usize)
             .collect();
-        for size in [1u32, 2, 3, 7, 64] {
-            let mut cursor = statement.execute(&read, &args, &with_batch(size)).unwrap();
-            assert_eq!(rows(&mut cursor), wanted, "desc {desc}, batches of {size}");
-        }
+        let mut cursor = statement
+            .execute(&read, &args, &ExecuteOptions::default())
+            .unwrap();
+        assert_eq!(rows(&mut cursor), wanted, "desc {desc}");
     }
     let scan = prepare(&store, SCAN);
-    for size in [1u32, 3, 64] {
-        let mut cursor = scan
-            .execute(&read, &scan.args(), &with_batch(size))
-            .unwrap();
-        assert_eq!(rows(&mut cursor), expected, "the scan in batches of {size}");
-    }
+    let mut cursor = scan
+        .execute(&read, &scan.args(), &ExecuteOptions::default())
+        .unwrap();
+    assert_eq!(rows(&mut cursor), expected, "the scan");
 }
 
 #[test]
-fn a_batch_read_into_the_previous_one_gives_the_rows_of_a_compound_key() {
-    // A key of two columns keeps where each starts, so a row of the previous batch cannot take the next one's key and
-    // bytes: each row is decoded again, from both ends and in batches of several sizes.
+fn a_row_read_into_the_previous_one_gives_the_rows_of_a_compound_key() {
+    // A key of two columns keeps where each starts, so the previous row cannot take the next one's key and bytes: each
+    // row is decoded again, from both ends.
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
     let schema = Schema::new(
         vec![
@@ -691,19 +655,16 @@ fn a_batch_read_into_the_previous_one_gives_the_rows_of_a_compound_key() {
         if desc {
             wanted.reverse();
         }
-        for size in [1u32, 3, 64] {
-            let mut cursor =
-                (statement.execute(&read, &statement.args(), &with_batch(size))).unwrap();
-            assert_eq!(rows(&mut cursor), wanted, "desc {desc}, batches of {size}");
-        }
+        let options = ExecuteOptions::default();
+        let mut cursor = (statement.execute(&read, &statement.args(), &options)).unwrap();
+        assert_eq!(rows(&mut cursor), wanted, "desc {desc}");
     }
 }
 
 #[test]
-fn a_batch_read_into_the_previous_one_gives_the_rows_of_every_keyed_path() {
-    // Lookups by key across several keys, and the rows of an index that does not cover the query, read each batch
-    // into the rows of the previous one: every alternative the planner considers gives the rows of the table, in
-    // batches of several sizes.
+fn a_row_read_into_the_previous_one_gives_the_rows_of_every_keyed_path() {
+    // Lookups by key across several keys, and the rows of an index that does not cover the query, read each row into
+    // the place of the previous one: every alternative the planner considers gives the rows of the table.
     let store = numbers(60);
     let mut write = store.write().unwrap();
     let table = write.open_table("t").unwrap();
@@ -748,17 +709,10 @@ fn a_batch_read_into_the_previous_one_gives_the_rows_of_every_keyed_path() {
             "{considered:?}"
         );
         for (alternative, considered) in considered.iter().enumerate() {
-            for size in [1u32, 3, 64] {
-                let options = with_batch(size);
-                let mut cursor =
-                    (statement.execute_alternative(&read, args, &options, alternative)).unwrap();
-                assert_eq!(
-                    &rows(&mut cursor),
-                    wanted,
-                    "{}, batches of {size}",
-                    considered.description
-                );
-            }
+            let options = ExecuteOptions::default();
+            let mut cursor =
+                (statement.execute_alternative(&read, args, &options, alternative)).unwrap();
+            assert_eq!(&rows(&mut cursor), wanted, "{}", considered.description);
         }
     }
 }

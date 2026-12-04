@@ -2,7 +2,7 @@
 //!
 //! An execution pulls rows from its access path (`plan.rs`), keeps those its whole predicate makes true under the
 //! three-valued logic (CS7), and then either aggregates them into one row, or sorts them (in memory, or spilling to
-//! disk), skips its offset, keeps its count and projects them. The cursor hands them out in batches; values read from
+//! disk), skips its offset, keeps its count and projects them. The cursor lends them one at a time; values read from
 //! rows borrow the transaction's pages, the rest are copies.
 
 use std::cmp::Ordering;
@@ -30,8 +30,8 @@ pub(crate) enum Arg {
     List(Option<Vec<Value<'static>>>),
 }
 
-/// How often an execution checks its cancellation, its deadline and its budgets: at every batch and every this many
-/// rows examined or moved by its sort (CU16).
+/// How often an execution checks its cancellation and its deadline as it works: every this many rows examined or moved
+/// by its sort (CU16; CF4 of the one-row cursor PRD, which also checks the cancellation at every read).
 const CHECK_EVERY: u32 = 1_024;
 
 /// What an execution checks as it goes: its cancellation, its deadline and its rows examined (CU16).
@@ -217,7 +217,7 @@ pub(crate) enum RawRow<'t> {
     Owned(Vec<Value<'static>>),
     /// The one row of the aggregates, in the order of the result's columns.
     Aggregate(Vec<Value<'static>>),
-    /// A slot of a batch that holds no row yet: what a source reads a row into. It is never read.
+    /// A slot that holds no row yet: what a source reads a row into. It is never read.
     Vacant,
 }
 
