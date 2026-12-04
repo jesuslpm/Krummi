@@ -61,11 +61,11 @@ Out of scope: the PRD's *Fuera de alcance* (several rows at once, `for` loops an
 
 | ID | Specs | Route | Status | Commit / evidence |
 |---|---|---|---|---|
-| T1 | S1–S5 (core) | inline | in progress | |
-| T2 | S1–S5 (tests) | inline | pending | |
-| T3 | S4, S6 (docs) | inline | pending | |
-| T4 | S7 | inline | pending | |
-| T5 | S8 | inline | pending | |
+| T1 | S1–S5 (core) | inline | done | `1b7c8d0b`; RDD L3 |
+| T2 | S1–S5 (tests) | inline | done | `5838a20f` |
+| T3 | S4, S6 (docs) | inline | done | `9bf4d905` |
+| T4 | S7 | inline | done | `f5f8785c` (script); L5, L6, L7 |
+| T5 | S8 | inline | in progress | |
 
 Route evidence: T1 is one behavior (the cursor's read) that only compiles with all its callers migrated, so it cannot
 be split into parallel units; the others depend on it. No writer trigger fires.
@@ -79,3 +79,47 @@ cases. T3: guides and design notes. T4: measurement against `702f69d5` (the last
 ## Log
 
 - **L1 (user request, 2026-12-04).** «Implementalo con ODD»; to the estimate «Entre 5 y 8 horas. ¿Arranco?», «Sí».
+- **L2 (T1).** `1b7c8d0b`: `Cursor::next` lends the cursor's one current `RawRow` (vacant at first) until the next
+  read; the stream, sort and aggregate stages stop at the first row that passes; the first read checks the cancellation
+  and the deadline, the others the cancellation only (`Control::check_cancel`), and the work keeps its checks every
+  1,024 units. Removed: `Batch`, `next_batch`, `ExecuteOptions::batch_rows` and its validation, `DEFAULT_BATCH_ROWS`,
+  `MAX_BATCH_ROWS`, `FIRST_BATCH_RESERVE`. Callers migrated: the test helper `rows`, ~50 call sites in the query tests
+  (the batch tests rewritten: `ac_cf1_the_cursor_lends_every_row_one_at_a_time_and_then_the_end`, the three
+  `a_row_read_into_the_previous_one_*`, the budget and cancellation reads by rows), the bench (`run_query`, the
+  example), the projection test, the `fluent` rustdoc and the guides' examples (doctests); the invalid-options case of
+  `statements.rs` uses a memory budget above its maximum instead of a batch of 0; clippy `needless_update` on
+  `ExecuteOptions` with both fields removed. trybuild expectations regenerated (`a_typed_value_outlives_its_batch`
+  renamed `a_typed_value_outlives_its_row`). fmt, clippy (own exit status) and `cargo test --workspace` 1539 passed, 0
+  failed, 38 ignored.
+- **L3 (RDD T1).** `702f69d5..1b7c8d0b`, assess high (`high_risk`), lenses risk, resilience, readability, reliability:
+  approved, lineage `review-35842cb9a3613d06`, acknowledged. Advisory findings: R2-001 SUGGESTION (double negatives
+  `!...is_none()` in `spill.rs`): fixed in `5838a20f`; R3-001 WARNING (AC-CF4 rows examined after each row not tested):
+  fixed by `ac_cf4_the_rows_examined_after_a_row_are_those_needed_to_reach_it` in `5838a20f`; R4-001 SUGGESTION (the
+  guide should say the cancellation and the deadline are also noticed every 1,024 rows inside a long read): fixed in
+  `9bf4d905`.
+- **L4 (T2, T3).** `5838a20f`: `tests/row_cursor.rs` (AC-CF1 in a write after its changes over every considered path,
+  with the end three times and an aggregate; AC-CF2 a number outlives the row and the cursor; AC-CF3 budget, injected
+  store error, cancellation between reads, deadline within 1,024 rows, cancel after the end; AC-CF4 k and 2·k rows
+  examined; AC-CF5 the guides) and six compile-fail cases (row, aggregate value and prepared text after the next read,
+  the cursor used while a row is lent, `batch_rows`, `next_batch`); test hooks `with_store_error_at` and
+  `with_deadline_at`. AC-CF3's spill budget part is the existing
+  `ac_cs6_a_spill_past_its_budget_fails_at_the_sort_and_removes_its_files`, and dropping a spilled cursor
+  `ac_cu8_cancelling_or_dropping_a_spilled_cursor_removes_its_files`. No RED observed: the tests use the new API, which
+  the base does not have. Suite 1548 passed, 0 failed, 38 ignored. `9bf4d905`: the guide's cancellation sentence and
+  the dated annotation in design documents 4, 6, 8, 11 and the README. RDD assess of `1b7c8d0b..9bf4d905`: medium,
+  `under_budget`.
+- **L5 (T4, cycles).** Kubuntu, `work/runner/20261204T072434.890Z-9bf4d9052cec-run`, base `702f69d5` (`tb`) against
+  `9bf4d905` (`tr`), alternated, six repetitions, query Mcycles: W34 26,859 / 27,557 / 27,022 → 24,843 / 24,302 / 24,678
+  (−9.4 %, each round below the base's fastest), direct W27 13,345 to 13,713 in both; W33 30,358 / 30,886 / 30,811 →
+  30,762 / 29,840 / 30,240 (−1.3 %, within the rounds' spread), direct W26 18,721 to 19,098; W35 187,177 / 186,808 →
+  181,863 / 180,282 (−3.3 %), direct W32 165,315 to 167,420. Query/direct by cycles: W34 ≈ 0.50 → 0.55, W33 ≈ 0.61 →
+  0.62, W35 ≈ 0.89 → 0.92. The run's N11 step failed (exit 1): `ab_loads.py` did not know that W33 and W34 start from
+  W23's store and W35 from W30's; the first Windows N11 failed the same way (`tree "table" not found`). Fixed in
+  `f5f8785c` (`AFTER` gains W33–W35, `LOADS` goes to W35); both N11 runs relaunched.
+- **L6 (T4, Windows N11).** `work/n11-row-cursor/ab-w33-w35.md`, base `702f69d5` against `9bf4d905` (binaries built in
+  the scratchpad, `--locked --release`), five rounds, 2026-12-04 07:32:11 to 07:52:41 (local): W33 1,697.7 → 1,611.7
+  ns/op (1.053), W34 115.5 → 98.4 (1.174), W35 780.4 → 778.4 (1.003); no round of the branch slower than the base's
+  slowest, for any load.
+- **L7 (T4, Kubuntu N11).** `work/runner/20261204T073628.745Z-f5f8785c13c7-run/ab-w33-w35.md`, base `702f69d5` against
+  `f5f8785c` (same production code as `9bf4d905`), five rounds: W33 970.8 → 946.0 ns/op (1.026), W34 85.1 → 72.7 (1.170),
+  W35 612.5 → 592.5 (1.034); no round of the branch slower than the base's slowest. AC-CF6 holds on both machines.

@@ -3,3 +3,17 @@
 2026-12-04T06:38:58+00:00	mark	implement	T1
 2026-12-04T06:48:18+00:00	bg-start	checks	suite T1
 2026-12-04T07:01:16+00:00	bg-end	checks	suite T1
+2026-12-04T07:01:40+00:00	mark	review	T1
+2026-12-04T07:02:47+00:00	mark	implement	T2
+2026-12-04T07:05:40+00:00	bg-start	checks	suite T2
+2026-12-04T07:23:50+00:00	bg-end	checks	suite T2
+2026-12-04T07:24:11+00:00	mark	acceptance	T4
+2026-12-04T07:24:31+00:00	bg-start	acceptance	Kubuntu cycles and N11
+2026-12-04T07:24:41+00:00	bg-start	acceptance	Windows N11
+2026-12-04T07:31:31+00:00	bg-end	acceptance	Windows N11
+2026-12-04T07:32:11+00:00	bg-start	acceptance	Windows N11 rerun
+2026-12-04T07:36:07+00:00	bg-end	acceptance	Kubuntu cycles and N11
+2026-12-04T07:36:25+00:00	bg-start	acceptance	Kubuntu N11
+2026-12-04T07:52:41+00:00	bg-end	acceptance	Windows N11 rerun
+2026-12-04T07:54:13+00:00	bg-end	acceptance	Kubuntu N11
+2026-12-04T07:54:28+00:00	mark	review	T5
