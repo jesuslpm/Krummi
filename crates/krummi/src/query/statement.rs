@@ -423,7 +423,7 @@ impl Statement {
             None
         } else {
             (compiled.candidates)
-                .lookup(bound, &*table, &kept, &in_values)
+                .lookup(bound, &*table, &kept, &in_values, self.planning)
                 .map_err(|e| control.store_error(e))?
         };
         let mut chosen = if row_count.is_some() || lookup.is_some() {

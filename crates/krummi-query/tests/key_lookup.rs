@@ -580,3 +580,93 @@ fn the_limits_the_cancellation_and_the_errors_of_a_list_show_in_the_same_reads()
         assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Cancelled);
     }
 }
+
+/// Codex R1: a key whose columns fit one by one and not together, which no row can have, gives no row (CU6, CS7).
+#[test]
+fn a_key_of_many_columns_past_the_maximum_gives_no_row() {
+    const COLUMNS: usize = 228;
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let names: Vec<String> = (0..COLUMNS).map(|i| format!("k{i}")).collect();
+    let keys: Vec<&str> = names.iter().map(String::as_str).collect();
+    let columns = (names.iter()).map(|name| Column::new(name.clone(), ColumnType::I64).not_null());
+    let mut write = store.write().unwrap();
+    let t = write
+        .open_table_with(
+            "t",
+            TableMode::CreateNew(&Schema::new(columns.collect(), &keys)),
+        )
+        .unwrap();
+    let row: Vec<_> = keys.iter().map(|name| (*name, Value::I64(0))).collect();
+    write.insert_row(&t, &row).unwrap();
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let params = vec![r#"{"type":"i64"}"#; COLUMNS].join(",");
+    let equal = |i| format!(r#"{{"op":"eq","col":"k{i}","value":{{"param":{i}}}}}"#);
+    let equals: Vec<_> = (0..COLUMNS).map(equal).collect();
+    let doc = format!(
+        r#"{{"krummi":"query/1","table":"t","params":[{params}],"root":{{"op":"filter","predicate":{{"op":"and","args":[{}]}},"input":{{"op":"scan"}}}}}}"#,
+        equals.join(",")
+    );
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    let options = ExecuteOptions::default();
+    for (value, rows) in [(0, 1), (1, 0), (i64::MAX, 0)] {
+        let values = args(&statement, &vec![Value::I64(value); COLUMNS]);
+        assert_eq!(
+            same(&statement, &read, &values, &options).len(),
+            rows,
+            "{value}"
+        );
+    }
+}
+
+/// Codex R2: with no work of planning allowed, a list of several keys keeps the full scan, as any other query; one key, or
+/// the rows of a limit in their order, need no work.
+#[test]
+fn a_list_of_keys_respects_the_budget_of_planning() {
+    let store = numbers(1_000);
+    let read = store.read().unwrap();
+    let filter = r#"{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}"#;
+    let limited = format!(
+        r#"{{"op":"limit","count":{{"param":1}},"input":{{"op":"sort","keys":[{{"col":"id"}}],"input":{filter}}}}}"#
+    );
+    for budget in [Some(0), Some(1), None] {
+        let limits = krummi_query::PrepareLimits {
+            planning: budget,
+            ..Default::default()
+        };
+        for (root, more, keys) in [
+            (filter, "", &[1, 2][..]),
+            (filter, "", &[1][..]),
+            (filter, "", &[][..]),
+            (&limited, r#",{"type":"u64"}"#, &[1, 2, 3][..]),
+        ] {
+            let doc = format!(
+                r#"{{"krummi":"query/1","table":"t","params":[{{"type":"list","element":{{"type":"i64"}}}}{more}],"root":{root}}}"#
+            );
+            let statement = krummi_query::prepare_with(&read, doc, &limits).unwrap();
+            let count = [Value::U64(2)];
+            let values = with_list(
+                &statement,
+                Some(keys),
+                if more.is_empty() { &[] } else { &count },
+            );
+            let scans = budget == Some(0) && keys.len() == 2;
+            let wanted = if scans { "full scan" } else { "primary key" };
+            assert_eq!(
+                path(&statement, &read, &values).1,
+                wanted,
+                "{budget:?} {keys:?}"
+            );
+            for rows_examined in [None, Some(2)] {
+                let options = ExecuteOptions {
+                    limits: ExecutionLimits {
+                        rows_examined,
+                        ..ExecutionLimits::default()
+                    },
+                    ..ExecuteOptions::default()
+                };
+                same(&statement, &read, &values, &options);
+            }
+        }
+    }
+}

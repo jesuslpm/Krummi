@@ -225,6 +225,9 @@ fn same_type(param: ParamType, column: &ColumnType) -> bool {
     }
 }
 
+/// The most bytes that an element of a key takes when [`exact_order`] holds for its type: those of a `ulid`.
+const MAX_EXACT_ELEMENT: usize = 17;
+
 /// The lookup by the primary key that `bound` is, when the first keyed one of its candidates, at `at`, is one that needs
 /// no sort, no conversion of its values and no filter. A list competes with the full scan by its cost, so that must be the
 /// only other candidate.
@@ -241,6 +244,8 @@ fn key_lookup(bound: &BoundQuery, candidates: &[Candidate], at: usize) -> Option
         || k.prefix.len() != k.key.len()
         || k.consumed.len() != leaves.len()
         || !(sort.is_empty() || ordered)
+        // A key past the maximum, which no row has, fails a lookup: the general path leaves its last columns to the filter.
+        || k.key.len() * MAX_EXACT_ELEMENT > MAX_KEY
     {
         return None;
     }
@@ -273,13 +278,15 @@ fn key_lookup(bound: &BoundQuery, candidates: &[Candidate], at: usize) -> Option
 impl Candidates {
     /// The lookup by the primary key that an execution with these values makes, when the query is one and [`choose`]
     /// would choose it: always for one key at most, or with the rows of a limit in their order; for more, when it costs
-    /// less than the full scan. It decides as [`choose`] does, whose rules it has to follow.
+    /// less than the full scan, which the `budget` of the planning's work, if it is zero, leaves as the path. It decides as
+    /// [`choose`] does, whose rules it has to follow.
     pub(crate) fn lookup(
         &self,
         bound: &BoundQuery,
         table: &dyn TableAccess<'_>,
         args: &[Arg],
         lists: &[Option<Vec<Value<'static>>>],
+        budget: u64,
     ) -> Result<Option<&KeyLookup>> {
         let Some(lookup) = &self.lookup else {
             return Ok(None);
@@ -296,6 +303,9 @@ impl Candidates {
             return Ok(Some(lookup));
         }
         let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
+        if budget == 0 {
+            return Ok(None);
+        }
         // `key_lookup` takes a list only against the full scan, the first candidate.
         let scan = table.row_count()? as f64 * ROW;
         let scan = total_cost(scan, limit, sorted, self.list[0].ordered);
