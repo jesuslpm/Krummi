@@ -31,7 +31,7 @@ planner's costs (queued apart); any change of the API.
 | T1 | S2, S5 | inline | done | `174e1b4e`, `ed7874ca`; L3, L6 |
 | T2 | S3, S5 | inline | done | `730a6900` (measurement), `503c5257`, `ee8df98b`; L6 |
 | T3 | S4, S5 | inline | dropped | not written: the profile leaves it about 1.3 % (L7) |
-| T4 | S6 | inline | in progress | |
+| T4 | S6 | inline | done | N11 L11, RDD L8 and L12, Codex L10 and L12, [closing report](queries-specialized-report.md) |
 
 ## Log
 
@@ -78,3 +78,11 @@ planner's costs (queued apart); any change of the API.
   `findings`, R1 (major, a key of many columns past the maximum made the lookup fail) and R2 (major, a list ignored a budget
   of planning of zero), both reproduced with a failing test and fixed in `6fc0126b`
   ([resolutions](../../docs/reviews/queries-specialized/2026-12-04-code-resolutions.md)). `krummi-query` 145 passed.
+- **L11 (N11, Kubuntu).** `work/runner/20261204T124212.579Z-29ed3d3e4662-run`, base `1be012bf` against `29ed3d3e` (before the
+  Codex fixes). Ten rounds: W33 945.4 → 817.3 ns/op (**1.157**), W34 72.8 → 72.5 (1.004), W35 589.6 → 586.1 (1.006), no round
+  slower than the base's slowest. One round of every load, more than 3 % apart besides W33: W1 1.047, W4 0.957, W10 1.055,
+  W11 1.037; none runs `crate::query`. Ten rounds of those four and of W33 to W35 with the final code are running.
+- **L12 (last reviews).** Suite at `6fc0126b`: 1563 passed, 0 failed, 38 ignored. RDD of `36e3861b` to the logs of `6fc0126b`,
+  lenses reliability and resilience: approved, no findings, lineage `review-9692d96f0ef9369c`, acknowledged. Codex, round 2
+  ([report](../../docs/reviews/queries-specialized/2026-12-04-code-02.md)) of `6e25051f..c2b1279b`: `approved`, R1 and R2
+  verified resolved.

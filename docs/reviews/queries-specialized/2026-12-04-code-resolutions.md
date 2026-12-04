@@ -31,3 +31,10 @@ R2 open), thread `01a2412a-a71c-71f0-820c-90cc9134aa44`; telemetry: coordinator 
 Checks before the follow-up, at `6fc0126b`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D
 warnings`, exit 0 each; both regression tests pass; `cargo test --workspace` 1563 passed, 0 failed, 38 ignored. RDD of
 `36e3861b..HEAD` (reliability, resilience): approved, no findings, lineage `review-9692d96f0ef9369c`.
+
+## 2026-12-04 (verification)
+
+Review record: [2026-12-04-code-02.md](2026-12-04-code-02.md), follow-up of `6e25051f..c2b1279b`, wrapper status `approved`,
+thread `01a24148-58e3-72a3-999e-626ec8a66836`; telemetry: coordinator and reviewer `gpt-6.1-sol` / `high`. Verdict, quoted:
+"Approved: R1 and R2 are verified resolved; no findings remain open in the requested follow-up scope." The loop ends after
+two rounds.
