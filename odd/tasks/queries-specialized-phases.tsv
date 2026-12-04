@@ -9,3 +9,5 @@
 2026-12-04T11:57:22+00:00	bg-end	acceptance	Windows W26 W33 W34 bench plan
 2026-12-04T11:57:57+00:00	mark	implement	T2
 2026-12-04T12:07:12+00:00	bg-end	acceptance	Kubuntu cycles of id = ?
+2026-12-04T12:09:41+00:00	bg-start	acceptance	Kubuntu cycles split and lists
+2026-12-04T12:09:56+00:00	mark	acceptance	T2
