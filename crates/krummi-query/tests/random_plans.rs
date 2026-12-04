@@ -1,10 +1,12 @@
 //! AC-CS1 (CU23 of the single-table queries PRD): 10,000 queries generated with the seed 17 over generated schemas,
 //! indexes and rows; each is executed with every path the planner considered (the test hook of AC-CS1), and every
 //! result is admissible against the reference path, which reads the whole table, filters, sorts and projects or
-//! aggregates. A generated query sorts by the primary key last, so that its result is exact.
+//! aggregates. A generated query sorts by the primary key last, so that its result is exact. The cursor lends the rows
+//! one at a time, in a read transaction and in a write after it changed the tables (AC-CF1 of the one-row cursor PRD).
 
 mod support;
 
+use krummi::query::QueryTx;
 use krummi::table::value::{ColumnType, Value};
 use krummi::{
     Collation, Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode,
@@ -81,6 +83,24 @@ fn value(rng: &mut Rng, kind: Kind) -> Value<'static> {
     }
 }
 
+/// A generated row of a table of `columns`, with the primary key `id`.
+fn row<'c>(
+    rng: &mut Rng,
+    columns: &'c [(String, Kind)],
+    id: i64,
+) -> Vec<(&'c str, Value<'static>)> {
+    let mut row = vec![("id", Value::I64(id))];
+    for (name, kind) in &columns[1..] {
+        let v = if rng.chance(15) {
+            Value::Null
+        } else {
+            value(rng, *kind)
+        };
+        row.push((name.as_str(), v));
+    }
+    row
+}
+
 /// A store with the generated tables, their indexes and rows.
 fn build(rng: &mut Rng) -> (Store, Vec<TableSpec>) {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
@@ -119,16 +139,7 @@ fn build(rng: &mut Rng) -> (Store, Vec<TableSpec>) {
             .open_table_with(&name, TableMode::CreateNew(&schema))
             .unwrap();
         for id in 0..(20 + rng.below(120)) as i64 {
-            let mut row = vec![("id", Value::I64(id))];
-            for (name, kind) in &columns[1..] {
-                let v = if rng.chance(15) {
-                    Value::Null
-                } else {
-                    value(rng, *kind)
-                };
-                row.push((name.as_str(), v));
-            }
-            write.insert_row(&table, &row).unwrap();
+            write.insert_row(&table, &row(rng, &columns, id)).unwrap();
         }
         for i in 0..rng.below(4) {
             let keys = 1 + rng.below(2);
@@ -396,14 +407,38 @@ fn canonical(rows: Vec<Vec<Value<'static>>>) -> Vec<String> {
 fn ac_cs1_every_alternative_of_generated_queries_is_admissible() {
     let mut rng = Rng(SEED);
     let (store, specs) = build(&mut rng);
-    let read = store.read().unwrap();
+    compare(&mut rng, &specs, &store.read().unwrap());
+}
+
+/// AC-CF1 of the one-row cursor PRD: the same in a write that deleted, replaced and added rows of every table.
+#[test]
+fn ac_cf1_every_alternative_of_generated_queries_is_admissible_in_a_write_after_its_changes() {
+    let mut rng = Rng(SEED);
+    let (store, specs) = build(&mut rng);
+    let mut write = store.write().unwrap();
+    for spec in &specs {
+        let table = write.open_table(&spec.name).unwrap();
+        for id in 0..180i64 {
+            if rng.chance(20) {
+                write.delete_row(&table, &[Value::I64(id)]).unwrap();
+            } else if rng.chance(30) {
+                let row = row(&mut rng, &spec.columns, id);
+                write.upsert_row(&table, &row).unwrap();
+            }
+        }
+    }
+    compare(&mut rng, &specs, &write);
+}
+
+/// Compares, in `tx`, every alternative of [`QUERIES`] generated queries with their reference path.
+fn compare(rng: &mut Rng, specs: &[TableSpec], tx: &dyn QueryTx) {
     let mut alternatives = 0;
     let mut chosen_keyed = 0;
     let mut generated = 0;
     while generated < QUERIES {
         let table = &specs[rng.below(specs.len())];
-        let g = generate(&mut rng, table);
-        let statement = match krummi_query::prepare(&read, &g.doc) {
+        let g = generate(rng, table);
+        let statement = match krummi_query::prepare(tx, &g.doc) {
             Ok(statement) => statement,
             // A parameter declared and not used, when a limit was dropped, is not a query to compare.
             Err(error)
@@ -423,10 +458,10 @@ fn ac_cs1_every_alternative_of_generated_queries_is_admissible() {
                 Arg::List(l) => args.set_list(i, l.clone()).unwrap(),
             }
         }
-        let considered = statement.considered(&read, &args).unwrap();
+        let considered = statement.considered(tx, &args).unwrap();
         // An execution chooses the path the test hook's planning does, also when it skips the other candidates.
         assert_eq!(
-            statement.chosen_position(&read, &args).unwrap(),
+            statement.chosen_position(tx, &args).unwrap(),
             considered.iter().position(|c| c.chosen),
             "{}",
             g.doc
@@ -439,7 +474,7 @@ fn ac_cs1_every_alternative_of_generated_queries_is_admissible() {
         }
         let run = |i: usize| {
             let mut cursor = statement
-                .execute_alternative(&read, &args, &ExecuteOptions::default(), i)
+                .execute_alternative(tx, &args, &ExecuteOptions::default(), i)
                 .unwrap_or_else(|e| panic!("{e}: alternative {i} of {}", g.doc));
             let mut got = canonical(rows(&mut cursor));
             if !g.ordered {

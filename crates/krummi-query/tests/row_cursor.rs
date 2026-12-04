@@ -3,6 +3,7 @@
 
 mod support;
 
+use krummi::query::QueryTx;
 use krummi::table::value::{ColumnType, Value};
 use krummi::{
     Column, ErrorKind, IndexDefinition, IndexKey, IndexMode, ReadTransaction, Schema, Store,
@@ -71,111 +72,156 @@ fn read_ids(cursor: &mut krummi_query::Cursor<'_>, from: i64, k: i64) {
     }
 }
 
+/// A query with a total order: its parameters, its root, their values and the rows it gives.
+type Case = (
+    &'static str,
+    &'static str,
+    Vec<Value<'static>>,
+    Vec<Vec<Value<'static>>>,
+);
+
 #[test]
-fn ac_cf1_every_path_lends_its_rows_one_at_a_time_in_a_write_after_its_changes() {
+fn ac_cf1_every_path_lends_its_rows_one_at_a_time_in_a_write_after_its_changes_and_in_a_read() {
     let store = numbers(200);
     let mut write = store.write().unwrap();
     let t = write.open_table("t").unwrap();
-    let ix = IndexDefinition::new("ix_n", vec![IndexKey::new("n")]);
-    write.create_index(&t, &ix, IndexMode::CreateNew).unwrap();
-    for id in 200..260i64 {
-        let row = [
-            ("id", Value::I64(id)),
-            ("n", Value::I32((id % 10) as i32)),
-            ("name", s(&format!("row {id}"))),
+    for column in ["n", "name"] {
+        let ix = IndexDefinition::new(format!("ix_{column}"), vec![IndexKey::new(column)]);
+        write.create_index(&t, &ix, IndexMode::CreateNew).unwrap();
+    }
+    write.commit().unwrap();
+    // The changes of the write: rows added with one name, one deleted and one replaced.
+    let mut write = store.write().unwrap();
+    let t = write.open_table("t").unwrap();
+    let row = |id: i64| {
+        let name = match id {
+            23 | 200.. => s("new"),
+            _ if id % 7 == 0 => Value::Null,
+            _ => s(&format!("row {id}")),
+        };
+        vec![Value::I64(id), Value::I32((id % 10) as i32), name]
+    };
+    for id in (200..260).chain([23]) {
+        let row = row(id);
+        let named = [
+            ("id", row[0].clone()),
+            ("n", row[1].clone()),
+            ("name", row[2].clone()),
         ];
-        write.insert_row(&t, &row).unwrap();
+        write.upsert_row(&t, &named).unwrap();
     }
     write.delete_row(&t, &[Value::I64(13)]).unwrap();
     let ids: Vec<i64> = (0..260).filter(|&id| id != 13).collect();
-    let in_order = |keep: &dyn Fn(i64) -> bool| -> Vec<i64> {
-        ids.iter().copied().filter(|&id| keep(id)).collect()
+    let where_ = |keep: &dyn Fn(i64) -> bool| -> Vec<Vec<Value<'static>>> {
+        let kept = ids.iter().copied().filter(|&id| keep(id));
+        kept.map(row).collect()
     };
-    // Each with a total order: by the primary key, by `ix_n`, their union, a full scan, a limit with an offset, and a
-    // sort; with its parameters and their values.
-    let cases: [(&str, &str, Vec<Value>, Vec<i64>); 5] = [
+    let cases: [Case; 7] = [
+        // A range of the primary key.
         (
             r#"[{"type":"i64"}]"#,
             r#"{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"ge","col":"id","value":{"param":0}},"input":{"op":"scan"}}}"#,
             vec![Value::I64(150)],
-            in_order(&|id| id >= 150),
+            where_(&|id| id >= 150),
         ),
+        // An index that does not cover the query.
         (
             r#"[{"type":"i32"}]"#,
             r#"{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}"#,
             vec![Value::I32(3)],
-            in_order(&|id| id % 10 == 3),
+            where_(&|id| id % 10 == 3),
         ),
+        // An index that covers it.
+        (
+            r#"[{"type":"i32"}]"#,
+            r#"{"op":"project","columns":["n","id"],"input":{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}"#,
+            vec![Value::I32(3)],
+            (where_(&|id| id % 10 == 3).into_iter())
+                .map(|row| vec![row[1].clone(), row[0].clone()])
+                .collect(),
+        ),
+        // The union of two paths.
         (
             r#"[{"type":"i32"},{"type":"i64"}]"#,
             r#"{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"or","args":[{"op":"eq","col":"n","value":{"param":0}},{"op":"lt","col":"id","value":{"param":1}}]},"input":{"op":"scan"}}}"#,
             vec![Value::I32(3), Value::I64(20)],
-            in_order(&|id| id % 10 == 3 || id < 20),
+            where_(&|id| id % 10 == 3 || id < 20),
         ),
+        // The intersection of two indexes.
+        (
+            r#"[{"type":"i32"},{"type":"string"}]"#,
+            r#"{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"and","args":[{"op":"eq","col":"n","value":{"param":0}},{"op":"eq","col":"name","value":{"param":1}}]},"input":{"op":"scan"}}}"#,
+            vec![Value::I32(3), s("new")],
+            where_(&|id| id % 10 == 3 && (id == 23 || id >= 200)),
+        ),
+        // A limit with an offset.
         (
             r#"[{"type":"u64"},{"type":"u64"}]"#,
             r#"{"op":"limit","count":{"param":0},"offset":{"param":1},"input":{"op":"sort","keys":[{"col":"id","desc":true}],"input":{"op":"scan"}}}"#,
             vec![Value::U64(40), Value::U64(5)],
-            in_order(&|_| true)
-                .into_iter()
-                .rev()
+            (where_(&|_| true).into_iter().rev())
                 .skip(5)
                 .take(40)
                 .collect(),
         ),
+        // A sort in memory.
         (
             r#"[{"type":"i32"}]"#,
             r#"{"op":"sort","keys":[{"col":"n"},{"col":"id"}],"input":{"op":"filter","predicate":{"op":"lt","col":"n","value":{"param":0}},"input":{"op":"scan"}}}"#,
             vec![Value::I32(5)],
-            {
-                let mut ids = in_order(&|id| id % 10 < 5);
-                ids.sort_by_key(|id| (id % 10, *id));
-                ids
-            },
+            (0..5).flat_map(|n| where_(&|id| id % 10 == n)).collect(),
         ),
     ];
+    every_path_lends(&write, &cases, ids.len());
+    write.commit().unwrap();
+    every_path_lends(&store.read().unwrap(), &cases, ids.len());
+}
+
+/// Reads each of `cases` in `tx` by every path the planner considers, one row at a time, and the count of the `total`
+/// rows of the table; after the end, each read is the end again.
+fn every_path_lends(tx: &dyn QueryTx, cases: &[Case], total: usize) {
+    let options = ExecuteOptions::default();
+    let ended = |cursor: &mut krummi_query::Cursor<'_>, path: &str| {
+        for _ in 0..3 {
+            assert!(cursor.next().unwrap().is_none(), "{path}");
+        }
+    };
     let mut paths = Vec::new();
     for (params, root, values, wanted) in cases {
         let doc = format!(r#"{{"krummi":"query/1","table":"t","params":{params},"root":{root}}}"#);
-        let statement = krummi_query::prepare(&write, &doc).unwrap();
+        let statement = krummi_query::prepare(tx, &doc).unwrap();
         let mut args = statement.args();
-        for (at, value) in values.into_iter().enumerate() {
-            args.set(at, value).unwrap();
+        for (at, value) in values.iter().enumerate() {
+            args.set(at, value.clone()).unwrap();
         }
-        let considered = statement.considered(&write, &args).unwrap();
-        for (alternative, path) in considered.iter().enumerate() {
-            let options = ExecuteOptions::default();
-            let mut cursor =
-                (statement.execute_alternative(&write, &args, &options, alternative)).unwrap();
-            let mut got = Vec::new();
-            while let Some(row) = cursor.next().unwrap() {
-                got.push(row.get::<i64>(0).unwrap());
-            }
-            assert_eq!(got, wanted, "{root} by {}", path.description);
-            for _ in 0..3 {
-                assert!(cursor.next().unwrap().is_none(), "{}", path.description);
-            }
-            paths.push(path.description.clone());
+        for (at, path) in (statement.considered(tx, &args).unwrap().into_iter()).enumerate() {
+            let mut cursor = (statement.execute_alternative(tx, &args, &options, at)).unwrap();
+            assert_eq!(&rows(&mut cursor), wanted, "{root} by {}", path.description);
+            ended(&mut cursor, &path.description);
+            paths.push(path.description);
         }
     }
-    for path in ["primary key", "index ix_n", "union of", "full scan"] {
-        assert!(
-            paths.iter().any(|p| p.starts_with(path)),
-            "{path} in {paths:?}"
-        );
+    for path in [
+        "primary key",
+        "index ix_n",
+        "index ix_n entries",
+        "union of primary key, index ix_n",
+        "intersection of index ix_n and index ix_name",
+        "full scan",
+    ] {
+        assert!(paths.iter().any(|p| p == path), "{path} in {paths:?}");
     }
-    // An aggregate lends its one row, then the end.
     let statement = krummi_query::prepare(
-        &write,
-        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"count","as":"rows"}],"input":{"op":"scan"}}}"#,
+        tx,
+        r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"count","as":"rows"},{"fn":"max","col":"id","as":"last"}],"input":{"op":"scan"}}}"#,
     )
     .unwrap();
-    let mut cursor =
-        (statement.execute(&write, &statement.args(), &ExecuteOptions::default())).unwrap();
-    assert_eq!(rows(&mut cursor), [[Value::U64(ids.len() as u64)]]);
-    assert!(cursor.next().unwrap().is_none());
-    drop(cursor);
-    write.commit().unwrap();
+    let mut cursor = (statement.execute(tx, &statement.args(), &options)).unwrap();
+    assert_eq!(
+        rows(&mut cursor),
+        [[Value::U64(total as u64), Value::I64(259)]]
+    );
+    ended(&mut cursor, "the aggregates");
 }
 
 #[test]

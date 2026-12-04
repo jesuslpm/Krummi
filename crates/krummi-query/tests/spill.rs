@@ -112,6 +112,55 @@ fn ac_cu8_a_sort_past_its_memory_spills_and_removes_its_files() {
     assert_eq!(sort_files(tmp.path()), None);
 }
 
+/// AC-CF1 of the one-row cursor PRD: a sort that spills in a write gives the rows the write left, one at a time.
+#[test]
+fn ac_cf1_a_sort_that_spills_in_a_write_lends_the_rows_after_its_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = store(tmp.path());
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    let mut expected = Vec::new();
+    for id in 0..ROWS + 100 {
+        let mut pad = format!("{id:0200}");
+        match id % 10 {
+            0 => {
+                write.delete_row(&table, &[Value::I64(id)]).unwrap();
+                continue;
+            }
+            1 => pad.push_str(" changed"),
+            _ => {}
+        }
+        // The rows the write adds keep `k` distinct.
+        let k = if id < ROWS { (id * 7_919) % ROWS } else { id };
+        let row = [Value::I64(id), Value::I64(k), s(&pad)];
+        if id % 10 == 1 || id >= ROWS {
+            let named = [
+                ("id", row[0].clone()),
+                ("k", row[1].clone()),
+                ("pad", row[2].clone()),
+            ];
+            write.upsert_row(&table, &named).unwrap();
+        }
+        expected.push((k, row.to_vec()));
+    }
+    expected.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
+    let expected: Vec<_> = expected.into_iter().map(|(_, row)| row).collect();
+    let statement = krummi_query::prepare(&write, BY_K).unwrap();
+    let mut cursor = statement
+        .execute(&write, &statement.args(), &small())
+        .unwrap();
+    let first = cursor.next().unwrap().unwrap().values();
+    assert_eq!(first, expected[0]);
+    assert!(sort_files(tmp.path()).is_some(), "the sort spilled");
+    assert_eq!(rows(&mut cursor), expected[1..]);
+    for _ in 0..3 {
+        assert!(cursor.next().unwrap().is_none());
+    }
+    drop(cursor);
+    assert_eq!(sort_files(tmp.path()), None);
+    write.commit().unwrap();
+}
+
 #[test]
 fn ac_cu8_cancelling_or_dropping_a_spilled_cursor_removes_its_files() {
     let tmp = tempfile::tempdir().unwrap();
