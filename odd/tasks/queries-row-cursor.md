@@ -64,7 +64,7 @@ Out of scope: the PRD's *Fuera de alcance* (several rows at once, `for` loops an
 | T1 | S1–S5 (core) | inline | done | `1b7c8d0b`; RDD L3 |
 | T2 | S1–S5 (tests) | inline | done | `5838a20f` |
 | T3 | S4, S6 (docs) | inline | done | `9bf4d905` |
-| T4 | S7 | inline | done | `f5f8785c` (script); L5, L6, L7 |
+| T4 | S7 | inline | in progress | `f5f8785c` (script); L5, L6, L7; reopened by Codex R1 (L9): the N11 protocol was incomplete |
 | T5 | S8 | inline | in progress | |
 
 Route evidence: T1 is one behavior (the cursor's read) that only compiles with all its callers migrated, so it cannot
@@ -127,3 +127,13 @@ cases. T3: guides and design notes. T4: measurement against `702f69d5` (the last
   readability: approved, lineage `review-e8373c06a73a87c7`, acknowledged. R3-001 SUGGESTION (the new hooks' `with_cell`
   does not reset its cell if the closure panics): not applied; it is the pattern of the existing hooks and only matters
   after a test has already failed, on a thread shared by tests.
+- **L9 (Codex, code, round 1).** [Report](../../docs/reviews/queries-row-cursor/2026-12-04-code.md) of
+  `702f69d5..a8c721f0`, wrapper status `violation`, never an approval: `.atl/skill-registry.md` (ignored by git, watched by
+  the guard) changed during the run. Read-only check: none of Codex's 86 recorded events names it; the system skills of
+  `~/.codex/skills/.system` were rewritten at 08:05:35, during the run, and the registry, which Gentle AI generates
+  from the installed skills, at 08:09:27; its rows are ordinary skills. Which process wrote it is not proved. Nothing
+  was reverted. The user, told so, answered «Sí, sigue con la ronda de Codex». Findings, both correct: R1 (major) AC-CF6
+  declared met with five rounds of W33-W35, while N11 (annotation of 2026-11-20 to the tables PRD) asks for one round of
+  every load and 10 to 20 of the affected ones and of those more than 3 % apart, so L7's "AC-CF6 holds" was premature;
+  R2 (major) AC-CF1's write transaction lacked the covering index, the intersection, the spilled sort, the generated
+  queries and the comparison of whole rows.

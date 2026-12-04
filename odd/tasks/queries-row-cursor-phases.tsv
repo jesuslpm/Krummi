@@ -17,3 +17,7 @@
 2026-12-04T07:52:41+00:00	bg-end	acceptance	Windows N11 rerun
 2026-12-04T07:54:13+00:00	bg-end	acceptance	Kubuntu N11
 2026-12-04T07:54:28+00:00	mark	review	T5
+2026-12-04T07:55:27+00:00	bg-start	review	codex-R1
+2026-12-04T08:09:26+00:00	bg-end	review	codex-R1
+2026-12-04T08:10:29+00:00	mark	fix	Codex R1 R2
+2026-12-04T08:10:29+00:00	bg-start	acceptance	Kubuntu N11 protocol
