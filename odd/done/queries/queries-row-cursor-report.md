@@ -52,6 +52,11 @@ ruido. No se tomó la medición que convenía: las dos quedan registradas.
 W34 gasta un 9,4 % menos de ciclos. El incumplimiento de W33 y W34 es anterior a este cambio y se trata en cambios aparte
 (K13).
 
+**Nota del 2026-12-04, posterior al cierre.** Todas las mediciones de Windows de este informe se hicieron con el plan de
+energía equilibrado y sin limitar los procesos a los núcleos de rendimiento. N11 pide el plan de energía del banco
+(`scripts/power/Enter-BenchPowerPlan.ps1`). Sus cifras, también las de la red de seguridad, quedan como orientativas. La
+mejora de W34 se apoya en Kubuntu: 1,172 en operaciones por segundo y un 9,4 % menos de ciclos.
+
 **Red de seguridad de N11.** Una ronda de todas las cargas en cada máquina. Ninguna carga de W1 a W32 usa el módulo de
 consultas, y el código de los árboles, las transacciones y las páginas es idéntico en las dos versiones. En Windows, las
 cargas que se apartaron más de un 3 % se repitieron con diez rondas, y W1, W4, W7 y W16, además, con seis rondas contra la
