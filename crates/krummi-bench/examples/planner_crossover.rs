@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use krummi::query::QueryTx;
+use krummi::query::{Considered, QueryTx};
 use krummi::table::value::{ColumnType, Value};
 use krummi::{
     Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode,
@@ -133,6 +133,12 @@ fn median(
     Ok(seconds[runs / 2])
 }
 
+/// The position of `path` among the paths the planner considered.
+fn position(considered: &[Considered], path: &str) -> Result<usize> {
+    (considered.iter().position(|c| c.description == path))
+        .ok_or_else(|| format!("el planificador no consideró {path}: {considered:?}"))
+}
+
 fn measure(store: &Store, runs: usize) -> Result<()> {
     let tx = store.read().map_err(text)?;
     let table = tx.open_table("t").map_err(text)?;
@@ -147,11 +153,8 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
             let mut args = statement.args();
             args.set(0, Value::I64(rows as i64)).map_err(text)?;
             let considered = statement.considered(&tx, &args).map_err(text)?;
-            let find = |path: &str| {
-                (considered.iter().position(|c| c.description == path))
-                    .ok_or_else(|| format!("el planificador no consideró {path}: {considered:?}"))
-            };
-            let (scan, index) = (find("full scan")?, find(&format!("index ix_{column}"))?);
+            let scan = position(&considered, "full scan")?;
+            let index = position(&considered, &format!("index ix_{column}"))?;
             println!(
                 "{column}\t{per_mille}\t{rows}\t{:.3}\t{:.3}\t{:.0}\t{:.0}\t{}",
                 1e3 * median(&tx, &statement, &args, scan, runs, rows)?,
@@ -172,6 +175,11 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
         r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}}],"root":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}"#,
     )
     .map_err(text)?;
+    // The paths of a statement do not depend on its values.
+    let mut args = statement.args();
+    args.set_list(0, Some(vec![Value::I64(0)])).map_err(text)?;
+    let considered = statement.considered(&tx, &args).map_err(text)?;
+    let keys_path = position(&considered, "primary key")?;
     let order = table_data::order(table_data::W26, total);
     for per_mille in FRACTIONS {
         let rows = total * per_mille / 1_000;
@@ -185,7 +193,7 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
         args.set_list(0, Some(keys.collect())).map_err(text)?;
         println!(
             "claves\t{per_mille}\t{rows}\t-\t{:.3}\t-\t-\t-",
-            1e3 * median(&tx, &statement, &args, 1, runs, rows)?
+            1e3 * median(&tx, &statement, &args, keys_path, runs, rows)?
         );
     }
     Ok(())
