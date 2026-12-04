@@ -1091,12 +1091,18 @@ fn key_order(column: &KeyColumn, a: &Value<'_>, b: &Value<'_>) -> Ordering {
 const ROW: f64 = 1.0;
 const ENTRY: f64 = 0.5;
 const LOOKUP: f64 = 4.0;
-/// The row of each entry of an index that does not cover the query. Measured with the example `planner_crossover` of the
-/// benchmark, with the pages in memory: an entry and its row cost about 25 rows read in sequence when the index does not
-/// follow the order of the table, which stops paying near 4.5 % of the rows, and about 3 when it does, since the scan
-/// keeps the last leaf of the table, which still pays at 25 %. The planner does not tell the two apart: this stops using
-/// any index near 7 % of the rows.
+/// The row of each entry of an index that does not cover the query, when the planner does not know whether the index
+/// follows the order of the table. Measured with the example `planner_crossover` of the benchmark, with the pages in
+/// memory: an entry and its row cost about 3 rows read in sequence when the index follows that order, since the scan keeps
+/// the last leaf of the table, and about 25 when it does not.
 const FETCH: f64 = 13.5;
+/// As [`FETCH`], of an index whose first entries follow the order of the table, and of one whose do not.
+const NEAR_FETCH: f64 = 2.5;
+const FAR_FETCH: f64 = 24.5;
+/// Entries of an index the planner looks at to tell [`NEAR_FETCH`] from [`FAR_FETCH`], and the cost from which a query is
+/// worth that look: 20 times that of their rows.
+const LOOK: usize = 32;
+const LOOK_FROM: f64 = 20.0 * LOOK as f64 * (ENTRY + FAR_FETCH);
 const SORT: f64 = 0.05;
 
 /// What the planner chose and what it considered, for the test hook (AC-CS1, AC-CU15).
@@ -1317,16 +1323,15 @@ pub(crate) fn choose(
                         Some(cost) => cost,
                         None if planning.work >= planning.budget && i > 0 => continue,
                         None => {
+                            let total = |read| total_cost(read, limit, sorted, c.ordered);
                             let read = match &c.access {
                                 Access::FullScan { .. } => rows * ROW,
-                                Access::Keyed(k) => keyed_cost(
-                                    k,
-                                    &options[i].1[0],
-                                    table,
-                                    &bound.columns,
-                                    rows,
-                                    planning,
-                                )?,
+                                Access::Keyed(k) => {
+                                    let r = &options[i].1[0];
+                                    let columns = &bound.columns;
+                                    let read = keyed_cost(k, r, table, columns, rows, planning)?;
+                                    looked_cost(k, r, table, read, best.1, total, planning)?
+                                }
                                 Access::Union(ks) => {
                                     let mut sum = 0.0;
                                     for (k, r) in ks.iter().zip(&options[i].1) {
@@ -1359,7 +1364,7 @@ pub(crate) fn choose(
                                     )?
                                 }
                             };
-                            total_cost(read, limit, sorted, c.ordered)
+                            total(read)
                         }
                     };
                     options[i].0 = Some(cost);
@@ -1430,6 +1435,46 @@ fn keyed_cost(
         (Some(_), None) => ENTRY + FETCH,
     };
     Ok(r.prefixes.len() as f64 * LOOKUP + n * per)
+}
+
+/// `read`, the cost that [`keyed_cost`] gave for a keyed path, with that of the rows of its index as its first entries
+/// tell it, when that decides whether its `total` is less than `best`, the cheapest before it: with about 4 % to a third
+/// of the rows against the full scan. Otherwise it looks at nothing.
+fn looked_cost(
+    k: &Keyed,
+    r: &Ranges,
+    table: &dyn TableAccess<'_>,
+    read: f64,
+    best: f64,
+    total: impl Fn(f64) -> f64,
+    planning: &mut Planning<'_>,
+) -> Result<f64> {
+    let (Some(index), None, false) = (&k.index_name, &k.covering, r.points) else {
+        return Ok(read);
+    };
+    let starts = r.prefixes.len() as f64 * LOOKUP;
+    let rows = (read - starts) / (ENTRY + FETCH);
+    let with = |fetch: f64| starts + rows * (ENTRY + fetch);
+    let (near, far) = (with(NEAR_FETCH), with(FAR_FETCH));
+    if best < LOOK_FROM || total(near) >= best || total(far) < best || !planning.allow()? {
+        return Ok(read);
+    }
+    let (mut steps, mut together) = (0, 0);
+    for prefix in r.prefixes.iter().take(LOOK) {
+        let (lower, upper) = (r.lower.as_ref(), r.upper.as_ref());
+        let (s, n) =
+            table.index_follows(index, prefix, lower, upper, k.reverse, LOOK + 1 - steps)?;
+        steps += s;
+        together += n;
+        if steps >= LOOK {
+            break;
+        }
+    }
+    Ok(match steps {
+        0 => read,
+        _ if 2 * together > steps => near,
+        _ => far,
+    })
 }
 
 // --- Sources ---

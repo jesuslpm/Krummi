@@ -617,11 +617,11 @@ fn lists_past_the_planners_prefix_limit_keep_the_filter() {
     );
 }
 
-/// An index that does not cover the query reads its rows one by one from the table, and stops paying near 7 % of them
-/// (measured with the example `planner_crossover` of the benchmark); one that covers it, or the rows of a limit, do not.
+/// In a table of few rows the planner does not look at whether an index that does not cover the query follows its order,
+/// and leaves it near 7 % of the rows; one that covers it, or the rows of a limit, do not.
 #[test]
-fn an_index_that_does_not_cover_the_query_is_read_up_to_seven_per_cent_of_the_rows() {
-    const ROWS: i64 = 20_000;
+fn an_index_of_a_small_table_is_read_up_to_seven_per_cent_of_the_rows() {
+    const ROWS: i64 = 10_000;
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
     let schema = Schema::new(
         vec![
@@ -684,4 +684,94 @@ fn an_index_that_does_not_cover_the_query_is_read_up_to_seven_per_cent_of_the_ro
     let params = r#",{"type":"i64"},{"type":"u64"}"#;
     let more = [Value::I64(1), Value::U64(1_000)];
     assert_eq!(chosen(params, limited, percent(2), &more), "index ix_v");
+}
+
+/// Between about 4 % and a third of the rows, an index that does not cover the query is read only if its first entries
+/// lead to rows that are together in the table: also when only two rows fit in a page, in a read and in a write, and from
+/// either end. Outside that range the order does not matter.
+#[test]
+fn an_index_in_the_order_of_the_table_is_read_up_to_a_third_of_the_rows() {
+    const ROWS: i64 = 20_000;
+    const GROUPS: i64 = 500;
+    for text in [10, 3_500] {
+        let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+        let schema = Schema::new(
+            vec![
+                Column::new("id", ColumnType::I64).not_null(),
+                Column::new("seq", ColumnType::I64).not_null(),
+                Column::new("desc", ColumnType::I64).not_null(),
+                Column::new("rnd", ColumnType::I64).not_null(),
+                Column::new("grp", ColumnType::I64).not_null(),
+                Column::new("w", ColumnType::I64).not_null(),
+                Column::new("text", ColumnType::String),
+            ],
+            &["id"],
+        );
+        let mut write = store.write().unwrap();
+        let t = write
+            .open_table_with("t", TableMode::CreateNew(&schema))
+            .unwrap();
+        let text = "x".repeat(text);
+        for id in 0..ROWS {
+            let row = [
+                ("id", Value::I64(id)),
+                ("seq", Value::I64(id)),
+                // The table backwards, in pairs of rows swapped: almost in order.
+                ("desc", Value::I64(ROWS - 1 - (id ^ 1))),
+                ("rnd", Value::I64(id * 7_919 % ROWS)),
+                // The entries of a group are in the order of the table, each far from the one before.
+                ("grp", Value::I64(id % GROUPS * (ROWS / GROUPS))),
+                ("w", Value::I64(id % 3)),
+                ("text", Value::String(text.as_str().into())),
+            ];
+            write.insert_row(&t, &row).unwrap();
+        }
+        for column in ["seq", "desc", "rnd", "grp"] {
+            let index = IndexDefinition::new(format!("ix_{column}"), vec![IndexKey::new(column)]);
+            write
+                .create_index(&t, &index, IndexMode::CreateNew)
+                .unwrap();
+        }
+        write.commit().unwrap();
+        let read = store.read().unwrap();
+        let write = store.write().unwrap();
+        let chosen = |tx: &dyn krummi::query::QueryTx, column: &str, op: &str, value: i64| {
+            let doc = format!(
+                r#"{{"krummi":"query/1","table":"t","params":[{{"type":"i64"}}],"root":{{"op":"filter","predicate":{{"op":"{op}","col":"{column}","value":{{"param":0}}}},"input":{{"op":"scan"}}}}}}"#
+            );
+            let statement = krummi_query::prepare(tx, doc).unwrap();
+            let mut args = statement.args();
+            args.set(0, Value::I64(value)).unwrap();
+            let considered = statement.considered(tx, &args).unwrap();
+            let chosen = considered.into_iter().find(|c| c.chosen).unwrap();
+            chosen.description
+        };
+        for tx in [&read as &dyn krummi::query::QueryTx, &write] {
+            for column in ["seq", "desc", "rnd", "grp"] {
+                let index = format!("ix_{column}");
+                let together = matches!(column, "seq" | "desc");
+                for (percent, path) in [
+                    (2, true),
+                    (10, together),
+                    (20, together),
+                    (28, together),
+                    (45, false),
+                ] {
+                    let path = if path {
+                        format!("index {index}")
+                    } else {
+                        "full scan".into()
+                    };
+                    let limit = ROWS * percent / 100;
+                    let what = format!("{} bytes, {column}, {percent} %", text.len());
+                    assert_eq!(chosen(tx, column, "lt", limit), path, "{what}");
+                    assert_eq!(
+                        chosen(tx, column, "ge", ROWS - limit),
+                        path,
+                        "{what}, the end"
+                    );
+                }
+            }
+        }
+    }
 }

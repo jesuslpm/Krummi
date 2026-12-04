@@ -1261,3 +1261,37 @@ fn a_lookup_near_the_last_one_gives_what_any_other_does() {
         assert_eq!(get_near(&read, empty, key, near).unwrap(), None);
     }
 }
+
+/// Two places are near in one leaf, or in neighbour leaves with few entries between them, whatever the direction; not in
+/// leaves further apart, nor for two entries that skip most of their leaves.
+#[test]
+fn places_are_near_in_one_leaf_or_across_few_entries_of_two() {
+    let engine = temporary();
+    let key = |i: usize| format!("{i:05}").into_bytes();
+    let mut tx = engine.write(None).unwrap();
+    let mut root = create(&mut tx).unwrap();
+    for i in 0..200 {
+        root = set(&mut tx, root, &key(i), &[0; 1_500]).unwrap().root;
+    }
+    tx.commit().unwrap();
+    let read = engine.read().unwrap();
+    assert_eq!(height(&read, root), 2, "one branch over every leaf");
+    let places: Vec<Place> = (0..200)
+        .map(|i| place_of(&read, root, &key(i)).unwrap())
+        .collect();
+    let mut neighbours = 0;
+    for (i, a) in places.iter().enumerate() {
+        for (j, b) in places.iter().enumerate() {
+            let between = i.abs_diff(j).saturating_sub(1);
+            let leaves = a.child.abs_diff(b.child);
+            let near = leaves == 0 || (leaves == 1 && between <= 1);
+            assert_eq!(a.is_near(*b, 1), near, "{i} and {j}");
+            neighbours += usize::from(leaves == 1 && near);
+        }
+    }
+    assert!(neighbours > 0);
+    // A key the tree does not have is where it would be.
+    let mut missing = key(7);
+    missing.push(b'.');
+    assert_eq!(place_of(&read, root, &missing).unwrap(), places[8]);
+}

@@ -1,16 +1,20 @@
 //! Where reading the rows of a query through an index that does not cover it stops being faster than reading the whole
-//! table, to compare it with the costs of the planner (`ROW`, `ENTRY`, `LOOKUP` and `FETCH` of `krummi/src/query/plan.rs`).
+//! table, to compare it with the costs of the planner (`ROW`, `ENTRY`, `LOOKUP` and `FETCH`, `NEAR_FETCH` and `FAR_FETCH`
+//! of `krummi/src/query/plan.rs`).
 //!
-//! `cargo run --release -p krummi-bench --example planner_crossover -- <folder> cargar [--filas <n>] [--texto <n>]` creates a
-//! store with one table `t`, whose rows have a text of `--texto` bytes (that of the benchmark's by default), with the primary key `id` from 0 on and two more columns
-//! with the same values, each with an index: `seq`, equal to `id`, so that its index and the table have the same order;
-//! and `rnd`, a permutation of it, so that its index gives the rows of the table in no order.
+//! `cargo run --release -p krummi-bench --example planner_crossover -- <folder> cargar [--filas <n>] [--texto <n>]` creates
+//! a store with one table `t`, whose rows have a text of `--texto` bytes (that of the benchmark's by default), with the
+//! primary key `id` from 0 on and three more columns with values of the same range, each with an index: `seq`, equal to
+//! `id`, so that its index and the table have the same order; `rnd`, a permutation of it, so that its index gives the rows
+//! of the table in no order; and `grp`, one of 1,000 groups that take turns, so that its index gives the rows of each
+//! group in the order of the table, each far from the one before (`--filas` must be a multiple of 1,000).
 //!
-//! `-- <folder> medir [--repeticiones <n>]` times, with the store in memory, the query of the rows with `seq` or `rnd`
-//! below a value, for several fractions of the table, by the full scan and by the index, whatever the planner chooses,
-//! which it also tells; and the lookups of as many keys taken at random (`id in ?`), which the engine sorts. The first reading of each is not timed.
+//! `-- <folder> medir [--repeticiones <n>]` times, with the store in memory, the query of the rows with each of those
+//! columns below a value, for several fractions of the table, by the full scan and by the index, whatever the planner
+//! chooses, which it also tells, and by its choice; and the lookups of as many keys taken at random (`id in ?`), which the
+//! engine sorts. The first reading of each is not timed.
 //!
-//! `-- <folder> una <column> <per mille> <scan|index>` times a single execution of one of those queries in a new process,
+//! `-- <folder> una <column> <per mille> <scan|index|plan>` times a single execution of one of those queries in a new process,
 //! so that a script can take the files out of the system's memory before it.
 
 use std::path::PathBuf;
@@ -25,6 +29,9 @@ use krummi_bench::table_data;
 use krummi_query::{Args, ExecuteOptions, ExecutionLimits, Statement, Text};
 
 type Result<T> = std::result::Result<T, String>;
+
+/// The groups of `grp`.
+const GROUPS: i64 = 1_000;
 
 /// The fractions of the table, per mille.
 const FRACTIONS: [u64; 19] = [
@@ -41,6 +48,7 @@ fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
             Column::new("id", ColumnType::I64).not_null(),
             Column::new("seq", ColumnType::I64).not_null(),
             Column::new("rnd", ColumnType::I64).not_null(),
+            Column::new("grp", ColumnType::I64).not_null(),
             Column::new("x", ColumnType::F64),
             Column::new("name", ColumnType::String),
         ],
@@ -59,6 +67,7 @@ fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
                 ("id", Value::I64(id)),
                 ("seq", Value::I64(id)),
                 ("rnd", Value::I64(i64::from(*rnd))),
+                ("grp", Value::I64(id % GROUPS * (rows as i64 / GROUPS))),
                 ("x", Value::F64(id as f64)),
                 ("name", Value::String(name.as_str().into())),
             ];
@@ -68,7 +77,7 @@ fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
     }
     let mut write = store.write().map_err(text)?;
     let table = write.open_table("t").map_err(text)?;
-    for column in ["seq", "rnd"] {
+    for column in ["seq", "rnd", "grp"] {
         let index = IndexDefinition::new(format!("ix_{column}"), vec![IndexKey::new(column)]);
         write
             .create_index(&table, &index, IndexMode::CreateNew)
@@ -85,11 +94,16 @@ fn below(tx: &dyn QueryTx, column: &str) -> Result<Statement> {
     krummi_query::prepare(tx, doc).map_err(text)
 }
 
-/// Executes `statement` by the path at `at` and reads a number and the text of every row: the seconds and the rows.
-fn run(tx: &dyn QueryTx, statement: &Statement, args: &Args, at: usize) -> Result<(f64, u64)> {
+/// Executes `statement` by the path at `at`, or by the one the planner chooses, and reads a number and the text of every row: the seconds and the rows.
+fn run(
+    tx: &dyn QueryTx,
+    statement: &Statement,
+    args: &Args,
+    at: Option<usize>,
+) -> Result<(f64, u64)> {
     let (id, name) = (
         statement.column::<i64>(0).map_err(text)?,
-        statement.column::<Text>(4).map_err(text)?,
+        statement.column::<Text>(5).map_err(text)?,
     );
     let options = ExecuteOptions {
         limits: ExecutionLimits {
@@ -99,9 +113,11 @@ fn run(tx: &dyn QueryTx, statement: &Statement, args: &Args, at: usize) -> Resul
         ..ExecuteOptions::default()
     };
     let start = Instant::now();
-    let mut cursor = statement
-        .execute_alternative(tx, args, &options, at)
-        .map_err(text)?;
+    let mut cursor = match at {
+        Some(at) => statement.execute_alternative(tx, args, &options, at),
+        None => statement.execute(tx, args, &options),
+    }
+    .map_err(text)?;
     let (mut rows, mut sum) = (0u64, 0i64);
     while let Some(row) = cursor.next().map_err(text)? {
         sum = sum.wrapping_add(row.get(&id).unwrap_or(0));
@@ -117,7 +133,7 @@ fn median(
     tx: &dyn QueryTx,
     statement: &Statement,
     args: &Args,
-    at: usize,
+    at: Option<usize>,
     runs: usize,
     rows: u64,
 ) -> Result<f64> {
@@ -146,9 +162,9 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
     let table = tx.open_table("t").map_err(text)?;
     let total = tx.row_count(&table).map_err(text)?;
     println!(
-        "columna\tpor_mil\tfilas\trecorrido_ms\tindice_ms\tcosto_recorrido\tcosto_indice\telige"
+        "columna\tpor_mil\tfilas\trecorrido_ms\tindice_ms\tcosto_recorrido\tcosto_indice\telige\tconsulta_ms"
     );
-    for column in ["rnd", "seq"] {
+    for column in ["rnd", "seq", "grp"] {
         let statement = below(&tx, column)?;
         for per_mille in FRACTIONS {
             let rows = total * per_mille / 1_000;
@@ -158,9 +174,9 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
             let scan = position(&considered, "full scan")?;
             let index = position(&considered, &format!("index ix_{column}"))?;
             println!(
-                "{column}\t{per_mille}\t{rows}\t{:.3}\t{:.3}\t{:.0}\t{:.0}\t{}",
-                1e3 * median(&tx, &statement, &args, scan, runs, rows)?,
-                1e3 * median(&tx, &statement, &args, index, runs, rows)?,
+                "{column}\t{per_mille}\t{rows}\t{:.3}\t{:.3}\t{:.0}\t{:.0}\t{}\t{:.3}",
+                1e3 * median(&tx, &statement, &args, Some(scan), runs, rows)?,
+                1e3 * median(&tx, &statement, &args, Some(index), runs, rows)?,
                 considered[scan].cost,
                 considered[index].cost,
                 if considered[index].chosen {
@@ -168,6 +184,7 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
                 } else {
                     "recorrido"
                 },
+                1e3 * median(&tx, &statement, &args, None, runs, rows)?,
             );
         }
     }
@@ -194,8 +211,8 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
         let mut args = statement.args();
         args.set_list(0, Some(keys.collect())).map_err(text)?;
         println!(
-            "claves\t{per_mille}\t{rows}\t-\t{:.3}\t-\t-\t-",
-            1e3 * median(&tx, &statement, &args, keys_path, runs, rows)?
+            "claves\t{per_mille}\t{rows}\t-\t{:.3}\t-\t-\t-\t-",
+            1e3 * median(&tx, &statement, &args, Some(keys_path), runs, rows)?
         );
     }
     Ok(())
@@ -239,8 +256,9 @@ fn main() -> Result<()> {
             // The full scan is the first path the planner considers, and the only index of the column the second: asking
             // for their list here would read pages to estimate them.
             let at = match *path {
-                "scan" => 0,
-                "index" => 1,
+                "scan" => Some(0),
+                "index" => Some(1),
+                "plan" => None,
                 other => return Err(format!("camino desconocido: {other}")),
             };
             let (seconds, got) = run(&tx, &statement, &args, at)?;

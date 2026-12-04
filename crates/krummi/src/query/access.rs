@@ -100,6 +100,18 @@ pub trait TableAccess<'t> {
         reverse: bool,
     ) -> Result<Entries<'t>>;
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate>;
+    /// Among the steps between the first `entries` entries of an interval of an index, how many there are and how many
+    /// lead to rows that are together in the table.
+    #[allow(clippy::too_many_arguments)]
+    fn index_follows(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+        entries: usize,
+    ) -> Result<(usize, usize)>;
 }
 
 /// Bounds as the scans take them.
@@ -187,6 +199,18 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
     }
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
         self.tx.estimate(&self.table, condition)
+    }
+    fn index_follows(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+        entries: usize,
+    ) -> Result<(usize, usize)> {
+        let bounds = Bounds(lower, upper);
+        (self.tx).index_follows(&self.table, index, prefix, bounds, reverse, entries)
     }
 }
 
@@ -281,6 +305,18 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
     }
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
         self.tx.estimate(&self.table, condition)
+    }
+    fn index_follows(
+        &self,
+        index: &str,
+        prefix: &[Value<'_>],
+        lower: Bound<&Value<'_>>,
+        upper: Bound<&Value<'_>>,
+        reverse: bool,
+        entries: usize,
+    ) -> Result<(usize, usize)> {
+        let bounds = Bounds(lower, upper);
+        (self.tx).index_follows(&self.table, index, prefix, bounds, reverse, entries)
     }
 }
 

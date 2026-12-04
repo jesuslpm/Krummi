@@ -110,7 +110,7 @@ use krummi_tree::PageSource;
 
 use super::catalog::{ReadTable, WriteTable};
 use super::index::{EntryLayout, SchemaIndex};
-use super::index_key::{decode_entry_value, index_range};
+use super::index_key::{decode_entry_value, index_range, split_entry};
 use super::key::{KeyColumn, KeyError, KeyRange, MAX_KEY};
 use super::projection::{ReadAs, from_value};
 use super::ranges::{ReadIndexRows, Scan, Through, WriteIndexRows, interval};
@@ -436,6 +436,42 @@ impl Folder<'_> {
     }
 }
 
+/// Rows between two of an index in neighbour leaves of the table that still count as together.
+const BETWEEN: usize = 2;
+
+/// How many steps there are between the first `entries` entries of the interval `found` of the index tree at `root`, from
+/// its end if `reverse`, and how many of them lead to rows that are together in the tree at `rows_root`, without reading
+/// the rows. An entry that does not split as one ends the look: the scan that reads it tells its damage.
+fn follow<S: PageSource + ?Sized>(
+    tx: &S,
+    root: u64,
+    rows_root: u64,
+    found: &Found,
+    reverse: bool,
+    entries: usize,
+) -> Result<(usize, usize)> {
+    let mut range = krummi_tree::Range::new(tx, root, super::ranges::interval(&found.range))?;
+    let (mut steps, mut near) = (0, 0);
+    let mut last = None;
+    for _ in 0..entries {
+        let entry = if reverse {
+            range.next_back()
+        } else {
+            range.next()
+        };
+        let Some(entry) = entry else { break };
+        let Some((_, primary)) = split_entry(&found.key, entry?.0) else {
+            break;
+        };
+        let place = krummi_tree::place_of(tx, rows_root, primary)?;
+        if let Some(last) = last.replace(place) {
+            steps += 1;
+            near += usize::from(place.is_near(last, BETWEEN));
+        }
+    }
+    Ok((steps, near))
+}
+
 /// The scans of an index of a read transaction (IX8, IX9). Each fails, in this order (IX10), with
 /// [`ErrorKind::InvalidSize`](crate::ErrorKind::InvalidSize) for an index name that does not have 1 to 1,024 bytes;
 /// with [`ErrorKind::Misuse`](crate::ErrorKind::Misuse) for a table opened in another transaction; with
@@ -485,6 +521,31 @@ impl ReadTransaction<'_> {
             Scan::new(&self.inner, reader, table.at(), &found.range, through)?,
             None,
         ))
+    }
+
+    /// How the first `entries` entries of an interval of an index, from its end if `reverse`, follow the order of the
+    /// table, for the planner of queries ([`follow`]). Fails as [`index_rows`](Self::index_rows).
+    pub(crate) fn index_follows<'v>(
+        &self,
+        table: &ReadTable<'_>,
+        index: &str,
+        prefix: &[Value<'v>],
+        bounds: impl RangeBounds<Value<'v>>,
+        reverse: bool,
+        entries: usize,
+    ) -> Result<(usize, usize)> {
+        self.folder.check_index_name(index)?;
+        self.check_table(table)?;
+        let found = self.folder.find_index(
+            &table.name,
+            &table.schema,
+            index,
+            prefix,
+            bounds.start_bound(),
+            bounds.end_bound(),
+        )?;
+        let root = table.index_roots[found.at];
+        follow(&self.inner, root, table.rows_root, &found, reverse, entries)
     }
 
     /// A scan of the entries of the index `index` of `table` in the interval of `prefix` and `bounds` (see the module's
@@ -554,6 +615,31 @@ impl WriteTransaction<'_> {
             Scan::new(&self.inner, reader, state.at(), &found.range, through)?,
             None,
         ))
+    }
+
+    /// How the first entries of an interval of an index follow the order of the table, as
+    /// [`ReadTransaction::index_follows`] tells it.
+    pub(crate) fn index_follows<'v>(
+        &self,
+        table: &WriteTable<'_>,
+        index: &str,
+        prefix: &[Value<'v>],
+        bounds: impl RangeBounds<Value<'v>>,
+        reverse: bool,
+        entries: usize,
+    ) -> Result<(usize, usize)> {
+        self.folder.check_index_name(index)?;
+        let state = self.live_table(table)?;
+        let found = self.folder.find_index(
+            &state.name,
+            &state.schema,
+            index,
+            prefix,
+            bounds.start_bound(),
+            bounds.end_bound(),
+        )?;
+        let root = state.index_roots[found.at];
+        follow(&self.inner, root, state.rows_root, &found, reverse, entries)
     }
 
     /// The entries of an interval of an index, as [`ReadTransaction::index_entries`] gives them.

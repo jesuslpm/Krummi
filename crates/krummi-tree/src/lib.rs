@@ -539,6 +539,53 @@ pub fn get_near<'t, S: PageSource + ?Sized>(
     Ok(Some(resolve(tx, node::value(leaf, index))?))
 }
 
+/// Where a key is or would be in a tree, as [`place_of`] found it: the branch over its leaf, the leaf's place under it,
+/// the key's place in the leaf and how many entries the leaf has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    branch: u64,
+    child: usize,
+    index: usize,
+    count: usize,
+}
+
+impl Place {
+    /// Whether a scan that goes from one place to the other reads hardly any leaf in vain, in either direction: both are
+    /// in one leaf, or in two neighbours under one branch with at most `between` entries between them, as the next row is
+    /// when a leaf holds a few large ones. Neighbours under two branches do not count.
+    pub fn is_near(self, other: Place, between: usize) -> bool {
+        let (left, right) = if self.child <= other.child {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        left.branch == right.branch
+            && (left.child == right.child
+                || (left.child + 1 == right.child
+                    && left.count.saturating_sub(left.index + 1) + right.index <= between))
+    }
+}
+
+/// The place of `key` in the tree at `root`, whether the tree has it or not.
+pub fn place_of<S: PageSource + ?Sized>(tx: &S, root: u64, key: &[u8]) -> Result<Place> {
+    let (mut page, mut level, mut branch, mut child) = (root, None, root, 0);
+    loop {
+        let node = node_at(tx, page, level)?;
+        if node::is_leaf(node) {
+            let (Ok(index) | Err(index)) = node::search(node, key);
+            return Ok(Place {
+                branch,
+                child,
+                index,
+                count: node::count(node),
+            });
+        }
+        level = child_level(node);
+        (branch, child) = (page, node::child_index(node, key));
+        page = node::child(node, child);
+    }
+}
+
 /// Where a value of a tree is on its leaf, as [`get_located`] found it: the leaf's page and the entry's place in it.
 /// It stays right in the write transaction that found it until that transaction changes the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
