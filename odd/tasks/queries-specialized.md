@@ -70,3 +70,7 @@ planner's costs (queued apart); any change of the API.
   the lookup takes only types of a fixed size; pinned by `keys_of_every_kind_are_looked_up` in `ee8df98b`. R2-001 SUGGESTION
   (`Candidates::lookup` repeats the rules of `choose` without saying so): comments in both, in `ee8df98b`. Suite at
   `503c5257`: 1560 passed, 0 failed, 38 ignored.
+- **L9 (lists on Windows).** Bench power plan and performance cores, five rounds of `ed7874ca` (split), its copy (A/A) and
+  `ee8df98b`, rotated (`work/specialized/lists.tsv`), rows/s: 1 key 318,490 → 407,855 (1.281; A/A 1.008), 10 keys 292,037 →
+  621,097 (**2.127**; 0.994), 100 keys 281,731 → 675,448 (**2.397**; 1.008), each better in 5 of 5. W33 468,300 → 454,275
+  (0.970, better in 0 of 5; A/A 0.983): T2 costs W33 a little of what T1 gave it.

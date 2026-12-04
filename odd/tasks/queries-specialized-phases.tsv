@@ -15,3 +15,6 @@
 2026-12-04T12:24:29+00:00	bg-end	checks	suite T2
 2026-12-04T12:32:19+00:00	bg-start	acceptance	Windows lists bench plan
 2026-12-04T12:41:34+00:00	bg-end	acceptance	Kubuntu cycles split and lists
+2026-12-04T12:42:09+00:00	bg-start	acceptance	Kubuntu N11
+2026-12-04T13:06:58+00:00	bg-end	acceptance	Windows lists bench plan
+2026-12-04T13:07:14+00:00	mark	review	T4
