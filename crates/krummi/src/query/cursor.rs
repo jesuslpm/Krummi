@@ -17,7 +17,7 @@ use super::access::TableAccess;
 use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
 use super::compare::ColumnKind;
 use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow};
-use super::plan::Source;
+use super::plan::{LookupKeys, Source};
 use super::sort::{Sorter, SpillPlace};
 
 /// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
@@ -31,11 +31,11 @@ enum Stage<'t> {
         skip: u64,
         remaining: u64,
     },
-    /// The row whose primary key is the values of the parameters `key`, looked up at the first read, as a stream of one
-    /// row at most (see [`PointLookup`](super::plan::PointLookup)).
-    Point {
-        key: Arc<[usize]>,
-        read: bool,
+    /// The rows of some primary keys, each looked up when it is read, from the key at `next` on (see
+    /// [`KeyLookup`](super::plan::KeyLookup)).
+    Keys {
+        keys: LookupKeys,
+        next: usize,
         skip: u64,
         remaining: u64,
     },
@@ -92,8 +92,8 @@ pub struct Cursor<'t> {
 
 /// Where an execution's rows come from.
 pub(crate) enum RowsFrom<'t> {
-    /// The lookup of one row, by the values of these parameters: a query of rows with nothing to filter or sort.
-    Point(Arc<[usize]>),
+    /// Lookups by the primary key: a query of rows with nothing to filter or sort.
+    Keys(LookupKeys),
     Source(Box<dyn Source<'t> + 't>),
 }
 
@@ -102,7 +102,7 @@ impl<'t> RowsFrom<'t> {
     fn source(self) -> Box<dyn Source<'t> + 't> {
         match self {
             RowsFrom::Source(source) => source,
-            RowsFrom::Point(_) => unreachable!("a lookup neither sorts nor aggregates"),
+            RowsFrom::Keys(_) => unreachable!("a lookup neither sorts nor aggregates"),
         }
     }
 }
@@ -177,9 +177,9 @@ impl<'t> Cursor<'t> {
                 // its spill, which hold their values at the same positions.
                 if sort.is_empty() || exec.ordered {
                     let stage = match exec.rows {
-                        RowsFrom::Point(key) => Stage::Point {
-                            key,
-                            read: false,
+                        RowsFrom::Keys(keys) => Stage::Keys {
+                            keys,
+                            next: 0,
                             skip,
                             remaining,
                         },
@@ -283,7 +283,7 @@ impl<'t> Cursor<'t> {
         // The stages apart: what the others need must not weigh on the stream, whose reads are the most frequent.
         match self.stage {
             Stage::Stream { .. } => self.advance_stream(),
-            Stage::Point { .. } => self.advance_point(),
+            Stage::Keys { .. } => self.advance_keys(),
             _ => self.advance_other(),
         }
     }
@@ -323,23 +323,46 @@ impl<'t> Cursor<'t> {
         Ok(false)
     }
 
-    /// [`advance`](Self::advance) in the stage [`Stage::Point`].
+    /// [`advance`](Self::advance) in the stage [`Stage::Keys`].
     #[inline(never)]
-    fn advance_point(&mut self) -> Result<bool> {
-        let Stage::Point {
-            key,
-            read,
+    fn advance_keys(&mut self) -> Result<bool> {
+        let Stage::Keys {
+            keys,
+            next,
             skip,
             remaining,
         } = &mut self.stage
         else {
             unreachable!("the stage just matched")
         };
-        if *remaining > 0
-            && !std::mem::replace(read, true)
-            && let Some(row) = look_up(&*self.table, key, &self.args, &mut self.control)?
-            && *skip == 0
-        {
+        let value = |p: &usize| match &self.args[*p] {
+            Arg::Scalar(value) => value.reborrow(),
+            Arg::List(_) => unreachable!("a scalar"),
+        };
+        let mut get = |key: &[Value<'_>]| look_up(&*self.table, key, &mut self.control);
+        while *remaining > 0 {
+            // A key of one column, the usual one, needs no list in memory.
+            let row = match keys {
+                LookupKeys::Params(_) if *next > 0 => break,
+                LookupKeys::Params(params) => match &params[..] {
+                    [p] => get(&[value(p)])?,
+                    _ => get(&params.iter().map(value).collect::<Vec<_>>())?,
+                },
+                LookupKeys::List(slot) => {
+                    let list = self.lists[*slot].as_deref().unwrap_or_default();
+                    match list.get(*next) {
+                        Some(key) => get(&[key.reborrow()])?,
+                        None => break,
+                    }
+                }
+            };
+            *next += 1;
+            let Some(row) = row else { continue };
+            if *skip > 0 {
+                *skip -= 1;
+                continue;
+            }
+            *remaining -= 1;
             self.current = RawRow::Table(row);
             return Ok(true);
         }
@@ -457,7 +480,7 @@ impl<'t> Cursor<'t> {
                         }
                     });
                 }
-                Stage::Stream { .. } | Stage::Point { .. } => {
+                Stage::Stream { .. } | Stage::Keys { .. } => {
                     unreachable!("each has its own function")
                 }
                 Stage::Done | Stage::Failed => return Ok(false),
@@ -466,30 +489,17 @@ impl<'t> Cursor<'t> {
     }
 }
 
-/// The row of `table` whose primary key is the values of the parameters `key`, counting it as examined; none for a null,
-/// which no row's key holds.
+/// The row of `table` with the primary key `key`, counting it as examined; none for a null, which no row's key holds.
 fn look_up<'t>(
     table: &dyn TableAccess<'t>,
-    key: &[usize],
-    args: &[Arg],
+    key: &[Value<'_>],
     control: &mut Control,
 ) -> Result<Option<TableRow<'t>>> {
-    let value = |p: &usize| match &args[*p] {
-        Arg::Scalar(value) => value.reborrow(),
-        Arg::List(_) => unreachable!("a scalar"),
-    };
-    let mut get = |key: &[Value<'_>]| {
-        if key.iter().any(|v| matches!(v, Value::Null)) {
-            return Ok(None);
-        }
-        control.tick()?;
-        table.get(key).map_err(|e| control.store_error(e))
-    };
-    let row = match key {
-        // The usual key needs no list in memory.
-        [p] => get(&[value(p)])?,
-        _ => get(&key.iter().map(value).collect::<Vec<_>>())?,
-    };
+    if key.iter().any(|v| matches!(v, Value::Null)) {
+        return Ok(None);
+    }
+    control.tick()?;
+    let row = table.get(key).map_err(|e| control.store_error(e))?;
     if row.is_some() {
         control.examine()?;
     }

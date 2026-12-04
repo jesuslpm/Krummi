@@ -178,32 +178,40 @@ pub(crate) struct Candidates {
     leaves: usize,
     /// The position of the first keyed candidate, the first one [`choose`] may find certainly the best.
     first_keyed: Option<usize>,
-    /// The lookup that answers the query, when it is one by the primary key.
-    pub point: Option<PointLookup>,
+    /// The lookup by the primary key that the query is, if any.
+    lookup: Option<KeyLookup>,
     /// Whether the candidates are the full scan and the entries of an index, with nothing to sort and no limit: the
     /// entries then cost less than the full scan for every value once the table has more than a few rows (see
     /// [`choose`]).
     covered: bool,
 }
 
-/// A query of rows whose filter is exactly an equality on each column of the primary key, with parameters of their types:
-/// it reads one row at most, by its key, whatever the values. [`choose`] would always choose its candidate, with one
-/// prefix and nothing left to filter, so its executions skip the choice, the ranges and the [`Source`] of a keyed path.
+/// A query of rows whose filter is exactly an equality on each column of the primary key, or a list of values of its only
+/// column, with parameters of their types: it looks rows up by their keys, with nothing left to filter. Its executions
+/// skip the general choice of path, the ranges and the [`Source`] of a keyed path (see [`Candidates::lookup`]).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PointLookup {
+pub(crate) struct KeyLookup {
     /// The position of its candidate.
     pub at: usize,
-    /// The parameter of each column of the key, in the key's order.
-    pub key: Arc<[usize]>,
+    pub keys: LookupKeys,
+    /// Whether its candidate gives the order of the sort keys.
+    ordered: bool,
+}
+
+/// The keys that a [`KeyLookup`] looks up.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LookupKeys {
+    /// One: the parameter of each column of the key, in the key's order.
+    Params(Arc<[usize]>),
+    /// The values of an execution's list at this slot, which are sorted and without repeated ones.
+    List(usize),
 }
 
 /// Whether the values of a parameter of type `param`, which the column of type `column` takes (CU5), need no conversion:
 /// always but for an integer of another width.
 fn same_type(param: ParamType, column: &ColumnType) -> bool {
     use ScalarType as S;
-    let ParamType::Scalar(param) = param else {
-        return false;
-    };
+    let (ParamType::Scalar(param) | ParamType::List(param)) = param;
     match column {
         ColumnType::I8 => param == S::I8,
         ColumnType::I16 => param == S::I16,
@@ -217,40 +225,113 @@ fn same_type(param: ParamType, column: &ColumnType) -> bool {
     }
 }
 
-/// The lookup by the primary key that `bound` is, when its first keyed candidate, `candidate` at `at`, is one that
-/// needs no sort, no conversion of its values and no filter.
-fn point_lookup(
-    bound: &BoundQuery,
-    leaves: usize,
-    at: usize,
-    candidate: &Candidate,
-) -> Option<PointLookup> {
-    let Access::Keyed(k) = &candidate.access else {
+/// The lookup by the primary key that `bound` is, when the first keyed one of its candidates, at `at`, is one that needs
+/// no sort, no conversion of its values and no filter. A list competes with the full scan by its cost, so that must be the
+/// only other candidate.
+fn key_lookup(bound: &BoundQuery, candidates: &[Candidate], at: usize) -> Option<KeyLookup> {
+    let ordered = candidates[at].ordered;
+    let Access::Keyed(k) = &candidates[at].access else {
         return None;
     };
-    let sorted = match &bound.output {
-        BoundOutput::Rows { sort, .. } => !sort.is_empty(),
-        BoundOutput::Aggregate(_) => return None,
+    let BoundOutput::Rows { sort, .. } = &bound.output else {
+        return None;
     };
-    if k.index.is_some() || k.prefix.len() != k.key.len() || k.consumed.len() != leaves {
+    let leaves = conjunction(bound.predicate.as_ref());
+    if k.index.is_some()
+        || k.prefix.len() != k.key.len()
+        || k.consumed.len() != leaves.len()
+        || !(sort.is_empty() || ordered)
+    {
         return None;
     }
-    if sorted && !candidate.ordered {
-        return None;
-    }
-    let param = |(point, (_, column)): (&Point, &(usize, KeyColumn))| match point {
-        Point::Param(p) if exact_order(&column.ty) && same_type(bound.params[*p], &column.ty) => {
-            Some(*p)
+    let plain = |p: usize, column: &KeyColumn| {
+        exact_order(&column.ty) && same_type(bound.params[p], &column.ty)
+    };
+    let keys = match (&k.prefix[..], &leaves[..]) {
+        ([Point::List(slot)], [Pred::In { param, .. }])
+            if plain(*param, &k.key[0].1) && candidates.len() == 2 && !k.reverse =>
+        {
+            LookupKeys::List(*slot)
         }
-        _ => None,
+        (prefix, _) => {
+            let param = |(point, (_, column)): (&Point, &(usize, KeyColumn))| match point {
+                Point::Param(p) if plain(*p, column) => Some(*p),
+                _ => None,
+            };
+            LookupKeys::Params(
+                prefix
+                    .iter()
+                    .zip(&k.key)
+                    .map(param)
+                    .collect::<Option<_>>()?,
+            )
+        }
     };
-    let key = k
-        .prefix
-        .iter()
-        .zip(&k.key)
-        .map(param)
-        .collect::<Option<_>>()?;
-    Some(PointLookup { at, key })
+    Some(KeyLookup { at, keys, ordered })
+}
+
+impl Candidates {
+    /// The lookup by the primary key that an execution with these values makes, when the query is one and [`choose`]
+    /// would choose it: always for one key at most, or with the rows of a limit in their order; for more, when it costs
+    /// less than the full scan.
+    pub(crate) fn lookup(
+        &self,
+        bound: &BoundQuery,
+        table: &dyn TableAccess<'_>,
+        args: &[Arg],
+        lists: &[Option<Vec<Value<'static>>>],
+    ) -> Result<Option<&KeyLookup>> {
+        let Some(lookup) = &self.lookup else {
+            return Ok(None);
+        };
+        let LookupKeys::List(slot) = lookup.keys else {
+            return Ok(Some(lookup));
+        };
+        let keys = lists[slot].as_ref().map_or(0, Vec::len);
+        if keys > MAX_POINTS {
+            return Ok(None);
+        }
+        let limit = row_limit(bound, args);
+        if keys <= 1 || (lookup.ordered && limit.is_some()) {
+            return Ok(Some(lookup));
+        }
+        let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
+        let scan = table.row_count()? as f64 * ROW;
+        let scan = total_cost(scan, limit, sorted, self.list[0].ordered);
+        let keyed = total_cost(keys as f64 * LOOKUP, limit, sorted, lookup.ordered);
+        Ok((keyed < scan).then_some(lookup))
+    }
+}
+
+/// The rows that the limit of `bound` and its offset need, if it has one.
+fn row_limit(bound: &BoundQuery, args: &[Arg]) -> Option<u64> {
+    let BoundOutput::Rows {
+        count: Some(c),
+        offset,
+        ..
+    } = &bound.output
+    else {
+        return None;
+    };
+    let value = |p: usize| match &args[p] {
+        Arg::Scalar(Value::U64(v)) => *v,
+        _ => 0,
+    };
+    Some(value(*c).saturating_add(offset.map_or(0, value)))
+}
+
+/// The cost of a candidate that costs `read` to read whole: less when a limit stops it, and more when its rows have to be
+/// `sorted` and it does not give them `ordered`.
+fn total_cost(read: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
+    let read = match limit {
+        Some(l) if ordered || !sorted => read.min(l as f64 * LOOKUP + LOOKUP),
+        _ => read,
+    };
+    if sorted && !ordered {
+        read + read * SORT * read.max(2.0).log2()
+    } else {
+        read
+    }
 }
 
 /// The leaves of the top-level conjunction of a predicate.
@@ -579,7 +660,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
     let first_keyed = list
         .iter()
         .position(|c| matches!(c.access, Access::Keyed(_)));
-    let point = first_keyed.and_then(|at| point_lookup(bound, leaves.len(), at, &list[at]));
+    let lookup = first_keyed.and_then(|at| key_lookup(bound, &list, at));
     let unlimited = matches!(
         &bound.output,
         BoundOutput::Rows { count: None, .. } | BoundOutput::Aggregate(_)
@@ -596,7 +677,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         primary: key_columns(bound, schema, None),
         leaves: leaves.len(),
         first_keyed,
-        point,
+        lookup,
         covered,
     }
 }
@@ -1116,20 +1197,7 @@ pub(crate) fn choose(
     explain: bool,
 ) -> Result<Chosen> {
     let kinds = &bound.kinds;
-    let limit = match &bound.output {
-        BoundOutput::Rows {
-            count: Some(c),
-            offset,
-            ..
-        } => {
-            let value = |p: usize| match &args[p] {
-                Arg::Scalar(Value::U64(v)) => *v,
-                _ => 0,
-            };
-            Some(value(*c).saturating_add(offset.map_or(0, value)))
-        }
-        _ => None,
-    };
+    let limit = row_limit(bound, args);
     let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
     // Whether the keyed candidate `c`, with these ranges, is certainly the best: no row, one row by its primary key or
     // at most one by a unique index's key that parameters fix (a null one gives no range), or the rows of the limit
@@ -1272,18 +1340,7 @@ pub(crate) fn choose(
                                     )?
                                 }
                             };
-                            let read = match limit {
-                                Some(l) if c.ordered || !sorted => {
-                                    read.min(l as f64 * LOOKUP + LOOKUP)
-                                }
-                                _ => read,
-                            };
-                            let sort = if sorted && !c.ordered {
-                                read * SORT * read.max(2.0).log2()
-                            } else {
-                                0.0
-                            };
-                            read + sort
+                            total_cost(read, limit, sorted, c.ordered)
                         }
                     };
                     options[i].0 = Some(cost);

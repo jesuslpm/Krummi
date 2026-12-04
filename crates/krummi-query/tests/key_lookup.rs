@@ -1,6 +1,7 @@
-//! A query whose filter is an equality on every column of the primary key looks its row up without the general path of
-//! the keyed reads (S2 and S5 of the queries-specialized execution). Nothing of it shows: each execution here gives what
-//! the same path gives when the test hook forces it, which always takes the general one.
+//! A query whose filter is an equality on every column of the primary key, or a list of values of its only column, looks
+//! its rows up without the general path of the keyed reads (S2, S3 and S5 of the queries-specialized execution). Nothing
+//! of it shows: each execution here chooses the path that the planner chooses, and gives what that path gives when the
+//! test hook forces it, which always takes the general one.
 
 mod support;
 
@@ -12,19 +13,22 @@ use support::{numbers, s};
 
 const BY_ID: &str = r#"{"krummi":"query/1","table":"t","params":[{"type":"i64"}],"root":{"op":"filter","predicate":{"op":"eq","col":"id","value":{"param":0}},"input":{"op":"scan"}}}"#;
 
-/// The execution of `statement` as a program asks for it, and by the primary key's path forced by the test hook.
+/// The path that an execution of `statement` reads, which must be the one the planner chooses.
+fn path(statement: &Statement, tx: &dyn QueryTx, args: &Args) -> (usize, String) {
+    let considered = statement.considered(tx, args).unwrap();
+    let at = considered.iter().position(|c| c.chosen).unwrap();
+    assert_eq!(statement.chosen_position(tx, args).unwrap(), Some(at));
+    (at, considered[at].description.clone())
+}
+
+/// The execution of `statement` as a program asks for it, and by the same path forced by the test hook.
 fn both<'t>(
     statement: &Statement,
     tx: &'t dyn QueryTx,
     args: &Args,
     options: &ExecuteOptions,
 ) -> [Cursor<'t>; 2] {
-    let considered = statement.considered(tx, args).unwrap();
-    let at = (considered
-        .iter()
-        .position(|c| c.description == "primary key"))
-    .unwrap();
-    assert_eq!(statement.chosen_position(tx, args).unwrap(), Some(at));
+    let (at, _) = path(statement, tx, args);
     [
         statement.execute(tx, args, options).unwrap(),
         statement
@@ -290,5 +294,210 @@ fn the_limits_the_cancellation_and_the_errors_show_in_the_same_reads() {
         cancel.cancel();
         assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Cancelled);
         assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Misuse);
+    }
+}
+
+/// The query of the rows whose `id` is in a list, with `root` in the place of `FILTER` and more parameters.
+fn listed(tx: &dyn QueryTx, params: &str, root: &str) -> Statement {
+    let filter = r#"{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}"#;
+    let root = root.replace("FILTER", filter);
+    let doc = format!(
+        r#"{{"krummi":"query/1","table":"t","params":[{{"type":"list","element":{{"type":"i64"}}}}{params}],"root":{root}}}"#
+    );
+    krummi_query::prepare(tx, doc).unwrap()
+}
+
+fn with_list(statement: &Statement, list: Option<&[i64]>, more: &[Value<'static>]) -> Args {
+    let mut args = statement.args();
+    let list = list.map(|l| l.iter().map(|id| Value::I64(*id)).collect());
+    args.set_list(0, list).unwrap();
+    for (at, value) in more.iter().enumerate() {
+        args.set(at + 1, value.clone()).unwrap();
+    }
+    args
+}
+
+fn ids(rows: Vec<Vec<Value<'static>>>) -> Vec<i64> {
+    let id = |row: Vec<Value<'static>>| match row[0] {
+        Value::I64(id) => id,
+        _ => panic!("an id: {row:?}"),
+    };
+    rows.into_iter().map(id).collect()
+}
+
+#[test]
+fn a_list_of_keys_gives_its_rows_once_each() {
+    let store = numbers(1_000);
+    let options = ExecuteOptions::default();
+    let check = |tx: &dyn QueryTx, list: Option<&[i64]>, wanted: &[i64]| {
+        let statement = listed(tx, "", "FILTER");
+        let args = with_list(&statement, list, &[]);
+        assert_eq!(path(&statement, tx, &args).1, "primary key", "{list:?}");
+        assert_eq!(
+            ids(same(&statement, tx, &args, &options)),
+            wanted,
+            "{list:?}"
+        );
+    };
+    let read = store.read().unwrap();
+    // Out of order, repeated and without a row.
+    check(
+        &read,
+        Some(&[40, 3, 1_000, 17, 3, -1, 999, 40]),
+        &[3, 17, 40, 999],
+    );
+    check(&read, Some(&[7]), &[7]);
+    check(&read, Some(&[7, 7]), &[7]);
+    check(&read, Some(&[5_000, 6_000]), &[]);
+    check(&read, Some(&[]), &[]);
+    check(&read, None, &[]);
+    drop(read);
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    write.delete_row(&table, &[Value::I64(3)]).unwrap();
+    let row = [("id", Value::I64(1_000)), ("n", Value::I32(0))];
+    write.insert_row(&table, &row).unwrap();
+    check(&write, Some(&[1_000, 3, 4]), &[4, 1_000]);
+}
+
+#[test]
+fn a_list_of_keys_competes_with_the_full_scan() {
+    let options = ExecuteOptions::default();
+    for rows in [0, 1, 7, 8, 9, 20, 400] {
+        let store = numbers(rows);
+        let read = store.read().unwrap();
+        let mut paths = Vec::new();
+        for root in [
+            "FILTER",
+            r#"{"op":"sort","keys":[{"col":"id"}],"input":FILTER}"#,
+            r#"{"op":"sort","keys":[{"col":"id","desc":true}],"input":FILTER}"#,
+            r#"{"op":"sort","keys":[{"col":"name"},{"col":"id"}],"input":FILTER}"#,
+        ] {
+            let statement = listed(&read, "", root);
+            for keys in [1, 2, 3, 5, 50, 100, 101] {
+                let list: Vec<i64> = (0..keys).map(|i| (i * 7) % 400).collect();
+                let args = with_list(&statement, Some(&list), &[]);
+                paths.push(path(&statement, &read, &args).1);
+                let mut got = ids(same(&statement, &read, &args, &options));
+                got.sort_unstable();
+                let mut wanted = list;
+                wanted.retain(|id| *id < rows);
+                wanted.sort_unstable();
+                assert_eq!(got, wanted, "{rows} rows, {keys} keys, {root}");
+            }
+        }
+        let some = |path: &str| paths.iter().any(|p| p.starts_with(path));
+        assert!(
+            some("primary key") && some("full scan"),
+            "{rows}: {paths:?}"
+        );
+    }
+}
+
+#[test]
+fn a_limit_and_an_offset_apply_to_the_rows_of_a_list() {
+    let store = numbers(1_000);
+    let read = store.read().unwrap();
+    let options = ExecuteOptions::default();
+    let list = [40, 3, 5_000, 17, 999, 8];
+    for (order, sorted) in [
+        ("FILTER", false),
+        (
+            r#"{"op":"sort","keys":[{"col":"id"}],"input":FILTER}"#,
+            true,
+        ),
+    ] {
+        let root = format!(
+            r#"{{"op":"limit","count":{{"param":1}},"offset":{{"param":2}},"input":{order}}}"#
+        );
+        let statement = listed(&read, r#",{"type":"u64"},{"type":"u64"}"#, &root);
+        for count in 0..7 {
+            for offset in 0..7 {
+                let more = [Value::U64(count), Value::U64(offset)];
+                let args = with_list(&statement, Some(&list), &more);
+                let got = ids(same(&statement, &read, &args, &options));
+                let all = [3, 8, 17, 40, 999].into_iter();
+                let wanted: Vec<i64> = all.skip(offset as usize).take(count as usize).collect();
+                if sorted {
+                    assert_eq!(got, wanted, "limit {count} offset {offset}");
+                } else {
+                    assert_eq!(got.len(), wanted.len(), "limit {count} offset {offset}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_list_of_another_type_or_with_more_filter_gives_the_same_rows() {
+    let store = numbers(1_000);
+    let read = store.read().unwrap();
+    let options = ExecuteOptions::default();
+    let other = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"u64"}}],"root":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let mut values = other.args();
+    let list = [u64::MAX, 8, 3].map(Value::U64).to_vec();
+    values.set_list(0, Some(list)).unwrap();
+    assert_eq!(ids(same(&other, &read, &values, &options)), [3, 8]);
+    let more = listed(
+        &read,
+        r#",{"type":"i32"}"#,
+        r#"{"op":"filter","predicate":{"op":"and","args":[{"op":"in","col":"id","values":{"param":0}},{"op":"eq","col":"n","value":{"param":1}}]},"input":{"op":"scan"}}"#,
+    );
+    let args = with_list(&more, Some(&[13, 3, 4]), &[Value::I32(3)]);
+    assert_eq!(ids(same(&more, &read, &args, &options)), [3, 13]);
+}
+
+#[test]
+fn the_limits_the_cancellation_and_the_errors_of_a_list_show_in_the_same_reads() {
+    let store = numbers(1_000);
+    let read = store.read().unwrap();
+    let statement = listed(&read, "", "FILTER");
+    let args = with_list(&statement, Some(&[1, 2, 5_000, 3, 4]), &[]);
+    for rows_examined in 0..6 {
+        let options = ExecuteOptions {
+            limits: ExecutionLimits {
+                rows_examined: Some(rows_examined),
+                ..ExecutionLimits::default()
+            },
+            ..ExecuteOptions::default()
+        };
+        let got = same(&statement, &read, &args, &options);
+        assert_eq!(got.len() as u64, rows_examined.min(4));
+    }
+    let long: Vec<i64> = (0..200).collect();
+    let small = ExecuteOptions {
+        limits: ExecutionLimits {
+            in_list: Some(199),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let error = (statement.execute(&read, &with_list(&statement, Some(&long), &[]), &small)).err();
+    assert_eq!(error.unwrap().kind(), ErrorKind::LimitExceeded);
+    for fail_at in 1..5 {
+        let [direct, general] = &mut both(&statement, &read, &args, &ExecuteOptions::default());
+        let direct = testing::with_store_error_at(fail_at, || reads(direct));
+        assert_eq!(
+            direct,
+            testing::with_store_error_at(fail_at, || reads(general))
+        );
+        assert_eq!(direct[fail_at as usize - 1].0, Err(ErrorKind::Io));
+    }
+    for at in 0..2 {
+        let cancel = CancelToken::new();
+        let options = ExecuteOptions {
+            cancel: Some(cancel.clone()),
+            ..ExecuteOptions::default()
+        };
+        let cursor = &mut both(&statement, &read, &args, &options)[at];
+        for _ in 0..4 {
+            assert!(cursor.next().unwrap().is_some());
+        }
+        cancel.cancel();
+        assert_eq!(cursor.next().err().unwrap().kind(), ErrorKind::Cancelled);
     }
 }

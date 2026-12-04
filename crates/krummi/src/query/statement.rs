@@ -400,7 +400,13 @@ impl Statement {
                 in_values[*slot] = Some(normalize_list(&bound.columns[*col].kind, list.clone()));
             }
         }
-        let kept: Vec<Arg> = (0..args.values.len()).map(|p| values(p).clone()).collect();
+        // The execution reads its lists in `in_values`.
+        let kept: Vec<Arg> = (0..args.values.len())
+            .map(|p| match values(p) {
+                Arg::Scalar(value) => Arg::Scalar(value.clone()),
+                Arg::List(_) => Arg::List(None),
+            })
+            .collect();
         let control = Control::new(
             deadline,
             budgets,
@@ -412,13 +418,15 @@ impl Statement {
         } else {
             None
         };
-        // A lookup by the primary key has nothing to choose; the test hooks take the general path.
-        let point = compiled
-            .candidates
-            .point
-            .as_ref()
-            .filter(|_| forced.is_none() && !explain);
-        let mut chosen = if row_count.is_some() || point.is_some() {
+        // A lookup by the primary key needs no general choice; the test hooks make it.
+        let lookup = if forced.is_some() || explain {
+            None
+        } else {
+            (compiled.candidates)
+                .lookup(bound, &*table, &kept, &in_values)
+                .map_err(|e| control.store_error(e))?
+        };
+        let mut chosen = if row_count.is_some() || lookup.is_some() {
             None
         } else {
             let samples = tx.samples();
@@ -450,11 +458,11 @@ impl Statement {
             .as_mut()
             .map(|c| std::mem::take(&mut c.considered))
             .unwrap_or_default();
-        let at = point.map(|p| p.at).or(chosen.as_ref().map(|c| c.at));
+        let at = lookup.map(|l| l.at).or(chosen.as_ref().map(|c| c.at));
         let table_columns = || Columns::Table(Arc::clone(&compiled.rows));
-        let (rows, columns, ordered, filter) = match (point, chosen) {
-            (Some(point), _) => (
-                RowsFrom::Point(Arc::clone(&point.key)),
+        let (rows, columns, ordered, filter) = match (lookup, chosen) {
+            (Some(lookup), _) => (
+                RowsFrom::Keys(lookup.keys.clone()),
                 table_columns(),
                 true,
                 false,
