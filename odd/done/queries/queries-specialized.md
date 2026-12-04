@@ -74,15 +74,15 @@ planner's costs (queued apart); any change of the API.
   `ee8df98b`, rotated (`work/specialized/lists.tsv`), rows/s: 1 key 318,490 → 407,855 (1.281; A/A 1.008), 10 keys 292,037 →
   621,097 (**2.127**; 0.994), 100 keys 281,731 → 675,448 (**2.397**; 1.008), each better in 5 of 5. W33 468,300 → 454,275
   (0.970, better in 0 of 5; A/A 0.983): T2 costs W33 a little of what T1 gave it.
-- **L10 (Codex, round 1).** [Report](../../docs/reviews/queries-specialized/2026-12-04-code.md) of `1be012bf..6e25051f`:
+- **L10 (Codex, round 1).** [Report](../../../docs/reviews/queries-specialized/2026-12-04-code.md) of `1be012bf..6e25051f`:
   `findings`, R1 (major, a key of many columns past the maximum made the lookup fail) and R2 (major, a list ignored a budget
   of planning of zero), both reproduced with a failing test and fixed in `6fc0126b`
-  ([resolutions](../../docs/reviews/queries-specialized/2026-12-04-code-resolutions.md)). `krummi-query` 145 passed.
+  ([resolutions](../../../docs/reviews/queries-specialized/2026-12-04-code-resolutions.md)). `krummi-query` 145 passed.
 - **L11 (N11, Kubuntu).** `work/runner/20261204T124212.579Z-29ed3d3e4662-run`, base `1be012bf` against `29ed3d3e` (before the
   Codex fixes). Ten rounds: W33 945.4 → 817.3 ns/op (**1.157**), W34 72.8 → 72.5 (1.004), W35 589.6 → 586.1 (1.006), no round
   slower than the base's slowest. One round of every load, more than 3 % apart besides W33: W1 1.047, W4 0.957, W10 1.055,
   W11 1.037; none runs `crate::query`. Ten rounds of those four and of W33 to W35 with the final code are running.
 - **L12 (last reviews).** Suite at `6fc0126b`: 1563 passed, 0 failed, 38 ignored. RDD of `36e3861b` to the logs of `6fc0126b`,
   lenses reliability and resilience: approved, no findings, lineage `review-9692d96f0ef9369c`, acknowledged. Codex, round 2
-  ([report](../../docs/reviews/queries-specialized/2026-12-04-code-02.md)) of `6e25051f..c2b1279b`: `approved`, R1 and R2
+  ([report](../../../docs/reviews/queries-specialized/2026-12-04-code-02.md)) of `6e25051f..c2b1279b`: `approved`, R1 and R2
   verified resolved.

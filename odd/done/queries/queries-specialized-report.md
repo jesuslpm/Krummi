@@ -59,9 +59,9 @@ Datos: `work/runner/20261204T115016.310Z-174e1b4ee209-run`, `work/runner/2026120
 | `33c6db42..36e3861b` | reliability, resilience, readability | aprobada | **WARNING R4-001 y R3-001:** sin pruebas de claves de longitud variable; el camino nuevo no las acepta y ahora una prueba lo fija (`ee8df98b`). **SUGGESTION R2-001:** la elección repite reglas del planificador sin decirlo; comentado en los dos lugares (`ee8df98b`). | `review-df312bff199009ff` |
 | `36e3861b..35a47f18` | reliability, resilience | aprobada | ninguno | `review-9692d96f0ef9369c` |
 
-**Codex:** [primera ronda](../../docs/reviews/queries-specialized/2026-12-04-code.md),
-[segunda](../../docs/reviews/queries-specialized/2026-12-04-code-02.md) y
-[resoluciones](../../docs/reviews/queries-specialized/2026-12-04-code-resolutions.md).
+**Codex:** [primera ronda](../../../docs/reviews/queries-specialized/2026-12-04-code.md),
+[segunda](../../../docs/reviews/queries-specialized/2026-12-04-code-02.md) y
+[resoluciones](../../../docs/reviews/queries-specialized/2026-12-04-code-resolutions.md).
 
 ## Tiempo
 
