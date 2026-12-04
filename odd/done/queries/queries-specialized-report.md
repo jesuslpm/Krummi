@@ -157,8 +157,10 @@ los errores. Las consultas que no encajan exactamente en estas dos formas siguen
 
 ## Pendiente (no bloquea)
 
-- **Diez rondas en Kubuntu con el código final** de W33 a W35 y de W1, W4, W10 y W11, las cuatro cargas sin consultas que se
-  apartaron más de un 3 % en la pasada única (1,047, 0,957, 1,055 y 1,037). Están corriendo.
+- **Resuelto después del cierre: las diez rondas en Kubuntu con el código final**
+  (`work/runner/20261204T133700.104Z-9c69bfa3ffc9-run`), rama ÷ base en operaciones por segundo: W33 **1,133**, W34 1,027 y W35
+  1,011, sin ninguna ronda más lenta que la peor de la base. Las cuatro cargas sin consultas que se apartaron más de un 3 % en la
+  pasada única: W1 0,979, W4 0,969, W10 0,987 y W11 0,988. W4 queda un 3,1 % por debajo sin que su código haya cambiado.
 - **W33 sigue por debajo del 0,80 de CU22**, como antes (K13).
 
 **Riesgo:** none. No cambia la API ni un contrato, y las pruebas comparan el camino nuevo con el general.
