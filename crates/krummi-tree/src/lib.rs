@@ -484,6 +484,61 @@ pub fn get<'t, S: PageSource + ?Sized>(
     Ok(get_located(tx, root, key)?.map(|(value, _)| value))
 }
 
+/// The leaf where [`get_near`] looked its last key up, and how often the leaf served the lookups before: one for each
+/// tree and snapshot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Near<'t> {
+    leaf: &'t [u8],
+    /// The place after the last key found.
+    next: usize,
+    /// How many lookups walk the tree before one tries `leaf` again.
+    wait: u8,
+    /// The `wait` of the next miss.
+    back_off: u8,
+}
+
+/// As [`get`], for many lookups of one tree in one snapshot: a key on the leaf of the one before, kept in `near`, is
+/// found without walking the tree. A single miss, as when keys in order pass to the next leaf, changes nothing; after
+/// more in a row, 1, 3, 7 and up to 63 lookups walk the tree before one tries the leaf again, so that keys in no order
+/// hardly pay for it.
+#[inline]
+pub fn get_near<'t, S: PageSource + ?Sized>(
+    tx: &'t S,
+    root: u64,
+    key: &[u8],
+    near: &mut Near<'t>,
+) -> Result<Option<&'t [u8]>> {
+    if near.wait > 0 {
+        near.wait -= 1;
+    } else if !near.leaf.is_empty() {
+        let (leaf, count) = (near.leaf, node::count(near.leaf));
+        let found = if near.next < count && node::key(leaf, near.next) == key {
+            Some(Ok(near.next))
+        } else if count > 0 && node::key(leaf, 0) <= key && key <= node::key(leaf, count - 1) {
+            Some(node::search(leaf, key))
+        } else {
+            None
+        };
+        if let Some(found) = found {
+            near.back_off = 0;
+            let Ok(index) = found else {
+                return Ok(None);
+            };
+            near.next = index + 1;
+            return Ok(Some(resolve(tx, node::value(leaf, index))?));
+        }
+        near.wait = near.back_off;
+        near.back_off = (near.back_off * 2 + 1).min(63);
+    }
+    let (_, leaf) = descend(tx, root, key)?;
+    near.leaf = leaf;
+    let Ok(index) = node::search(leaf, key) else {
+        return Ok(None);
+    };
+    near.next = index + 1;
+    Ok(Some(resolve(tx, node::value(leaf, index))?))
+}
+
 /// Where a value of a tree is on its leaf, as [`get_located`] found it: the leaf's page and the entry's place in it.
 /// It stays right in the write transaction that found it until that transaction changes the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

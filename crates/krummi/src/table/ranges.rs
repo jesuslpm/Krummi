@@ -87,6 +87,8 @@ pub(super) struct Scan<'t, S: PageSource + ?Sized, L: Locate> {
     failed: bool,
     /// How the scan reaches the row of each entry.
     locator: L,
+    /// The leaf of the rows tree where `locator` read the last row.
+    near: krummi_tree::Near<'t>,
 }
 
 /// How a scan of rows reaches the row of each entry of the tree it scans.
@@ -101,6 +103,7 @@ pub(super) trait Locate {
         tx: &'t S,
         rows_root: u64,
         entry: (&'t [u8], &'t [u8]),
+        near: &mut krummi_tree::Near<'t>,
     ) -> Result<(&'t [u8], &'t [u8])>;
 }
 
@@ -119,6 +122,7 @@ impl Locate for PrimaryKey {
         _: &'t S,
         _: u64,
         entry: (&'t [u8], &'t [u8]),
+        _: &mut krummi_tree::Near<'t>,
     ) -> Result<(&'t [u8], &'t [u8])> {
         Ok(entry)
     }
@@ -145,9 +149,10 @@ impl Locate for Through {
         tx: &'t S,
         rows_root: u64,
         entry: (&'t [u8], &'t [u8]),
+        near: &mut krummi_tree::Near<'t>,
     ) -> Result<(&'t [u8], &'t [u8])> {
         if let Some((_, primary)) = split_entry(&self.key, entry.0)
-            && let Some(row) = krummi_tree::get(tx, rows_root, primary)?
+            && let Some(row) = krummi_tree::get_near(tx, rows_root, primary, near)?
         {
             return Ok((primary, row));
         }
@@ -177,6 +182,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
             versions: Versions::default(),
             failed: false,
             locator,
+            near: krummi_tree::Near::default(),
         })
     }
 
@@ -201,7 +207,10 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
                 return Err(error);
             }
         };
-        let entry = match self.locator.locate(self.tx, self.rows_root, entry) {
+        let entry = match self
+            .locator
+            .locate(self.tx, self.rows_root, entry, &mut self.near)
+        {
             Ok(entry) => entry,
             Err(error) => {
                 self.failed = true;
@@ -232,7 +241,9 @@ impl<'t, S: PageSource + ?Sized, L: Locate> Scan<'t, S, L> {
         }
         // As in `lend`, the step's entry is matched before it is located, so no joined `Result` holds it.
         let row = match step(&mut self.entries)? {
-            Ok(entry) => self.locator.locate(self.tx, self.rows_root, entry),
+            Ok(entry) => self
+                .locator
+                .locate(self.tx, self.rows_root, entry, &mut self.near),
             Err(error) => Err(error),
         }
         .and_then(|(key, bytes)| {

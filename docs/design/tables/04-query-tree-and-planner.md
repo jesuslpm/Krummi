@@ -187,6 +187,8 @@ cost(path) = pages_read * page_cost
 
 *Annotation of 2026-12-04 (calibration measured with the example `planner_crossover` of the benchmark): the planner works in units of a row read in sequence: `ROW` 1, `ENTRY` 0.5 (an index entry), `LOOKUP` 4 (a key looked up, or the start of a range) and, new, `FETCH` 13.5 (the row of each entry of an index that does not cover the query, which used to cost `LOOKUP`). The planner leaves such an index near 7 % of the rows instead of 22 %. With a table of 1,000,000 rows in memory the index stops paying at 4-5 % of the rows when its order is not the table's and at 11-12 % when it is; with rows of 1,500 bytes of text instead of 75, at 7 % and 15 %. The planner knows neither the order nor the size of the rows, nor whether the pages are in memory; with the files out of it, the index without order already loses at 0.1 % of the rows. The rows that a limit needs cost the same as those of the index.*
 
+*Annotation of 2026-12-04 (the last leaf of the table): a scan of rows through an index keeps the leaf of the table where it read the last row, and reads the next one there when it has it, without walking the tree; after several misses in a row it tries the leaf only now and then. In memory on Windows, with 1,000,000 rows, the row of an index in the order of the table went from 475 to 137 ns with 75 bytes of text and from 700 to 400 ns with 1,500, and that of an index in another order did not change. An index in the order of the table now beats the whole table in every fraction measured, up to 25 % of the rows, while `FETCH` still leaves it near 7 %: telling the two apart is pending.*
+
 ### Plan caching per shape
 
 1. Key: shape hash (plus table schema version and index set version, so DDL invalidates plans).

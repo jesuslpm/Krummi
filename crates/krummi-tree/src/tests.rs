@@ -1217,3 +1217,47 @@ fn the_last_leaf_is_reported_when_the_merge_does_not_fit() {
     assert!(underfull_reported > 10, "{underfull_reported}");
     validate(&tx, root, None, None, true);
 }
+
+/// `get_near` gives what `get` does whatever the order of the keys, present or not, with values on and off their leaf:
+/// in their order and back, at random, and in short runs that start anywhere, as through indexes of one or the other
+/// order.
+#[test]
+fn a_lookup_near_the_last_one_gives_what_any_other_does() {
+    let mut rng = Rng(34);
+    let engine = temporary();
+    let mut tx = engine.write(None).unwrap();
+    let mut root = create(&mut tx).unwrap();
+    let empty = create(&mut tx).unwrap();
+    let mut keys = Vec::new();
+    for _ in 0..3_000 {
+        let key = rng.key();
+        // Half of the keys are not in the tree.
+        if rng.below(2) == 0 {
+            root = set(&mut tx, root, &key, &rng.value()).unwrap().root;
+        }
+        keys.push(key);
+    }
+    tx.commit().unwrap();
+    keys.sort();
+    let read = engine.read().unwrap();
+    assert!(height(&read, root) > 1);
+    let near = &mut Near::default();
+    let mut check = |key: &[u8]| {
+        let found = get_near(&read, root, key, near).unwrap();
+        assert_eq!(found, get(&read, root, key).unwrap(), "{key:?}");
+    };
+    keys.iter().for_each(|key| check(key));
+    keys.iter().rev().for_each(|key| check(key));
+    for _ in 0..3_000 {
+        let start = rng.below(keys.len() as u64) as usize;
+        let run = match rng.below(4) {
+            0 => 1 + rng.below(40) as usize,
+            _ => 1,
+        };
+        keys[start..].iter().take(run).for_each(|key| check(key));
+    }
+    let near = &mut Near::default();
+    for key in &keys[..3] {
+        assert_eq!(get_near(&read, empty, key, near).unwrap(), None);
+    }
+}

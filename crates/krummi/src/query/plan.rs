@@ -1092,10 +1092,10 @@ const ROW: f64 = 1.0;
 const ENTRY: f64 = 0.5;
 const LOOKUP: f64 = 4.0;
 /// The row of each entry of an index that does not cover the query. Measured with the example `planner_crossover` of the
-/// benchmark: with the pages in memory, an entry and its row cost about 10 rows read in sequence when the index follows
-/// the order of the table and about 25 when it does not. The planner does not tell the two apart, so it stops using the
-/// index near 7 % of the rows, between both crossovers (about 11 % and 4.5 %). Rows with 1,500 bytes of text instead of
-/// 75 raise them only to about 15 % and 7 %.
+/// benchmark, with the pages in memory: an entry and its row cost about 25 rows read in sequence when the index does not
+/// follow the order of the table, which stops paying near 4.5 % of the rows, and about 3 when it does, since the scan
+/// keeps the last leaf of the table, which still pays at 25 %. The planner does not tell the two apart: this stops using
+/// any index near 7 % of the rows.
 const FETCH: f64 = 13.5;
 const SORT: f64 = 0.05;
 

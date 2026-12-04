@@ -20,8 +20,8 @@ use super::malformed_tests::{
 use super::schema::version_key;
 use crate::table::value::{ColumnType, Value};
 use crate::{
-    Column, Direction, ErrorKind, IndexDefinition, IndexEntry, IndexKey, IndexMode, Nulls, Store,
-    StoreOptions, TableMode, WriteTransaction,
+    Column, Direction, ErrorKind, IndexDefinition, IndexEntry, IndexKey, IndexMode, Nulls, Schema,
+    Store, StoreOptions, TableMode, WriteTransaction,
 };
 
 /// The index on `n` of [`texts`].
@@ -681,4 +681,59 @@ fn a_collated_column_keeps_its_original_text_once() {
     assert_eq!(layout.original(2, &value), None);
     assert_eq!(layout.original(0, &[0xFF, 0xFF, 0xFF]), Some(None));
     write.abort();
+}
+
+/// The rows of an index in the order of the table are read without walking the table's tree for each: their scan reads
+/// each leaf of both trees about once, from either end, in a read and in a write, while through an index in another
+/// order it goes on reading several pages for each row.
+#[test]
+fn a_scan_of_rows_in_the_order_of_the_table_reads_each_of_its_leaves_once() {
+    const ROWS: i64 = 5_000;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("seq", ColumnType::I64).not_null(),
+            Column::new("rnd", ColumnType::I64).not_null(),
+            Column::new("text", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let text = "x".repeat(100);
+    let store = store_with(
+        &schema,
+        (0..ROWS).map(|id| {
+            vec![
+                ("id", Value::I64(id)),
+                ("seq", Value::I64(id)),
+                ("rnd", Value::I64(id * 1_777 % ROWS)),
+                ("text", Value::String(text.clone().into())),
+            ]
+        }),
+    );
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    for column in ["seq", "rnd"] {
+        let index = IndexDefinition::new(format!("ix_{column}"), vec![IndexKey::new(column)]);
+        (write.create_index(&table, &index, IndexMode::CreateNew)).unwrap();
+    }
+    write.commit().unwrap();
+    macro_rules! pages {
+        ($tx:ident, $index:literal) => {{
+            let table = $tx.open_table("t").unwrap();
+            let scan = || $tx.index_rows(&table, $index, &[], ..).unwrap();
+            let start = $tx.inner.pages_read();
+            assert_eq!(scan().map(Result::unwrap).count() as i64, ROWS);
+            let forward = $tx.inner.pages_read() - start;
+            assert_eq!(scan().rev().map(Result::unwrap).count() as i64, ROWS);
+            [forward, $tx.inner.pages_read() - start - forward]
+        }};
+    }
+    let read = store.read().unwrap();
+    let write = store.write().unwrap();
+    for pages in [pages!(read, "ix_seq"), pages!(write, "ix_seq")] {
+        assert!(pages.iter().all(|p| *p < ROWS as u64 / 10), "{pages:?}");
+    }
+    for pages in [pages!(read, "ix_rnd"), pages!(write, "ix_rnd")] {
+        assert!(pages.iter().all(|p| *p > ROWS as u64), "{pages:?}");
+    }
 }
