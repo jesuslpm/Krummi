@@ -14,6 +14,9 @@
 //! whole row with each `n` (`--solo estimada`), which `ix_n` does not cover, so that its planner estimates the paths
 //! at every execution: all the executions in one read, and with a new read for each (`--solo estimada-nueva`), so
 //! that each execution's first estimate is that of its transaction (EC9 of the shared statistics PRD).
+//!
+//! And, also without a direct reference, the whole rows of a list of keys (`id in ?`), in W26's order, with 1, 10 and 100
+//! keys in each execution (`--solo lista-1`, `lista-10` and `lista-100`): W26 and W33 read the same rows one by one.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -23,7 +26,7 @@ use krummi::{Store, StoreOptions};
 use krummi_bench::table_data::{self, ID_LEN, KeyKind};
 use krummi_bench::worker::tables;
 use krummi_bench::workload::{Load, Scale, params};
-use krummi_query::{ExecuteOptions, Statement};
+use krummi_query::{ExecuteOptions, Statement, Ulid};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -74,6 +77,49 @@ fn by_n(
     Ok(rows)
 }
 
+/// The query of the whole rows whose primary key is in the list of the parameter 0.
+const LISTED: &str = r#"{"krummi":"query/1","table":"table","params":[{"type":"list","element":{"type":"ulid"}}],"root":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}"#;
+
+/// The loads of [`LISTED`] and the keys of each execution.
+const LISTS: [(&str, usize); 3] = [("lista-1", 1), ("lista-10", 10), ("lista-100", 100)];
+
+/// The rows of `keys`, read in one transaction by executing `statement`, [`LISTED`], with each `size` of them, which must
+/// give one row for each. Its name finds its samples in a profile.
+#[inline(never)]
+fn by_list(
+    store: &Store,
+    statement: &Statement,
+    keys: &[[u8; ID_LEN]],
+    size: usize,
+) -> Result<u64> {
+    let tx = store.read().map_err(|e| e.to_string())?;
+    let id = statement.column::<Ulid>(0).map_err(|e| e.to_string())?;
+    let mut args = statement.args();
+    let mut rows = 0;
+    for list in keys.chunks(size) {
+        let values = list.iter().map(|key| Value::Ulid(Ulid(*key))).collect();
+        args.set_list(0, Some(values)).map_err(|e| e.to_string())?;
+        let mut cursor = statement
+            .execute(&tx, &args, &ExecuteOptions::default())
+            .map_err(|e| e.to_string())?;
+        let before = rows;
+        while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
+            // One key alone says which row it is; the rows of a list come in no promised order.
+            if size == 1 && row.get(&id) != Some(Ulid(list[0])) {
+                return Err("la lista no dio la fila de su clave".into());
+            }
+            rows += u64::from(row.get(&id).is_some());
+        }
+        if rows - before != list.len() as u64 {
+            return Err(format!(
+                "una lista de {} claves dio otras filas",
+                list.len()
+            ));
+        }
+    }
+    Ok(rows)
+}
+
 /// The best of `runs` timings of `f`, in seconds.
 fn best(runs: usize, mut f: impl FnMut() -> Result<u64>) -> Result<(f64, u64)> {
     let mut seconds = f64::INFINITY;
@@ -104,6 +150,9 @@ fn main() -> Result<()> {
                     "cubierta",
                     "estimada",
                     "estimada-nueva",
+                    "lista-1",
+                    "lista-10",
+                    "lista-100",
                 ]
                 .contains(&load.as_str())
                 {
@@ -217,6 +266,20 @@ fn main() -> Result<()> {
         let (seconds, rows) = best(runs, || by_n(&store, load, &statement, &values, fresh))?;
         println!();
         println!("{name}: {:.0} filas/s", rows as f64 / seconds);
+    }
+    for (load, size) in LISTS {
+        if !wanted(load) {
+            continue;
+        }
+        let tx = store.read().map_err(|e| e.to_string())?;
+        let statement = krummi_query::prepare(&tx, LISTED).map_err(|e| e.to_string())?;
+        drop(tx);
+        let (seconds, rows) = best(runs, || by_list(&store, &statement, &keys, size))?;
+        println!();
+        println!(
+            "Consulta por lista de {size} claves (`id in ?`, la fila entera): {:.0} filas/s",
+            rows as f64 / seconds
+        );
     }
     drop((by_key, by_range, by_index));
     store.close().map_err(|e| e.to_string())
