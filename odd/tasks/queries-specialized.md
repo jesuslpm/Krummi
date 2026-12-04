@@ -74,3 +74,7 @@ planner's costs (queued apart); any change of the API.
   `ee8df98b`, rotated (`work/specialized/lists.tsv`), rows/s: 1 key 318,490 → 407,855 (1.281; A/A 1.008), 10 keys 292,037 →
   621,097 (**2.127**; 0.994), 100 keys 281,731 → 675,448 (**2.397**; 1.008), each better in 5 of 5. W33 468,300 → 454,275
   (0.970, better in 0 of 5; A/A 0.983): T2 costs W33 a little of what T1 gave it.
+- **L10 (Codex, round 1).** [Report](../../docs/reviews/queries-specialized/2026-12-04-code.md) of `1be012bf..6e25051f`:
+  `findings`, R1 (major, a key of many columns past the maximum made the lookup fail) and R2 (major, a list ignored a budget
+  of planning of zero), both reproduced with a failing test and fixed in `6fc0126b`
+  ([resolutions](../../docs/reviews/queries-specialized/2026-12-04-code-resolutions.md)). `krummi-query` 145 passed.
