@@ -17,7 +17,7 @@ use crate::{Error, Result};
 
 use super::access::{QueryTx, TableAccess};
 use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
-use super::cursor::{Cursor, Execution};
+use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
 use super::limits::{
     ExecuteOptions, ExecutionBudgets, ExecutionLimits, PrepareLimits, QueryLimits, exceeded, names,
@@ -412,10 +412,16 @@ impl Statement {
         } else {
             None
         };
-        let samples = tx.samples();
-        let mut chosen = if row_count.is_some() {
+        // A lookup by the primary key has nothing to choose; the test hooks take the general path.
+        let point = compiled
+            .candidates
+            .point
+            .as_ref()
+            .filter(|_| forced.is_none() && !explain);
+        let mut chosen = if row_count.is_some() || point.is_some() {
             None
         } else {
+            let samples = tx.samples();
             let mut planning = Planning {
                 work: 0,
                 budget: self.planning,
@@ -444,9 +450,16 @@ impl Statement {
             .as_mut()
             .map(|c| std::mem::take(&mut c.considered))
             .unwrap_or_default();
-        let at = chosen.as_ref().map(|c| c.at);
-        let (source, columns, ordered, filter) = match chosen {
-            Some(chosen) => {
+        let at = point.map(|p| p.at).or(chosen.as_ref().map(|c| c.at));
+        let table_columns = || Columns::Table(Arc::clone(&compiled.rows));
+        let (rows, columns, ordered, filter) = match (point, chosen) {
+            (Some(point), _) => (
+                RowsFrom::Point(Arc::clone(&point.key)),
+                table_columns(),
+                true,
+                false,
+            ),
+            (None, Some(chosen)) => {
                 let (ordered, filter) = (chosen.ordered, chosen.filter);
                 let (source, columns) = source(
                     chosen,
@@ -454,11 +467,11 @@ impl Statement {
                     Rc::clone(&table),
                     &compiled.rows,
                 );
-                (source, columns, ordered, filter)
+                (RowsFrom::Source(source), columns, ordered, filter)
             }
-            None => (
-                empty_source(),
-                Columns::Table(Arc::clone(&compiled.rows)),
+            (None, None) => (
+                RowsFrom::Source(empty_source()),
+                table_columns(),
                 true,
                 true,
             ),
@@ -469,7 +482,7 @@ impl Statement {
             bound: Arc::clone(bound),
             args: kept,
             lists: in_values,
-            source,
+            rows,
             columns,
             ordered,
             filter,

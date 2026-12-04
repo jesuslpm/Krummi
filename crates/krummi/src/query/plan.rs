@@ -30,7 +30,7 @@ use super::access::{Entries, Rows, TableAccess};
 use super::bind::{Bound as BoundQuery, BoundOutput, Pred};
 use super::compare::{ColumnKind, compare, integer};
 use super::exec::{Arg, Columns, Control, RawRow};
-use super::model::{AggregateFn, CmpOp};
+use super::model::{AggregateFn, CmpOp, ParamType, ScalarType};
 
 /// The most bytes of a key or of a prefix with its bound (E18, IX9).
 const MAX_KEY: usize = 2048;
@@ -178,10 +178,79 @@ pub(crate) struct Candidates {
     leaves: usize,
     /// The position of the first keyed candidate, the first one [`choose`] may find certainly the best.
     first_keyed: Option<usize>,
+    /// The lookup that answers the query, when it is one by the primary key.
+    pub point: Option<PointLookup>,
     /// Whether the candidates are the full scan and the entries of an index, with nothing to sort and no limit: the
     /// entries then cost less than the full scan for every value once the table has more than a few rows (see
     /// [`choose`]).
     covered: bool,
+}
+
+/// A query of rows whose filter is exactly an equality on each column of the primary key, with parameters of their types:
+/// it reads one row at most, by its key, whatever the values. [`choose`] would always choose its candidate, with one
+/// prefix and nothing left to filter, so its executions skip the choice, the ranges and the [`Source`] of a keyed path.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PointLookup {
+    /// The position of its candidate.
+    pub at: usize,
+    /// The parameter of each column of the key, in the key's order.
+    pub key: Arc<[usize]>,
+}
+
+/// Whether the values of a parameter of type `param`, which the column of type `column` takes (CU5), need no conversion:
+/// always but for an integer of another width.
+fn same_type(param: ParamType, column: &ColumnType) -> bool {
+    use ScalarType as S;
+    let ParamType::Scalar(param) = param else {
+        return false;
+    };
+    match column {
+        ColumnType::I8 => param == S::I8,
+        ColumnType::I16 => param == S::I16,
+        ColumnType::I32 => param == S::I32,
+        ColumnType::I64 => param == S::I64,
+        ColumnType::U8 => param == S::U8,
+        ColumnType::U16 => param == S::U16,
+        ColumnType::U32 => param == S::U32,
+        ColumnType::U64 => param == S::U64,
+        _ => true,
+    }
+}
+
+/// The lookup by the primary key that `bound` is, when its first keyed candidate, `candidate` at `at`, is one that
+/// needs no sort, no conversion of its values and no filter.
+fn point_lookup(
+    bound: &BoundQuery,
+    leaves: usize,
+    at: usize,
+    candidate: &Candidate,
+) -> Option<PointLookup> {
+    let Access::Keyed(k) = &candidate.access else {
+        return None;
+    };
+    let sorted = match &bound.output {
+        BoundOutput::Rows { sort, .. } => !sort.is_empty(),
+        BoundOutput::Aggregate(_) => return None,
+    };
+    if k.index.is_some() || k.prefix.len() != k.key.len() || k.consumed.len() != leaves {
+        return None;
+    }
+    if sorted && !candidate.ordered {
+        return None;
+    }
+    let param = |(point, (_, column)): (&Point, &(usize, KeyColumn))| match point {
+        Point::Param(p) if exact_order(&column.ty) && same_type(bound.params[*p], &column.ty) => {
+            Some(*p)
+        }
+        _ => None,
+    };
+    let key = k
+        .prefix
+        .iter()
+        .zip(&k.key)
+        .map(param)
+        .collect::<Option<_>>()?;
+    Some(PointLookup { at, key })
 }
 
 /// The leaves of the top-level conjunction of a predicate.
@@ -510,6 +579,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
     let first_keyed = list
         .iter()
         .position(|c| matches!(c.access, Access::Keyed(_)));
+    let point = first_keyed.and_then(|at| point_lookup(bound, leaves.len(), at, &list[at]));
     let unlimited = matches!(
         &bound.output,
         BoundOutput::Rows { count: None, .. } | BoundOutput::Aggregate(_)
@@ -526,6 +596,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         primary: key_columns(bound, schema, None),
         leaves: leaves.len(),
         first_keyed,
+        point,
         covered,
     }
 }

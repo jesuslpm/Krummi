@@ -5,12 +5,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::statement::PreparedColumn;
-use crate::table::Direction;
 use crate::table::key::KeyColumn;
 use crate::table::projection::{
     ByColumn, ColumnIndex, Positional, ReadAs, Typed, null, other_type, out_of_range, sealed,
 };
 use crate::table::value::Value;
+use crate::table::{Direction, TableRow};
 use crate::{Error, Result};
 
 use super::access::TableAccess;
@@ -28,6 +28,14 @@ enum Stage<'t> {
     /// Rows from the source, filtered, skipped and counted as they come, in the source's order.
     Stream {
         source: Box<dyn Source<'t> + 't>,
+        skip: u64,
+        remaining: u64,
+    },
+    /// The row whose primary key is the values of the parameters `key`, looked up at the first read, as a stream of one
+    /// row at most (see [`PointLookup`](super::plan::PointLookup)).
+    Point {
+        key: Arc<[usize]>,
+        read: bool,
         skip: u64,
         remaining: u64,
     },
@@ -78,8 +86,25 @@ pub struct Cursor<'t> {
     current: RawRow<'t>,
     /// The position of each result column in the rows of the current stage.
     map: Arc<[usize]>,
-    /// The table, which the source's lookups use; dropped after the stages, which borrow it.
-    _table: Rc<dyn TableAccess<'t> + 't>,
+    /// The table, which the lookups use; dropped after the stages, which borrow it.
+    table: Rc<dyn TableAccess<'t> + 't>,
+}
+
+/// Where an execution's rows come from.
+pub(crate) enum RowsFrom<'t> {
+    /// The lookup of one row, by the values of these parameters: a query of rows with nothing to filter or sort.
+    Point(Arc<[usize]>),
+    Source(Box<dyn Source<'t> + 't>),
+}
+
+impl<'t> RowsFrom<'t> {
+    /// The source of an execution that aggregates or sorts its rows.
+    fn source(self) -> Box<dyn Source<'t> + 't> {
+        match self {
+            RowsFrom::Source(source) => source,
+            RowsFrom::Point(_) => unreachable!("a lookup neither sorts nor aggregates"),
+        }
+    }
 }
 
 /// The execution of a bound query: what the statement gives the cursor.
@@ -88,7 +113,7 @@ pub(crate) struct Execution<'t> {
     pub args: Vec<Arg>,
     /// The list of each `in` of the predicate, normalized for its column (CU7); `None` for a null list.
     pub lists: Vec<Option<Vec<Value<'static>>>>,
-    pub source: Box<dyn Source<'t> + 't>,
+    pub rows: RowsFrom<'t>,
     /// How the source's rows hold their columns.
     pub columns: Columns,
     /// Whether the source gives the rows in the order of the sort keys, so that no sort is needed.
@@ -131,7 +156,7 @@ impl<'t> Cursor<'t> {
         let (stage, map) = match &bound.output {
             BoundOutput::Aggregate(aggregates) => (
                 Stage::ToAggregate {
-                    source: exec.source,
+                    source: exec.rows.source(),
                     row_count: exec.row_count,
                 },
                 (0..aggregates.len()).collect(),
@@ -151,14 +176,20 @@ impl<'t> Cursor<'t> {
                 // The projection maps the rows of both stages: a sort's rows are the source's, or rows read back from
                 // its spill, which hold their values at the same positions.
                 if sort.is_empty() || exec.ordered {
-                    (
-                        Stage::Stream {
-                            source: exec.source,
+                    let stage = match exec.rows {
+                        RowsFrom::Point(key) => Stage::Point {
+                            key,
+                            read: false,
                             skip,
                             remaining,
                         },
-                        Arc::clone(project),
-                    )
+                        RowsFrom::Source(source) => Stage::Stream {
+                            source,
+                            skip,
+                            remaining,
+                        },
+                    };
+                    (stage, Arc::clone(project))
                 } else {
                     let sorter = Sorter::new(
                         sort_keys(sort, &bound),
@@ -170,7 +201,7 @@ impl<'t> Cursor<'t> {
                     );
                     (
                         Stage::ToSort {
-                            source: exec.source,
+                            source: exec.rows.source(),
                             sorter: Box::new(sorter),
                             skip,
                             remaining,
@@ -193,7 +224,7 @@ impl<'t> Cursor<'t> {
             filter: exec.filter,
             current: RawRow::Vacant,
             map,
-            _table: table,
+            table,
         }
     }
 
@@ -288,6 +319,24 @@ impl<'t> Cursor<'t> {
                         *remaining -= 1;
                         return Ok(true);
                     }
+                }
+                Stage::Point {
+                    key,
+                    read,
+                    skip,
+                    remaining,
+                } => {
+                    if *remaining > 0
+                        && !std::mem::replace(read, true)
+                        && let Some(row) =
+                            look_up(&*self.table, key, &self.args, &mut self.control)?
+                        && *skip == 0
+                    {
+                        self.current = RawRow::Table(row);
+                        return Ok(true);
+                    }
+                    self.stage = Stage::Done;
+                    return Ok(false);
                 }
                 Stage::ToSort { .. } => {
                     let Stage::ToSort {
@@ -387,6 +436,36 @@ impl<'t> Cursor<'t> {
             }
         }
     }
+}
+
+/// The row of `table` whose primary key is the values of the parameters `key`, counting it as examined; none for a null,
+/// which no row's key holds.
+fn look_up<'t>(
+    table: &dyn TableAccess<'t>,
+    key: &[usize],
+    args: &[Arg],
+    control: &mut Control,
+) -> Result<Option<TableRow<'t>>> {
+    let value = |p: &usize| match &args[*p] {
+        Arg::Scalar(value) => value.reborrow(),
+        Arg::List(_) => unreachable!("a scalar"),
+    };
+    let mut get = |key: &[Value<'_>]| {
+        if key.iter().any(|v| matches!(v, Value::Null)) {
+            return Ok(None);
+        }
+        control.tick()?;
+        table.get(key).map_err(|e| control.store_error(e))
+    };
+    let row = match key {
+        // The usual key needs no list in memory.
+        [p] => get(&[value(p)])?,
+        _ => get(&key.iter().map(value).collect::<Vec<_>>())?,
+    };
+    if row.is_some() {
+        control.examine()?;
+    }
+    Ok(row)
 }
 
 /// The row a cursor lends: its values in the order of the result's columns, until the cursor's next read (CF1).

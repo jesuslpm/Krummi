@@ -1,0 +1,6 @@
+2026-12-04T10:20:43+00:00	start	explore	
+2026-12-04T10:35:39+00:00	mark	implement	T1
+2026-12-04T10:49:43+00:00	bg-start	acceptance	Windows W26 W33 A/A/B
+2026-12-04T11:09:46+00:00	bg-end	acceptance	Windows W26 W33 A/A/B
+2026-12-04T11:12:55+00:00	bg-start	checks	suite T1
+2026-12-04T11:29:47+00:00	bg-end	checks	suite T1
