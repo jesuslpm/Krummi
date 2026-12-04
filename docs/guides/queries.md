@@ -292,7 +292,8 @@ Set them for the store in `StoreOptions::queries`, for one document with `prepar
 past its memory spills to files of its own in the store's `krummi.sort` folder, which it removes when it ends; a
 temporary store, which cannot spill, fails with limit exceeded. A budget fails where it is passed: the row examined
 past it, or the memory or spill that would pass it. An execution notices its cancellation at every read of the cursor,
-and its deadline at the first read and every 1,024 rows; cancel it from any thread with a `CancelToken`:
+and its deadline at the first read; both also every 1,024 rows it examines or its sort moves, so a long read, such as a
+sort or a filter that keeps few rows, notices them too. Cancel it from any thread with a `CancelToken`:
 
 ```rust
 use krummi::table::value::{ColumnType, Value};

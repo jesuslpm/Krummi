@@ -209,6 +209,8 @@ Decisions taken with the user after the first drafts:
   table for compatibility level 130 and later: "Permanent | n <= 500 | 500" and "n > 500 | MIN ( 500 + (0.20 * n),
   SQRT(1,000 * n) )".)
 
+*Annotation of 2026-12-04 from the one-row cursor PRD ([queries-row-cursor.prd.md](../../prd/krummi/queries/queries-row-cursor.prd.md), CF1, CF8), by the user's decision («lo de los lotes no deberían haber estado nunca, es como un cursor "gordo"»): the query cursor lends one row at a time, until its next read, like `sqlite3_step` or a .NET `DataReader`, and has no batches or batch size, also in the C interface and the C# binding (module 18). The measurement showed that keeping a batch of independently readable rows was the largest part of a query's overhead over its direct operation (about 42 % in W34), not a small cost over a row-at-a-time cursor.*
+
 Corrections after an external review of the PRD and documents 1 to 8 (2026-11-10), each checked against the
 documents before it was applied:
 

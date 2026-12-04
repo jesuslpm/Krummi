@@ -273,6 +273,8 @@ and execution therefore reads the state the transaction sees at that call, not a
 | Reset | `args.clear()` | `krummi_args_clear` | `args.Clear()` | Unbinds every value; the statement is untouched |
 | Close | drop | `krummi_args_free`, `krummi_stmt_free` | `Dispose` | Open cursors keep their own reference to their compiled plan and finish normally |
 
+*Annotation of 2026-12-04 from the one-row cursor PRD ([queries-row-cursor.prd.md](../../prd/krummi/queries/queries-row-cursor.prd.md), CF1, CF8), by the user's decision («lo de los lotes no deberían haber estado nunca, es como un cursor "gordo"»): the query cursor lends one row at a time, until its next read, like `sqlite3_step` or a .NET `DataReader`, and has no batches or batch size, also in the C interface and the C# binding (module 18). The measurement showed that keeping a batch of independently readable rows was the largest part of a query's overhead over its direct operation (about 42 % in W34), not a small cost over a row-at-a-time cursor.*
+
 Bind functions are the C signature of the type table, as `sqlite3_bind_*` are; they are not a second format. One-shot
 execution is a convenience method on top in Rust and C# (P18).
 

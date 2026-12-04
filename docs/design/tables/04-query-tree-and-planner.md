@@ -222,6 +222,8 @@ This is the answer to Q17 of the documents PRD: average selectivity is only need
 4. For simple users, a `ToList<T>()` helper in C# materializes the rows with a source-generated mapper after the batch call; this is C#-side convenience, outside the engine.
 5. Aggregates return a single row with typed values, through the same cursor.
 
+*Annotation of 2026-12-04 from the one-row cursor PRD ([queries-row-cursor.prd.md](../../prd/krummi/queries/queries-row-cursor.prd.md), CF1, CF8), by the user's decision («lo de los lotes no deberían haber estado nunca, es como un cursor "gordo"»): the query cursor lends one row at a time, until its next read, like `sqlite3_step` or a .NET `DataReader`, and has no batches or batch size, also in the C interface and the C# binding (module 18). The measurement showed that keeping a batch of independently readable rows was the largest part of a query's overhead over its direct operation (about 42 % in W34), not a small cost over a row-at-a-time cursor.*
+
 The exact C calling convention (opaque handles, error codes, ownership, how a safe interface reaches `unsafe` at the boundary only) belongs to doc 6.
 
 ## Costs and risks

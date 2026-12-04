@@ -85,6 +85,8 @@ is wanted later, a translator maps Substrait logical relations to the query tree
 
 **Keep doc 4's choice**: synchronous pull batches of up to 256 rows. One revision: a batch is not only references to page rows.
 
+*Annotation of 2026-12-04 from the one-row cursor PRD ([queries-row-cursor.prd.md](../../prd/krummi/queries/queries-row-cursor.prd.md), CF1, CF8), by the user's decision («lo de los lotes no deberían haber estado nunca, es como un cursor "gordo"»): the query cursor lends one row at a time, until its next read, like `sqlite3_step` or a .NET `DataReader`, and has no batches or batch size, also in the C interface and the C# binding (module 18). The measurement showed that keeping a batch of independently readable rows was the largest part of a query's overhead over its direct operation (about 42 % in W34), not a small cost over a row-at-a-time cursor.*
+
 ## Recommended design
 
 ### Operators of the first version
