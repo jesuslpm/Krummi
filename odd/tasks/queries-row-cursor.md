@@ -64,8 +64,8 @@ Out of scope: the PRD's *Fuera de alcance* (several rows at once, `for` loops an
 | T1 | S1–S5 (core) | inline | done | `1b7c8d0b`; RDD L3 |
 | T2 | S1–S5 (tests) | inline | done | `5838a20f` |
 | T3 | S4, S6 (docs) | inline | done | `9bf4d905` |
-| T4 | S7 | inline | in progress | `f5f8785c` (script); L5, L6, L7; reopened by Codex R1 (L9): the N11 protocol was incomplete |
-| T5 | S8 | inline | in progress | |
+| T4 | S7 | inline | done | `f5f8785c` (script); L5, L6, L7; Codex R1 (L9): protocol run, L12 to L15, its rest waived by the user |
+| T5 | S8 | inline | done | RDD L3, L8, L11; Codex L9, without follow-up (L15); [closing report](queries-row-cursor-report.md) |
 
 Route evidence: T1 is one behavior (the cursor's read) that only compiles with all its callers migrated, so it cannot
 be split into parallel units; the others depend on it. No writer trigger fires.
@@ -137,3 +137,43 @@ cases. T3: guides and design notes. T4: measurement against `702f69d5` (the last
   every load and 10 to 20 of the affected ones and of those more than 3 % apart, so L7's "AC-CF6 holds" was premature;
   R2 (major) AC-CF1's write transaction lacked the covering index, the intersection, the spilled sort, the generated
   queries and the comparison of whole rows.
+- **L10 (Codex R2 and the guard).** `c50b0728`: the 10,000 generated queries also in a write that deleted, replaced and
+  added rows of every table (`ac_cf1_every_alternative_of_generated_queries_is_admissible_in_a_write_after_its_changes`,
+  the same oracle); the directed matrix with the covering entries and the intersection, whole rows, in the write and in
+  a read after it (`ac_cf1_every_path_lends_its_rows_one_at_a_time_in_a_write_after_its_changes_and_in_a_read`); and a
+  sort that spills in a changed write (`ac_cf1_a_sort_that_spills_in_a_write_lends_the_rows_after_its_changes`). They
+  check behavior that was already right: no RED. fmt and clippy exit 0; suite 1550 passed, 0 failed, 38 ignored.
+  `e9252cec`, asked by the user («sería conveniente añadirlo como excepción»): the Codex review wrapper no longer counts
+  the generated `.atl/skill-registry.md` as a violation; RED (`violation` for `approved`), then 20 Pester tests passed.
+- **L11 (RDD).** `f45a0e4f..33c6db42`, assess high, lenses risk and reliability: approved, lineage
+  `review-b5113871dca6eb4a`, acknowledged. R1-001 WARNING (an edit of the registry by Codex is no longer reported, and
+  Gentle AI's refresh repairs it only at the next prompt): the exception is the user's decision; left pending, with a
+  possible fix, that the wrapper regenerates the registry after the run. R3-001 SUGGESTION (the guard's test detects an
+  added `.atl` file, not an edited one): not applied, the guard hashes both the same way.
+- **L12 (T4, N11 protocol, Kubuntu).** `work/runner/20261204T081036.186Z-a8c721f0b7cf-run`, base `702f69d5` against
+  `a8c721f0` (production code of `9bf4d905`). Ten rounds (`ab-w33-w35.md`): W33 983.1 → 1,024.8 ns/op (**0.959**, slower
+  than the base's slowest in 1 of 10), W34 87.7 → 74.9 (1.172, 0 of 10), W35 633.3 → 621.5 (1.019, 2 of 10). W33
+  contradicts L7's five rounds (1.026) and L5's cycles (-1.3 %): not settled. One round of every load (`ab-all.md`), more
+  than 3 % apart besides W33-W35: W1 0.966, W4 0.960, W5 1.392, W6 1.447, W9 1.037, W10 1.049, W19 0.962, W22 0.970, W26
+  0.969, W31 0.919, W32 0.797; none runs `crate::query`. Running: 20 rounds of W26 and W33 with the base, the same
+  binary again (A/A) and the branch, rotated, each round's value kept; then ten rounds of those eleven loads.
+- **L13 (T4, N11 protocol, Windows).** `work/n11-row-cursor/`, base `702f69d5` against `9bf4d905`. Ten rounds
+  (`ab-w33-w35-10.md`): W33 1,702.4 → 1,659.0 ns/op (1.026, slower than the base's slowest in 1 of 10), W34 114.3 → 98.9
+  (1.156, 0 of 10), W35 760.6 → 774.2 (0.982, 0 of 10). One round of every load (`ab-all.md`), more than 3 % apart
+  besides W33 (1.126) and W34 (1.187): W1 0.921, W2 0.944, W4 1.107, W5 1.031, W6 0.893, W7 0.892, W8 1.049, W10 0.812,
+  W11 0.916, W12 0.941, W13 0.929 (measured with W12), W16 0.957, W18 0.900, W19 0.958, W20 1.069, W23 1.047, W27 1.037;
+  none runs `crate::query`. Repeating those with ten rounds.
+- **L14 (T4, Windows, loads apart).** `work/n11-row-cursor/ab-apart.md`, ten rounds: W1 0.966, W2 0.974, W4 0.915, W5
+  1.011, W6 1.069, W7 0.949, W8 1.031, W10 0.987, W11 1.006, W12 0.983, W13 1.003, W16 0.920, W18 1.027, W19 0.991, W20
+  1.005, W23 0.983, W27 0.972; rounds of the branch slower than the base's slowest: W16 3 of 10, W4, W5, W8, W18 and W27
+  2, W2, W10, W12 and W23 1, the rest 0. W1, W4, W7 and W16 stay more than 3 % below the base and are loads of trees:
+  running an A/A/B of them (ten rounds of the base, the same binary again and the branch, rotated).
+- **L15 (T4 closed by the user).** Told what was left (the A/A/B on Windows, the loads apart on Kubuntu, Codex's follow-up
+  and the report, about two hours), the user answered «Yo lo daría por cerrado, quiero avanzar»: the measurement stops
+  here and the Codex follow-up is not run. Kubuntu, twenty rounds of base, the same binary (A/A) and branch, rotated
+  (`work/n11-row-cursor/kubuntu-w33-aab.txt`): W33 A/A 0.994, branch **1.024**, faster than the base in 15 of 20, so L12's
+  0.959 was noise; W26, whose code did not change, A/A 0.999, branch 0.969, faster in 6 of 20: not explained (the
+  placement of the code in the binary is a guess). Windows, six complete rounds of ten, stopped
+  (`work/n11-row-cursor/aab-rounds.tsv`): W1 A/A 1.016, branch 0.995; W4 0.995, 1.025; W7 1.023, 0.991; W16 1.024, 0.970:
+  L14's losses of W1, W4 and W7 are not repeated. The ten rounds of the eleven loads apart on Kubuntu keep running
+  alone and are not waited for.
