@@ -1,6 +1,6 @@
 # queries-row-cursor
 
-Objective: implement the one-row cursor PRD ([queries-row-cursor.prd.md](../../docs/prd/krummi/queries/queries-row-cursor.prd.md)):
+Objective: implement the one-row cursor PRD ([queries-row-cursor.prd.md](../../../docs/prd/krummi/queries/queries-row-cursor.prd.md)):
 the query cursor lends one row at a time and the batches disappear. Branch `feat/queries-single-table`, delivery
 `ask-on-risk`, runner `cargo test --workspace`; measurements on Kubuntu (`scripts/runner/Invoke-Linux.ps1`) and
 Windows (`scripts/bench/ab_loads.py`). Estimate 5 to 8 h; start 2026-12-04 06:38:11 UTC.
@@ -127,7 +127,7 @@ cases. T3: guides and design notes. T4: measurement against `702f69d5` (the last
   readability: approved, lineage `review-e8373c06a73a87c7`, acknowledged. R3-001 SUGGESTION (the new hooks' `with_cell`
   does not reset its cell if the closure panics): not applied; it is the pattern of the existing hooks and only matters
   after a test has already failed, on a thread shared by tests.
-- **L9 (Codex, code, round 1).** [Report](../../docs/reviews/queries-row-cursor/2026-12-04-code.md) of
+- **L9 (Codex, code, round 1).** [Report](../../../docs/reviews/queries-row-cursor/2026-12-04-code.md) of
   `702f69d5..a8c721f0`, wrapper status `violation`, never an approval: `.atl/skill-registry.md` (ignored by git, watched by
   the guard) changed during the run. Read-only check: none of Codex's 86 recorded events names it; the system skills of
   `~/.codex/skills/.system` were rewritten at 08:05:35, during the run, and the registry, which Gentle AI generates

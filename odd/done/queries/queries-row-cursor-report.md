@@ -1,7 +1,7 @@
 # El cursor de las consultas presta una fila cada vez: terminado, con la medición cerrada por decisión del usuario
 
 Informe de cierre de `queries-row-cursor` (2026-12-04). Enfoque de ejecución: ODD.
-Origen: [queries-row-cursor.prd.md](../../docs/prd/krummi/queries/queries-row-cursor.prd.md). Documento de ejecución:
+Origen: [queries-row-cursor.prd.md](../../../docs/prd/krummi/queries/queries-row-cursor.prd.md). Documento de ejecución:
 [queries-row-cursor.md](queries-row-cursor.md).
 
 En la rama `feat/queries-single-table`, último commit de código `c50b0728`. Sin fusionar y sin publicar.
@@ -82,8 +82,8 @@ en Kubuntu).
 
 Los commits posteriores a `33c6db42` solo tienen documentos y no pasaron por RDD (riesgo medio, `under_budget`).
 
-**Codex:** [informe](../../docs/reviews/queries-row-cursor/2026-12-04-code.md) y
-[resoluciones](../../docs/reviews/queries-row-cursor/2026-12-04-code-resolutions.md).
+**Codex:** [informe](../../../docs/reviews/queries-row-cursor/2026-12-04-code.md) y
+[resoluciones](../../../docs/reviews/queries-row-cursor/2026-12-04-code-resolutions.md).
 
 ## Tiempo
 
