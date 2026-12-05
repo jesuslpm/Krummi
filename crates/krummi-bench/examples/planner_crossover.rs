@@ -9,15 +9,21 @@
 //! of the table in no order; and `grp`, one of 1,000 groups that take turns, so that its index gives the rows of each
 //! group in the order of the table, each far from the one before (`--filas` must be a multiple of 1,000).
 //!
+//! Next to the folder, `cargar` also creates `<folder>.sqlite`: the same table in SQLite (a `WITHOUT ROWID` table, so
+//! that its rows live in the primary key's tree as Krummi's do, with the same indexes, `ANALYZE` and the write-ahead log,
+//! as in the example `sqlite_compare`).
+//!
 //! `-- <folder> medir [--repeticiones <n>]` times, with the store in memory, the query of the rows with each of those
 //! columns below a value, for several fractions of the table, by the full scan and by the index, whatever the planner
-//! chooses, which it also tells, and by its choice; and the lookups of as many keys taken at random (`id in ?`), which the
-//! engine sorts. The first reading of each is not timed.
+//! chooses, which it also tells, and by its choice; then the same in SQLite (`+column`, `INDEXED BY` and its own
+//! plan, which `EXPLAIN QUERY PLAN` tells), when `<folder>.sqlite` exists; and the lookups of as many keys taken at
+//! random (`id in ?`), which the engine sorts. Each query reads the primary key and the text of every row, borrowed in
+//! both engines. The first reading of each is not timed.
 //!
-//! `-- <folder> una <column> <per mille> <scan|index|plan>` times a single execution of one of those queries in a new process,
-//! so that a script can take the files out of the system's memory before it.
+//! `-- <folder> una <column> <per mille> <scan|index|plan|sqlite-scan|sqlite-index|sqlite-plan>` times a single execution
+//! of one of those queries in a new process, so that a script can take the files out of the system's memory before it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use krummi::query::{Considered, QueryTx};
@@ -27,6 +33,7 @@ use krummi::{
 };
 use krummi_bench::table_data;
 use krummi_query::{Args, ExecuteOptions, ExecutionLimits, Statement, Text};
+use rusqlite::Connection;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -42,6 +49,15 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+/// The rows of a table of `rows`: `id`, `seq`, `rnd` and `grp`, in the order of `id`.
+fn rows_of(rows: u64) -> impl Iterator<Item = [i64; 4]> {
+    let order = table_data::order(table_data::W26, rows);
+    (order.into_iter().enumerate()).map(move |(id, rnd)| {
+        let id = id as i64;
+        [id, id, i64::from(rnd), id % GROUPS * (rows as i64 / GROUPS)]
+    })
+}
+
 fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
     let schema = Schema::new(
         vec![
@@ -54,20 +70,19 @@ fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
         ],
         &["id"],
     );
-    let order = table_data::order(table_data::W26, rows);
     let name = "n".repeat(text_len);
-    for batch in order.chunks(10_000).enumerate() {
+    let all: Vec<[i64; 4]> = rows_of(rows).collect();
+    for batch in all.chunks(10_000) {
         let mut write = store.write().map_err(text)?;
         let table = write
             .open_table_with("t", TableMode::OpenOrCreate(&schema))
             .map_err(text)?;
-        for (i, rnd) in batch.1.iter().enumerate() {
-            let id = (batch.0 * 10_000 + i) as i64;
+        for &[id, seq, rnd, grp] in batch {
             let row = [
                 ("id", Value::I64(id)),
-                ("seq", Value::I64(id)),
-                ("rnd", Value::I64(i64::from(*rnd))),
-                ("grp", Value::I64(id % GROUPS * (rows as i64 / GROUPS))),
+                ("seq", Value::I64(seq)),
+                ("rnd", Value::I64(rnd)),
+                ("grp", Value::I64(grp)),
                 ("x", Value::F64(id as f64)),
                 ("name", Value::String(name.as_str().into())),
             ];
@@ -84,6 +99,112 @@ fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
             .map_err(text)?;
     }
     write.commit().map_err(text)
+}
+
+/// The database of SQLite next to the store in `folder`.
+fn sqlite_path(folder: &str) -> PathBuf {
+    PathBuf::from(format!("{folder}.sqlite"))
+}
+
+/// The same table as [`load`]'s in a new SQLite database at `path`: its rows, then its indexes and `ANALYZE`.
+fn sqlite_load(path: &Path, rows: u64, text_len: usize) -> Result<()> {
+    if path.exists() {
+        return Err(format!("ya existe {}", path.display()));
+    }
+    let mut db = Connection::open(path).map_err(text)?;
+    let mode: String = (db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))).map_err(text)?;
+    if mode != "wal" {
+        return Err(format!("SQLite no pasa al modo WAL: {mode}"));
+    }
+    db.execute_batch(
+        "CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, rnd INTEGER NOT NULL, \
+         grp INTEGER NOT NULL, x REAL, name TEXT) WITHOUT ROWID;",
+    )
+    .map_err(text)?;
+    let name = "n".repeat(text_len);
+    let tx = db.transaction().map_err(text)?;
+    {
+        let mut insert =
+            (tx.prepare("INSERT INTO t VALUES (?1, ?2, ?3, ?4, ?5, ?6)")).map_err(text)?;
+        for [id, seq, rnd, grp] in rows_of(rows) {
+            let values = rusqlite::params![id, seq, rnd, grp, id as f64, name.as_str()];
+            insert.execute(values).map_err(text)?;
+        }
+    }
+    tx.commit().map_err(text)?;
+    db.execute_batch(
+        "CREATE INDEX ix_seq ON t (seq); CREATE INDEX ix_rnd ON t (rnd); CREATE INDEX ix_grp ON t (grp); ANALYZE;",
+    )
+    .map_err(text)
+}
+
+/// SQLite's statement of the rows with `column` below a value, by the full scan (`scan`), by the index (`index`) or by
+/// its own plan (`plan`).
+fn sqlite_below<'c>(
+    db: &'c Connection,
+    column: &str,
+    path: &str,
+) -> Result<rusqlite::Statement<'c>> {
+    // `NOT INDEXED` does not keep SQLite from an index of a `WITHOUT ROWID` table; a unary `+` on the column does.
+    let (by, plus) = match path {
+        "scan" => (String::new(), "+"),
+        "index" => (format!("INDEXED BY ix_{column}"), ""),
+        "plan" => (String::new(), ""),
+        other => return Err(format!("camino desconocido: {other}")),
+    };
+    db.prepare(&format!(
+        "SELECT id, name FROM t {by} WHERE {plus}{column} < ?1"
+    ))
+    .map_err(text)
+}
+
+/// Executes `statement` with `below` and reads its rows as [`run`] reads Krummi's: the seconds and the rows.
+fn sqlite_run(statement: &mut rusqlite::Statement<'_>, below: i64) -> Result<(f64, u64)> {
+    let start = Instant::now();
+    let mut rows = statement.query([below]).map_err(text)?;
+    let (mut count, mut sum) = (0u64, 0i64);
+    while let Some(row) = rows.next().map_err(text)? {
+        sum = sum.wrapping_add(row.get_ref(0).and_then(|v| Ok(v.as_i64()?)).map_err(text)?);
+        let name = row
+            .get_ref(1)
+            .and_then(|v| Ok(v.as_bytes()?))
+            .map_err(text)?;
+        sum = sum.wrapping_add(name.len() as i64);
+        count += 1;
+    }
+    std::hint::black_box(sum);
+    Ok((start.elapsed().as_secs_f64(), count))
+}
+
+/// The median of `runs` timings of [`sqlite_run`] after one that is not timed, in seconds.
+fn sqlite_median(statement: &mut rusqlite::Statement<'_>, below: i64, runs: usize) -> Result<f64> {
+    let mut seconds = Vec::with_capacity(runs);
+    for i in 0..=runs {
+        let (s, got) = sqlite_run(statement, below)?;
+        if got != below as u64 {
+            return Err(format!("SQLite: {got} filas en vez de {below}"));
+        }
+        if i > 0 {
+            seconds.push(s);
+        }
+    }
+    seconds.sort_by(f64::total_cmp);
+    Ok(seconds[runs / 2])
+}
+
+/// What SQLite's own plan of the rows with `column` below `below` reads: `indice` or `recorrido`.
+fn sqlite_chooses(db: &Connection, column: &str, below: i64) -> Result<&'static str> {
+    let sql = format!("EXPLAIN QUERY PLAN SELECT id, name FROM t WHERE {column} < ?1");
+    let mut plan = db.prepare(&sql).map_err(text)?;
+    let details: Vec<String> = (plan.query_map([below], |r| r.get::<_, String>(3)))
+        .map_err(text)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(text)?;
+    Ok(if details.iter().any(|d| d.contains("INDEX ix_")) {
+        "indice"
+    } else {
+        "recorrido"
+    })
 }
 
 /// The statement of the rows with `column` below a value.
@@ -157,13 +278,18 @@ fn position(considered: &[Considered], path: &str) -> Result<usize> {
         .ok_or_else(|| format!("el planificador no consideró {path}: {considered:?}"))
 }
 
-fn measure(store: &Store, runs: usize) -> Result<()> {
+fn measure(store: &Store, db: Option<&Connection>, runs: usize) -> Result<()> {
     let tx = store.read().map_err(text)?;
     let table = tx.open_table("t").map_err(text)?;
     let total = tx.row_count(&table).map_err(text)?;
     println!(
-        "columna\tpor_mil\tfilas\trecorrido_ms\tindice_ms\tcosto_recorrido\tcosto_indice\telige\tconsulta_ms"
+        "columna\tpor_mil\tfilas\trecorrido_ms\tindice_ms\tcosto_recorrido\tcosto_indice\telige\tconsulta_ms\t\
+         sqlite_recorrido_ms\tsqlite_indice_ms\tsqlite_elige\tsqlite_consulta_ms"
     );
+    // SQLite reads in one transaction too, begun outside the measured time.
+    if let Some(db) = db {
+        db.execute_batch("BEGIN").map_err(text)?;
+    }
     for column in ["rnd", "seq", "grp"] {
         let statement = below(&tx, column)?;
         for per_mille in FRACTIONS {
@@ -173,8 +299,23 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
             let considered = statement.considered(&tx, &args).map_err(text)?;
             let scan = position(&considered, "full scan")?;
             let index = position(&considered, &format!("index ix_{column}"))?;
+            let sqlite = match db {
+                Some(db) => {
+                    let mut times = Vec::new();
+                    for path in ["scan", "index", "plan"] {
+                        let mut statement = sqlite_below(db, column, path)?;
+                        times.push(1e3 * sqlite_median(&mut statement, rows as i64, runs)?);
+                    }
+                    let chooses = sqlite_chooses(db, column, rows as i64)?;
+                    format!(
+                        "{:.3}\t{:.3}\t{chooses}\t{:.3}",
+                        times[0], times[1], times[2]
+                    )
+                }
+                None => "-\t-\t-\t-".to_owned(),
+            };
             println!(
-                "{column}\t{per_mille}\t{rows}\t{:.3}\t{:.3}\t{:.0}\t{:.0}\t{}\t{:.3}",
+                "{column}\t{per_mille}\t{rows}\t{:.3}\t{:.3}\t{:.0}\t{:.0}\t{}\t{:.3}\t{sqlite}",
                 1e3 * median(&tx, &statement, &args, Some(scan), runs, rows)?,
                 1e3 * median(&tx, &statement, &args, Some(index), runs, rows)?,
                 considered[scan].cost,
@@ -211,9 +352,12 @@ fn measure(store: &Store, runs: usize) -> Result<()> {
         let mut args = statement.args();
         args.set_list(0, Some(keys.collect())).map_err(text)?;
         println!(
-            "claves\t{per_mille}\t{rows}\t-\t{:.3}\t-\t-\t-\t-",
+            "claves\t{per_mille}\t{rows}\t-\t{:.3}\t-\t-\t-\t-\t-\t-\t-\t-",
             1e3 * median(&tx, &statement, &args, Some(keys_path), runs, rows)?
         );
+    }
+    if let Some(db) = db {
+        db.execute_batch("COMMIT").map_err(text)?;
     }
     Ok(())
 }
@@ -239,11 +383,41 @@ fn main() -> Result<()> {
                     other => return Err(format!("opción desconocida: {}", other.join(" "))),
                 }
             }
-            open().and_then(|s| load(&s, rows, text_len).map(|()| s))?
+            let store = open().and_then(|s| load(&s, rows, text_len).map(|()| s))?;
+            sqlite_load(&sqlite_path(folder), rows, text_len)?;
+            store
         }
-        ["medir"] => open().and_then(|s| measure(&s, 5).map(|()| s))?,
-        ["medir", "--repeticiones", n] => {
-            open().and_then(|s| measure(&s, number(n)?.max(1) as usize).map(|()| s))?
+        ["medir", options @ ..] => {
+            let runs = match options {
+                [] => 5,
+                ["--repeticiones", n] => number(n)?.max(1) as usize,
+                other => return Err(format!("opción desconocida: {}", other.join(" "))),
+            };
+            let path = sqlite_path(folder);
+            let db = match path.exists() {
+                true => Some(Connection::open(&path).map_err(text)?),
+                false => None,
+            };
+            open().and_then(|s| measure(&s, db.as_ref(), runs).map(|()| s))?
+        }
+        ["una", column, per_mille, path] if path.starts_with("sqlite-") => {
+            // The rows of Krummi's table, which has the same: counting SQLite's would read it.
+            let store = open()?;
+            let total = {
+                let tx = store.read().map_err(text)?;
+                let table = tx.open_table("t").map_err(text)?;
+                tx.row_count(&table).map_err(text)?
+            };
+            store.close().map_err(text)?;
+            let rows = (total * number(per_mille)? / 1_000) as i64;
+            let db = Connection::open(sqlite_path(folder)).map_err(text)?;
+            let mut statement = sqlite_below(&db, column, &path["sqlite-".len()..])?;
+            let (seconds, got) = sqlite_run(&mut statement, rows)?;
+            if got != rows as u64 {
+                return Err(format!("SQLite: {got} filas en vez de {rows}"));
+            }
+            println!("{column}\t{per_mille}\t{path}\t{:.3}", 1e3 * seconds);
+            return Ok(());
         }
         ["una", column, per_mille, path] => {
             let store = open()?;
