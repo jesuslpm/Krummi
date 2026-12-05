@@ -19,3 +19,25 @@ Artifact version: fix commit `6599cfff`.
 
 *Review record:* `docs/reviews/sqlite-order/2026-12-05-code.md`, wrapper status `findings` (R1 open), thread
 `01a2456a-9011-7db2-8085-5520710ab42b`, coordinator `gpt-6.1-sol` / `high` (telemetry).
+
+## 2026-12-05 (verification)
+
+Follow-up [2026-12-05-code-02.md](2026-12-05-code-02.md) of `78909b77..06a23275`: "Changes requested: R2 (minor) remains
+open; R1 verified resolved."
+
+*Review record:* wrapper status `findings` (R2 open), thread `01a24578-3253-7d13-8016-74b3df961e24`, coordinator
+`gpt-6.1-sol` / `high` (telemetry).
+
+## 2026-12-05
+
+Artifact version: fix commit `49e37a04`.
+
+### R2 — Minor: trimming backslashes aliases distinct Unix store names
+
+- *Disposition:* fixed.
+- *Fix:* `sqlite_path` trims with `std::path::is_separator`, which is `/` on Linux and `/` or `\` on Windows, so that a
+  backslash stays part of a Linux name.
+- *Evidence:* on Windows, `planner_crossover work/sq-trail/ cargar --filas 1000` and `planner_crossover 'work\sq-trail\'
+  cargar --filas 1000` each leave `work/sq-trail.sqlite` beside the store, as with the previous fix.
+  `cargo clippy -p krummi-bench --all-targets -- -D warnings` is clean. Not run on Linux.
+- *Status:* claimed, unverified until a follow-up review.
