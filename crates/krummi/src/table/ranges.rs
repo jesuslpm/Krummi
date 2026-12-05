@@ -172,11 +172,12 @@ impl Ahead {
     /// Rows of a timed batch.
     const BATCH: u32 = 64;
     /// Nanoseconds per row from which a batch is slow. Read from memory, a row through an index takes from half a
-    /// microsecond to a microsecond and a half; read from a disk, tens of microseconds. On Windows, a process that maps
-    /// pages which the system keeps in its cache, but that it did not read yet, takes up to 6 µs a row of 75 bytes
-    /// (measured), and asking for those pages costs more than it saves: slow there is from 20 µs.
+    /// microsecond to a microsecond and a half; read from a disk, tens of microseconds. A process that maps pages which
+    /// the system keeps in its cache, but that it did not read yet, takes more, and asking for those pages costs more
+    /// than it saves (measured): on Windows up to 6 µs a row of 75 bytes, so slow there is from 20 µs; on Linux, rows
+    /// of 3,500 bytes asked from 5 µs a row lost 20 %, and from 15 µs nothing, keeping what asking gains on the disk.
     #[cfg(not(windows))]
-    const SLOW: u128 = 5_000;
+    const SLOW: u128 = 15_000;
     #[cfg(windows)]
     const SLOW: u128 = 20_000;
     /// Nanoseconds per row under which a batch is quick.
