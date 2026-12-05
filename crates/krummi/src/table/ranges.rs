@@ -152,8 +152,9 @@ pub(super) struct Ahead {
     /// both ends within a batch asks for the wrong ones until the batch ends, which harms nothing but the time.
     started: Option<Instant>,
     countdown: u32,
-    /// The time the batch spent asking, which is not the rows': counted, the cost of asking for pages already in memory
-    /// would keep the scan asking.
+    /// The time the batch spent asking the system, which is not the rows': counted, the cost of asking for pages already
+    /// in memory would keep the scan asking. Looking ahead is counted: it reads the entries and branches that the rows
+    /// read anyway.
     spent: Duration,
     /// The end the scan takes its entries from, once it took one.
     back: Option<bool>,
@@ -238,9 +239,7 @@ impl Ahead {
         }
         self.asked = self.asked.saturating_sub(1);
         if !self.ended && self.asked < Self::REFILL {
-            let start = Instant::now();
             let asked = self.ask(tx, index, rows_root, range, key, back);
-            self.spent += start.elapsed();
             self.off = !matches!(asked, Ok(true));
         }
     }
@@ -322,7 +321,9 @@ impl Ahead {
         if looked >= 8 && pages.len() * 8 <= looked {
             return Ok(false);
         }
+        let start = Instant::now();
         let asked = tx.will_need(&pages);
+        self.spent += start.elapsed();
         if asked {
             ahead_hooks::count(pages.len());
         }
