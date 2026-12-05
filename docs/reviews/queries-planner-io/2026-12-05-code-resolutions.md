@@ -81,3 +81,12 @@ Checks before the follow-up, at `6df83509`: `cargo fmt --all --check` and `cargo
 warnings` clean; `cargo test --workspace` 1,575 passed, 0 failed, 38 ignored, including the regression assertion of R1
 in `a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows`.
 
+## 2026-12-05 (verification)
+
+Follow-up [2026-12-05-code-02.md](2026-12-05-code-02.md) of `7d87da89..` the commit of the checks record: "Approved:
+R1, R2 and R3 are verified resolved; no findings remain open in the requested follow-up scope." R1 verified resolved;
+R2 verified resolved (against the CF3 annotation chosen by the user); R3 verified resolved.
+
+*Review record:* wrapper status `approved`, thread `01a24770-c4fa-7b73-abf5-66da59ceed52`, coordinator `gpt-6.1-sol` /
+`high`, reviewer `krummi-review-critical` `gpt-6-astra` / `xhigh` (telemetry).
+

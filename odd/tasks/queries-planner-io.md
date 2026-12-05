@@ -121,4 +121,7 @@ Order: S4 first, since asking for the pages ahead lowers the cost of misjudging 
   went to the user (2026-12-05), who chose «Excepción para pistas (Recomendado)»: the entries read only to ask for
   pages are neither examined nor lent, damage among them is ignored and the execution fails only if it reaches that
   row, and a write looks at nothing ahead. Annotation added to CF3 of the row-cursor PRD (Spanish and English).
+- **L18** Codex follow-up (`docs/reviews/queries-planner-io/2026-12-05-code-02.md`): `approved`, R1, R2 and R3 verified
+  resolved; resolutions in `docs/reviews/queries-planner-io/2026-12-05-code-resolutions.md`. Full checks before it at
+  `6df83509`: fmt and clippy clean, 1,575 passed, 0 failed, 38 ignored.
 
