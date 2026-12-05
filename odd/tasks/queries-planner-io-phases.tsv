@@ -1,0 +1,13 @@
+2026-12-05T10:31:17+00:00	start	explore	
+2026-12-05T10:42:07+00:00	mark	acceptance	T1
+2026-12-05T10:53:28+00:00	mark	implement	T1
+2026-12-05T11:08:27+00:00	mark	acceptance	T3
+2026-12-05T11:15:34+00:00	mark	checks	
+2026-12-05T11:43:52+00:00	mark	wait	medición de Windows en disco, ejecutada por el usuario como administrador
+2026-12-05T14:03:37+00:00	mark	fix	T4
+2026-12-05T14:14:21+00:00	bg-start	acceptance	T4 linux cold+cached
+2026-12-05T14:16:19+00:00	bg-end	acceptance	T4 linux cold+cached
+2026-12-05T14:19:57+00:00	bg-start	acceptance	T4 linux f5f3042b
+2026-12-05T14:21:51+00:00	bg-end	acceptance	T4 linux f5f3042b
+2026-12-05T14:22:12+00:00	mark	checks	T5
+2026-12-05T14:35:31+00:00	mark	review	T5
