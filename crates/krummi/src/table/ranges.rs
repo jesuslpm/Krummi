@@ -60,7 +60,7 @@ use std::borrow::Cow;
 use std::ops::Bound::Excluded;
 use std::ops::RangeBounds;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use krummi_pager::Result;
 use krummi_tree::{Interval, PageSource};
@@ -152,6 +152,9 @@ pub(super) struct Ahead {
     /// both ends within a batch asks for the wrong ones until the batch ends, which harms nothing but the time.
     started: Option<Instant>,
     countdown: u32,
+    /// The time the batch spent asking, which is not the rows': counted, the cost of asking for pages already in memory
+    /// would keep the scan asking.
+    spent: Duration,
     /// The end the scan takes its entries from, once it took one.
     back: Option<bool>,
     /// Whether it is asking, and the last entry it looked ahead at: those after it are not asked for yet.
@@ -167,9 +170,15 @@ pub(super) struct Ahead {
 impl Ahead {
     /// Rows of a timed batch.
     const BATCH: u32 = 64;
-    /// Nanoseconds per row from which a batch is slow, and under which it is quick. Read from memory, a row through an
-    /// index takes from half a microsecond to a microsecond and a half; read from a disk, tens of microseconds.
+    /// Nanoseconds per row from which a batch is slow. Read from memory, a row through an index takes from half a
+    /// microsecond to a microsecond and a half; read from a disk, tens of microseconds. On Windows, a process that maps
+    /// pages which the system keeps in its cache, but that it did not read yet, takes up to 6 µs a row of 75 bytes
+    /// (measured), and asking for those pages costs more than it saves: slow there is from 20 µs.
+    #[cfg(not(windows))]
     const SLOW: u128 = 5_000;
+    #[cfg(windows)]
+    const SLOW: u128 = 20_000;
+    /// Nanoseconds per row under which a batch is quick.
     const QUICK: u128 = 2_000;
     /// Entries asked for ahead of the scan, and how few left make it ask for more.
     const LEAD: usize = 64;
@@ -210,7 +219,8 @@ impl Ahead {
                 Some(_) => {}
             }
             if let Some(started) = self.started {
-                let per_row = now.duration_since(started).as_nanos() / u128::from(Self::BATCH);
+                let rows = now.duration_since(started).saturating_sub(self.spent);
+                let per_row = rows.as_nanos() / u128::from(Self::BATCH);
                 let forced = ahead_hooks::forced();
                 if !self.asking && forced.unwrap_or(per_row > Self::SLOW) {
                     (self.asking, self.asked, self.ended) = (true, 0, false);
@@ -220,14 +230,17 @@ impl Ahead {
                     self.asking = false;
                 }
             }
-            (self.started, self.countdown) = (Some(now), Self::BATCH - 1);
+            (self.started, self.countdown, self.spent) =
+                (Some(now), Self::BATCH - 1, Duration::ZERO);
             if !self.asking {
                 return;
             }
         }
         self.asked = self.asked.saturating_sub(1);
         if !self.ended && self.asked < Self::REFILL {
+            let start = Instant::now();
             let asked = self.ask(tx, index, rows_root, range, key, back);
+            self.spent += start.elapsed();
             self.off = !matches!(asked, Ok(true));
         }
     }
