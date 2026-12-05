@@ -254,8 +254,9 @@ impl Ahead {
         let mut entries = krummi_tree::Range::new(tx, index, interval)?;
         let mut pages = Vec::with_capacity(Self::LEAD);
         let mut last = None;
-        // Whether the rows go up or down the primary key, from one entry to the next.
+        // Whether the rows go up or down the primary key, from one entry to the next, and the entries looked at.
         let (mut previous, mut up, mut down): (Option<&[u8]>, usize, usize) = (None, 0, 0);
+        let mut looked = 0;
         while self.asked < Self::LEAD {
             let entry = if back {
                 entries.next_back()
@@ -268,7 +269,7 @@ impl Ahead {
             };
             let entry = entry?.0;
             last = Some(entry);
-            self.asked += 1;
+            (self.asked, looked) = (self.asked + 1, looked + 1);
             if let Some((_, primary)) = split_entry(key, entry) {
                 let page = krummi_tree::leaf_page(tx, rows_root, primary)?;
                 if pages.last() != Some(&page) {
@@ -290,10 +291,10 @@ impl Ahead {
         let apart = pages.len() >= Self::LEAD / 2;
         if apart && up.max(down) >= 5 * up.min(down) && up.max(down) >= Self::LEAD / 4 {
             let mut windows = Vec::with_capacity(pages.len() * Self::WINDOW as usize);
-            let mut last = None;
+            let mut window = None;
             for page in pages {
                 let start = page / Self::WINDOW * Self::WINDOW;
-                if last.replace(start) != Some(start) {
+                if window.replace(start) != Some(start) {
                     windows.extend(start..start + Self::WINDOW);
                 }
             }
@@ -302,6 +303,11 @@ impl Ahead {
         if let Some(entry) = last {
             self.from.clear();
             self.from.extend_from_slice(entry);
+        }
+        // Rows that share their leaves, eight or more each, are slow for what they read off them, which nothing asks
+        // for here: asking for their few leaves only costs, so the scan stops asking.
+        if looked >= 8 && pages.len() * 8 <= looked {
+            return Ok(false);
         }
         let asked = tx.will_need(&pages);
         if asked {

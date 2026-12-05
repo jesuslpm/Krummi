@@ -825,7 +825,8 @@ fn a_look_at_an_index_tells_its_order_and_ends_soon_without_one() {
 
 /// A scan through an index whose rows come slowly asks the system ahead for the leaves of its next rows (S4 of
 /// queries-planner-io), and gives the same rows as without asking: from either end, taking rows from both ends, lent or
-/// moved, through an index in the order of the table or not. A write transaction, which cannot ask, asks nothing.
+/// moved, through an index whose rows jump through the table or go one way through it; through one in the order of the
+/// table, whose rows share their leaves, it asks nothing. A write transaction, which cannot ask, asks nothing.
 #[test]
 fn a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows() {
     use super::ranges::ahead_hooks::{asked, force};
@@ -839,7 +840,7 @@ fn a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows() {
     };
     let read = store.read().unwrap();
     let table = read.open_table("t").unwrap();
-    for index in ["ix_seq", "ix_rnd"] {
+    for index in ["ix_seq", "ix_rnd", "ix_grp"] {
         let scan = || read.index_rows(&table, index, &[], ..).unwrap();
         force(None);
         let (forward, backward) = (ids(&mut scan()), ids(&mut scan().rev()));
@@ -847,7 +848,12 @@ fn a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows() {
         force(Some(true));
         let before = asked();
         assert_eq!(ids(&mut scan()), forward, "{index}");
-        assert!(asked() > before, "{index}: asked ahead");
+        if index == "ix_seq" {
+            // Rows that share their leaves ask nothing: their scan reads them with the pages around a leaf.
+            assert_eq!(asked(), before, "{index}: asked nothing");
+        } else {
+            assert!(asked() > before, "{index}: asked ahead");
+        }
         assert_eq!(ids(&mut scan().rev()), backward, "{index}, backward");
         // Lent rows.
         let mut lent = scan();
