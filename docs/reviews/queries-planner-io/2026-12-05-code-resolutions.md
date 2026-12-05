@@ -77,3 +77,7 @@ the comment of `Ahead` in `crates/krummi/src/table/ranges.rs`, in the commit tha
   it reaches that row, as before; writes look at nothing ahead (`2cc8285e`).
 - *Status:* claimed, unverified until a follow-up review.
 
+Checks before the follow-up, at `6df83509`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D
+warnings` clean; `cargo test --workspace` 1,575 passed, 0 failed, 38 ignored, including the regression assertion of R1
+in `a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows`.
+
