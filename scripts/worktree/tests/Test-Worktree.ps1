@@ -759,6 +759,28 @@ try {
         Assert-True (-not (Test-Ref -Path $F3.Main -Ref "refs/heads/feat/$r3")) 'branch left'
     }
 
+    Test-Case 'remove: a running program, which Windows refuses with access denied, is still reported in use' {
+        $r4 = "$P-r4"
+        $rcopy4 = Get-Folder -Fixture $F3 -Name $r4
+        $null = New-Copy -Fixture $F3 -Name $r4
+        $exe = Join-Path $rcopy4 'target\run.exe'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $exe) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\PING.EXE') -Destination $exe
+        $running = Start-Process -FilePath $exe -ArgumentList @('-n', '120', '127.0.0.1') -WindowStyle Hidden -PassThru
+        try {
+            $r = Remove-Copy -Fixture $F3 -Name $r4
+            Assert-Exit $r 1
+            Assert-Line $r (Get-MsgInUse $exe)
+        }
+        finally {
+            Stop-Process -Id $running.Id -ErrorAction SilentlyContinue
+            $running.WaitForExit(10000) | Out-Null
+        }
+        $r = Remove-Copy -Fixture $F3 -Name $r4
+        Assert-Exit $r 0
+        Assert-True (-not (Test-Path -LiteralPath $rcopy4)) 'folder left'
+    }
+
     Test-Case 'remove: a folder without .git that is not what a removal left is never deleted' {
         $name = "$P-foreign"
         $folder = Get-Folder -Fixture $F3 -Name $name

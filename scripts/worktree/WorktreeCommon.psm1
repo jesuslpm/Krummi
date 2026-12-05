@@ -407,7 +407,7 @@ function Remove-FolderTree {
     <#
     Deletes -Path bottom-up without following links, without stopping any process and without changing any
     permission. Returns $null when it is gone, or the message for the first file or folder that could not be
-    listed or deleted: Denied when access was refused, InUse for anything else.
+    listed or deleted: Denied for a folder it may not list, InUse for any failed delete (a running program too).
     #>
     param([Parameter(Mandatory = $true)][string]$Path)
     $directory = New-Object System.IO.DirectoryInfo($Path)
@@ -427,16 +427,16 @@ function Remove-FolderTree {
             }
             $entry.Delete()
         }
-        catch { return (Get-BlockedMessage -Path $entry.FullName -ErrorRecord $_) }
+        catch { return (Get-WorktreeMessage InUse $entry.FullName) }
     }
     try { $directory.Delete() }
-    catch { return (Get-BlockedMessage -Path $directory.FullName -ErrorRecord $_) }
+    catch { return (Get-WorktreeMessage InUse $directory.FullName) }
     return $null
 }
 
 function Get-BlockedMessage {
     <#
-    The message for a path Remove-FolderTree could not list or delete. Access refused (for example a folder another
+    The message for a folder Remove-FolderTree could not list. Access refused (for example a folder another
     user, such as the Codex sandbox, created with its own permissions) is Denied; anything else is InUse.
     #>
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$ErrorRecord)
