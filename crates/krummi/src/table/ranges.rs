@@ -255,6 +255,10 @@ impl Ahead {
         key: &[KeyColumn],
         back: bool,
     ) -> Result<bool> {
+        // A source that cannot ask, as a write, looks at nothing ahead: what it read for nothing could fail it.
+        if !tx.will_need(&[]) {
+            return Ok(false);
+        }
         let (lower, upper) = range.bounds();
         let from = Excluded(self.from.as_slice());
         let (lower, upper) = if back { (lower, from) } else { (from, upper) };

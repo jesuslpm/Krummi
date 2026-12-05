@@ -876,5 +876,19 @@ fn a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows() {
     let rows = ids(&mut write.index_rows(&table, "ix_rnd", &[], ..).unwrap());
     assert_eq!(rows.len() as i64, ORDERED);
     assert_eq!(asked(), before, "a write asks nothing");
+    // Nor does it look ahead: slow or quick, the first rows of a write read the same pages, so that a damaged page
+    // beyond them, which would fail the transaction, stays unread (R1 of the Codex review of queries-planner-io).
+    let mut pages = Vec::new();
+    for slow in [false, true] {
+        force(Some(slow));
+        let start = write.inner.pages_read();
+        let rows = ids(&mut write
+            .index_rows(&table, "ix_rnd", &[], ..)
+            .unwrap()
+            .take(200));
+        assert_eq!(rows.len(), 200);
+        pages.push(write.inner.pages_read() - start);
+    }
+    assert_eq!(pages[0], pages[1], "a slow write reads no page ahead");
     force(None);
 }
