@@ -147,9 +147,11 @@ pub(super) struct Through<'t> {
 /// source that cannot ask, or a failure while looking ahead, which the scan itself then meets, end the asking.
 #[derive(Debug, Default)]
 pub(super) struct Ahead {
-    /// When the batch being timed started, and its rows so far.
+    /// When the batch being timed started, and its rows still to come: the end and the time of a batch are read once
+    /// for all its rows, so that a scan whose pages are in memory pays one decrement a row. A scan that takes rows from
+    /// both ends within a batch asks for the wrong ones until the batch ends, which harms nothing but the time.
     started: Option<Instant>,
-    rows: u32,
+    countdown: u32,
     /// The end the scan takes its entries from, once it took one.
     back: Option<bool>,
     /// Whether it is asking, and the last entry it looked ahead at: those after it are not asked for yet.
@@ -189,33 +191,40 @@ impl Ahead {
         if self.off {
             return;
         }
-        match self.back {
-            None => self.back = Some(back),
-            Some(end) if end != back => {
-                self.off = true;
+        if self.countdown > 0 {
+            self.countdown -= 1;
+            if !self.asking {
                 return;
             }
-            Some(_) => {}
+        } else {
+            // A batch ends: its end and its time, read once for all its rows.
+            let now = Instant::now();
+            match self.back {
+                None => self.back = Some(back),
+                Some(end) if end != back => {
+                    self.off = true;
+                    return;
+                }
+                Some(_) => {}
+            }
+            if let Some(started) = self.started {
+                let per_row = now.duration_since(started).as_nanos() / u128::from(Self::BATCH);
+                let slow = per_row > Self::SLOW || ahead_hooks::always_slow();
+                if !self.asking && slow {
+                    (self.asking, self.asked, self.ended) = (true, 0, false);
+                    self.from.clear();
+                    self.from.extend_from_slice(entry);
+                } else if self.asking && per_row < Self::QUICK && !ahead_hooks::always_slow() {
+                    self.asking = false;
+                }
+            }
+            (self.started, self.countdown) = (Some(now), Self::BATCH - 1);
+            if !self.asking {
+                return;
+            }
         }
         self.asked = self.asked.saturating_sub(1);
-        self.rows += 1;
-        let Some(started) = self.started else {
-            self.started = Some(Instant::now());
-            return;
-        };
-        if self.rows >= Self::BATCH {
-            let now = Instant::now();
-            let per_row = now.duration_since(started).as_nanos() / u128::from(self.rows);
-            if !self.asking && (per_row > Self::SLOW || ahead_hooks::always_slow()) {
-                (self.asking, self.asked, self.ended) = (true, 0, false);
-                self.from.clear();
-                self.from.extend_from_slice(entry);
-            } else if self.asking && per_row < Self::QUICK && !ahead_hooks::always_slow() {
-                self.asking = false;
-            }
-            (self.started, self.rows) = (Some(now), 0);
-        }
-        if self.asking && !self.ended && self.asked < Self::REFILL {
+        if !self.ended && self.asked < Self::REFILL {
             let asked = self.ask(tx, index, rows_root, range, key, back);
             self.off = !matches!(asked, Ok(true));
         }

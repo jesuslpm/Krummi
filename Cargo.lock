@@ -1122,6 +1122,7 @@ dependencies = [
 name = "krummi-pager"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lz4_flex 0.12.2",
  "memmap2",
  "rustix",

@@ -133,6 +133,13 @@ pub trait PageSource {
         false
     }
 
+    /// Whether each of `pages` is in memory, so that reading it waits for no disk, as the system tells without reading
+    /// it; `None` where the source cannot tell.
+    fn in_memory(&self, pages: &[u64]) -> Option<Vec<bool>> {
+        let _ = pages;
+        None
+    }
+
     /// The damage error of page `page_number`, inconsistent although its checksum is valid; in a write it is the
     /// transaction's failure (T11).
     fn damaged(&self, page_number: u64) -> Error;
@@ -175,6 +182,10 @@ impl PageSource for ReadTransaction<'_> {
     fn will_need(&self, pages: &[u64]) -> bool {
         ReadTransaction::will_need(self, pages);
         true
+    }
+
+    fn in_memory(&self, pages: &[u64]) -> Option<Vec<bool>> {
+        ReadTransaction::in_memory(self, pages)
     }
 
     fn run(&self, first: u64, count: u64) -> Result<&[u8]> {

@@ -467,20 +467,82 @@ impl Pager {
         }
     }
 
-    /// Asks the system to read `pages` of the data file from the disk ahead of their reads, without reading them (S4 of
-    /// queries-planner-io): a hint for pages a scan will read soon, which checks nothing and fails never. Pages outside
-    /// the store ask nothing, nor does a store kept in memory; pages next to each other, in the order given, are asked
-    /// together.
-    pub fn will_need(&self, pages: &[u64]) {
-        let Storage::File(f) = &self.storage else {
-            return;
+    /// Whether each of `pages` of the data file is in memory, so that reading it waits for no disk, as the system tells
+    /// without reading it (S2 of queries-planner-io): every page of a store kept in memory, and a page outside the store
+    /// counts as in memory. `None` where the system cannot tell (only Linux can: on Windows the pages that the system
+    /// keeps in its cache, but the process did not read yet, look as those on the disk).
+    pub fn in_memory(&self, pages: &[u64]) -> Option<Vec<bool>> {
+        let f = match &self.storage {
+            Storage::File(f) => f,
+            Storage::Memory(_) => return Some(vec![true; pages.len()]),
         };
         // The size first: the mapping published before it covers it (see `FileStorage`).
         let count = f.len.load(Ordering::Acquire) / PAGE_SIZE_U64;
         let newest = f.newest.load(Ordering::Acquire);
+        let inside = |page: u64| page >= HEADER_PAGES && page < count;
+        let mut known = vec![true; pages.len()];
+        let (Some(first), Some(last)) = (
+            pages.iter().copied().filter(|&p| inside(p)).min(),
+            pages.iter().copied().filter(|&p| inside(p)).max(),
+        ) else {
+            return Some(known);
+        };
+        // One call over the pages between the first and the last when they are few enough, else one a page.
+        let span = last - first + 1;
+        let mut bytes = Vec::new();
+        // The system's pages of a page of the store, and where those of `page` start among the bytes of the span; with
+        // system pages larger than the store's, the address of a page is not one of theirs, and the call fails.
+        let system_page = sys::system_page();
+        let per_page = (PAGE_SIZE / system_page).max(1);
+        let start_of = |page: u64| (page - first) as usize * PAGE_SIZE / system_page;
+        let at = |page: u64| {
+            // SAFETY: the page is inside the store, whose size the mapping at `newest` covers; nothing is read or
+            // written through the address here.
+            unsafe { newest.add((page * PAGE_SIZE_U64) as usize) }.cast_const()
+        };
+        if span <= Self::IN_MEMORY_SPAN {
+            if !sys::in_memory(at(first), span as usize * PAGE_SIZE, &mut bytes) {
+                return None;
+            }
+            for (page, known) in pages.iter().zip(&mut known) {
+                if inside(*page) {
+                    let start = start_of(*page);
+                    *known = bytes[start..start + per_page].iter().all(|b| b & 1 == 1);
+                }
+            }
+        } else {
+            for (page, known) in pages.iter().zip(&mut known) {
+                if inside(*page) {
+                    if !sys::in_memory(at(*page), PAGE_SIZE, &mut bytes) {
+                        return None;
+                    }
+                    *known = bytes.iter().all(|b| b & 1 == 1);
+                }
+            }
+        }
+        Some(known)
+    }
+
+    /// The most pages that [`in_memory`](Self::in_memory) asks about in one call: 128 MiB, a byte each system page.
+    const IN_MEMORY_SPAN: u64 = 16_384;
+
+    /// Asks the system to read `pages` of the data file from the disk ahead of their reads, without reading them (S4 of
+    /// queries-planner-io): a hint for pages a scan will read soon, which checks nothing and fails never. Where the
+    /// system tells which pages are in memory, only the others are asked for, since asking for one costs a call. Pages
+    /// outside the store ask nothing, nor does a store kept in memory; pages next to each other, in the order given, are
+    /// asked together.
+    pub fn will_need(&self, pages: &[u64]) {
+        let Storage::File(f) = &self.storage else {
+            return;
+        };
+        let in_memory = self.in_memory(pages);
+        // The size first: the mapping published before it covers it (see `FileStorage`).
+        let count = f.len.load(Ordering::Acquire) / PAGE_SIZE_U64;
+        let newest = f.newest.load(Ordering::Acquire);
         let mut ranges: Vec<(*const u8, usize)> = Vec::with_capacity(pages.len());
-        for &page in pages {
-            if page < HEADER_PAGES || page >= count {
+        for (at, &page) in pages.iter().enumerate() {
+            let known = in_memory.as_ref().is_some_and(|known| known[at]);
+            if page < HEADER_PAGES || page >= count || known {
                 continue;
             }
             // SAFETY: the page ends within the size just read, which the mapping at `newest` covers, so the address

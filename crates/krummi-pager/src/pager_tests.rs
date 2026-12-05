@@ -114,6 +114,34 @@ fn asking_for_pages_ahead_never_fails_and_changes_nothing() {
     }
 }
 
+/// Which pages are in memory: all of a store kept in memory; on disk, on Linux, a page just read, and a page outside the
+/// store counts as in memory; elsewhere the system cannot tell (S2 of queries-planner-io).
+#[test]
+fn which_pages_are_in_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut on_disk = Pager::open(tmp.path(), &options()).unwrap();
+    let mut in_memory = Pager::open_temporary(&options()).unwrap();
+    let asked = |pager: &Pager| {
+        let pages = pager.info().size_bytes / PAGE_SIZE_U64;
+        let asked = [0, 2, 3, pages - 1, pages, u64::MAX, 2];
+        (pager.in_memory(&asked), asked.len())
+    };
+    in_memory.write_page(2, b"kept").unwrap();
+    let (known, len) = asked(&in_memory);
+    assert_eq!(known, Some(vec![true; len]));
+    on_disk.write_page(2, b"kept").unwrap();
+    assert_eq!(&on_disk.page(2).unwrap()[..4], b"kept");
+    let (known, len) = asked(&on_disk);
+    if cfg!(target_os = "linux") {
+        let known = known.expect("Linux tells");
+        assert_eq!(known.len(), len);
+        assert!(known[1] && known[6], "the page just read");
+        assert!(known[0] && known[4] && known[5], "outside the store");
+    } else {
+        assert_eq!(known, None);
+    }
+}
+
 #[test]
 fn ac12_a_failed_write_refuses_later_writes_until_reopened() {
     let tmp = tempfile::tempdir().unwrap();

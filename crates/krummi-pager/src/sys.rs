@@ -1365,6 +1365,48 @@ pub(crate) fn will_need(ranges: &[(*const u8, usize)]) {
     let _ = ranges;
 }
 
+/// Whether the system's pages of the `len` bytes from `address`, which must start a system page inside a live mapping,
+/// are in memory, as `mincore` tells on Linux without reading them: one byte a system page in `out`, its lowest bit set
+/// when it is (S2 and S4 of queries-planner-io). `false`, with `out` unchanged, where the system cannot tell or the call
+/// fails.
+pub(crate) fn in_memory(address: *const u8, len: usize, out: &mut Vec<u8>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let pages = len.div_ceil(system_page());
+        out.clear();
+        out.resize(pages, 0);
+        // SAFETY: the caller gives a range that starts a system page inside a live mapping; `mincore` only reads which
+        // of its pages are in memory and writes one byte for each into `out`, which has room for all of them.
+        let done = unsafe { libc::mincore(address as *mut _, len, out.as_mut_ptr()) };
+        done == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (address, len, out);
+        false
+    }
+}
+
+/// The size of the system's pages; elsewhere than on Linux, that of a store's page, which nothing reads.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn system_page() -> usize {
+    crate::format::PAGE_SIZE
+}
+
+/// The size of the system's pages.
+#[cfg(target_os = "linux")]
+pub(crate) fn system_page() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: `sysconf` only reads a constant of the system.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(size)
+            .ok()
+            .filter(|&s| s > 0)
+            .unwrap_or(4096)
+    })
+}
+
 /// Maps the first `len` bytes of `file` into memory, read-only.
 pub(crate) fn map(file: &File, path: &Path, len: u64) -> io::Result<Mmap> {
     before(Op::Map, path)?;

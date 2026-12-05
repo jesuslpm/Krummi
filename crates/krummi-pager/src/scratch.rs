@@ -1320,6 +1320,20 @@ impl<'a> Snapshot<'a> {
         }
     }
 
+    /// Whether each of `pages`, as this snapshot sees it, is in memory ([`Pager::in_memory`]); one that may have a
+    /// version in the scratch area counts as in memory.
+    pub fn in_memory(&self, pages: &[u64]) -> Option<Vec<bool>> {
+        let mut known = self.scratch.pager().in_memory(pages)?;
+        if self.may_see_versions {
+            let filter = &self.scratch.shared.filter;
+            for (page, known) in pages.iter().zip(&mut known) {
+                // A version lives in the scratch area, which the store keeps beside its other files.
+                *known |= filter.may_have(*page);
+            }
+        }
+        Some(known)
+    }
+
     /// Asks the system to read `pages`, as this snapshot sees them in the store, from the disk ahead of their reads
     /// ([`Pager::will_need`]). The pages that may have a version in the scratch area are left out, as by
     /// [`prefetch`](Self::prefetch).

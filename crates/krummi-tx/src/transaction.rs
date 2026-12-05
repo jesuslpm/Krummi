@@ -88,6 +88,12 @@ impl<'e> ReadTransaction<'e> {
         self.snapshot.will_need(pages);
     }
 
+    /// Whether each of `pages`, as this transaction sees it, is in memory, as the system tells without reading it
+    /// (S2 of queries-planner-io); `None` where it cannot tell.
+    pub fn in_memory(&self, pages: &[u64]) -> Option<Vec<bool>> {
+        self.snapshot.in_memory(pages)
+    }
+
     /// Records that a layer above checked the layout of a version of the scratch area that
     /// [`page_and_check`](Self::page_and_check) returned with `mark`, and whether it `passed`: a pass holds for every
     /// later read of that version (U1 of the version checks PRD).
