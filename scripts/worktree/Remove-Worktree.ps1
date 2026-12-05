@@ -154,7 +154,7 @@ if ($registered -or $folderExists) {
     $failure = Remove-CopyFolder -MainRoot $mainRoot -GitCommonDir $context.GitCommonDir -Folder $folder -Registered ([bool]$registered) `
         -RecordedBase $recordedBase
     if ($failure) {
-        if ($failure.InUse) { Exit-Worktree (Get-WorktreeMessage InUse $failure.InUse) }
+        if ($failure.Blocked) { Exit-Worktree $failure.Blocked }
         Stop-Removal $failure.Step $failure.Cause
     }
     $done.Add("la copia '$folder'")
@@ -177,7 +177,7 @@ if ($Discard) {
     foreach ($folderOfMemory in $memory) {
         Write-Host "[worktree] eliminar la memoria de Claude Code '$folderOfMemory'..." -ForegroundColor Cyan
         $blocked = Remove-FolderTree -Path $folderOfMemory
-        if ($blocked) { Exit-Worktree (Get-WorktreeMessage InUse $blocked) }
+        if ($blocked) { Exit-Worktree $blocked }
     }
 }
 

@@ -69,7 +69,8 @@ $script:Messages = @{
     StepUnchanged   = "Falló el paso '{0}': {1}. No se ha cambiado nada."
     StepNotCreated  = "Falló el paso '{0}': {1}. No se ha creado nada."
     RemoveFailed    = "Falló el paso '{0}': {1}. Ya eliminado: {2}. Corrige la causa y repite."
-    NothingToRemove = "No existe '{0}': ni copia, ni carpeta, ni rama. No se ha eliminado nada."
+    Denied          = "No se pudo borrar '{0}': acceso denegado. Si lo creó otro usuario (por ejemplo, el sandbox de Codex), toma posesión y date permiso desde una consola de administrador (takeown e icacls, ver docs/worktrees.md) y repite. No se ha cambiado ningún permiso."
+    NothingToRemove ="No existe '{0}': ni copia, ni carpeta, ni rama. No se ha eliminado nada."
     ForeignFolder   = "La carpeta '{0}' no es una copia de este repositorio. No se ha eliminado nada."
     BaseCheckedOut  = "La base '{0}' está abierta en '{1}'. Cambia allí a otra rama y repite. No se ha cambiado nada."
     NothingLeft     = "No queda nada del ensayo '{0}'. No se ha cambiado nada."
@@ -404,13 +405,16 @@ function Get-PrivateFiles { return $script:PrivateFiles }
 
 function Remove-FolderTree {
     <#
-    Deletes -Path bottom-up without following links and without stopping any process. Returns $null when it is
-    gone, or the first file or folder that could not be deleted (in use).
+    Deletes -Path bottom-up without following links, without stopping any process and without changing any
+    permission. Returns $null when it is gone, or the message for the first file or folder that could not be
+    listed or deleted: Denied when access was refused, InUse for anything else.
     #>
     param([Parameter(Mandatory = $true)][string]$Path)
     $directory = New-Object System.IO.DirectoryInfo($Path)
     if (-not $directory.Exists) { return $null }
-    foreach ($entry in $directory.GetFileSystemInfos()) {
+    try { $entries = $directory.GetFileSystemInfos() }
+    catch { return (Get-BlockedMessage -Path $directory.FullName -ErrorRecord $_) }
+    foreach ($entry in $entries) {
         $isLink = [bool]($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
         if ($entry -is [System.IO.DirectoryInfo] -and -not $isLink) {
             $blocked = Remove-FolderTree -Path $entry.FullName
@@ -423,11 +427,25 @@ function Remove-FolderTree {
             }
             $entry.Delete()
         }
-        catch { return $entry.FullName }
+        catch { return (Get-BlockedMessage -Path $entry.FullName -ErrorRecord $_) }
     }
     try { $directory.Delete() }
-    catch { return $directory.FullName }
+    catch { return (Get-BlockedMessage -Path $directory.FullName -ErrorRecord $_) }
     return $null
+}
+
+function Get-BlockedMessage {
+    <#
+    The message for a path Remove-FolderTree could not list or delete. Access refused (for example a folder another
+    user, such as the Codex sandbox, created with its own permissions) is Denied; anything else is InUse.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$ErrorRecord)
+    $exception = $ErrorRecord.Exception
+    while ($exception -is [System.Management.Automation.MethodInvocationException] -and $exception.InnerException) {
+        $exception = $exception.InnerException
+    }
+    if ($exception -is [System.UnauthorizedAccessException]) { return (Get-WorktreeMessage Denied $Path) }
+    return (Get-WorktreeMessage InUse $Path)
 }
 
 function Test-OwnLeftover {
@@ -454,7 +472,7 @@ function Test-OwnLeftover {
 function Remove-CopyFolder {
     <#
     Removes a copy's folder and registration, in that order, never with --force. Returns $null when done,
-    or a failure: InUse (the path in use) or Step and Cause. Git unregisters a copy even when a file in use stops
+    or a failure: Blocked (Remove-FolderTree's message) or Step and Cause. Git unregisters a copy even when a file in use stops
     the delete; what is left is deleted here (the copy was clean), so running it again completes the removal.
     #>
     param(
@@ -470,7 +488,7 @@ function Remove-CopyFolder {
         if ($result.ExitCode -ne 0) {
             $still = @(Get-WorktreeList -MainRoot $MainRoot | Where-Object { -not $_.IsMain -and (Test-SamePath $_.Path $Folder) })
             if ($still.Count -gt 0) {
-                return [pscustomobject]@{ InUse = $null; Step = 'eliminar la copia'; Cause = "git worktree remove: $(Get-NativeText $result)" }
+                return [pscustomobject]@{ Blocked = $null; Step = 'eliminar la copia'; Cause = "git worktree remove: $(Get-NativeText $result)" }
             }
         }
     }
@@ -478,10 +496,10 @@ function Remove-CopyFolder {
     if (Test-Path -LiteralPath $Folder) {
         # A copy git just unregistered here was clean, so what is left of it is this removal's own.
         if (-not $Registered -and -not (Test-OwnLeftover -Folder $Folder -GitCommonDir $GitCommonDir -RecordedBase $RecordedBase)) {
-            return [pscustomobject]@{ InUse = $null; Step = 'eliminar la carpeta'; Cause = "'$Folder' no es una copia de este repositorio" }
+            return [pscustomobject]@{ Blocked = $null; Step = 'eliminar la carpeta'; Cause = "'$Folder' no es una copia de este repositorio" }
         }
         $blocked = Remove-FolderTree -Path $Folder
-        if ($blocked) { return [pscustomobject]@{ InUse = $blocked; Step = $null; Cause = $null } }
+        if ($blocked) { return [pscustomobject]@{ Blocked = $blocked; Step = $null; Cause = $null } }
     }
 
     $null = Invoke-Git -Path $MainRoot -Arguments @('worktree', 'prune')

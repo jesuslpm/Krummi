@@ -333,6 +333,7 @@ function Get-MsgUnmerged([string]$Name, [int]$Count, [string]$Base) { "No se eli
 function Get-MsgWouldLose([string]$Name, [string]$List) { "No se elimina '$Name'. Se perdería: $List. No se ha eliminado nada." }
 function Get-MsgSessionInside([string]$Folder) { "Esta sesión está dentro de '$Folder'. Elimínala desde la copia principal." }
 function Get-MsgInUse([string]$File) { "No se pudo borrar '$File': está en uso. Cierra el editor, la aplicación o las pruebas que lo usan y repite. No se ha cerrado ningún proceso." }
+function Get-MsgDenied([string]$File) { "No se pudo borrar '$File': acceso denegado. Si lo creó otro usuario (por ejemplo, el sandbox de Codex), toma posesión y date permiso desde una consola de administrador (takeown e icacls, ver docs/worktrees.md) y repite. No se ha cambiado ningún permiso." }
 function Get-MsgTagExists([string]$Name) { "Ya existe la etiqueta exp/$Name. No se ha eliminado nada." }
 function Get-MsgNotRehearsal([string]$Base) { "'$Base' no es una base de ensayo. No se ha cambiado nada." }
 function Get-MsgBaseExists([string]$Base) { "La base '$Base' ya existe. No se ha creado nada." }
@@ -720,6 +721,42 @@ try {
         $before = Get-State -Fixture $F3
         $r = Remove-Copy -Fixture $F3 -Name $r2
         Assert-Refused $r "No existe '$r2': ni copia, ni carpeta, ni rama. No se ha eliminado nada." $before $F3 -Code 0
+    }
+
+    Test-Case 'remove: a folder it may not list stops it with the denied message and changes no permission' {
+        $r3 = "$P-r3"
+        $rcopy3 = Get-Folder -Fixture $F3 -Name $r3
+        $null = New-Copy -Fixture $F3 -Name $r3
+        # Like the Codex sandbox's folders under target: the owner of the copy may not list them.
+        $sandbox = Join-Path $rcopy3 'target\sandbox'
+        New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $sandbox 'db.sqlite'), "data`n")
+        $directory = New-Object System.IO.DirectoryInfo($sandbox)
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $deny = New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'ListDirectory', 'Deny')
+        $acl = $directory.GetAccessControl()
+        $acl.AddAccessRule($deny)
+        $directory.SetAccessControl($acl)
+        try {
+            $r = Remove-Copy -Fixture $F3 -Name $r3
+            Assert-Exit $r 1
+            Assert-Line $r (Get-MsgDenied $sandbox)
+            Assert-True (Test-Path -LiteralPath $sandbox) 'the denied folder went'
+            $rules = @($directory.GetAccessControl().GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference -eq $me })
+            Assert-Equal 1 $rules.Count 'a permission changed'
+        }
+        finally {
+            if (Test-Path -LiteralPath $sandbox) {
+                $acl = $directory.GetAccessControl()
+                $null = $acl.RemoveAccessRule($deny)
+                $directory.SetAccessControl($acl)
+            }
+        }
+        $r = Remove-Copy -Fixture $F3 -Name $r3
+        Assert-Exit $r 0
+        Assert-True (-not (Test-Path -LiteralPath $rcopy3)) 'folder left'
+        Assert-True (-not (Test-Ref -Path $F3.Main -Ref "refs/heads/feat/$r3")) 'branch left'
     }
 
     Test-Case 'remove: a folder without .git that is not what a removal left is never deleted' {

@@ -161,7 +161,7 @@ foreach ($item in $plan) {
     }
     foreach ($folderOfMemory in $item.Memory) {
         $blocked = Remove-FolderTree -Path $folderOfMemory
-        if ($blocked) { Exit-Worktree (Get-WorktreeMessage InUse $blocked) }
+        if ($blocked) { Exit-Worktree $blocked }
         $done.Add("la memoria de Claude Code '$folderOfMemory'")
     }
 }
