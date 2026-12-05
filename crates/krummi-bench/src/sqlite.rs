@@ -20,7 +20,7 @@ pub const TUNED_CONNECTION: &str = "PRAGMA mmap_size = 2147418112; PRAGMA cache_
 
 /// The database of SQLite next to the store in `folder`, however the folder ends: `work/s` and `work/s/` both name
 /// `work/s.sqlite`. Only the separators of the platform count: on Linux a backslash is part of a name. A folder made
-/// only of separators, a root, keeps them.
+/// only of separators, such as `/`, keeps them; a store at the root of a Windows drive is not foreseen.
 pub fn database_beside(folder: &str) -> PathBuf {
     let trimmed = folder.trim_end_matches(std::path::is_separator);
     let folder = if trimmed.is_empty() { folder } else { trimmed };
