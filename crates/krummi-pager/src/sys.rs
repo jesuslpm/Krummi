@@ -1336,9 +1336,10 @@ pub(crate) fn snapshot_point() -> io::Result<()> {
 pub(crate) fn will_need(ranges: &[(*const u8, usize)]) {
     #[cfg(target_os = "linux")]
     for &(address, len) in ranges {
-        // SAFETY: the range lies inside a live read-only mapping of the data file (`Pager::will_need`), whose start is
-        // aligned to the system's pages, and `MADV_WILLNEED` only schedules reads of the file into it: it changes
-        // neither the mapping nor any byte that a reference may be reading.
+        // SAFETY: the range lies inside a live read-only mapping of the data file (`Pager::will_need`) and starts a page
+        // of the store, aligned to system pages of up to 8 KiB (with larger ones the call fails, which is ignored);
+        // `MADV_WILLNEED` only schedules reads of the file into it: it changes neither the mapping nor any byte that a
+        // reference may be reading.
         let _ =
             unsafe { rustix::mm::madvise(address as *mut _, len, rustix::mm::Advice::WillNeed) };
     }
@@ -1375,7 +1376,8 @@ pub(crate) fn in_memory(address: *const u8, len: usize, out: &mut Vec<u8>) -> bo
         let pages = len.div_ceil(system_page());
         out.clear();
         out.resize(pages, 0);
-        // SAFETY: the caller gives a range that starts a system page inside a live mapping; `mincore` only reads which
+        // SAFETY: the caller gives a range inside a live mapping that starts a page of the store, aligned to system
+        // pages of up to 8 KiB (with larger ones the call fails and the answer is unknown); `mincore` only reads which
         // of its pages are in memory and writes one byte for each into `out`, which has room for all of them.
         let done = unsafe { libc::mincore(address as *mut _, len, out.as_mut_ptr()) };
         done == 0
