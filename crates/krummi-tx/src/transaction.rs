@@ -82,6 +82,12 @@ impl<'e> ReadTransaction<'e> {
         self.snapshot.prefetch(page_number);
     }
 
+    /// Asks the system to read `pages`, as this transaction sees them, from the disk ahead of their reads: a hint that
+    /// reads, checks and counts nothing (S4 of queries-planner-io).
+    pub fn will_need(&self, pages: &[u64]) {
+        self.snapshot.will_need(pages);
+    }
+
     /// Records that a layer above checked the layout of a version of the scratch area that
     /// [`page_and_check`](Self::page_and_check) returned with `mark`, and whether it `passed`: a pass holds for every
     /// later read of that version (U1 of the version checks PRD).

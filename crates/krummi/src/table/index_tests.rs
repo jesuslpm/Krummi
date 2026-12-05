@@ -789,3 +789,53 @@ fn a_look_at_an_index_tells_its_order_and_ends_soon_without_one() {
     (read.look_at_index(&table, "ix_seq", &[], none, false, &mut look)).unwrap();
     assert_eq!(look.follows(), None);
 }
+
+/// A scan through an index whose rows come slowly asks the system ahead for the leaves of its next rows (S4 of
+/// queries-planner-io), and gives the same rows as without asking: from either end, taking rows from both ends, lent or
+/// moved, through an index in the order of the table or not. A write transaction, which cannot ask, asks nothing.
+#[test]
+fn a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows() {
+    use super::ranges::ahead_hooks::{asked, set_always_slow};
+    let store = ordered_store();
+    let id_of = |row: &super::TableRow<'_>| match row.get("id") {
+        Some(Value::I64(id)) => id,
+        other => panic!("{other:?}"),
+    };
+    let ids = |rows: &mut dyn Iterator<Item = crate::Result<super::TableRow<'_>>>| -> Vec<i64> {
+        rows.map(|row| id_of(&row.unwrap())).collect()
+    };
+    let read = store.read().unwrap();
+    let table = read.open_table("t").unwrap();
+    for index in ["ix_seq", "ix_rnd"] {
+        let scan = || read.index_rows(&table, index, &[], ..).unwrap();
+        set_always_slow(false);
+        let (forward, backward) = (ids(&mut scan()), ids(&mut scan().rev()));
+        assert_eq!(forward.len() as i64, ORDERED);
+        set_always_slow(true);
+        let before = asked();
+        assert_eq!(ids(&mut scan()), forward, "{index}");
+        assert!(asked() > before, "{index}: asked ahead");
+        assert_eq!(ids(&mut scan().rev()), backward, "{index}, backward");
+        // Lent rows.
+        let mut lent = scan();
+        let mut lent_ids = Vec::new();
+        while let Some(row) = lent.next_row().unwrap() {
+            lent_ids.push(id_of(row));
+        }
+        assert_eq!(lent_ids, forward, "{index}, lent");
+        // From both ends: the first ones from the start, then the rest from the end.
+        let mut both = scan();
+        let mut mixed: Vec<i64> = ids(&mut both.by_ref().take(300));
+        let mut rest = ids(&mut both.rev());
+        rest.reverse();
+        mixed.extend(rest);
+        assert_eq!(mixed, forward, "{index}, both ends");
+    }
+    let write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    let before = asked();
+    let rows = ids(&mut write.index_rows(&table, "ix_rnd", &[], ..).unwrap());
+    assert_eq!(rows.len() as i64, ORDERED);
+    assert_eq!(asked(), before, "a write asks nothing");
+    set_always_slow(false);
+}

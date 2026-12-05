@@ -1295,3 +1295,26 @@ fn places_are_near_in_one_leaf_or_across_few_entries_of_two() {
     missing.push(b'.');
     assert_eq!(place_of(&read, root, &missing).unwrap(), places[8]);
 }
+
+/// The page of the leaf that holds a key, read from its branch only, is the leaf that a lookup reaches, for keys of the
+/// tree and between them; a tree of one leaf gives its root.
+#[test]
+fn the_leaf_of_a_key_is_read_from_its_branch() {
+    let engine = temporary();
+    let root = committed_tree(&engine, 200);
+    let read = engine.read().unwrap();
+    assert!(height(&read, root) > 1);
+    for i in 0..200 {
+        let mut between = long_key(i);
+        between.pop();
+        for key in [long_key(i), between] {
+            assert_eq!(
+                leaf_page(&read, root, &key).unwrap(),
+                leaf_of(&read, root, &key).unwrap()
+            );
+        }
+    }
+    let lone = new_tree(&engine);
+    let read = engine.read().unwrap();
+    assert_eq!(leaf_page(&read, lone, &long_key(0)).unwrap(), lone);
+}

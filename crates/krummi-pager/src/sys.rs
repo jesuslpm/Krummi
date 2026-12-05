@@ -1329,6 +1329,42 @@ pub(crate) fn snapshot_point() -> io::Result<()> {
     before(Op::Snapshot, Path::new(""))
 }
 
+/// Asks the system to read from the disk the memory of `ranges`, each the address and the length of whole pages of a
+/// mapping of the data file, ahead of their use (S4 of queries-planner-io): `madvise(MADV_WILLNEED)` on Linux, one call a
+/// range, and `PrefetchVirtualMemory` on Windows, one call for them all. A hint that reads nothing the program sees and
+/// whose failure is ignored; elsewhere it asks nothing.
+pub(crate) fn will_need(ranges: &[(*const u8, usize)]) {
+    #[cfg(target_os = "linux")]
+    for &(address, len) in ranges {
+        // SAFETY: the range lies inside a live read-only mapping of the data file (`Pager::will_need`), whose start is
+        // aligned to the system's pages, and `MADV_WILLNEED` only schedules reads of the file into it: it changes
+        // neither the mapping nor any byte that a reference may be reading.
+        let _ =
+            unsafe { rustix::mm::madvise(address as *mut _, len, rustix::mm::Advice::WillNeed) };
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        if ranges.is_empty() {
+            return;
+        }
+        let entries: Vec<WIN32_MEMORY_RANGE_ENTRY> = ranges
+            .iter()
+            .map(|&(address, len)| WIN32_MEMORY_RANGE_ENTRY {
+                VirtualAddress: address as *mut _,
+                NumberOfBytes: len,
+            })
+            .collect();
+        // The pseudo-handle of the current process, which `GetCurrentProcess` returns.
+        let process = -1isize as windows_sys::Win32::Foundation::HANDLE;
+        // SAFETY: `entries` holds `entries.len()` valid entries for the duration of the call, each inside a live
+        // read-only mapping of the data file (`Pager::will_need`); the call only schedules reads into that memory.
+        let _ = unsafe { PrefetchVirtualMemory(process, entries.len(), entries.as_ptr(), 0) };
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = ranges;
+}
+
 /// Maps the first `len` bytes of `file` into memory, read-only.
 pub(crate) fn map(file: &File, path: &Path, len: u64) -> io::Result<Mmap> {
     before(Op::Map, path)?;

@@ -467,6 +467,33 @@ impl Pager {
         }
     }
 
+    /// Asks the system to read `pages` of the data file from the disk ahead of their reads, without reading them (S4 of
+    /// queries-planner-io): a hint for pages a scan will read soon, which checks nothing and fails never. Pages outside
+    /// the store ask nothing, nor does a store kept in memory; pages next to each other, in the order given, are asked
+    /// together.
+    pub fn will_need(&self, pages: &[u64]) {
+        let Storage::File(f) = &self.storage else {
+            return;
+        };
+        // The size first: the mapping published before it covers it (see `FileStorage`).
+        let count = f.len.load(Ordering::Acquire) / PAGE_SIZE_U64;
+        let newest = f.newest.load(Ordering::Acquire);
+        let mut ranges: Vec<(*const u8, usize)> = Vec::with_capacity(pages.len());
+        for &page in pages {
+            if page < HEADER_PAGES || page >= count {
+                continue;
+            }
+            // SAFETY: the page ends within the size just read, which the mapping at `newest` covers, so the address
+            // is inside that mapping; nothing is read or written through it here.
+            let address = unsafe { newest.add((page * PAGE_SIZE_U64) as usize) }.cast_const();
+            match ranges.last_mut() {
+                Some((start, len)) if start.wrapping_add(*len) == address => *len += PAGE_SIZE,
+                _ => ranges.push((address, PAGE_SIZE)),
+            }
+        }
+        sys::will_need(&ranges);
+    }
+
     /// Whether the `count` pages from page `first`, whose bytes are `run`, passed the integrity check and are still
     /// remembered (I1). Every page of a remembered run has its bit, so a write of any of them forgets the run (I4).
     /// A run of several pages also leaves, for its first page, a mark of its stored code and its length in the table

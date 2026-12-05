@@ -113,7 +113,7 @@ use super::index::{EntryLayout, SchemaIndex};
 use super::index_key::{decode_entry_value, index_range, split_entry};
 use super::key::{KeyColumn, KeyError, KeyRange, MAX_KEY};
 use super::projection::{ReadAs, from_value};
-use super::ranges::{ReadIndexRows, Scan, Through, WriteIndexRows, interval};
+use super::ranges::{Ahead, ReadIndexRows, Scan, Through, WriteIndexRows, interval};
 use super::row::Row;
 use super::rows::write_key;
 use super::schema::TableSchema;
@@ -542,6 +542,8 @@ impl ReadTransaction<'_> {
             root: table.index_roots[found.at],
             key: found.key,
             near: krummi_tree::Near::default(),
+            range: found.range.clone(),
+            ahead: Ahead::default(),
         };
         Ok(ReadIndexRows(
             Scan::new(&self.inner, reader, table.at(), &found.range, through)?,
@@ -636,6 +638,8 @@ impl WriteTransaction<'_> {
             root: state.index_roots[found.at],
             key: found.key,
             near: krummi_tree::Near::default(),
+            range: found.range.clone(),
+            ahead: Ahead::default(),
         };
         Ok(WriteIndexRows(
             Scan::new(&self.inner, reader, state.at(), &found.range, through)?,

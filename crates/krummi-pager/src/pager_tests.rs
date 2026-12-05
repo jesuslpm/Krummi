@@ -97,6 +97,23 @@ fn a_prefetch_never_fails_and_changes_nothing() {
     }
 }
 
+/// Asking the system ahead for pages never fails and changes nothing, for the header, pages of the store, next to each
+/// other or not, in any order, and pages past its end, on disk and in memory (S4 of queries-planner-io).
+#[test]
+fn asking_for_pages_ahead_never_fails_and_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut on_disk = Pager::open(tmp.path(), &options()).unwrap();
+    let mut in_memory = Pager::open_temporary(&options()).unwrap();
+    for pager in [&mut on_disk, &mut in_memory] {
+        pager.write_page(2, b"kept").unwrap();
+        let pages = pager.info().size_bytes / PAGE_SIZE_U64;
+        pager.will_need(&[]);
+        pager.will_need(&[0, 1, 2, 3, 4, pages - 1, 3, 2, pages, pages + 1, u64::MAX]);
+        pager.will_need(&(2..pages).collect::<Vec<_>>());
+        assert_eq!(&pager.page(2).unwrap()[..4], b"kept");
+    }
+}
+
 #[test]
 fn ac12_a_failed_write_refuses_later_writes_until_reopened() {
     let tmp = tempfile::tempdir().unwrap();

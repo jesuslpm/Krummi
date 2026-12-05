@@ -1320,6 +1320,23 @@ impl<'a> Snapshot<'a> {
         }
     }
 
+    /// Asks the system to read `pages`, as this snapshot sees them in the store, from the disk ahead of their reads
+    /// ([`Pager::will_need`]). The pages that may have a version in the scratch area are left out, as by
+    /// [`prefetch`](Self::prefetch).
+    pub fn will_need(&self, pages: &[u64]) {
+        if self.may_see_versions {
+            let filter = &self.scratch.shared.filter;
+            let pages: Vec<u64> = pages
+                .iter()
+                .copied()
+                .filter(|&p| !filter.may_have(p))
+                .collect();
+            self.scratch.pager().will_need(&pages);
+        } else {
+            self.scratch.pager().will_need(pages);
+        }
+    }
+
     /// Reports that the layers above checked the layout of a version of the scratch area that a read returned with
     /// `mark`, and whether it `passed`. A pass is remembered by that version, for every later read of it while it
     /// stays in the scratch area, by any snapshot; a failure is never remembered (U1 of the version checks PRD). Only

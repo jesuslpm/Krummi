@@ -57,8 +57,10 @@
 //! ```
 
 use std::borrow::Cow;
+use std::ops::Bound::Excluded;
 use std::ops::RangeBounds;
 use std::sync::Arc;
+use std::time::Instant;
 
 use krummi_pager::Result;
 use krummi_tree::{Interval, PageSource};
@@ -94,13 +96,14 @@ pub(super) trait Locate<'t> {
     /// The root of the tree the scan steps through, given that of the table's rows.
     fn root(&self, rows_root: u64) -> u64;
 
-    /// The primary key and the stored row of `entry`, an entry of the scanned tree, read from the rows tree at
-    /// `rows_root` when the entry is not the row itself.
+    /// The primary key and the stored row of `entry`, an entry of the scanned tree taken from its end (`back`) or its
+    /// start, read from the rows tree at `rows_root` when the entry is not the row itself.
     fn locate<S: PageSource + ?Sized>(
         &mut self,
         tx: &'t S,
         rows_root: u64,
         entry: (&'t [u8], &'t [u8]),
+        back: bool,
     ) -> Result<(&'t [u8], &'t [u8])>;
 }
 
@@ -119,6 +122,7 @@ impl<'t> Locate<'t> for PrimaryKey {
         _: &'t S,
         _: u64,
         entry: (&'t [u8], &'t [u8]),
+        _: bool,
     ) -> Result<(&'t [u8], &'t [u8])> {
         Ok(entry)
     }
@@ -131,6 +135,183 @@ pub(super) struct Through<'t> {
     pub(super) key: Vec<KeyColumn>,
     /// The leaf of the rows tree where the scan read the last row.
     pub(super) near: krummi_tree::Near<'t>,
+    /// The interval of the index the scan reads, and what it asks the system for ahead.
+    pub(super) range: KeyRange,
+    pub(super) ahead: Ahead,
+}
+
+/// What a scan through an index asks the system for ahead (S4 of queries-planner-io): when its rows come as slowly as
+/// from a disk, the leaves of the rows tree that its next entries lead to, which the system then reads together instead
+/// of one after another. It times its rows in batches, starts asking after a slow batch and stops after a quick one, so
+/// that a scan whose pages are in memory only pays a clock reading each batch. A scan that takes rows from both ends, a
+/// source that cannot ask, or a failure while looking ahead, which the scan itself then meets, end the asking.
+#[derive(Debug, Default)]
+pub(super) struct Ahead {
+    /// When the batch being timed started, and its rows so far.
+    started: Option<Instant>,
+    rows: u32,
+    /// The end the scan takes its entries from, once it took one.
+    back: Option<bool>,
+    /// Whether it is asking, and the last entry it looked ahead at: those after it are not asked for yet.
+    asking: bool,
+    from: Vec<u8>,
+    /// The entries asked for that the scan has not read yet.
+    asked: usize,
+    /// Whether it looked ahead up to the end of the interval.
+    ended: bool,
+    off: bool,
+}
+
+impl Ahead {
+    /// Rows of a timed batch.
+    const BATCH: u32 = 64;
+    /// Nanoseconds per row from which a batch is slow, and under which it is quick. Read from memory, a row through an
+    /// index takes from half a microsecond to a microsecond and a half; read from a disk, tens of microseconds.
+    const SLOW: u128 = 5_000;
+    const QUICK: u128 = 2_000;
+    /// Entries asked for ahead of the scan, and how few left make it ask for more.
+    const LEAD: usize = 64;
+    const REFILL: usize = Self::LEAD / 2;
+
+    /// Counts the entry `entry`, taken from its end `back` by the scan of the index tree at `index` whose rows are in the
+    /// tree at `rows_root`, and asks ahead when it should.
+    #[allow(clippy::too_many_arguments)]
+    fn step<S: PageSource + ?Sized>(
+        &mut self,
+        tx: &S,
+        index: u64,
+        rows_root: u64,
+        range: &KeyRange,
+        key: &[KeyColumn],
+        entry: &[u8],
+        back: bool,
+    ) {
+        if self.off {
+            return;
+        }
+        match self.back {
+            None => self.back = Some(back),
+            Some(end) if end != back => {
+                self.off = true;
+                return;
+            }
+            Some(_) => {}
+        }
+        self.asked = self.asked.saturating_sub(1);
+        self.rows += 1;
+        let Some(started) = self.started else {
+            self.started = Some(Instant::now());
+            return;
+        };
+        if self.rows >= Self::BATCH {
+            let now = Instant::now();
+            let per_row = now.duration_since(started).as_nanos() / u128::from(self.rows);
+            if !self.asking && (per_row > Self::SLOW || ahead_hooks::always_slow()) {
+                (self.asking, self.asked, self.ended) = (true, 0, false);
+                self.from.clear();
+                self.from.extend_from_slice(entry);
+            } else if self.asking && per_row < Self::QUICK && !ahead_hooks::always_slow() {
+                self.asking = false;
+            }
+            (self.started, self.rows) = (Some(now), 0);
+        }
+        if self.asking && !self.ended && self.asked < Self::REFILL {
+            let asked = self.ask(tx, index, rows_root, range, key, back);
+            self.off = !matches!(asked, Ok(true));
+        }
+    }
+
+    /// Looks at the entries after `from` towards the scan's end until [`LEAD`](Self::LEAD) are asked for, and asks the
+    /// system for the leaves of their rows: whether the source could ask.
+    fn ask<S: PageSource + ?Sized>(
+        &mut self,
+        tx: &S,
+        index: u64,
+        rows_root: u64,
+        range: &KeyRange,
+        key: &[KeyColumn],
+        back: bool,
+    ) -> Result<bool> {
+        let (lower, upper) = range.bounds();
+        let from = Excluded(self.from.as_slice());
+        let (lower, upper) = if back { (lower, from) } else { (from, upper) };
+        let interval = Interval {
+            prefix: &[],
+            lower,
+            upper,
+        };
+        let mut entries = krummi_tree::Range::new(tx, index, interval)?;
+        let mut pages = Vec::with_capacity(Self::LEAD);
+        let mut last = None;
+        while self.asked < Self::LEAD {
+            let entry = if back {
+                entries.next_back()
+            } else {
+                entries.next()
+            };
+            let Some(entry) = entry else {
+                self.ended = true;
+                break;
+            };
+            let entry = entry?.0;
+            last = Some(entry);
+            self.asked += 1;
+            if let Some((_, primary)) = split_entry(key, entry) {
+                let page = krummi_tree::leaf_page(tx, rows_root, primary)?;
+                if pages.last() != Some(&page) {
+                    pages.push(page);
+                }
+            }
+        }
+        if let Some(entry) = last {
+            self.from.clear();
+            self.from.extend_from_slice(entry);
+        }
+        let asked = tx.will_need(&pages);
+        if asked {
+            ahead_hooks::count(pages.len());
+        }
+        Ok(asked)
+    }
+}
+
+/// What the tests of [`Ahead`] see: in them every batch can be made slow, and the pages asked for in a thread are
+/// counted; elsewhere nothing.
+pub(super) mod ahead_hooks {
+    #[cfg(test)]
+    thread_local! {
+        static SLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Whether every batch of this thread is slow.
+    #[inline(always)]
+    pub(in crate::table) fn always_slow() -> bool {
+        #[cfg(test)]
+        return SLOW.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        false
+    }
+
+    #[inline(always)]
+    pub(in crate::table) fn count(pages: usize) {
+        #[cfg(test)]
+        ASKED.with(|asked| asked.set(asked.get() + pages));
+        #[cfg(not(test))]
+        let _ = pages;
+    }
+
+    /// Makes every batch of this thread slow, or not.
+    #[cfg(test)]
+    pub(in crate::table) fn set_always_slow(slow: bool) {
+        SLOW.with(|s| s.set(slow));
+    }
+
+    /// The pages this thread asked for so far.
+    #[cfg(test)]
+    pub(in crate::table) fn asked() -> usize {
+        ASKED.with(std::cell::Cell::get)
+    }
 }
 
 impl<'t> Locate<'t> for Through<'t> {
@@ -147,7 +328,10 @@ impl<'t> Locate<'t> for Through<'t> {
         tx: &'t S,
         rows_root: u64,
         entry: (&'t [u8], &'t [u8]),
+        back: bool,
     ) -> Result<(&'t [u8], &'t [u8])> {
+        let (root, range, key) = (self.root, &self.range, &self.key);
+        (self.ahead).step(tx, root, rows_root, range, key, entry.0, back);
         if let Some((_, primary)) = split_entry(&self.key, entry.0)
             && let Some(row) = krummi_tree::get_near(tx, rows_root, primary, &mut self.near)?
         {
@@ -187,6 +371,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
     #[inline]
     fn refill(
         &mut self,
+        back: bool,
         step: impl FnOnce(&mut krummi_tree::Range<'t, S>) -> Option<Result<(&'t [u8], &'t [u8])>>,
         slot: &mut impl Slot<'t>,
     ) -> Result<bool> {
@@ -203,7 +388,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
                 return Err(error);
             }
         };
-        let entry = match self.locator.locate(self.tx, self.rows_root, entry) {
+        let entry = match self.locator.locate(self.tx, self.rows_root, entry, back) {
             Ok(entry) => entry,
             Err(error) => {
                 self.failed = true;
@@ -227,6 +412,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
     #[inline]
     fn row(
         &mut self,
+        back: bool,
         step: impl FnOnce(&mut krummi_tree::Range<'t, S>) -> Option<Result<(&'t [u8], &'t [u8])>>,
     ) -> Option<Result<TableRow<'t>>> {
         if self.failed {
@@ -234,7 +420,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
         }
         // As in `lend`, the step's entry is matched before it is located, so no joined `Result` holds it.
         let row = match step(&mut self.entries)? {
-            Ok(entry) => self.locator.locate(self.tx, self.rows_root, entry),
+            Ok(entry) => self.locator.locate(self.tx, self.rows_root, entry, back),
             Err(error) => Err(error),
         }
         .and_then(|(key, bytes)| {
@@ -361,14 +547,14 @@ macro_rules! rows_iterator {
 
             #[inline]
             fn next(&mut self) -> Option<Self::Item> {
-                self.0.row(|entries| entries.next())
+                self.0.row(false, |entries| entries.next())
             }
         }
 
         impl DoubleEndedIterator for $scan<'_> {
             #[inline]
             fn next_back(&mut self) -> Option<Self::Item> {
-                self.0.row(|entries| entries.next_back())
+                self.0.row(true, |entries| entries.next_back())
             }
         }
 
@@ -380,11 +566,16 @@ macro_rules! rows_iterator {
             /// one holder for every row. `Ok(None)` at the end and after a failure; a failure is returned once.
             #[inline]
             pub fn next_row(&mut self) -> Result<Option<&TableRow<'t>>> {
-                Ok(if self.0.refill(|entries| entries.next(), &mut self.1)? {
-                    self.1.as_ref()
-                } else {
-                    None
-                })
+                Ok(
+                    if self
+                        .0
+                        .refill(false, |entries| entries.next(), &mut self.1)?
+                    {
+                        self.1.as_ref()
+                    } else {
+                        None
+                    },
+                )
             }
         }
 
@@ -392,9 +583,9 @@ macro_rules! rows_iterator {
             #[inline]
             fn refill(&mut self, back: bool, row: &mut TableRow<'t>) -> Result<bool> {
                 if back {
-                    self.0.refill(|entries| entries.next_back(), row)
+                    self.0.refill(true, |entries| entries.next_back(), row)
                 } else {
-                    self.0.refill(|entries| entries.next(), row)
+                    self.0.refill(false, |entries| entries.next(), row)
                 }
             }
         }

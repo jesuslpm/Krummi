@@ -126,6 +126,13 @@ pub trait PageSource {
         let _ = page_number;
     }
 
+    /// Asks the system to read `pages` from the disk ahead of their reads: a hint that reads, checks and counts
+    /// nothing. Whether the source asks anything: one that cannot does nothing and says so.
+    fn will_need(&self, pages: &[u64]) -> bool {
+        let _ = pages;
+        false
+    }
+
     /// The damage error of page `page_number`, inconsistent although its checksum is valid; in a write it is the
     /// transaction's failure (T11).
     fn damaged(&self, page_number: u64) -> Error;
@@ -163,6 +170,11 @@ impl PageSource for ReadTransaction<'_> {
 
     fn prefetch(&self, page_number: u64) {
         ReadTransaction::prefetch(self, page_number);
+    }
+
+    fn will_need(&self, pages: &[u64]) -> bool {
+        ReadTransaction::will_need(self, pages);
+        true
     }
 
     fn run(&self, first: u64, count: u64) -> Result<&[u8]> {
@@ -672,6 +684,23 @@ pub(crate) fn replace(
     node::remove(node, at.index);
     node::insert(node, at.index, &buf[..cell_len]);
     Ok(true)
+}
+
+/// The page of the leaf of the tree at `root` where `key` is or would be, read from its branch without reading the leaf,
+/// so that a scan can ask for it ahead ([`PageSource::will_need`]); the root when it is a leaf.
+pub fn leaf_page<S: PageSource + ?Sized>(tx: &S, root: u64, key: &[u8]) -> Result<u64> {
+    let (mut page, mut level) = (root, None);
+    loop {
+        let node = node_at(tx, page, level)?;
+        if node::is_leaf(node) {
+            return Ok(page);
+        }
+        let child = node::child(node, node::child_index(node, key));
+        if node::level(node) == 1 {
+            return Ok(child);
+        }
+        (page, level) = (child, child_level(node));
+    }
 }
 
 /// The page of the leaf of the tree at `root` where `key` is or would be (tests use it to damage a known page).
