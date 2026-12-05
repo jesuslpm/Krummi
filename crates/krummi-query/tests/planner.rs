@@ -697,9 +697,10 @@ fn chosen_path(
     chosen.description
 }
 
-/// Between about 4 % and a third of the rows, an index that does not cover the query is read only if the entries of both
-/// ends of its interval lead to rows that are together in the table: in a read and in a write, and for a list of values,
-/// whose entries are told apart from one value to the next. Outside that range the order does not matter.
+/// Between about 4 % and a third of the rows, an index that does not cover the query is read as far as the entries at
+/// both ends of its interval tell how its rows follow one another in the table: together, going one way each far from the
+/// one before, or apart; and as the leaves they reach tell how large the rows are (S1, S3 of queries-planner-io). In a
+/// read and in a write, and for a list of values, whose entries are told apart from one value to the next.
 fn check_the_order_of_the_indexes(text: usize) {
     use krummi::query::QueryTx;
     const ROWS: i64 = 20_000;
@@ -763,17 +764,20 @@ fn check_the_order_of_the_indexes(text: usize) {
         chosen_path(&statement, tx, &args)
     };
     for tx in [&read as &dyn QueryTx, &write] {
+        // Where each index stops paying, as the costs of the planner put it: together, a third of the rows; going one
+        // way, about 8 % of small rows and 26 % when two fit in a leaf; apart, about 4 % and 14 %.
+        let large = text.len() > 1_000;
+        let pays_up_to = |column: &str| match (column, large) {
+            ("seq" | "desc", _) => 33,
+            ("grp", false) => 7,
+            ("grp", true) => 25,
+            (_, false) => 4,
+            (_, true) => 14,
+        };
         for column in ["seq", "desc", "rnd", "grp"] {
             let index = format!("ix_{column}");
-            let together = matches!(column, "seq" | "desc");
-            for (percent, path) in [
-                (2, true),
-                (10, together),
-                (20, together),
-                (28, together),
-                (45, false),
-            ] {
-                let path = if path {
+            for percent in [2, 5, 10, 20, 28, 45] {
+                let path = if percent <= pays_up_to(column) {
                     format!("index {index}")
                 } else {
                     "full scan".into()
@@ -814,8 +818,9 @@ fn check_the_order_of_the_indexes(text: usize) {
         };
         let blocks = listed("block", &mut (0..100).map(|b| b * 5));
         assert_eq!(blocks, "index ix_block");
+        // 20 % of the rows, groups that go one way.
         let groups = listed("grp", &mut (0..100).map(|g| g * 5 * (ROWS / GROUPS)));
-        assert_eq!(groups, "full scan");
+        assert_eq!(groups, if large { "index ix_grp" } else { "full scan" });
         let rows = listed("seq", &mut (0..900).map(|id| id * 20));
         assert_eq!(rows, "index ix_seq");
     }

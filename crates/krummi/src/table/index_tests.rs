@@ -12,7 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use krummi_tx::LayoutEvent;
 
 use super::index_key::encode_entry;
-use super::index_scan::Look;
+use super::index_scan::{Look, Order};
 use super::key::KeyColumn;
 use super::malformed_tests::{
     BAD, ROWS, alter, bad_text_store, damaged_page, id_key, panics, row_page, store_with, stored,
@@ -687,32 +687,48 @@ fn a_collated_column_keeps_its_original_text_once() {
 /// The rows of [`ordered_store`].
 const ORDERED: i64 = 5_000;
 
-/// A table of [`ORDERED`] rows with an index in its order, `ix_seq`, and another in no order, `ix_rnd`.
+/// A table of [`ORDERED`] rows with an index in its order, `ix_seq`, another in no order, `ix_rnd`, and one of groups that
+/// take turns, `ix_grp`.
 fn ordered_store() -> Store {
     let schema = Schema::new(
         vec![
             Column::new("id", ColumnType::I64).not_null(),
             Column::new("seq", ColumnType::I64).not_null(),
             Column::new("rnd", ColumnType::I64).not_null(),
+            Column::new("grp", ColumnType::I64).not_null(),
             Column::new("text", ColumnType::String),
         ],
         &["id"],
     );
     let text = "x".repeat(100);
+    // `rnd` places the rows in the order of a hash of their key: a stride through the table (`id * k % n`) would go one
+    // way through it, as the look of the planner would tell.
+    let mut shuffled: Vec<i64> = (0..ORDERED).collect();
+    shuffled.sort_by_key(|id| {
+        (*id as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29)
+    });
+    let mut rnd = vec![0; ORDERED as usize];
+    for (at, id) in shuffled.into_iter().enumerate() {
+        rnd[id as usize] = at as i64;
+    }
     let store = store_with(
         &schema,
         (0..ORDERED).map(|id| {
             vec![
                 ("id", Value::I64(id)),
                 ("seq", Value::I64(id)),
-                ("rnd", Value::I64(id * 1_777 % ORDERED)),
+                ("rnd", Value::I64(rnd[id as usize])),
+                // 100 groups that take turns: those of a group go one way through the table.
+                ("grp", Value::I64(id % 100)),
                 ("text", Value::String(text.clone().into())),
             ]
         }),
     );
     let mut write = store.write().unwrap();
     let table = write.open_table("t").unwrap();
-    for column in ["seq", "rnd"] {
+    for column in ["seq", "rnd", "grp"] {
         let index = IndexDefinition::new(format!("ix_{column}"), vec![IndexKey::new(column)]);
         (write.create_index(&table, &index, IndexMode::CreateNew)).unwrap();
     }
@@ -747,8 +763,10 @@ fn a_scan_of_rows_in_the_order_of_the_table_reads_each_of_its_leaves_once() {
     }
 }
 
-/// The look of the planner at an index tells whether it follows the order of the table, from either end, in a read and in
-/// a write; with one in no order it ends after a few entries, since the pages it reads are of no use for the query.
+/// The look of the planner at an index tells how its rows follow one another in the table, from either end, in a read and
+/// in a write: together, going one way each far from the one before, or apart; with an index in no order it ends after a
+/// few entries, since the pages it reads are of no use for the query. It also tells the rows each leaf of the table
+/// holds (S1, S3 of queries-planner-io).
 #[test]
 fn a_look_at_an_index_tells_its_order_and_ends_soon_without_one() {
     let store = ordered_store();
@@ -760,26 +778,36 @@ fn a_look_at_an_index_tells_its_order_and_ends_soon_without_one() {
             let looked = $tx.look_at_index(&table, $index, &[], .., $reverse, &mut look);
             looked.unwrap();
             assert!(look.is_over());
-            (look.follows(), $tx.inner.pages_read() - start)
+            (look, $tx.inner.pages_read() - start)
         }};
     }
     let read = store.read().unwrap();
     let write = store.write().unwrap();
-    for (follows, _) in [
+    for (look, _) in [
         look!(read, "ix_seq", false),
         look!(read, "ix_seq", true),
         look!(write, "ix_seq", false),
         look!(write, "ix_seq", true),
     ] {
-        assert_eq!(follows, Some(true));
+        assert_eq!(look.order(), Some(Order::Together));
+        // Rows of about 130 bytes, inserted in order: some 60 in a leaf of 8 KiB.
+        let rows = look.rows_per_leaf().unwrap();
+        assert!((40.0..=70.0).contains(&rows), "{rows}");
     }
-    for (follows, pages) in [
+    for (look, _) in [
+        look!(read, "ix_grp", false),
+        look!(read, "ix_grp", true),
+        look!(write, "ix_grp", true),
+    ] {
+        assert_eq!(look.order(), Some(Order::Forward));
+    }
+    for (look, pages) in [
         look!(read, "ix_rnd", false),
         look!(read, "ix_rnd", true),
         look!(write, "ix_rnd", false),
         look!(write, "ix_rnd", true),
     ] {
-        assert_eq!(follows, Some(false));
+        assert_eq!(look.order(), Some(Order::Apart));
         assert!(pages < 20, "{pages} pages");
     }
     // Without entries there is nothing to tell.
@@ -787,7 +815,8 @@ fn a_look_at_an_index_tells_its_order_and_ends_soon_without_one() {
     let mut look = Look::default();
     let none = Value::I64(ORDERED)..;
     (read.look_at_index(&table, "ix_seq", &[], none, false, &mut look)).unwrap();
-    assert_eq!(look.follows(), None);
+    assert_eq!(look.order(), None);
+    assert_eq!(look.rows_per_leaf(), None);
 }
 
 /// A scan through an index whose rows come slowly asks the system ahead for the leaves of its next rows (S4 of

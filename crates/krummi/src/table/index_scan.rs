@@ -436,32 +436,78 @@ impl Folder<'_> {
     }
 }
 
-/// What a look at the entries of one end of the intervals of an index found: how many steps from one entry to the next lead to
-/// a row that is together with the one before in the table, and how many to one far from it. Not part of the interface.
+/// What a look at the entries of one end of the intervals of an index found: how many steps from one entry to the next
+/// lead to a row that is together with the one before in the table, how many to one far from it, and, of these, how many
+/// go up and how many down the primary key; and the leaves of the table it reached, as how many entries they hold and
+/// how many rows it reached live off them. Not part of the interface.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Look {
     near: usize,
     far: usize,
+    up: usize,
+    down: usize,
+    places: usize,
+    entries: usize,
+    off_leaf: usize,
+}
+
+/// How the rows of an index follow one another in its table, as a [`Look`] tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// Each row is together with the one before.
+    Together,
+    /// Each row is far from the one before, but they go one way through the table, as those of a group spread through it
+    /// in the order of the primary key (S1 of queries-planner-io).
+    Forward,
+    /// The rows jump through the table.
+    Apart,
 }
 
 impl Look {
     /// The steps of a whole look.
     pub(crate) const STEPS: usize = 16;
-    /// How many more steps far than near end a look before: each reads a page of the table that a query which then reads
-    /// the whole table does not want, while those of an index in its order are the first ones the query reads.
+    /// How many more steps far than near end a look before, once the far ones went both ways: each reads a page of the
+    /// table that a query which then reads the whole table does not want, while those of an index in its order, or going
+    /// one way, are the first ones the query reads.
     const FAR: usize = 4;
+    /// Far steps that must go one way, five times as many as the other, for the rows to go [`Order::Forward`].
+    const FORWARD: usize = 8;
     /// Rows between two in neighbour leaves of the table that still are together.
     const BETWEEN: usize = 2;
 
     /// Whether it took every step it needs.
     pub(crate) fn is_over(&self) -> bool {
-        self.near + self.far >= Self::STEPS || self.far >= self.near + Self::FAR
+        let both_ways = self.up > 0 && self.down > 0;
+        self.near + self.far >= Self::STEPS || (both_ways && self.far >= self.near + Self::FAR)
     }
 
-    /// Whether the index follows the order of the table; `None` without a step to tell it.
-    pub(crate) fn follows(&self) -> Option<bool> {
-        (self.near + self.far > 0).then_some(self.near > self.far)
+    /// How the rows follow one another; `None` without a step to tell it.
+    pub(crate) fn order(&self) -> Option<Order> {
+        if self.near + self.far == 0 {
+            return None;
+        }
+        let one_way = self.up.max(self.down) >= 5 * self.up.min(self.down);
+        Some(if self.near > self.far {
+            Order::Together
+        } else if self.far >= Self::FORWARD && one_way {
+            Order::Forward
+        } else {
+            Order::Apart
+        })
+    }
+
+    /// The rows each leaf of the table holds, as the leaves it reached tell (S3 of queries-planner-io); a row off its leaf
+    /// counts as a few in it, since a scan of the table reads its run as well. `None` without a leaf.
+    pub(crate) fn rows_per_leaf(&self) -> Option<f64> {
+        /// What a leaf of rows that live off it counts as: measured, an index in another order than the table pays up to
+        /// about 10 % of rows of 6,000 bytes, as up to 15 % of rows of which two fit in a leaf, and 7 % of five.
+        const OFF_LEAF: f64 = 4.0;
+        match self.places {
+            0 => None,
+            n if 2 * self.off_leaf > n => Some(OFF_LEAF),
+            n => Some(self.entries as f64 / n as f64),
+        }
     }
 
     /// Goes on with the first entries of the interval `found` of the index tree at `root`, from its end if `reverse`,
@@ -476,7 +522,7 @@ impl Look {
         reverse: bool,
     ) -> Result<()> {
         let mut range = krummi_tree::Range::new(tx, root, interval(&found.range))?;
-        let mut last = None;
+        let mut last: Option<(krummi_tree::Place, Vec<u8>)> = None;
         while !self.is_over() {
             let entry = if reverse {
                 range.next_back()
@@ -488,11 +534,21 @@ impl Look {
                 break;
             };
             let place = krummi_tree::place_of(tx, rows_root, primary)?;
-            match last.replace(place) {
-                Some(last) if place.is_near(last, Self::BETWEEN) => self.near += 1,
-                Some(_) => self.far += 1,
+            (self.places, self.entries) = (self.places + 1, self.entries + place.entries());
+            self.off_leaf += usize::from(place.off_leaf());
+            match &last {
+                Some((before, _)) if place.is_near(*before, Self::BETWEEN) => self.near += 1,
+                Some((_, key)) => {
+                    self.far += 1;
+                    if primary > key.as_slice() {
+                        self.up += 1;
+                    } else {
+                        self.down += 1;
+                    }
+                }
                 None => {}
             }
+            last = Some((place, primary.to_vec()));
         }
         Ok(())
     }

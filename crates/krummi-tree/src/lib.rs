@@ -552,16 +552,27 @@ pub fn get_near<'t, S: PageSource + ?Sized>(
 }
 
 /// Where a key is or would be in a tree, as [`place_of`] found it: the branch over its leaf, the leaf's place under it,
-/// the key's place in the leaf and how many entries the leaf has.
+/// the key's place in the leaf and how many entries the leaf has; and whether the key's value lives off the leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
     branch: u64,
     child: usize,
     index: usize,
     count: usize,
+    off_leaf: bool,
 }
 
 impl Place {
+    /// How many entries the leaf has.
+    pub fn entries(self) -> usize {
+        self.count
+    }
+
+    /// Whether the tree has the key and keeps its value off the leaf, in a value run.
+    pub fn off_leaf(self) -> bool {
+        self.off_leaf
+    }
+
     /// Whether a scan that goes from one place to the other reads hardly any leaf in vain, in either direction: both are
     /// in one leaf, or in two neighbours under one branch with at most `between` entries between them, as the next row is
     /// when a leaf holds a few large ones. Neighbours under two branches do not count.
@@ -584,12 +595,15 @@ pub fn place_of<S: PageSource + ?Sized>(tx: &S, root: u64, key: &[u8]) -> Result
     loop {
         let node = node_at(tx, page, level)?;
         if node::is_leaf(node) {
-            let (Ok(index) | Err(index)) = node::search(node, key);
+            let found = node::search(node, key);
+            let off_leaf = found.is_ok_and(|at| matches!(node::value(node, at), Value::Run { .. }));
+            let (Ok(index) | Err(index)) = found;
             return Ok(Place {
                 branch,
                 child,
                 index,
                 count: node::count(node),
+                off_leaf,
             });
         }
         level = child_level(node);

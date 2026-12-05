@@ -24,7 +24,7 @@ use crate::Result;
 use crate::table::key::KeyColumn;
 use crate::table::projection::RowColumns;
 use crate::table::value::{ColumnType, Decimal, Value};
-use crate::table::{Condition, Direction, Look, Nulls, TableSchema};
+use crate::table::{Condition, Direction, Look, Nulls, Order, TableSchema};
 
 use super::access::{Entries, Rows, TableAccess};
 use super::bind::{Bound as BoundQuery, BoundOutput, Pred};
@@ -1096,9 +1096,22 @@ const LOOKUP: f64 = 4.0;
 /// memory: an entry and its row cost about 3 rows read in sequence when the index follows that order, since the scan keeps
 /// the last leaf of the table, and about 25 when it does not.
 const FETCH: f64 = 13.5;
-/// As [`FETCH`], of an index whose entries at both ends follow the order of the table, and of one whose do not.
+/// As [`FETCH`], of an index whose entries at both ends follow the order of the table ([`Order::Together`]), of one whose
+/// rows go one way through the table, each far from the one before ([`Order::Forward`], S1 of queries-planner-io), and of
+/// one whose rows jump through it, for rows of about 100 bytes. Measured in memory, the second pays up to about 8 % of the
+/// rows, and the last up to about 4 %.
 const NEAR_FETCH: f64 = 2.5;
+const FORWARD_FETCH: f64 = 12.5;
 const FAR_FETCH: f64 = 24.5;
+
+/// What the row of an entry far from the one before costs, against [`FAR_FETCH`] or [`FORWARD_FETCH`], in a table whose
+/// leaves hold `rows` rows (S3 of queries-planner-io): reading the whole table costs more for each row when they are
+/// larger, while looking a row up costs about the same. Fitted to the crossovers measured with rows of about 100 bytes
+/// (some 55 in a leaf, 4.4 %), 1,500 (five, 7 %) and 3,500 (two, 14 to 19 %); never more than for the first ones.
+fn far_scale(rows: f64) -> f64 {
+    let share = |rows: f64| rows / (rows + 6.5);
+    (share(rows) / share(55.0)).min(1.0)
+}
 /// The cost from which a query is worth a [`Look`] at each end of its index, to tell [`NEAR_FETCH`] from [`FAR_FETCH`]:
 /// 20 times that of their rows.
 const LOOK_FROM: f64 = 20.0 * 2.0 * Look::STEPS as f64 * (ENTRY + FAR_FETCH);
@@ -1430,11 +1443,12 @@ fn looked_cost(
     let Some(index) = &k.index_name else {
         return Ok(read);
     };
-    let near = read - fetched * (FETCH - NEAR_FETCH);
-    let far = read + fetched * (FAR_FETCH - FETCH);
+    let with = |fetch: f64| read + fetched * (fetch - FETCH);
+    let (near, far) = (with(NEAR_FETCH), with(FAR_FETCH));
     if best < LOOK_FROM || total(near) >= best || total(far) < best || !planning.allow()? {
         return Ok(read);
     }
+    let (mut order, mut rows) = (Order::Together, Vec::new());
     for end in [false, true] {
         let mut look = Look::default();
         for at in 0..r.prefixes.len().min(Look::STEPS) {
@@ -1446,13 +1460,25 @@ fn looked_cost(
                 break;
             }
         }
-        match look.follows() {
-            Some(true) => {}
-            Some(false) => return Ok(far),
+        // The worse end decides.
+        match look.order() {
             None => return Ok(read),
+            Some(Order::Together) => {}
+            Some(Order::Forward) if order == Order::Together => order = Order::Forward,
+            Some(Order::Forward) => {}
+            Some(Order::Apart) => order = Order::Apart,
         }
+        rows.extend(look.rows_per_leaf());
     }
-    Ok(near)
+    let scale = match rows.as_slice() {
+        [] => 1.0,
+        rows => far_scale(rows.iter().sum::<f64>() / rows.len() as f64),
+    };
+    Ok(match order {
+        Order::Together => near,
+        Order::Forward => with(FORWARD_FETCH * scale),
+        Order::Apart => with(FAR_FETCH * scale),
+    })
 }
 
 // --- Sources ---

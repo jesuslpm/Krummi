@@ -62,6 +62,7 @@ pub use index::{
 };
 #[doc(hidden)]
 pub use index_scan::Look;
+pub(crate) use index_scan::Order;
 pub use index_scan::{IndexEntry, ReadIndexEntries, WriteIndexEntries};
 pub use key::{Direction, Nulls};
 #[doc(hidden)]
