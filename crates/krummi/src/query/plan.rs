@@ -1108,12 +1108,13 @@ const FAR_FETCH: f64 = 24.5;
 /// leaves hold `rows` rows (S2 of queries-planner-io), for rows that jump through the table and for rows that go one way.
 /// Measured on Kubuntu with the files out of memory, the scan asking the system ahead for its next pages (S4): an index in
 /// another order than the table stops paying near 0.5 % of rows of 75 bytes and near 10 % of rows of 3,500, and one of
-/// groups near 1.2 % and 20 %; fitted as powers of `rows`. Rows off their leaf that jump through the table read their run
-/// too, which nothing asks for ahead: with rows of 6,000 bytes that index stops paying near 1.2 %, as if 20 rows were in
-/// a leaf. A row together with the one before costs as in memory.
+/// groups near 1.2 % and 20 %; fitted as powers of `rows`. Rows off their leaf read their run too: with rows of 6,000
+/// bytes, the index that jumps through the table stops paying near 1.2 %, as if 20 rows were in a leaf, since nothing asks
+/// for its runs ahead, and the index of groups near 25 %, as if one and a half were, since its runs come in the order the
+/// system reads ahead. A row together with the one before costs as in memory.
 fn disk_fetch(rows: f64, off_leaf: bool) -> (f64, f64) {
-    let apart = if off_leaf { 20.0 } else { rows };
-    (2.77 * rows.powf(0.85), 5.35 * apart.powf(0.906))
+    let (forward, apart) = if off_leaf { (1.5, 20.0) } else { (rows, rows) };
+    (2.77 * forward.powf(0.85), 5.35 * apart.powf(0.906))
 }
 
 /// The cost of a row far from the one before above which an index is worth no look, whatever the disk and the size of its
