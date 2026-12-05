@@ -11,3 +11,18 @@
 2026-12-05T14:21:51+00:00	bg-end	acceptance	T4 linux f5f3042b
 2026-12-05T14:22:12+00:00	mark	checks	T5
 2026-12-05T14:35:31+00:00	mark	review	T5
+2026-12-05T14:38:19+00:00	bg-start	review	codex-R1
+2026-12-05T14:51:10+00:00	bg-end	review	codex-R1
+2026-12-05T14:53:00+00:00	mark	fix	codex-R1
+2026-12-05T14:53:01+00:00	bg-start	acceptance	R3 linux thresholds
+2026-12-05T14:53:03+00:00	bg-end	acceptance	R3 linux thresholds
+2026-12-05T14:53:16+00:00	bg-start	acceptance	R3 linux thresholds 2
+2026-12-05T14:55:41+00:00	bg-end	acceptance	R3 linux thresholds 2
+2026-12-05T14:59:06+00:00	mark	wait	pregunta de producto R2 (Codex)
+2026-12-05T18:09:34+00:00	mark	fix	codex-R2
+2026-12-05T18:10:24+00:00	mark	checks	codex-R1
+2026-12-05T18:21:39+00:00	bg-start	review	codex-R2
+2026-12-05T18:25:28+00:00	bg-end	review	codex-R2
+2026-12-05T18:25:50+00:00	mark	review	T5
+2026-12-05T18:26:40+00:00	mark	close	T5
+2026-12-05T18:26:40+00:00	end		

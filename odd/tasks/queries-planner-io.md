@@ -35,7 +35,7 @@ No PRD: the cost model is left to the implementation (queries-single-table PRD);
 | T2 | S1, S3 | inline | done | `0d56ebf2` |
 | T3 | S2 | inline | done | `fb0cd66e`, `513c7f7d`, `a801bbd1` |
 | T4 | S5 | inline | done | `work/windows-cold/`, `work/runner/20261205T142000.248Z-f5f3042b66c4-run` |
-| T5 | — | inline | pending | RDD, Codex, closing report |
+| T5 | — | inline | done | RDD `review-5e7c3ea9bd2f95a1`, `review-d71ea660e26aa69e`; Codex approved; report |
 
 Order: S4 first, since asking for the pages ahead lowers the cost of misjudging where they are (S2).
 
@@ -124,4 +124,10 @@ Order: S4 first, since asking for the pages ahead lowers the cost of misjudging 
 - **L18** Codex follow-up (`docs/reviews/queries-planner-io/2026-12-05-code-02.md`): `approved`, R1, R2 and R3 verified
   resolved; resolutions in `docs/reviews/queries-planner-io/2026-12-05-code-resolutions.md`. Full checks before it at
   `6df83509`: fmt and clippy clean, 1,575 passed, 0 failed, 38 ignored.
+- **L19** RDD review of the last slice `7d87da89..f8a7623e` (committed only), lenses risk, reliability, readability:
+  approved, lineage `review-d71ea660e26aa69e`, acknowledged (authority burned). Advisory findings, none blocking:
+  R2 SUGGESTION `will_need(&[])` used as a capability check (`ranges.rs:261-264`); R2 SUGGESTION the resolutions file
+  repeats the heading `## 2026-12-05`; R3 WARNING no test pins the CF3 annotation for reads (entries ahead not
+  examined, damage among them ignored); R3 SUGGESTION no deterministic test of the 15 µs threshold.
+- **L20** Closing report: [queries-planner-io-report.md](queries-planner-io-report.md).
 
