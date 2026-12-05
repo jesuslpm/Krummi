@@ -174,6 +174,8 @@ impl Ahead {
     /// Entries asked for ahead of the scan, and how few left make it ask for more.
     const LEAD: usize = 64;
     const REFILL: usize = Self::LEAD / 2;
+    /// Pages of the window asked for around the leaf of a row that goes one way: 64 KiB.
+    const WINDOW: u64 = 8;
 
     /// Counts the entry `entry`, taken from its end `back` by the scan of the index tree at `index` whose rows are in the
     /// tree at `rows_root`, and asks ahead when it should.
@@ -252,6 +254,8 @@ impl Ahead {
         let mut entries = krummi_tree::Range::new(tx, index, interval)?;
         let mut pages = Vec::with_capacity(Self::LEAD);
         let mut last = None;
+        // Whether the rows go up or down the primary key, from one entry to the next.
+        let (mut previous, mut up, mut down): (Option<&[u8]>, usize, usize) = (None, 0, 0);
         while self.asked < Self::LEAD {
             let entry = if back {
                 entries.next_back()
@@ -270,7 +274,27 @@ impl Ahead {
                 if pages.last() != Some(&page) {
                     pages.push(page);
                 }
+                match previous.replace(primary) {
+                    Some(before) if primary > before => up += 1,
+                    Some(_) => down += 1,
+                    None => {}
+                }
             }
+        }
+        // Rows that go one way through the table, each far from the one before, as those of a group spread through it:
+        // the system, which reads the pages around one a process misses, would have read with each leaf those that the
+        // next passes need, and asking for the leaf alone keeps it from that. They are asked with the window of pages
+        // around them instead.
+        if up.max(down) >= 5 * up.min(down) && up.max(down) >= Self::LEAD / 4 {
+            let mut windows = Vec::with_capacity(pages.len() * Self::WINDOW as usize);
+            let mut last = None;
+            for page in pages {
+                let start = page / Self::WINDOW * Self::WINDOW;
+                if last.replace(start) != Some(start) {
+                    windows.extend(start..start + Self::WINDOW);
+                }
+            }
+            pages = windows;
         }
         if let Some(entry) = last {
             self.from.clear();

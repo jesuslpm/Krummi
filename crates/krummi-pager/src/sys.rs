@@ -1387,15 +1387,9 @@ pub(crate) fn in_memory(address: *const u8, len: usize, out: &mut Vec<u8>) -> bo
     }
 }
 
-/// The size of the system's pages; elsewhere than on Linux, that of a store's page, which nothing reads.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn system_page() -> usize {
-    crate::format::PAGE_SIZE
-}
-
 /// The size of the system's pages.
 #[cfg(target_os = "linux")]
-pub(crate) fn system_page() -> usize {
+fn system_page() -> usize {
     static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PAGE.get_or_init(|| {
         // SAFETY: `sysconf` only reads a constant of the system.
