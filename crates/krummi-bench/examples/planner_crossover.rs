@@ -104,9 +104,9 @@ fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
 }
 
 /// The database of SQLite next to the store in `folder`, however the folder ends: `work/s` and `work/s/` both name
-/// `work/s.sqlite`.
+/// `work/s.sqlite`. Only the separators of the platform count: on Linux a backslash is part of a name.
 fn sqlite_path(folder: &str) -> PathBuf {
-    let folder = folder.trim_end_matches(['/', '\\']);
+    let folder = folder.trim_end_matches(std::path::is_separator);
     PathBuf::from(format!("{folder}.sqlite"))
 }
 
