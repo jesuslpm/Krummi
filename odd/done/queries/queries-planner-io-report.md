@@ -2,7 +2,7 @@
 
 Informe de cierre de `queries-planner-io` (2026-12-05). Enfoque de ejecución: ODD.
 Origen: sin PRD propio (el modelo de costes queda a la implementación en el PRD de consultas de una tabla); una anotación
-a CF3 de [queries-row-cursor.prd.md](../../docs/prd/krummi/queries/queries-row-cursor.prd.md) por decisión del usuario.
+a CF3 de [queries-row-cursor.prd.md](../../../docs/prd/krummi/queries/queries-row-cursor.prd.md) por decisión del usuario.
 Documento de ejecución: [queries-planner-io.md](queries-planner-io.md).
 
 En la rama `feat/queries-single-table`, último commit de código `6df83509`. Sin fusionar y sin publicar.
@@ -31,9 +31,9 @@ En la rama `feat/queries-single-table`, último commit de código `6df83509`. Si
   consulta corre en un proceso nuevo, que mapea las páginas por primera vez.
 - **Revisiones y verificación:** verificador independiente (sonnet, high; riesgo 5, `libc`): sin defectos. Dos revisiones
   RDD aprobadas. Codex: primera ronda con dos bloqueantes y un mayor; segunda ronda aprobada
-  ([2026-12-05-code.md](../../docs/reviews/queries-planner-io/2026-12-05-code.md),
-  [2026-12-05-code-02.md](../../docs/reviews/queries-planner-io/2026-12-05-code-02.md),
-  [resoluciones](../../docs/reviews/queries-planner-io/2026-12-05-code-resolutions.md)).
+  ([2026-12-05-code.md](../../../docs/reviews/queries-planner-io/2026-12-05-code.md),
+  [2026-12-05-code-02.md](../../../docs/reviews/queries-planner-io/2026-12-05-code-02.md),
+  [resoluciones](../../../docs/reviews/queries-planner-io/2026-12-05-code-resolutions.md)).
 - **Hallazgos corregidos por el camino:**
   - `mincore` sobre tramos de hasta 128 MiB costaba 0,7 ms por llamada: se consulta página a página y solo en la mirada
     del planificador (`b8ee8961`).
