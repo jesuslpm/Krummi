@@ -49,3 +49,15 @@ scope: R2 verified resolved; no open findings."
 
 *Review record:* wrapper status `approved`, thread `01a2457b-deee-7b63-b956-5bafa94b5d24`, coordinator `gpt-6.1-sol` /
 `high` (telemetry).
+
+## 2026-12-05 (RDD after the approval)
+
+Artifact version: fix commit `67072f01`, after the RDD review `review-51acbcd31a0b66c8` of `71260f8f..a95f11eb`.
+
+- `sqlite_open` keeps the flags of `Connection::open` but the one that creates a missing database, so that the timed
+  connection is opened as the others (`SQLITE_OPEN_NO_MUTEX` and `SQLITE_OPEN_URI` were lost). The tuned measurement of
+  the closing report ran at `71260f8f`, before `sqlite_open` changed its flags.
+- `sqlite_path` moved to `krummi_bench::sqlite::database_beside`, with the test
+  `the_database_is_beside_the_folder` for both platforms; a folder made only of separators keeps them.
+- `sqlite_load` states that its database must not exist, and the binding in `cargar` is `sqlite_file`.
+- *Status:* claimed, unverified until a follow-up review.
