@@ -144,7 +144,9 @@ pub(super) struct Through<'t> {
 /// from a disk, the leaves of the rows tree that its next entries lead to, which the system then reads together instead
 /// of one after another. It times its rows in batches, starts asking after a slow batch and stops after a quick one, so
 /// that a scan whose pages are in memory only pays a clock reading each batch. A scan that takes rows from both ends, a
-/// source that cannot ask, or a failure while looking ahead, which the scan itself then meets, end the asking.
+/// source that cannot ask, or a failure while looking ahead, which the scan itself then meets, end the asking. The
+/// entries it looks at ahead are neither examined nor lent, and damage among them is the scan's only if it reaches it
+/// (annotation of 2026-12-05 to CF3 of the row-cursor PRD).
 #[derive(Debug, Default)]
 pub(super) struct Ahead {
     /// When the batch being timed started, and its rows still to come: the end and the time of a batch are read once

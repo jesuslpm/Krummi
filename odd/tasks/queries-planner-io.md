@@ -113,4 +113,12 @@ Order: S4 first, since asking for the pages ahead lowers the cost of misjudging 
   written twice (`index_scan.rs:493`, `ranges.rs`); R2 SUGGESTION stale «S4» and `mincore` citations for `libc`
   (`Cargo.toml:33-34`); R2 SUGGESTION the 55 rows a leaf unnamed (`plan.rs:1123-1131`); R3 WARNING plans depend on the
   page cache on Linux, and R3 WARNING the disk cost path has no deterministic test. Handled with the Codex review.
+- **L17** Codex review R1 (`docs/reviews/queries-planner-io/2026-12-05-code.md`): `findings`, R1 blocker (look ahead
+  hides damage and can fail a write), R2 blocker (look ahead reads entries outside CF3 and the examined budget), R3
+  major (cached loss on Linux). R1 for writes fixed in `2cc8285e` (RED 402 against 468 pages, then green); R3 fixed in
+  `0ed0aebc` (Linux slow from 15 µs: cached at par with the base and with never asking, ten rounds,
+  `work/runner/20261205T145318.808Z-2cc8285e9b01-run`, `20261205T145617.406Z-2cc8285e9b01-run`). R2 and R1 for reads
+  went to the user (2026-12-05), who chose «Excepción para pistas (Recomendado)»: the entries read only to ask for
+  pages are neither examined nor lent, damage among them is ignored and the execution fails only if it reaches that
+  row, and a write looks at nothing ahead. Annotation added to CF3 of the row-cursor PRD (Spanish and English).
 

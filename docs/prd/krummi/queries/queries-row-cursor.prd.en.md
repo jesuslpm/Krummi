@@ -42,6 +42,8 @@ their criteria and *Out of scope*); all of them carry their annotation (*Annotat
 | CF8 | **C and C# interface (module 18) and design**: the query cursor of module 18 also lends one row at a time, with these rules, and has no batch read. It is a difference from decision 7 of design document 6 and from the batch cursor of documents 4, 8 and 11 and of the design README, like those of CU24; the execution annotates it in those documents. The explanation of 17.2 gives per operator the rows, the time, the memory and the spill, without batches. |
 | CF9 | **Benchmark**: W33, W34 and W35 read their rows one by one with prepared columns of their statement (LT10), up to the end of the cursor, and compute the same checksum as their reference. Their loads, their data, their quantities (also those of the reduced run), their references and the 0.80 threshold of CU22 do not change. |
 
+*Annotation of 2026-12-05 from the queries-planner-io execution (Codex review, R2; user: «Excepción para pistas»): CF3 allows a slow scan through an index to read up to 64 entries ahead of its row only to ask the system for the pages of its next rows. Those entries do not count among the examined ones (CU16) and are not lent; if a damaged page is among them, it is ignored, and the execution fails only if it reaches that row. A write looks at nothing ahead.*
+
 ### Starting state
 
 Verified on 2026-12-04 in the code and in the documents:

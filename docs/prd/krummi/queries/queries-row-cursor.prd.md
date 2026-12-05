@@ -40,6 +40,8 @@ alcance*); todos llevan su anotación (*Anotaciones a otros PRD*).
 | CF8 | **Interfaz C y C# (módulo 18) y diseño**: el cursor de consultas del módulo 18 también presta una fila cada vez, con estas reglas, y no tiene lectura por lotes. Es una diferencia con la decisión 7 del documento de diseño 6 y con el cursor por lotes de los documentos 4, 8 y 11 y del README del diseño, como las de CU24; la ejecución lo anota en esos documentos. La explicación de 17.2 da por operador las filas, el tiempo, la memoria y el desbordamiento, sin lotes. |
 | CF9 | **Banco**: W33, W34 y W35 leen sus filas una a una con columnas preparadas de su sentencia (LT10), hasta el final del cursor, y calculan la misma suma de comprobación que su referencia. Sus cargas, sus datos, sus cantidades (también las de la ejecución reducida), sus referencias y el umbral de 0,80 de CU22 no cambian. |
 
+*Anotación del 2026-12-05 desde la ejecución queries-planner-io (revisión de Codex, R2; usuario: «Excepción para pistas»): CF3 admite que un recorrido por un índice lento lea hasta 64 entradas por delante de su fila solo para pedir al sistema las páginas de sus próximas filas. Esas entradas no cuentan entre las examinadas (CU16) ni se prestan; si entre ellas hay una página dañada, se ignora, y la ejecución falla solo si llega a esa fila. Una escritura no mira nada por adelantado.*
+
 ### Estado de partida
 
 Verificado el 2026-12-04 en el código y en los documentos:
