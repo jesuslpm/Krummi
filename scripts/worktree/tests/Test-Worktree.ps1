@@ -854,6 +854,17 @@ try {
         finally { $null = Invoke-GitIn -Path $F4.Main -Arguments @('switch', '-q', 'main') }
     }
 
+    Test-Case 'rehearsal discard: a file in use stops it with its name, without closing anything' {
+        $locked = Join-Path (Get-Folder -Fixture $F4 -Name $odd) 'README.md'
+        $handle = [System.IO.File]::Open($locked, 'Open', 'Read', 'Read')
+        try {
+            $r = Remove-RehearsalOf -Fixture $F4 -Base 'ensayo'
+            Assert-Exit $r 1
+            Assert-Line $r (Get-MsgInUse $locked)
+        }
+        finally { $handle.Close() }
+    }
+
     Test-Case 'rehearsal discard: no copy, branch, exp/ tag, Engram project, Claude memory or base is left; main is unchanged (AC-W12)' {
         $r = Remove-RehearsalOf -Fixture $F4 -Base 'ensayo'
         Assert-Exit $r 0

@@ -138,7 +138,7 @@ foreach ($item in $plan) {
         $failure = Remove-CopyFolder -MainRoot $mainRoot -GitCommonDir $context.GitCommonDir -Folder $item.Folder -Registered $item.Registered `
             -RecordedBase $item.RecordedBase
         if ($failure) {
-            if ($failure.InUse) { Exit-Worktree (Get-WorktreeMessage InUse $failure.InUse) }
+            if ($failure.Blocked) { Exit-Worktree $failure.Blocked }
             Stop-Discard $failure.Step $failure.Cause
         }
         $done.Add("la copia '$($item.Folder)'")
