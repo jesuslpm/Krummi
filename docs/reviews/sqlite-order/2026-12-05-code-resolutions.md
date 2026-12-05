@@ -41,3 +41,11 @@ Artifact version: fix commit `49e37a04`.
   cargar --filas 1000` each leave `work/sq-trail.sqlite` beside the store, as with the previous fix.
   `cargo clippy -p krummi-bench --all-targets -- -D warnings` is clean. Not run on Linux.
 - *Status:* claimed, unverified until a follow-up review.
+
+## 2026-12-05 (verification)
+
+Follow-up [2026-12-05-code-03.md](2026-12-05-code-03.md) of `06a23275..1c8be737`: "Approved for the requested follow-up
+scope: R2 verified resolved; no open findings."
+
+*Review record:* wrapper status `approved`, thread `01a2457b-deee-7b63-b956-5bafa94b5d24`, coordinator `gpt-6.1-sol` /
+`high` (telemetry).
