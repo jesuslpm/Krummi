@@ -103,14 +103,8 @@ fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
     write.commit().map_err(text)
 }
 
-/// The database of SQLite next to the store in `folder`, however the folder ends: `work/s` and `work/s/` both name
-/// `work/s.sqlite`. Only the separators of the platform count: on Linux a backslash is part of a name.
-fn sqlite_path(folder: &str) -> PathBuf {
-    let folder = folder.trim_end_matches(std::path::is_separator);
-    PathBuf::from(format!("{folder}.sqlite"))
-}
-
-/// The same table as [`load`]'s in a new SQLite database at `path`: its rows, then its indexes and `ANALYZE`.
+/// The same table as [`load`]'s in a new SQLite database at `path`, which must not exist (`Connection::open` would add
+/// the table to one that does): its rows, then its indexes and `ANALYZE`.
 fn sqlite_load(path: &Path, rows: u64, text_len: usize, tuned: bool) -> Result<()> {
     let mut db = Connection::open(path).map_err(text)?;
     if tuned {
@@ -147,7 +141,9 @@ fn sqlite_load(path: &Path, rows: u64, text_len: usize, tuned: bool) -> Result<(
 /// [`sqlite::TUNED_PAGE_SIZE`], whose connections then get [`sqlite::TUNED_CONNECTION`].
 fn sqlite_open(path: &Path) -> Result<(Connection, bool)> {
     use rusqlite::OpenFlags;
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
+    // The flags of `Connection::open` but the one that creates a missing database.
+    let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+    let db = Connection::open_with_flags(path, flags).map_err(text)?;
     let page: i64 = (db.query_row("PRAGMA page_size", [], |r| r.get(0))).map_err(text)?;
     let tuned = page == sqlite::TUNED_PAGE_SIZE;
     if tuned {
@@ -404,12 +400,12 @@ fn main() -> Result<()> {
                     other => return Err(format!("opción desconocida: {other}")),
                 }
             }
-            let sqlite = sqlite_path(folder);
-            if sqlite.exists() {
-                return Err(format!("ya existe {}", sqlite.display()));
+            let sqlite_file = sqlite::database_beside(folder);
+            if sqlite_file.exists() {
+                return Err(format!("ya existe {}", sqlite_file.display()));
             }
             let store = open().and_then(|s| load(&s, rows, text_len).map(|()| s))?;
-            sqlite_load(&sqlite, rows, text_len, tuned)?;
+            sqlite_load(&sqlite_file, rows, text_len, tuned)?;
             store
         }
         ["medir", options @ ..] => {
@@ -418,7 +414,7 @@ fn main() -> Result<()> {
                 ["--repeticiones", n] => number(n)?.max(1) as usize,
                 other => return Err(format!("opción desconocida: {}", other.join(" "))),
             };
-            let path = sqlite_path(folder);
+            let path = sqlite::database_beside(folder);
             let db = match path.exists() {
                 true => {
                     let (db, tuned) = sqlite_open(&path)?;
@@ -439,7 +435,7 @@ fn main() -> Result<()> {
             };
             store.close().map_err(text)?;
             let rows = (total * number(per_mille)? / 1_000) as i64;
-            let (db, _) = sqlite_open(&sqlite_path(folder))?;
+            let (db, _) = sqlite_open(&sqlite::database_beside(folder))?;
             let mut statement = sqlite_below(&db, column, &access["sqlite-".len()..])?;
             let (seconds, got) = sqlite_run(&mut statement, rows)?;
             if got != rows as u64 {
