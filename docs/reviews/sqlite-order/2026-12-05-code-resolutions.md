@@ -61,3 +61,12 @@ Artifact version: fix commit `67072f01`, after the RDD review `review-51acbcd31a
   `the_database_is_beside_the_folder` for both platforms; a folder made only of separators keeps them.
 - `sqlite_load` states that its database must not exist, and the binding in `cargar` is `sqlite_file`.
 - *Status:* claimed, unverified until a follow-up review.
+
+## 2026-12-05 (verification)
+
+Follow-up [2026-12-05-code-04.md](2026-12-05-code-04.md) of `a95f11eb..1149765b`: "Approved for the requested follow-up
+scope: no open findings." The test `the_database_is_beside_the_folder` also passed on Linux
+(`work/runner/20261205T092003.242Z-1149765b0c1d-run`).
+
+*Review record:* wrapper status `approved`, thread `01a24580-e189-7e90-9cbf-30e4badb5a7d`, coordinator `gpt-6.1-sol` /
+`high` (telemetry).
