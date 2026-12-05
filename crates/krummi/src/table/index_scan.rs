@@ -500,6 +500,11 @@ impl Look {
         })
     }
 
+    /// Whether most rows it reached live off their leaves, in value runs.
+    pub(crate) fn off_leaf(&self) -> bool {
+        2 * self.off_leaf > self.places
+    }
+
     /// The rows each leaf of the table holds, as the leaves it reached tell (S3 of queries-planner-io); a row off its leaf
     /// counts as a few in it, since a scan of the table reads its run as well. `None` without a leaf.
     pub(crate) fn rows_per_leaf(&self) -> Option<f64> {

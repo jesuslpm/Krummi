@@ -1108,9 +1108,12 @@ const FAR_FETCH: f64 = 24.5;
 /// leaves hold `rows` rows (S2 of queries-planner-io), for rows that jump through the table and for rows that go one way.
 /// Measured on Kubuntu with the files out of memory, the scan asking the system ahead for its next pages (S4): an index in
 /// another order than the table stops paying near 0.5 % of rows of 75 bytes and near 10 % of rows of 3,500, and one of
-/// groups near 1.2 % and 20 %; fitted as powers of `rows`. A row together with the one before costs as in memory.
-fn disk_fetch(rows: f64) -> (f64, f64) {
-    (2.77 * rows.powf(0.85), 5.35 * rows.powf(0.906))
+/// groups near 1.2 % and 20 %; fitted as powers of `rows`. Rows off their leaf that jump through the table read their run
+/// too, which nothing asks for ahead: with rows of 6,000 bytes that index stops paying near 1.2 %, as if 20 rows were in
+/// a leaf. A row together with the one before costs as in memory.
+fn disk_fetch(rows: f64, off_leaf: bool) -> (f64, f64) {
+    let apart = if off_leaf { 20.0 } else { rows };
+    (2.77 * rows.powf(0.85), 5.35 * apart.powf(0.906))
 }
 
 /// The cost of a row far from the one before above which an index is worth no look, whatever the disk and the size of its
@@ -1462,7 +1465,8 @@ fn looked_cost(
     if best < LOOK_FROM || total(near) >= best || total(far) < best || !planning.allow()? {
         return Ok(read);
     }
-    let (mut order, mut rows, mut disk) = (Order::Together, Vec::new(), (0, 0));
+    let (mut order, mut rows, mut disk, mut off_leaf) =
+        (Order::Together, Vec::new(), (0, 0), false);
     for end in [false, true] {
         let mut look = Look::default();
         for at in 0..r.prefixes.len().min(Look::STEPS) {
@@ -1483,6 +1487,7 @@ fn looked_cost(
             Some(Order::Apart) => order = Order::Apart,
         }
         rows.extend(look.rows_per_leaf());
+        off_leaf |= look.off_leaf();
         match look.on_disk() {
             Some(true) => disk.0 += 1,
             Some(false) => disk.1 += 1,
@@ -1494,7 +1499,7 @@ fn looked_cost(
         rows => Some(rows.iter().sum::<f64>() / rows.len() as f64),
     };
     let (forward, apart) = if disk.0 > disk.1 {
-        disk_fetch(rows.unwrap_or(55.0))
+        disk_fetch(rows.unwrap_or(55.0), off_leaf)
     } else {
         let scale = rows.map_or(1.0, far_scale);
         (FORWARD_FETCH * scale, FAR_FETCH * scale)

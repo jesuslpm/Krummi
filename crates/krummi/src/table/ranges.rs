@@ -285,7 +285,10 @@ impl Ahead {
         // the system, which reads the pages around one a process misses, would have read with each leaf those that the
         // next passes need, and asking for the leaf alone keeps it from that. They are asked with the window of pages
         // around them instead.
-        if up.max(down) >= 5 * up.min(down) && up.max(down) >= Self::LEAD / 4 {
+        // Only when most rows are on leaves of their own: rows together in a leaf, or living off it, are read with the
+        // pages the system reads around a leaf anyway, and a window would read leaves for nothing.
+        let apart = pages.len() >= Self::LEAD / 2;
+        if apart && up.max(down) >= 5 * up.min(down) && up.max(down) >= Self::LEAD / 4 {
             let mut windows = Vec::with_capacity(pages.len() * Self::WINDOW as usize);
             let mut last = None;
             for page in pages {
