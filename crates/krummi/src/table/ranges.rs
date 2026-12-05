@@ -211,12 +211,12 @@ impl Ahead {
             }
             if let Some(started) = self.started {
                 let per_row = now.duration_since(started).as_nanos() / u128::from(Self::BATCH);
-                let slow = per_row > Self::SLOW || ahead_hooks::always_slow();
-                if !self.asking && slow {
+                let forced = ahead_hooks::forced();
+                if !self.asking && forced.unwrap_or(per_row > Self::SLOW) {
                     (self.asking, self.asked, self.ended) = (true, 0, false);
                     self.from.clear();
                     self.from.extend_from_slice(entry);
-                } else if self.asking && per_row < Self::QUICK && !ahead_hooks::always_slow() {
+                } else if self.asking && forced.map_or(per_row < Self::QUICK, |slow| !slow) {
                     self.asking = false;
                 }
             }
@@ -311,22 +311,22 @@ impl Ahead {
     }
 }
 
-/// What the tests of [`Ahead`] see: in them every batch can be made slow, and the pages asked for in a thread are
-/// counted; elsewhere nothing.
+/// What the tests of [`Ahead`] see: in them every batch of a thread can be made slow, or quick, whatever its time, and
+/// the pages asked for in a thread are counted; elsewhere nothing.
 pub(super) mod ahead_hooks {
     #[cfg(test)]
     thread_local! {
-        static SLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static SLOW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// Whether every batch of this thread is slow.
+    /// Whether every batch of this thread is slow, or quick; `None` when its time tells.
     #[inline(always)]
-    pub(in crate::table) fn always_slow() -> bool {
+    pub(in crate::table) fn forced() -> Option<bool> {
         #[cfg(test)]
         return SLOW.with(std::cell::Cell::get);
         #[cfg(not(test))]
-        false
+        None
     }
 
     #[inline(always)]
@@ -337,9 +337,9 @@ pub(super) mod ahead_hooks {
         let _ = pages;
     }
 
-    /// Makes every batch of this thread slow, or not.
+    /// Makes every batch of this thread slow, or quick, or timed (`None`).
     #[cfg(test)]
-    pub(in crate::table) fn set_always_slow(slow: bool) {
+    pub(in crate::table) fn force(slow: Option<bool>) {
         SLOW.with(|s| s.set(slow));
     }
 

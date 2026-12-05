@@ -741,6 +741,8 @@ fn ordered_store() -> Store {
 /// order it goes on reading several pages for each row.
 #[test]
 fn a_scan_of_rows_in_the_order_of_the_table_reads_each_of_its_leaves_once() {
+    // Slow rows, as in a loaded run of the tests, would ask ahead and read pages of the index for that.
+    super::ranges::ahead_hooks::force(Some(false));
     let store = ordered_store();
     macro_rules! pages {
         ($tx:ident, $index:literal) => {{
@@ -826,7 +828,7 @@ fn a_look_at_an_index_tells_its_order_and_ends_soon_without_one() {
 /// moved, through an index in the order of the table or not. A write transaction, which cannot ask, asks nothing.
 #[test]
 fn a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows() {
-    use super::ranges::ahead_hooks::{asked, set_always_slow};
+    use super::ranges::ahead_hooks::{asked, force};
     let store = ordered_store();
     let id_of = |row: &super::TableRow<'_>| match row.get("id") {
         Some(Value::I64(id)) => id,
@@ -839,10 +841,10 @@ fn a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows() {
     let table = read.open_table("t").unwrap();
     for index in ["ix_seq", "ix_rnd"] {
         let scan = || read.index_rows(&table, index, &[], ..).unwrap();
-        set_always_slow(false);
+        force(None);
         let (forward, backward) = (ids(&mut scan()), ids(&mut scan().rev()));
         assert_eq!(forward.len() as i64, ORDERED);
-        set_always_slow(true);
+        force(Some(true));
         let before = asked();
         assert_eq!(ids(&mut scan()), forward, "{index}");
         assert!(asked() > before, "{index}: asked ahead");
@@ -868,5 +870,5 @@ fn a_slow_scan_through_an_index_asks_ahead_and_gives_the_same_rows() {
     let rows = ids(&mut write.index_rows(&table, "ix_rnd", &[], ..).unwrap());
     assert_eq!(rows.len() as i64, ORDERED);
     assert_eq!(asked(), before, "a write asks nothing");
-    set_always_slow(false);
+    force(None);
 }
