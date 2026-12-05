@@ -11,7 +11,9 @@
 //!
 //! Next to the folder, `cargar` also creates `<folder>.sqlite`: the same table in SQLite (a `WITHOUT ROWID` table, so
 //! that its rows live in the primary key's tree as Krummi's do, with the same indexes, `ANALYZE` and the write-ahead log,
-//! as in the example `sqlite_compare`).
+//! as in the example `sqlite_compare`). With `--sqlite-ajustado` SQLite is tuned as `sqlite_compare --sqlite-ajustado`
+//! tunes it: pages of 8 KiB, which the database keeps, and on every connection that reads it the file mapped and a
+//! cache that holds it.
 //!
 //! `-- <folder> medir [--repeticiones <n>]` times, with the store in memory, the query of the rows with each of those
 //! columns below a value, for several fractions of the table, by the full scan and by the index, whatever the planner
@@ -101,17 +103,28 @@ fn load(store: &Store, rows: u64, text_len: usize) -> Result<()> {
     write.commit().map_err(text)
 }
 
+/// The settings of a tuned SQLite (`--sqlite-ajustado`) for each connection: the file mapped, as Krummi reads its own, up
+/// to the most that the bundled SQLite maps, and a page cache that holds the whole database, of up to 4 GiB.
+const SQLITE_TUNED: &str = "PRAGMA mmap_size = 2147418112; PRAGMA cache_size = -4194304;";
+
+/// The page size of a tuned SQLite, Krummi's, set before anything is written.
+const SQLITE_TUNED_PAGE: &str = "PRAGMA page_size = 8192;";
+
 /// The database of SQLite next to the store in `folder`.
 fn sqlite_path(folder: &str) -> PathBuf {
     PathBuf::from(format!("{folder}.sqlite"))
 }
 
 /// The same table as [`load`]'s in a new SQLite database at `path`: its rows, then its indexes and `ANALYZE`.
-fn sqlite_load(path: &Path, rows: u64, text_len: usize) -> Result<()> {
+fn sqlite_load(path: &Path, rows: u64, text_len: usize, tuned: bool) -> Result<()> {
     if path.exists() {
         return Err(format!("ya existe {}", path.display()));
     }
     let mut db = Connection::open(path).map_err(text)?;
+    if tuned {
+        db.execute_batch(SQLITE_TUNED_PAGE).map_err(text)?;
+        db.execute_batch(SQLITE_TUNED).map_err(text)?;
+    }
     let mode: String = (db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))).map_err(text)?;
     if mode != "wal" {
         return Err(format!("SQLite no pasa al modo WAL: {mode}"));
@@ -136,6 +149,16 @@ fn sqlite_load(path: &Path, rows: u64, text_len: usize) -> Result<()> {
         "CREATE INDEX ix_seq ON t (seq); CREATE INDEX ix_rnd ON t (rnd); CREATE INDEX ix_grp ON t (grp); ANALYZE;",
     )
     .map_err(text)
+}
+
+/// Opens the database of SQLite at `path`, tuned when it was created so: with pages of 8 KiB.
+fn sqlite_open(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path).map_err(text)?;
+    let page: i64 = (db.query_row("PRAGMA page_size", [], |r| r.get(0))).map_err(text)?;
+    if page == 8192 {
+        db.execute_batch(SQLITE_TUNED).map_err(text)?;
+    }
+    Ok(db)
 }
 
 /// SQLite's statement of the rows with `column` below a value, by the full scan (`scan`), by the index (`index`) or by
@@ -375,7 +398,11 @@ fn main() -> Result<()> {
     let open = || Store::open(PathBuf::from(folder), &StoreOptions::default()).map_err(text);
     let store = match rest {
         ["cargar", options @ ..] => {
-            let (mut rows, mut text_len) = (1_000_000, table_data::NAME_LEN);
+            let (mut rows, mut text_len, mut tuned) = (1_000_000, table_data::NAME_LEN, false);
+            let mut options = options;
+            if let [rest @ .., "--sqlite-ajustado"] = options {
+                (options, tuned) = (rest, true);
+            }
             for option in options.chunks(2) {
                 match option {
                     ["--filas", n] => rows = number(n)?,
@@ -384,7 +411,7 @@ fn main() -> Result<()> {
                 }
             }
             let store = open().and_then(|s| load(&s, rows, text_len).map(|()| s))?;
-            sqlite_load(&sqlite_path(folder), rows, text_len)?;
+            sqlite_load(&sqlite_path(folder), rows, text_len, tuned)?;
             store
         }
         ["medir", options @ ..] => {
@@ -395,7 +422,7 @@ fn main() -> Result<()> {
             };
             let path = sqlite_path(folder);
             let db = match path.exists() {
-                true => Some(Connection::open(&path).map_err(text)?),
+                true => Some(sqlite_open(&path)?),
                 false => None,
             };
             open().and_then(|s| measure(&s, db.as_ref(), runs).map(|()| s))?
@@ -410,7 +437,7 @@ fn main() -> Result<()> {
             };
             store.close().map_err(text)?;
             let rows = (total * number(per_mille)? / 1_000) as i64;
-            let db = Connection::open(sqlite_path(folder)).map_err(text)?;
+            let db = sqlite_open(&sqlite_path(folder))?;
             let mut statement = sqlite_below(&db, column, &path["sqlite-".len()..])?;
             let (seconds, got) = sqlite_run(&mut statement, rows)?;
             if got != rows as u64 {

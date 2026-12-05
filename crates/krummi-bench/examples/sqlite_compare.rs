@@ -12,9 +12,12 @@
 //! the fourth query does as many executions as W34 has ranges, divided by 100, over intervals of `n` of a hundredth of
 //! its domain that start at the `n` of W31's rows.
 //!
-//! Usage: `cargo run --release -p krummi-bench --example sqlite_compare -- <new work folder> [--completa]`. Without
+//! Usage: `cargo run --release -p krummi-bench --example sqlite_compare -- <new work folder> [--completa]
+//! [--sqlite-ajustado]`. Without
 //! `--completa`, the quantities of the reduced run (10,000 rows, 1 measured repetition), a quick check; with it, those
 //! of the complete run (1,000,000 rows, 1 warm-up and 3 measured repetitions, the median). Prints a Markdown table.
+//! With `--sqlite-ajustado`, SQLite is tuned instead of left with its defaults: pages of 8 KiB, as Krummi's, the file
+//! mapped, as Krummi reads its own, and a page cache that holds the whole database.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -43,6 +46,13 @@ const SCHEMA: &str =
      CREATE INDEX ix_ts ON t (ts);";
 
 const COLUMNS: &str = "id, n, x, ts, flag, name";
+
+/// The settings of a tuned SQLite (`--sqlite-ajustado`) for each connection: the file mapped, as Krummi reads its own, up
+/// to the most that the bundled SQLite maps, and a page cache that holds the whole database, of up to 4 GiB.
+const SQLITE_TUNED: &str = "PRAGMA mmap_size = 2147418112; PRAGMA cache_size = -4194304;";
+
+/// The page size of a tuned SQLite, Krummi's, set before anything is written.
+const SQLITE_TUNED_PAGE: &str = "PRAGMA page_size = 8192;";
 
 /// The data of every measure, generated before anything is timed.
 struct Data {
@@ -99,9 +109,13 @@ fn krummi_store(folder: &Path, rows: u64) -> Result<Store> {
 }
 
 /// SQLite's database with the same table, rows and indexes, in write-ahead log mode, in `file`.
-fn sqlite_database(file: &Path, rows: u64) -> Result<Connection> {
+fn sqlite_database(file: &Path, rows: u64, tuned: bool) -> Result<Connection> {
     let fail = |e: rusqlite::Error| e.to_string();
     let mut db = Connection::open(file).map_err(fail)?;
+    if tuned {
+        db.execute_batch(SQLITE_TUNED_PAGE).map_err(fail)?;
+        db.execute_batch(SQLITE_TUNED).map_err(fail)?;
+    }
     let mode: String = db
         .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
         .map_err(fail)?;
@@ -217,14 +231,14 @@ fn metric(
     Ok(load_metric(&repetitions, warmups))
 }
 
-fn run(folder: &Path, scale: Scale) -> Result<()> {
+fn run(folder: &Path, scale: Scale, tuned: bool) -> Result<()> {
     std::fs::create_dir(folder)
         .map_err(|e| format!("no se puede crear la carpeta {}: {e}", folder.display()))?;
     let rows = params(Load::W33, scale).entries;
     let data = Data::new(scale);
     eprintln!("Cargando {rows} filas en Krummi y en SQLite…");
     let store = krummi_store(&folder.join("krummi"), rows)?;
-    let db = sqlite_database(&folder.join("sqlite.db"), rows)?;
+    let db = sqlite_database(&folder.join("sqlite.db"), rows, tuned)?;
     let fail = |e: rusqlite::Error| e.to_string();
     let sql = |filter: &str| format!("SELECT {COLUMNS} FROM t WHERE {filter}");
 
@@ -300,6 +314,8 @@ fn run(folder: &Path, scale: Scale) -> Result<()> {
     ];
 
     let (warmups, measured) = scale.repetitions();
+    let config = if tuned { "ajustado" } else { "por defecto" };
+    println!("SQLite {config}.");
     println!(
         "Filas: {rows}; repeticiones: {warmups} previa(s) y {measured} medida(s), mediana; filas leídas por segundo.\n"
     );
@@ -319,23 +335,25 @@ fn run(folder: &Path, scale: Scale) -> Result<()> {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (Some(folder), scale) = (args.next().map(PathBuf::from), args.next()) else {
-        eprintln!("Uso: sqlite_compare <carpeta de trabajo nueva> [--completa]");
+    let Some(folder) = args.next().map(PathBuf::from) else {
+        eprintln!(
+            "Uso: sqlite_compare <carpeta de trabajo nueva> [--completa] [--sqlite-ajustado]"
+        );
         std::process::exit(2);
     };
-    let scale = match scale.as_deref() {
-        None => Scale::Reduced,
-        Some("--completa") => Scale::Full,
-        Some(other) => {
-            eprintln!("Opción no válida: {other}");
-            std::process::exit(2);
-        }
-    };
-    if let Some(extra) = args.next() {
+    let (mut scale, mut tuned) = (Scale::Reduced, false);
+    let mut options = args.peekable();
+    if options.peek().map(String::as_str) == Some("--completa") {
+        (scale, _) = (Scale::Full, options.next());
+    }
+    if options.peek().map(String::as_str) == Some("--sqlite-ajustado") {
+        (tuned, _) = (true, options.next());
+    }
+    if let Some(extra) = options.next() {
         eprintln!("Opción no válida: {extra}");
         std::process::exit(2);
     }
-    if let Err(e) = run(&folder, scale) {
+    if let Err(e) = run(&folder, scale, tuned) {
         eprintln!("{e}");
         std::process::exit(1);
     }
