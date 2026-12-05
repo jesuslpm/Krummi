@@ -808,7 +808,9 @@ fn a_look_at_an_index_tells_its_order_and_ends_soon_without_one() {
         look!(write, "ix_rnd", true),
     ] {
         assert_eq!(look.order(), Some(Order::Apart));
-        assert!(pages < 20, "{pages} pages");
+        // Each step reads the branches over a leaf twice, to ask whether the leaf is in memory before reading it, and
+        // the leaf once: a few steps of a tree of three levels.
+        assert!(pages < 40, "{pages} pages");
     }
     // Without entries there is nothing to tell.
     let table = read.open_table("t").unwrap();

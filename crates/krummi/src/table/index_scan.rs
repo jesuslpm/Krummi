@@ -438,8 +438,9 @@ impl Folder<'_> {
 
 /// What a look at the entries of one end of the intervals of an index found: how many steps from one entry to the next
 /// lead to a row that is together with the one before in the table, how many to one far from it, and, of these, how many
-/// go up and how many down the primary key; and the leaves of the table it reached, as how many entries they hold and
-/// how many rows it reached live off them. Not part of the interface.
+/// go up and how many down the primary key; the leaves of the table it reached, as how many entries they hold and how
+/// many rows it reached live off them; and how many of those leaves were in memory before it read them, where the system
+/// tells (S2 of queries-planner-io). Not part of the interface.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Look {
@@ -450,6 +451,8 @@ pub struct Look {
     places: usize,
     entries: usize,
     off_leaf: usize,
+    in_memory: usize,
+    on_disk: usize,
 }
 
 /// How the rows of an index follow one another in its table, as a [`Look`] tells it.
@@ -510,6 +513,13 @@ impl Look {
         }
     }
 
+    /// Whether the leaves it reached were mostly on the disk before it read them: `None` where the system does not tell,
+    /// as on Windows, or without a leaf.
+    pub(crate) fn on_disk(&self) -> Option<bool> {
+        let known = self.in_memory + self.on_disk;
+        (known > 0).then_some(2 * self.on_disk > known)
+    }
+
     /// Goes on with the first entries of the interval `found` of the index tree at `root`, from its end if `reverse`,
     /// and where their rows are in the tree at `rows_root`, without reading the rows. An entry that does not split as one
     /// ends the interval: the scan that reads it tells its damage.
@@ -533,6 +543,13 @@ impl Look {
             let Some((_, primary)) = split_entry(&found.key, entry?.0) else {
                 break;
             };
+            // Whether the leaf is in memory, asked before reading it, which would bring it there.
+            let leaf = krummi_tree::leaf_page(tx, rows_root, primary)?;
+            match tx.in_memory(&[leaf]).as_deref() {
+                Some([true]) => self.in_memory += 1,
+                Some([false]) => self.on_disk += 1,
+                _ => {}
+            }
             let place = krummi_tree::place_of(tx, rows_root, primary)?;
             (self.places, self.entries) = (self.places + 1, self.entries + place.entries());
             self.off_leaf += usize::from(place.off_leaf());

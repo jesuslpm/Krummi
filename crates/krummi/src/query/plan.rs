@@ -1104,6 +1104,19 @@ const NEAR_FETCH: f64 = 2.5;
 const FORWARD_FETCH: f64 = 12.5;
 const FAR_FETCH: f64 = 24.5;
 
+/// What the row of an entry far from the one before costs when the leaves of the table are on the disk, in a table whose
+/// leaves hold `rows` rows (S2 of queries-planner-io), for rows that jump through the table and for rows that go one way.
+/// Measured on Kubuntu with the files out of memory, the scan asking the system ahead for its next pages (S4): an index in
+/// another order than the table stops paying near 0.5 % of rows of 75 bytes and near 10 % of rows of 3,500, and one of
+/// groups near 1.2 % and 20 %; fitted as powers of `rows`. A row together with the one before costs as in memory.
+fn disk_fetch(rows: f64) -> (f64, f64) {
+    (2.77 * rows.powf(0.85), 5.35 * rows.powf(0.906))
+}
+
+/// The cost of a row far from the one before above which an index is worth no look, whatever the disk and the size of its
+/// rows: [`disk_fetch`] of rows of about 100 bytes.
+const LOOK_BELOW: f64 = 210.0;
+
 /// What the row of an entry far from the one before costs, against [`FAR_FETCH`] or [`FORWARD_FETCH`], in a table whose
 /// leaves hold `rows` rows (S3 of queries-planner-io): reading the whole table costs more for each row when they are
 /// larger, while looking a row up costs about the same. Fitted to the crossovers measured with rows of about 100 bytes
@@ -1113,7 +1126,7 @@ fn far_scale(rows: f64) -> f64 {
     (share(rows) / share(55.0)).min(1.0)
 }
 /// The cost from which a query is worth a [`Look`] at each end of its index, to tell [`NEAR_FETCH`] from [`FAR_FETCH`]:
-/// 20 times that of their rows.
+/// 20 times that of their rows in memory.
 const LOOK_FROM: f64 = 20.0 * 2.0 * Look::STEPS as f64 * (ENTRY + FAR_FETCH);
 const SORT: f64 = 0.05;
 
@@ -1444,11 +1457,12 @@ fn looked_cost(
         return Ok(read);
     };
     let with = |fetch: f64| read + fetched * (fetch - FETCH);
-    let (near, far) = (with(NEAR_FETCH), with(FAR_FETCH));
+    // An index that pays even with its rows on the disk, or not even with them together, is worth no look.
+    let (near, far) = (with(NEAR_FETCH), with(LOOK_BELOW));
     if best < LOOK_FROM || total(near) >= best || total(far) < best || !planning.allow()? {
         return Ok(read);
     }
-    let (mut order, mut rows) = (Order::Together, Vec::new());
+    let (mut order, mut rows, mut disk) = (Order::Together, Vec::new(), (0, 0));
     for end in [false, true] {
         let mut look = Look::default();
         for at in 0..r.prefixes.len().min(Look::STEPS) {
@@ -1469,15 +1483,26 @@ fn looked_cost(
             Some(Order::Apart) => order = Order::Apart,
         }
         rows.extend(look.rows_per_leaf());
+        match look.on_disk() {
+            Some(true) => disk.0 += 1,
+            Some(false) => disk.1 += 1,
+            None => {}
+        }
     }
-    let scale = match rows.as_slice() {
-        [] => 1.0,
-        rows => far_scale(rows.iter().sum::<f64>() / rows.len() as f64),
+    let rows = match rows.as_slice() {
+        [] => None,
+        rows => Some(rows.iter().sum::<f64>() / rows.len() as f64),
+    };
+    let (forward, apart) = if disk.0 > disk.1 {
+        disk_fetch(rows.unwrap_or(55.0))
+    } else {
+        let scale = rows.map_or(1.0, far_scale);
+        (FORWARD_FETCH * scale, FAR_FETCH * scale)
     };
     Ok(match order {
         Order::Together => near,
-        Order::Forward => with(FORWARD_FETCH * scale),
-        Order::Apart => with(FAR_FETCH * scale),
+        Order::Forward => with(forward),
+        Order::Apart => with(apart),
     })
 }
 
