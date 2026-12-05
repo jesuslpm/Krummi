@@ -95,4 +95,22 @@ Order: S4 first, since asking for the pages ahead lowers the cost of misjudging 
   on the disk unordered 75 B 1 ‰ 104→34, 1 % 302→199, groups 1 % 136→54, 10 % 229→161, unordered 3,500 B 1 % 475→145,
   10 % 3,005→850; unordered 75 B 10 % 472→651 (the plan reads the table, 270). On Windows the plan of groups 75 B 10 %
   reads the table where the index is faster (cached 131 against 95 ms), since it assumes the pages in memory.
+- **L14** T5 checks at `f5f3042b`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `cargo test --workspace` 1,575 passed, 0 failed, 38 ignored. The failure of the page-count test seen at 11:18
+  predates its fix `3003c752` (11:19). Independent verifier (sonnet, high; risk item 5, `libc`): no defect; `libc` is
+  Linux-only and already in the lock file through memmap2, one added line in `Cargo.lock`; unsafe calls sound. Its
+  points: the cached loss of L13 (accepted, recorded as a limit); the SAFETY comments overclaimed alignment to system
+  pages above 8 KiB, fixed in `7e73ef78`; its probe for the end change of a scan was tried and dropped, since a scan
+  that turns to the other end asked no page after the turn even with the switch-off removed (0 pages), so it pinned
+  nothing; untested: the planner's disk branch (needs files out of memory) and `Snapshot::in_memory`.
+- **L15** `0046087b` commits this document and its phase log, so that the RDD review of `8df1e0a6..HEAD` (committed
+  only) has no untracked files to select.
+- **L16** RDD review of `8df1e0a6..0046087b` (committed only), lenses risk, resilience, readability, reliability:
+  approved, lineage `review-5e7c3ea9bd2f95a1`, acknowledged (authority burned). Advisory findings, none blocking:
+  R4 WARNING the look ahead of a write scan runs before it learns that the source cannot ask (`ranges.rs:281-285`);
+  R2 WARNING `LOOK_BELOW` (210) is not a bound of `disk_fetch` above about 58 rows a leaf (`plan.rs:1120-1122`), and R3
+  WARNING the gate that skips the look can then underestimate a disk (`plan.rs:1465`); R2 SUGGESTION the one-way test is
+  written twice (`index_scan.rs:493`, `ranges.rs`); R2 SUGGESTION stale «S4» and `mincore` citations for `libc`
+  (`Cargo.toml:33-34`); R2 SUGGESTION the 55 rows a leaf unnamed (`plan.rs:1123-1131`); R3 WARNING plans depend on the
+  page cache on Linux, and R3 WARNING the disk cost path has no deterministic test. Handled with the Codex review.
 
