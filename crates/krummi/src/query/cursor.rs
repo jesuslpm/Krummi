@@ -68,6 +68,8 @@ enum Stage<'t> {
 /// its stages change, never for each row of a stream.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Tally {
+    /// Whether the cursor was asked for a row: its stages began (PE11).
+    pub started: bool,
     /// The rows that passed the filter: those the stream skipped or gave, those the sort or the aggregates took, or the
     /// rows a lookup found.
     pub passed: u64,
@@ -288,6 +290,7 @@ impl<'t> Cursor<'t> {
     /// What its stages did so far (PE11, PE13).
     pub(crate) fn tally(&mut self) -> Tally {
         self.settle();
+        self.tally.started = self.started;
         self.tally.clone()
     }
 
@@ -662,6 +665,21 @@ impl<'c> Row<'c, '_> {
     pub fn value(&self, at: usize) -> Option<Value<'c>> {
         let at = *self.map.get(at)?;
         Some(self.columns.value(self.raw, at))
+    }
+
+    /// Not part of the interface: the bytes of the value of the result column at `at`, a text, bytes, a vector or a
+    /// JSON document (0 for a value of another type or a null), measured without copying it, also a `ci` or `ci_ai`
+    /// text of an index entry, which [`value`](Self::value) copies; so that a caller admits a value before it copies it
+    /// (CS8).
+    #[doc(hidden)]
+    pub fn value_len(&self, at: usize) -> Option<usize> {
+        let at = *self.map.get(at)?;
+        Some(match self.columns.held(self.raw, at) {
+            Value::String(s) => s.len(),
+            Value::Bytes(b) | Value::Vector(b) => b.len(),
+            Value::Json(j) => j.as_bytes().len(),
+            _ => 0,
+        })
     }
 
     /// The column of the row at the position `at` of the result's columns, read as a type (LT1 of the typed reads

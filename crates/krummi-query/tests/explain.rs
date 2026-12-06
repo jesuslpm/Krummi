@@ -676,6 +676,78 @@ fn pe13_an_inner_limit_or_top_k_that_gave_its_rows_is_completed_when_the_one_abo
     }
 }
 
+/// Code review round 2, R5 (PE11, PE13): a `limit` or a `top_k` with a `count` or `k` of 0 that was never asked for a
+/// row did not start, so it is not completed, in the explanation and in the record; nor is any operator of a cursor
+/// dropped before its first read, also on a query's stages, which nothing measures.
+#[test]
+fn pe11_an_operator_never_asked_for_a_row_is_not_completed_even_with_a_quota_of_0() {
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = Arc::clone(&records);
+    let sink = krummi_query::ExecutionSink::new(move |record| {
+        let nodes: Vec<(String, u64, bool)> = (record.nodes.iter())
+            .map(|n| (n.node.clone(), n.rows, n.completed))
+            .collect();
+        kept.lock().unwrap().push(nodes);
+    });
+    let store = support::documents::plans_fixture_with(&StoreOptions {
+        execution_sink: Some(sink),
+        ..StoreOptions::default()
+    });
+    let read = store.read().unwrap();
+    let last = || records.lock().unwrap().pop().unwrap();
+    let scan = r#"{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":["id"]}"#;
+    let limits = format!(
+        r#"{{"op":"limit","count":{{"param":0}},"input":{{"op":"limit","count":{{"param":0}},"input":{scan}}}}}"#
+    );
+    let top_k = format!(
+        r#"{{"op":"limit","count":{{"param":0}},"input":{{"op":"top_k","keys":[{{"col":"id","desc":true}}],"k":{{"param":0}},"input":{scan}}}}}"#
+    );
+    let options = ExecuteOptions::default();
+    for (root, inner) in [(limits, "limit"), (top_k, "top_k")] {
+        let plan = plan_doc(&store, &["id"], &[], r#"[{"type":"u64"}]"#, &root);
+        let statement = krummi_query::prepare(&read, &plan).unwrap();
+        let mut args = statement.args();
+        args.set(0, Value::U64(0)).unwrap();
+        // The outer limit, asked once, gave its 0 rows; it never asked its input.
+        let doc =
+            krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+        let unstarted = [
+            ("limit".to_owned(), 0, true),
+            (inner.to_owned(), 0, false),
+            ("table_scan".to_owned(), 0, false),
+        ];
+        assert_eq!(measured(&doc), unstarted, "{doc}");
+        let explained = last();
+        let mut cursor = statement.execute(&read, &args, &options).unwrap();
+        assert_eq!(rows(&mut cursor).len(), 0);
+        drop(cursor);
+        let recorded = last();
+        assert_eq!(recorded, explained, "{inner}");
+        let completed: Vec<bool> = recorded.iter().map(|n| n.2).collect();
+        assert_eq!(completed, [true, false, false], "{inner}: {recorded:?}");
+        // A cursor dropped before its first read: no operator started.
+        drop(statement.execute(&read, &args, &options).unwrap());
+        let recorded = last();
+        assert!(
+            recorded.iter().all(|n| n.1 == 0 && !n.2),
+            "{inner}: {recorded:?}"
+        );
+    }
+    // A query's limit of 0 on its stages, dropped before its first read.
+    let first = r#"{"krummi":"query/1","table":"c","params":[{"type":"u64"}],"root":{"op":"limit","count":{"param":0},"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, first).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::U64(0)).unwrap();
+    drop(statement.execute(&read, &args, &options).unwrap());
+    let recorded = last();
+    assert!(recorded.iter().all(|n| n.1 == 0 && !n.2), "{recorded:?}");
+    // Read to its end, it gave its 0 rows.
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    assert_eq!(rows(&mut cursor).len(), 0);
+    drop(cursor);
+    assert_eq!(last()[0], ("/root".to_owned(), 0, true));
+}
+
 /// Code review R3 (PE8): a query never fails by the points of its path, also when it is explained with execution: a
 /// query without an `in` list runs with `in_list` 0, executed and explained alike, and one whose list fits the budget
 /// runs its explanation too.

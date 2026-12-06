@@ -551,18 +551,20 @@ pub(crate) fn node_measures(
         let staged = |rows: u64, completed: bool| (rows, completed, total);
         let child = children.first().map(|&c| out[c]);
         let child_done = child.is_some_and(|c| c.completed);
-        // A limit or a top_k that gave its count or k rows gave all it had to give, though the operator above it
-        // stopped asking before it read its input's end (PE13).
-        let filled = |rows: u64| {
+        // A limit or a top_k that started and gave its count or k rows gave all it had to give, though the operator
+        // above it stopped asking before it read its input's end (PE13); one never asked did not start, and is not
+        // completed even with a count or k of 0 (PE11).
+        let filled = |started: bool, rows: u64| {
             let bound = match &op.node {
                 BoundNode::Limit { count: c, .. } => *c,
                 BoundNode::TopK { k, .. } => Some(*k),
                 _ => None,
             };
-            count(bound).is_some_and(|c| rows == c)
+            started && count(bound).is_some_and(|c| rows == c)
         };
         let (rows, completed, time) = if node.measured {
-            (node.rows, node.ended || filled(node.rows), node.time)
+            let filled = filled(node.started, node.rows);
+            (node.rows, node.ended || filled, node.time)
         } else {
             match &op.node {
                 BoundNode::Project { .. } => {
@@ -574,9 +576,10 @@ pub(crate) fn node_measures(
                     Some(sorted) => staged(sorted, child_done && sorted == tally.passed),
                     None => staged(tally.passed, child_done),
                 },
-                BoundNode::Limit { .. } => {
-                    staged(tally.returned, filled(tally.returned) || child_done)
-                }
+                BoundNode::Limit { .. } => staged(
+                    tally.returned,
+                    filled(tally.started, tally.returned) || child_done,
+                ),
                 // Its one row comes only after its input ended, or from the row count without reading it (PE8): it
                 // gave every row it had to give exactly when it gave that one (PE13).
                 BoundNode::Aggregate { .. } => staged(tally.returned, tally.returned == 1),

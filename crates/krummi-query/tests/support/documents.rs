@@ -321,8 +321,13 @@ impl RefPlan {
 /// The `refs` member of a plan over the table `c` of `store`, pinning `columns` and `indexes` with the identities the
 /// catalog has now, in the order of the bytes of their names.
 pub fn plan_refs(store: &Store, columns: &[&str], indexes: &[&str]) -> String {
+    plan_refs_of(store, "c", columns, indexes)
+}
+
+/// The `refs` of a plan over the table `name` of `store` that uses `columns` and `indexes`.
+pub fn plan_refs_of(store: &Store, name: &str, columns: &[&str], indexes: &[&str]) -> String {
     let read = store.read().unwrap();
-    let table = read.describe_table("c").unwrap();
+    let table = read.describe_table(name).unwrap();
     let id = |v: u64| format!("{v:016x}");
     let pinned = |names: &[&str], of: &dyn Fn(&str) -> u64| {
         let mut names = names.to_vec();
@@ -334,7 +339,7 @@ pub fn plan_refs(store: &Store, columns: &[&str], indexes: &[&str]) -> String {
         format!("{{{}}}", parts.join(","))
     };
     format!(
-        r#"[{{"table":"c","id":"{}","schema_state":"{}","schema_version":{},"columns":{},"indexes":{}}}]"#,
+        r#"[{{"table":"{name}","id":"{}","schema_state":"{}","schema_version":{},"columns":{},"indexes":{}}}]"#,
         id(table.table_id()),
         id(table.schema_state()),
         table.version(),

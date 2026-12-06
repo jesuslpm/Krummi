@@ -459,12 +459,8 @@ impl Keys {
     /// The bytes of the values of `row`, of a result with `columns`, that [`keep`](Self::keep) reads, by their lengths
     /// alone: what a run admits before it builds anything from them (CS8).
     fn admitted(&self, row: &Row<'_, '_>, columns: &[ResultColumn], role: Role) -> u64 {
-        let length = |at: usize| match row.value(at).expect("a value per column") {
-            Value::String(s) => s.len(),
-            Value::Bytes(b) | Value::Vector(b) => b.len(),
-            Value::Json(j) => j.as_bytes().len(),
-            _ => 0,
-        } as u64;
+        // Measured without copying: `Row::value` copies a `ci` or `ci_ai` text of an index entry.
+        let length = |at: usize| row.value_len(at).expect("a value per column") as u64;
         let all = || (0..columns.len()).map(length).sum::<u64>();
         let reads = match role {
             // Its equality key over its first `width` columns, and its sort keys.

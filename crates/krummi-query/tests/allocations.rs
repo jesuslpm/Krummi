@@ -409,4 +409,46 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         counted.peak < MIB && counted.largest < MIB,
         "comparison: {counted:?}"
     );
+    drop(read);
+
+    // Code review round 2, R2: the same through a covering index, whose entry keeps a `ci_ai` text of 4 MiB with a
+    // folded key of one letter: the comparison measures the text without copying it. R and Q give no row; C, a plan
+    // reading the index, gives the row that passes the budget.
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("pad", ColumnType::String).with_collation(Collation::CiAi),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    let pad = format!("a{}", "\u{0301}".repeat(2 * MIB));
+    write
+        .insert_row(&table, &[("id", Value::I64(1)), ("pad", s(&pad))])
+        .unwrap();
+    drop(pad);
+    let ix = IndexDefinition::new("ix_pad", vec![IndexKey::new("pad")]);
+    write
+        .create_index(&table, &ix, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    let refs = support::documents::plan_refs_of(&store, "t", &["id", "pad"], &["ix_pad"]);
+    let candidate = format!(
+        r#"{{"krummi":"execution/1.1","statement":{{"krummi":"plan/1","refs":{refs},"params":[],"root":{{"op":"index_scan","index":"ix_pad","ranges":[{{}}],"dir":"forward","cols":["id","pad"]}}}},"args":[]}}"#
+    );
+    let none = r#"{"krummi":"execution/1","statement":{"krummi":"query/1","table":"t","params":[],"root":{"op":"filter","predicate":{"op":"is_null","col":"id"},"input":{"op":"scan"}}},"args":[],"limits":{"memory_bytes":"65536"}}"#;
+    let read = store.read().unwrap();
+    let (result, counted) = ALLOCATOR
+        .count(|| krummi_query::compare(&read, &candidate, none, &ExecuteOptions::default()));
+    let error = result.expect_err("the budget fails");
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
+    assert_eq!(error.query().unwrap().path, None);
+    assert!(
+        counted.peak < MIB && counted.largest < MIB,
+        "comparison through an index: {counted:?}"
+    );
 }

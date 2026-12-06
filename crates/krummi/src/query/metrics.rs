@@ -20,6 +20,8 @@ use super::plan::Source;
 pub(crate) struct NodeMeasure {
     /// Whether a [`Measured`] source counted it.
     pub measured: bool,
+    /// Whether it was asked for a row: an operator never asked did not start (PE11).
+    pub started: bool,
     pub rows: u64,
     /// Whether its source said it had no more rows.
     pub ended: bool,
@@ -155,6 +157,7 @@ impl Measured<'_> {
         let time = start.elapsed();
         if let Some(meter) = control.meter.as_deref_mut() {
             let node = &mut meter.nodes[self.node];
+            node.started = true;
             node.time += time;
             match gave {
                 Some(true) => node.rows += 1,

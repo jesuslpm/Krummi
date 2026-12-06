@@ -258,7 +258,8 @@ it read, cached or not, from its start (the reads of its planning are not its ow
 thread (zero where the platform does not give it, and in steps of about 15 ms on Windows), `duration_us` and the most
 memory and spill of the whole execution. An operator is completed when it gave every row it
 had to give: under a `limit` that stopped it, the `table_scan` of a `count(*)` the row count answers, or an input of
-`key_intersect` no longer needed, it is not; an operator that was never read has its rows at zero. Counts, times and
+`key_intersect` no longer needed, it is not; an operator that was never read has its rows at zero and is not
+completed, even a `limit` or a `top_k` of 0 rows. Counts, times and
 bytes are `u64` in their text form; `est_rows` and `cost` are numbers.
 
 `search_truncated` says whether the planning used up its budget and kept the best plan it had found; it is false for
