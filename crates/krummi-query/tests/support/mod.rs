@@ -85,3 +85,44 @@ pub fn rows_text(rows: &[Vec<Value<'static>>]) -> String {
         .collect();
     format!("[{}]", rows.join(","))
 }
+
+/// The text of the member `name` of the top object of the JSON text `json`, as it is written there.
+pub fn member<'j>(json: &'j str, name: &str) -> Option<&'j str> {
+    let key = format!("\"{name}\":");
+    let bytes = json.as_bytes();
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    let mut start = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            match (escaped, b) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                if depth == 1 && start.is_none() && json[i..].starts_with(&key) {
+                    start = Some(i + key.len());
+                }
+                in_string = true;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return start.map(|s| &json[s..i]);
+                }
+            }
+            b',' if depth == 1 => {
+                if let Some(s) = start {
+                    return Some(&json[s..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

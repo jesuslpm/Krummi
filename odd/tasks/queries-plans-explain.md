@@ -42,7 +42,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T1 | S1, S2 | delegated (writer, context backstop) | done | see L4 |
 | T2 | S3 | delegated (writer, context backstop) | done | see L6 |
 | T2b | S3 (PE4 for key sets), T2 review findings | delegated (writer, context backstop) | done | see L8 |
-| T3 | S4, S5, T2b review findings | delegated (writer, context backstop) | in progress | |
+| T3 | S4, S5, T2b review findings | delegated (writer, context backstop) | done | see L10 |
 | T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | pending | |
 | T5 | S9 | delegated (writer, context backstop) | pending | |
 | T6 | S6, S7 | delegated (writer, context backstop) | pending | |
@@ -117,3 +117,23 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 - L9 (RDD of T2b): two slices, each reviewed alone. Records:
   - T2b-1 c7588f97 (a2191bed..), four lenses: approved, lineage review-9b5c671b82ddba10, acknowledged. Non-blocking, pending for T3: resilience WARNING R4-u64-arg-panic, reliability WARNING R3-u64-arg-panic, risk SUGGESTION R1-001 (u64_arg panics instead of an error if admission ever lets a non-u64 through: return an internal error); reliability WARNING R3-keys-layout-debug-only (key-set inputs read the key at the table positions, checked only by debug_assert: make it hold in release); resilience WARNING R4-union-spill-error-state and reliability WARNING R3-union-spill-error-state (Union::spill leaves a half-dismantled state on error: check the cursor turns later reads into misuse, CF, else fix); readability WARNING R2-overflow-kept-name-and-doc; SUGGESTION R2-keyset-in-order-bool. Kept: resilience WARNING R4-inorder-double-spill-footprint (a spilled in-order key set sorts twice; only past the memory budget, accepted).
   - T2b-2 c1c7f39d (c7588f97..), lenses reliability, readability, risk: approved, lineage review-9e43c5cb668ed75a, acknowledged. Non-blocking, pending for T3: reliability WARNING R3-keyset-filter-slots and R3-keyset-filter-untested (a filter with an `in` list above a key-set `key_lookup`: its list slots may be missing; test it against the reference); WARNING R2-/R3-general-ordered-flip (the shared arm set `ordered: false` for the General route too: make it explicit and pinned); WARNING R2-key-set-eligibility (routing rule hidden in a description function; `key_union` length unchecked); SUGGESTION R2-route-rematch.
+- L10 (T3, worker): explanation and text form. Query-to-plan writing with estimates and confidence
+  (`crates/krummi/src/query/plan_of.rs`, `diagnose.rs`, `table/estimate.rs` for the PE12 average frequency), the three
+  modes and per-operator measures (`explain.rs`, `metrics.rs`, kept out of ordinary executions), per-thread logical page
+  count (`krummi_tx::thread_pages_read`, cheaper than per transaction and without contention) and thread CPU time
+  (`krummi-pager/src/cpu.rs`; `GetThreadTimes` on Windows advances in ~15 ms steps, so a short execution reports
+  `cpu_us` 0), the `explain/1` writer, rewrite (`invalid_diagnostics`) and schema, and the text form
+  (`crates/krummi-query/src/explain.rs`, `read/explain.rs`). Decisions: there is no internal error class, so broken
+  invariants (`u64_arg`, the key-set layout) fail with misuse; execution members in a nodes entry where `execution` is
+  absent (or missing where present) are `unknown_member`/`missing_member`, order or count mismatches
+  `invalid_diagnostics` at `/diagnostics/nodes/i/node` or `/diagnostics/nodes`; rewriting an explanation counts its plan
+  and query node budgets separately; the text form shows a filter's predicate and omits an interval covering the whole
+  key; new public `Args::get`/`ArgRef` (krummi-query writes `args`). T2b findings fixed: `u64_arg` and the key-set layout
+  fail in release, `Union::spill` errors turn later reads into misuse, `Overflow` renamed, `KeyOrder` instead of a bool,
+  the key-set eligibility explicit; the `in` filter above key-set lookups is covered by AC-PE3 compositions; the General
+  route's `ordered` setting is documented only (not observable). Tests: `crates/krummi-query/tests/explain.rs` (AC-PE7,
+  AC-PE8 limit and count(*) parts, AC-PE9, AC-PE10, AC-PE11, AC-PE17 explain, AC-PE18 explain parts, the same route as
+  the query on each 17.1 path), `random_plans.rs` (AC-PE2, 10,000 generated queries), Part 0 tests in `tree.rs`,
+  `spill.rs` and `plan_execution.rs`. Only Part 0 observed RED; the T3 tests were written after a smoke run. Worker
+  checks: fmt, clippy, `cargo test --workspace` (1618 passed); parent spot check: `explain` 11 passed. Pending: AC-PE8's
+  dropped cursor (T5), PE25 measurement (T8).

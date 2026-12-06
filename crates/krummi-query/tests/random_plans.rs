@@ -3,6 +3,7 @@
 //! result is admissible against the reference path, which reads the whole table, filters, sorts and projects or
 //! aggregates. A generated query sorts by the primary key last, so that its result is exact. The cursor lends the rows
 //! one at a time, in a read transaction and in a write after it changed the tables (AC-CF1 of the one-row cursor PRD).
+//! The plans of their explanations validate unchanged and give admissible results (AC-PE2 of the plans and explain PRD).
 
 mod support;
 
@@ -11,7 +12,7 @@ use krummi::table::value::{ColumnType, Value};
 use krummi::{
     Collation, Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode,
 };
-use krummi_query::ExecuteOptions;
+use krummi_query::{ExecuteOptions, Explain};
 use support::{rows, s};
 
 const SEED: u64 = 17;
@@ -497,4 +498,110 @@ fn compare(rng: &mut Rng, specs: &[TableSpec], tx: &dyn QueryTx) {
     // The generator reaches the keyed paths: most queries have alternatives, and the planner chooses some.
     assert!(alternatives > QUERIES / 2, "{alternatives}");
     assert!(chosen_keyed > QUERIES / 20, "{chosen_keyed}");
+}
+
+/// Values of the same types as `args`, drawn again: nulls stay nulls, and lists keep being lists.
+fn other_values(rng: &mut Rng, args: &[Arg]) -> Vec<Arg> {
+    let mut other = |v: &Value<'static>| match v {
+        Value::I32(_) => value(rng, Kind::Int),
+        Value::I64(_) => value(rng, Kind::Big),
+        Value::F64(_) => value(rng, Kind::Float),
+        Value::String(_) => value(rng, Kind::Text(Collation::Binary)),
+        Value::U64(_) => Value::U64(rng.below(30) as u64),
+        v => v.clone(),
+    };
+    args.iter()
+        .map(|a| match a {
+            Arg::Scalar(v) => Arg::Scalar(other(v)),
+            Arg::List(l) => Arg::List(l.as_ref().map(|l| l.iter().map(&mut other).collect())),
+        })
+        .collect()
+}
+
+/// AC-PE2 (PE9 of the plans and explain PRD): the queries of AC-CS1, explained without values and with them; the plan
+/// of each explanation, prepared in the same transaction, validates unchanged and, executed with the values it was
+/// explained with, gives the rows of the reference path; that of the explanation without values, also with other
+/// values.
+#[test]
+fn ac_pe2_the_plans_of_explanations_validate_unchanged_and_give_admissible_results() {
+    let mut rng = Rng(SEED);
+    let (store, specs) = build(&mut rng);
+    let read = store.read().unwrap();
+    let tx: &dyn QueryTx = &read;
+    let set = |args: &mut krummi_query::Args, values: &[Arg]| {
+        for (i, a) in values.iter().enumerate() {
+            match a {
+                Arg::Scalar(v) => args.set(i, v.clone()).unwrap(),
+                Arg::List(l) => args.set_list(i, l.clone()).unwrap(),
+            }
+        }
+    };
+    let canonical_rows = |cursor: krummi::Result<krummi_query::Cursor<'_>>, ordered: bool| {
+        cursor.map(|mut cursor| {
+            let mut got = canonical(rows(&mut cursor));
+            if !ordered {
+                got.sort();
+            }
+            got
+        })
+    };
+    let options = ExecuteOptions::default();
+    let mut generated = 0;
+    let mut keyed = 0;
+    while generated < QUERIES {
+        let table = &specs[rng.below(specs.len())];
+        let g = generate(&mut rng, table);
+        let statement = match krummi_query::prepare(tx, &g.doc) {
+            Ok(statement) => statement,
+            Err(error)
+                if error
+                    .query()
+                    .is_some_and(|q| q.code == Some(krummi::DocumentCode::UnusedParam)) =>
+            {
+                continue;
+            }
+            Err(error) => panic!("{error}: {}", g.doc),
+        };
+        generated += 1;
+        let mut args = statement.args();
+        set(&mut args, &g.args);
+        let reference = |args: &krummi_query::Args| {
+            canonical_rows(
+                statement.execute_alternative(tx, args, &options, 0),
+                g.ordered,
+            )
+        };
+        let expected = reference(&args).unwrap_or_else(|e| panic!("{e}: {}", g.doc));
+        for how in [Explain::WithoutValues, Explain::WithValues(&args)] {
+            let doc = krummi_query::explain(tx, &statement, how)
+                .unwrap_or_else(|e| panic!("{e}: {}", g.doc));
+            let plan = support::member(&doc, "plan").unwrap();
+            assert_eq!(
+                krummi_query::validate(tx, plan).unwrap_or_else(|e| panic!("{e}: {doc}")),
+                plan
+            );
+            if plan.contains("index_scan") {
+                keyed += 1;
+            }
+            let prepared = krummi_query::prepare(tx, plan).unwrap();
+            let mut plan_args = prepared.args();
+            set(&mut plan_args, &g.args);
+            let got = canonical_rows(prepared.execute(tx, &plan_args, &options), g.ordered)
+                .unwrap_or_else(|e| panic!("{e}: {doc}"));
+            assert_eq!(got, expected, "{doc}");
+            if matches!(how, Explain::WithoutValues) {
+                let other = other_values(&mut rng, &g.args);
+                let (mut query_args, mut plan_args) = (statement.args(), prepared.args());
+                set(&mut query_args, &other);
+                set(&mut plan_args, &other);
+                if let Ok(expected) = reference(&query_args) {
+                    let got = canonical_rows(prepared.execute(tx, &plan_args, &options), g.ordered)
+                        .unwrap_or_else(|e| panic!("{e}: {doc}"));
+                    assert_eq!(got, expected, "other values of {doc}");
+                }
+            }
+        }
+    }
+    // The explanations reach the indexes.
+    assert!(keyed > QUERIES / 20, "{keyed}");
 }
