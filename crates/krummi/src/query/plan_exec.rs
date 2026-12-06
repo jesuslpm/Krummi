@@ -83,6 +83,10 @@ impl Route {
             }
             // The root gives the plan's rows in the plan's order: the stages only project them, and never sort them.
             Route::General { template, bound } => {
+                debug_assert!(
+                    matches!(&bound.output, BoundOutput::Rows { sort, .. } if sort.is_empty()),
+                    "the query of a general route has no sort"
+                );
                 let stages = TreeStages {
                     values: false,
                     filter: false,

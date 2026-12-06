@@ -434,12 +434,12 @@ impl Statement {
         let limits = options.map(|o| o.limits).unwrap_or_default();
         let budgets = tx.queries().budgets(&limits)?;
         let call = Call {
+            how,
             start,
             budgets,
             deadline: options.and_then(|_| budgets.deadline()),
             cancel: options.and_then(|o| o.cancel.clone()),
             planning: self.planning,
-            executed: options.is_some(),
         };
         let values = how.args().map(|a| &a.values[..]);
         let cancelled_now = || {
@@ -455,7 +455,7 @@ impl Statement {
             } => {
                 let (table, compiled) = self.compiled_for(tx, query, pinned, compiled)?;
                 let admitted = match values {
-                    Some(values) => Some((values, admit(&compiled.bound, values, budgets)?)),
+                    Some(values) => Some(admit(&compiled.bound, values, budgets)?),
                     None => None,
                 };
                 if cancelled_now() {
@@ -488,7 +488,7 @@ impl Statement {
                 let samples = tx.samples();
                 let plan = statement.plan.clone();
                 explain_plan(
-                    tx, table, &schema, plan, None, values, false, &call, samples, control,
+                    tx, table, &schema, plan, None, false, &call, samples, control,
                 )
             }
         }
@@ -1004,7 +1004,7 @@ fn in_lists(pred: &Pred, out: &mut Vec<(usize, usize, usize, Box<str>)>) {
 pub struct Args {
     store: u64,
     types: Arc<[ParamType]>,
-    values: Vec<Option<Arg>>,
+    pub(super) values: Vec<Option<Arg>>,
     _live: Live,
 }
 

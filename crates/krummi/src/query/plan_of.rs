@@ -39,9 +39,10 @@ enum Layer<'q> {
     Filter(Expr),
 }
 
-/// The access path, with what its scans give.
+/// The access path a plan writes. Each keyed path comes with the columns of its prefix the values fix, `None` for all
+/// of them, as [`Way::Candidate`] gives them.
 enum ReadPath<'c> {
-    /// A whole `table_scan`, giving `cols`.
+    /// A `table_scan` of the whole primary key, backward when `reverse`.
     Whole {
         reverse: bool,
     },

@@ -129,18 +129,25 @@ pub struct ExecutionDiagnostics {
     pub spill_bytes: u64,
 }
 
-/// What an explanation's call fixed before explaining: when it started, the deadline and cancellation of an execution
-/// (none without one, so that a wait for a sample has no limit, PE10), the budgets and the planning budget.
-pub(crate) struct Call {
+/// What an explanation's call fixed before explaining: how it explains, when it started, the deadline and cancellation
+/// of an execution (none without one, so that a wait for a sample has no limit, PE10), the budgets and the planning
+/// budget.
+pub(crate) struct Call<'a> {
+    /// The mode, the one source of its values and of whether it executes.
+    pub how: Explain<'a>,
     pub start: Instant,
     pub budgets: ExecutionBudgets,
     pub deadline: Option<Instant>,
     pub cancel: Option<CancelToken>,
     pub planning: u64,
-    pub executed: bool,
 }
 
-impl Call {
+impl<'a> Call<'a> {
+    /// The values it explains with, if any.
+    fn values(&self) -> Option<&'a [Option<Arg>]> {
+        self.how.args().map(|args| &args.values[..])
+    }
+
     fn control(&self, scan_path: &std::sync::Arc<str>) -> Control {
         Control::new(
             self.deadline,
@@ -154,16 +161,17 @@ impl Call {
 /// The admitted values of a query's execution: its scalars, and its lists by the query's slots.
 pub(crate) type Admitted = (Vec<Arg>, Vec<Option<Vec<Value<'static>>>>);
 
-/// Explains the query `query`, normalized with its `bind`, compiled as `compiled` and over `table`: with the values
-/// `values` admitted as `admitted`, or without values.
+/// Explains the query `query`, normalized with its `bind`, compiled as `compiled` and over `table`: with the values of
+/// `call` admitted as `admitted`, or without values when it has none.
 pub(crate) fn explain_query<'t>(
     tx: &'t dyn QueryTx,
     table: Rc<dyn TableAccess<'t> + 't>,
     compiled: &Compiled,
     query: Query,
-    values: Option<(&[Option<Arg>], Admitted)>,
-    call: &Call,
+    admitted: Option<Admitted>,
+    call: &Call<'_>,
 ) -> Result<Explanation> {
+    debug_assert_eq!(admitted.is_some(), call.values().is_some());
     let bound = &compiled.bound;
     let control = call.control(&bound.scan_path);
     let samples = tx.samples();
@@ -172,8 +180,8 @@ pub(crate) fn explain_query<'t>(
     let way = if counts_rows(bound) {
         Way::RowCount
     } else {
-        match &values {
-            Some((_, (kept, lists))) => {
+        match &admitted {
+            Some((kept, lists)) => {
                 let lookup = (compiled.candidates)
                     .lookup(bound, &*table, kept, lists, call.planning)
                     .map_err(|e| control.store_error(e))?;
@@ -184,6 +192,7 @@ pub(crate) fn explain_query<'t>(
                     },
                     None => {
                         let mut planning = Planning::new(call.planning, &control);
+                        let (forced, considered) = (None, false);
                         let chosen = choose(
                             &compiled.candidates,
                             bound,
@@ -191,8 +200,8 @@ pub(crate) fn explain_query<'t>(
                             kept,
                             lists,
                             &mut planning,
-                            None,
-                            false,
+                            forced,
+                            considered,
                         )
                         .map_err(|e| control.store_error(e))?;
                         truncated = planning.truncated;
@@ -207,14 +216,12 @@ pub(crate) fn explain_query<'t>(
         }
     };
     let plan = plan_of(&query, bound, &schema, &compiled.candidates, &way);
-    let values = values.map(|(values, _)| values);
     explain_plan(
         tx,
         table,
         &schema,
         plan,
         Some(query),
-        values,
         truncated,
         call,
         samples,
@@ -223,7 +230,8 @@ pub(crate) fn explain_query<'t>(
 }
 
 /// The path a query would take without values: its candidate of least cost with the estimates of PE12, which make an
-/// interval or an `in` list as costly as reading the whole table through its path.
+/// interval or an `in` list as costly as reading the whole table through its path. When no candidate has a finite cost,
+/// it is the first, the full scan forward, as the planner's list begins.
 fn blind_choice(
     compiled: &Compiled,
     query: &Query,
@@ -234,7 +242,7 @@ fn blind_choice(
     let candidates = &compiled.candidates;
     let sorted =
         matches!(&compiled.bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
-    let mut best = (0, f64::INFINITY);
+    let mut best: Option<(usize, f64)> = None;
     for (at, candidate) in candidates.list.iter().enumerate() {
         let way = Way::Candidate {
             at,
@@ -242,18 +250,20 @@ fn blind_choice(
         };
         let plan = plan_of(query, &compiled.bound, schema, candidates, &way);
         let bound = bind_plan(&plan, schema, "")?;
-        let estimates = estimate_plan(&bound, schema, table, None, control)?;
+        let estimates = (estimate_plan(&bound, schema, table, None, control))
+            .map_err(|e| control.store_error(e))?;
         let access = access_path(&bound.root);
         let read = (estimates.iter())
             .find(|e| e.path == access.path)
             .map_or(f64::INFINITY, |e| e.cost);
         let cost = total_cost(read, None, sorted, candidate.ordered);
-        if cost < best.1 {
-            best = (at, cost);
+        if cost.is_finite() && best.is_none_or(|(_, least)| cost < least) {
+            best = Some((at, cost));
         }
     }
+    let full_scan = 0;
     Ok(Way::Candidate {
-        at: best.0,
+        at: best.map_or(full_scan, |(at, _)| at),
         used: Vec::new(),
     })
 }
@@ -272,8 +282,9 @@ fn access_path(mut op: &BoundOp) -> &BoundOp {
 }
 
 /// Explains `plan` over `table`, whose schema is `schema`: the explanation of a query when `query` is its normalized
-/// query, else of a plan statement. With `values`, the estimates read them and an execution with `call` runs the plan
-/// with them. `samples` is the store's count of samples when the call started planning, and `control` its control.
+/// query, else of a plan statement. With the values of `call`, the estimates read them, and explained with execution,
+/// it runs the plan with them. `samples` is the store's count of samples when the call started planning, and `control`
+/// its control.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn explain_plan<'t>(
     tx: &'t dyn QueryTx,
@@ -281,14 +292,13 @@ pub(crate) fn explain_plan<'t>(
     schema: &TableSchema,
     plan: Plan,
     query: Option<Query>,
-    values: Option<&[Option<Arg>]>,
     truncated: bool,
-    call: &Call,
+    call: &Call<'_>,
     samples: u64,
     control: Control,
 ) -> Result<Explanation> {
     let compiled = CompiledPlan::new(&plan, schema, "/plan")?;
-    let estimates = estimate_plan(&compiled.bound, schema, &*table, values, &control)
+    let estimates = estimate_plan(&compiled.bound, schema, &*table, call.values(), &control)
         .map_err(|e| control.store_error(e))?;
     // A wait for a sample, this call's or another's, fails an explanation with execution when its deadline passed or
     // its token was cancelled (PE10); without execution it has no limit.
@@ -296,20 +306,29 @@ pub(crate) fn explain_plan<'t>(
         control.check()?;
     }
     drop(control);
-    let (execution, measures) = match (call.executed, values) {
-        (true, Some(values)) => {
-            let (execution, measures) = execute(tx, table, &compiled, values, call);
+    let (execution, measures) = match call.how {
+        Explain::Executed(args, _) => {
+            let (execution, measures) = execute(tx, table, &compiled, &args.values, call);
             (Some(execution), Some(measures))
         }
-        _ => (None, None),
+        Explain::WithoutValues | Explain::WithValues(_) => (None, None),
     };
-    let nodes = (estimates.into_iter().enumerate())
-        .map(|(i, e): (usize, NodeEstimate)| NodeDiagnostics {
-            node: e.path.into(),
-            est_rows: e.rows,
-            confidence: e.confidence,
-            cost: e.cost,
-            measured: measures.as_ref().map(|m: &Vec<NodeMeasures>| m[i]),
+    // Both list the operators of the same plan in preorder: each measure is its estimate's, by the same path.
+    let mut measures = measures.map(Vec::into_iter);
+    let nodes = (estimates.into_iter())
+        .map(|e: NodeEstimate| {
+            let measured = measures.as_mut().map(|m| {
+                let (path, measured) = m.next().expect("a measure of each operator");
+                assert_eq!(path, e.path, "a measure paired with another operator");
+                measured
+            });
+            NodeDiagnostics {
+                node: e.path.into(),
+                est_rows: e.rows,
+                confidence: e.confidence,
+                cost: e.cost,
+                measured,
+            }
         })
         .collect();
     Ok(Explanation {
@@ -338,8 +357,8 @@ fn execute<'t>(
     table: Rc<dyn TableAccess<'t> + 't>,
     compiled: &CompiledPlan,
     values: &[Option<Arg>],
-    call: &Call,
-) -> (ExecutionDiagnostics, Vec<NodeMeasures>) {
+    call: &Call<'_>,
+) -> (ExecutionDiagnostics, Vec<(Box<str>, NodeMeasures)>) {
     let mut order = Vec::new();
     paths(&compiled.bound.root, &mut order);
     let pages = krummi_tx::thread_pages_read();
@@ -405,7 +424,7 @@ fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// What each operator of `plan` did, in preorder (PE11, PE13): the sources the meter measured; the operators the
+/// What each operator of `plan` did, with its path, in preorder (PE11, PE13): the sources the meter measured; the operators the
 /// cursor's stages ran from its `tally`, with the time of the whole execution, `total`; the scan of a lookup by the
 /// primary key from the keys it read, that of the row count unread, and the index scan under a measured `key_lookup` as
 /// that lookup, which reads its entries and their rows as one source.
@@ -416,7 +435,7 @@ fn node_measures(
     from: PlanRows,
     total: Duration,
     values: &[Option<Arg>],
-) -> Vec<NodeMeasures> {
+) -> Vec<(Box<str>, NodeMeasures)> {
     /// The operators in preorder, each with the positions of its inputs.
     fn preorder<'p>(op: &'p BoundOp, out: &mut Vec<(&'p BoundOp, Vec<usize>)>) -> usize {
         let at = out.len();
@@ -465,6 +484,8 @@ fn node_measures(
                     let done = count(*c).is_some_and(|c| tally.returned == c);
                     staged(tally.returned, done || child_done)
                 }
+                // Its one row comes only after its input ended, or from the row count without reading it (PE8): it
+                // gave every row it had to give exactly when it gave that one (PE13).
                 BoundNode::Aggregate { .. } => staged(tally.returned, tally.returned == 1),
                 BoundNode::TableScan(_) | BoundNode::IndexScan { .. } => match from {
                     PlanRows::Lookup => staged(tally.passed, tally.ended),
@@ -491,5 +512,7 @@ fn node_measures(
             spill_bytes: node.spill,
         };
     }
-    out
+    (ops.iter().map(|(op, _)| op.path.clone()))
+        .zip(out)
+        .collect()
 }

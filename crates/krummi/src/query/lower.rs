@@ -253,39 +253,52 @@ pub(crate) enum LoweredRows {
     },
 }
 
-/// Whether `op` is a key set a query's union or intersection reads, whose `key_lookup` runs on a query's stages: a
-/// `key_union` of two or more scans, or a `key_intersect` of two, each with one interval.
-fn query_key_set(op: &BoundOp) -> bool {
-    let inputs = match &op.node {
-        BoundNode::KeyUnion { inputs, .. } if inputs.len() >= 2 => inputs,
-        BoundNode::KeyIntersect { inputs, .. } if inputs.len() == 2 => inputs,
-        _ => return false,
-    };
-    inputs.iter().all(|input| match &input.node {
-        BoundNode::TableScan(scan) | BoundNode::IndexScan { scan, .. } => scan.ranges.len() == 1,
-        _ => false,
-    })
+/// A key set a query's union or intersection reads, whose `key_lookup` runs on a query's stages: a `key_union` of two
+/// or more scans, or a `key_intersect` of two, each with one interval.
+struct QueryKeySet<'p> {
+    union: bool,
+    /// Each scan: the index it reads, `None` for the primary key, and whether it reads backward.
+    scans: Vec<(Option<&'p str>, bool)>,
 }
 
-/// How `stages over` names the key set `op`, one a query's union or intersection reads ([`query_key_set`]).
-fn key_set_description(op: &BoundOp) -> String {
-    let (name, inputs, between) = match &op.node {
-        BoundNode::KeyUnion { inputs, .. } => ("key union", inputs, ", "),
-        BoundNode::KeyIntersect { inputs, .. } => ("key intersection", inputs, " and "),
-        _ => unreachable!("a key set"),
-    };
-    let scans: Vec<String> = (inputs.iter())
-        .map(|input| {
-            let (name, scan) = match &input.node {
-                BoundNode::IndexScan { index, scan, .. } => (format!("index {index}"), scan),
-                BoundNode::TableScan(scan) => ("primary key".to_owned(), scan),
-                _ => unreachable!("a scan of a key set"),
-            };
-            let backward = if scan.backward { " backward" } else { "" };
-            format!("{name}{backward}")
-        })
-        .collect();
-    format!("{name} of {}", scans.join(between))
+impl<'p> QueryKeySet<'p> {
+    /// `op` as such a key set, if it is one.
+    fn of(op: &'p BoundOp) -> Option<QueryKeySet<'p>> {
+        let (union, inputs) = match &op.node {
+            BoundNode::KeyUnion { inputs, .. } if inputs.len() >= 2 => (true, inputs),
+            BoundNode::KeyIntersect { inputs, .. } if inputs.len() == 2 => (false, inputs),
+            _ => return None,
+        };
+        let scans = (inputs.iter())
+            .map(|input| match &input.node {
+                BoundNode::TableScan(scan) if scan.ranges.len() == 1 => Some((None, scan.backward)),
+                BoundNode::IndexScan { index, scan, .. } if scan.ranges.len() == 1 => {
+                    Some((Some(&**index), scan.backward))
+                }
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        Some(QueryKeySet { union, scans })
+    }
+
+    /// How `stages over` names it.
+    fn description(&self) -> String {
+        let (name, between) = match self.union {
+            true => ("key union", ", "),
+            false => ("key intersection", " and "),
+        };
+        let scans: Vec<String> = (self.scans.iter())
+            .map(|(index, backward)| {
+                let name = match index {
+                    Some(index) => format!("index {index}"),
+                    None => "primary key".to_owned(),
+                };
+                let backward = if *backward { " backward" } else { "" };
+                format!("{name}{backward}")
+            })
+            .collect();
+        format!("{name} of {}", scans.join(between))
+    }
 }
 
 /// The table's position of each column `op` gives: lowered plans give only the table's columns.
@@ -393,9 +406,9 @@ pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
     }
     // A key set's lookup: its rows are the `key_lookup`'s, with nothing to filter but the filter's.
     if let BoundNode::KeyLookup { input, .. } = &op.node
-        && query_key_set(input)
+        && let Some(key_set) = QueryKeySet::of(input)
     {
-        let description = key_set_description(input);
+        let description = key_set.description();
         paths.scan = op.path.to_string();
         let template = Template::of(plan, op, schema);
         let slots = template.slots.clone();

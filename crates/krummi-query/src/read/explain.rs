@@ -8,7 +8,7 @@ use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode};
 
 use super::{Reader, last_order, text};
-use crate::explain::{Execution, ExplainDoc};
+use crate::explain::{Execution, ExplainDoc, FAILED, FINISHED};
 use crate::json::{Json, Node};
 use crate::values;
 use crate::version::Kind;
@@ -128,11 +128,10 @@ impl Reader<'_> {
         plan: Option<&Plan>,
     ) -> Option<Vec<NodeDiagnostics>> {
         let items = self.array(node, "/diagnostics/nodes")?;
-        let members = if executed { NODE } else { &NODE[..4] };
         let mut out = Vec::new();
         let mut complete = true;
         for (i, item) in items.iter().enumerate() {
-            match self.entry(item, &format!("/diagnostics/nodes/{i}"), members) {
+            match self.entry(item, &format!("/diagnostics/nodes/{i}"), executed) {
                 Some(entry) => out.push(entry),
                 None => complete = false,
             }
@@ -177,8 +176,9 @@ impl Reader<'_> {
         complete.then_some(out)
     }
 
-    /// An entry of `nodes` with exactly `members`.
-    fn entry(&mut self, node: &Node, path: &str, members: &[&str]) -> Option<NodeDiagnostics> {
+    /// An entry of `nodes` with exactly its members: with those of an execution when the explanation was `executed`.
+    fn entry(&mut self, node: &Node, path: &str, executed: bool) -> Option<NodeDiagnostics> {
+        let members = if executed { NODE } else { &NODE[..4] };
         let m = self.object(node, path, members, members)?;
         let pointer = m.get("node").and_then(|n| self.string(n, &m.at("node")));
         let est_rows = m
@@ -188,7 +188,7 @@ impl Reader<'_> {
             .get("confidence")
             .and_then(|n| self.confidence(n, &m.at("confidence")));
         let cost = m.get("cost").and_then(|n| self.number(n, &m.at("cost")));
-        let measured = if members.len() == NODE.len() {
+        let measured = if executed {
             let rows = m.get("rows").and_then(|n| self.u64_text(n, &m.at("rows")));
             let completed = m
                 .get("completed")
@@ -233,8 +233,8 @@ impl Reader<'_> {
         let outcome = m.get("outcome").and_then(|n| {
             let at = m.at("outcome");
             match self.string(n, &at)? {
-                "finished" => Some(false),
-                "failed" => Some(true),
+                FINISHED => Some(false),
+                FAILED => Some(true),
                 other => {
                     self.fault(
                         n.order,

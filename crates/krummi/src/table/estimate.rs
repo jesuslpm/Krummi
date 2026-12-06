@@ -748,6 +748,28 @@ fn average_with(found: &ColumnStats, rows: u64) -> f64 {
     (values / found.distinct.max(1.0)).clamp(0.0, rows)
 }
 
+/// The rows that an equality on `column`, one with statistics, meets on average among `rows` rows (PE12 of the plans and
+/// explain PRD), from the statistics `source` gives: those the transaction uses when they are its own or not too
+/// small, else a sample's (ST2, ST3, EC3). A sample has every column with statistics; if it lacked `column`, the
+/// estimate would be every row, which bounds it.
+fn average_rows(column: &SchemaColumn, rows: u64, source: &Source<'_>) -> Result<f64> {
+    if rows == 0 {
+        return Ok(0.0);
+    }
+    let found = match (source.lookup)(Target::Column(column.id))? {
+        (Some(found), own) if own || !too_small(&found, rows) => found,
+        _ => {
+            let built = (source.sample)()?;
+            let found = built.columns.into_iter().find(|(c, _)| *c == column.id);
+            match found {
+                Some((_, found)) => found,
+                None => return Ok(rows as f64),
+            }
+        }
+    };
+    Ok(average_with(&found, rows))
+}
+
 /// Whether the column `column` is by itself the primary key or the key of a unique index of `schema`.
 pub(crate) fn alone_unique(schema: &TableSchema, column: u64) -> bool {
     let key = schema.primary_key();
@@ -981,19 +1003,11 @@ impl ReadTransaction<'_> {
     pub(crate) fn average_rows(&self, table: &ReadTable<'_>, column: &str) -> Result<f64> {
         self.check_table(table)?;
         let column = stats_column(self.folder, &table.name, &table.schema, column)?;
-        let rows = self.row_count(table)?;
-        if rows == 0 {
-            return Ok(0.0);
-        }
-        let found = match self.used_statistics(table, Target::Column(column.id), true)? {
-            (Some(found), own) if own || !too_small(&found, rows) => found,
-            _ => {
-                let built = self.sample(table)?;
-                let found = built.columns.into_iter().find(|(id, _)| *id == column.id);
-                found.expect("every column but vectors").1
-            }
+        let source = Source {
+            lookup: &|target| self.used_statistics(table, target, true),
+            sample: &|| self.sample(table),
         };
-        Ok(average_with(&found, rows))
+        average_rows(column, self.row_count(table)?, &source)
     }
 
     /// The statistics of `target` of `table` that the transaction uses (EC1, EC3), and whether they are its own; the
@@ -1116,18 +1130,11 @@ impl WriteTransaction<'_> {
             state.id(),
         );
         drop(state);
-        if rows == 0 {
-            return Ok(0.0);
-        }
-        let found = match self.used_statistics(table, Target::Column(column.id), true)? {
-            (Some(found), own) if own || !too_small(&found, rows) => found,
-            _ => {
-                let built = self.sample_built(table, id, &name, &schema, stats)?;
-                let found = built.columns.into_iter().find(|(c, _)| *c == column.id);
-                found.expect("every column but vectors").1
-            }
+        let source = Source {
+            lookup: &|target| self.used_statistics(table, target, true),
+            sample: &|| self.sample_built(table, id, &name, &schema, stats),
         };
-        Ok(average_with(&found, rows))
+        average_rows(&column, rows, &source)
     }
 
     /// The statistics of `target` of `table` that this write uses, and whether they are its own (EC1, EC3): those

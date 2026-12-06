@@ -54,6 +54,25 @@ pub(crate) struct NodeEstimate {
     pub cost: f64,
 }
 
+/// The estimate of an operator with its inputs, or of a scan's interval: its rows, how much to trust them, and its
+/// cost.
+#[derive(Debug, Clone, Copy)]
+struct Estimate {
+    rows: f64,
+    confidence: Confidence,
+    cost: f64,
+}
+
+impl Estimate {
+    fn new(rows: f64, confidence: Confidence, cost: f64) -> Self {
+        Estimate {
+            rows,
+            confidence,
+            cost,
+        }
+    }
+}
+
 /// What the estimates read: the table, the plan's values when it has them, and a planning without a budget.
 struct Estimator<'a, 't> {
     plan: &'a BoundPlan,
@@ -117,7 +136,7 @@ fn sorting(rows: f64) -> f64 {
 
 impl Estimator<'_, '_> {
     /// Estimates `op` and its inputs, pushing them in preorder.
-    fn op(&mut self, op: &BoundOp) -> Result<(f64, Confidence, f64)> {
+    fn op(&mut self, op: &BoundOp) -> Result<Estimate> {
         let at = self.out.len();
         self.out.push(NodeEstimate {
             path: op.path.clone(),
@@ -129,45 +148,55 @@ impl Estimator<'_, '_> {
         for input in inputs(op) {
             ins.push(self.op(input)?);
         }
-        let weakest = |own: Confidence| ins.iter().map(|i| i.1).fold(own, Confidence::max);
-        let costs: f64 = ins.iter().map(|i| i.2).sum();
-        let first = ins
-            .first()
-            .copied()
-            .unwrap_or((0.0, Confidence::Exact, 0.0));
-        let (rows, confidence, cost) = match &op.node {
+        let weakest = |own: Confidence| {
+            (ins.iter())
+                .map(|i| i.confidence)
+                .fold(own, Confidence::max)
+        };
+        let costs: f64 = ins.iter().map(|i| i.cost).sum();
+        let first = (ins.first().copied()).unwrap_or(Estimate::new(0.0, Confidence::Exact, 0.0));
+        let estimate = match &op.node {
             BoundNode::TableScan(scan) => self.scan(scan, None)?,
             BoundNode::IndexScan { index, scan, .. } => {
                 let index = (self.schema.indexes().iter()).position(|i| &i.name == index);
                 self.scan(scan, index)?
             }
-            BoundNode::KeyLookup { .. } => (first.0, first.1, costs + first.0 * FETCH),
-            BoundNode::Filter { .. } => (first.0, weakest(Confidence::UpperBound), costs),
+            BoundNode::KeyLookup { .. } => Estimate {
+                cost: costs + first.rows * FETCH,
+                ..first
+            },
+            BoundNode::Filter { .. } => {
+                Estimate::new(first.rows, weakest(Confidence::UpperBound), costs)
+            }
             BoundNode::Project { .. } => first,
-            BoundNode::Sort { .. } => (first.0, first.1, costs + sorting(first.0)),
+            BoundNode::Sort { .. } => Estimate {
+                cost: costs + sorting(first.rows),
+                ..first
+            },
             BoundNode::Limit { count, offset, .. } => {
-                let (rows, own) = self.window(first.0, *count, *offset);
-                (rows, weakest(own), costs)
+                let (rows, own) = self.window(first.rows, *count, *offset);
+                Estimate::new(rows, weakest(own), costs)
             }
             BoundNode::TopK { k, offset, .. } => {
-                let (rows, own) = self.window(first.0, Some(*k), *offset);
-                (rows, weakest(own), costs + sorting(first.0))
+                let (rows, own) = self.window(first.rows, Some(*k), *offset);
+                Estimate::new(rows, weakest(own), costs + sorting(first.rows))
             }
-            BoundNode::Aggregate { .. } => (1.0, weakest(Confidence::Exact), costs),
+            BoundNode::Aggregate { .. } => Estimate::new(1.0, weakest(Confidence::Exact), costs),
             BoundNode::KeyUnion { .. } => {
-                let rows = ins.iter().map(|i| i.0).sum::<f64>().min(self.rows);
-                (rows, weakest(Confidence::UpperBound), costs + sorting(rows))
+                let rows = ins.iter().map(|i| i.rows).sum::<f64>().min(self.rows);
+                Estimate::new(rows, weakest(Confidence::UpperBound), costs + sorting(rows))
             }
             BoundNode::KeyIntersect { .. } => {
-                let rows = ins.iter().map(|i| i.0).fold(f64::INFINITY, f64::min);
-                let all = ins.iter().map(|i| i.0).sum::<f64>();
-                (rows, weakest(Confidence::UpperBound), costs + sorting(all))
+                let rows = ins.iter().map(|i| i.rows).fold(f64::INFINITY, f64::min);
+                let all = ins.iter().map(|i| i.rows).sum::<f64>();
+                Estimate::new(rows, weakest(Confidence::UpperBound), costs + sorting(all))
             }
         };
-        self.out[at].rows = rows;
-        self.out[at].confidence = confidence;
-        self.out[at].cost = cost;
-        Ok((rows, confidence, cost))
+        let node = &mut self.out[at];
+        node.rows = estimate.rows;
+        node.confidence = estimate.confidence;
+        node.cost = estimate.cost;
+        Ok(estimate)
     }
 
     /// The rows of a `limit` or `top_k` window over `input` rows, and its own confidence: exact with the values of its
@@ -176,21 +205,28 @@ impl Estimator<'_, '_> {
         let Some(values) = self.values else {
             return (input, Confidence::UpperBound);
         };
-        let value = |p: Option<usize>| match p.and_then(|p| values[p].as_ref()) {
-            Some(Arg::Scalar(Value::U64(v))) => Some(*v as f64),
-            _ => None,
+        // `Some(None)` for a parameter whose value is not a `u64`. Admission fails a null `count`, `offset` or `k`, and
+        // binding types them `u64`, so it does not happen; if it did, the window would not bound its input.
+        let value = |p: Option<usize>| {
+            p.map(|p| match &values[p] {
+                Some(Arg::Scalar(Value::U64(v))) => Some(*v as f64),
+                _ => None,
+            })
         };
-        let skipped = (input - value(offset).unwrap_or(0.0)).max(0.0);
-        let rows = match value(count) {
-            Some(count) => skipped.min(count),
-            None => skipped,
+        let (Some(offset), Some(count)) = (
+            value(offset).unwrap_or(Some(0.0)),
+            value(count).unwrap_or(Some(f64::INFINITY)),
+        ) else {
+            return (input, Confidence::UpperBound);
         };
-        (rows, Confidence::Exact)
+        ((input - offset).max(0.0).min(count), Confidence::Exact)
     }
 
     /// The rows, confidence and cost of a scan over the primary key or the index at `index`: the sum of its intervals'.
-    fn scan(&mut self, scan: &BoundScan, index: Option<usize>) -> Result<(f64, Confidence, f64)> {
-        let covering = true;
+    fn scan(&mut self, scan: &BoundScan, index: Option<usize>) -> Result<Estimate> {
+        // The estimates read the keys and prefixes of the intervals, never whether an index scan reads its entries or
+        // the rows through them (a `key_lookup` adds its fetches): no entry map is needed.
+        let covering = false;
         let first = self.slots.len();
         let found = intervals(
             scan,
@@ -210,35 +246,41 @@ impl Estimator<'_, '_> {
             }
         }
         let per_row = if index.is_some() { ENTRY } else { ROW };
-        let (mut rows, mut confidence, mut cost) = (0.0, Confidence::Exact, 0.0);
+        let mut total = Estimate::new(0.0, Confidence::Exact, 0.0);
         for (interval, range) in found.iter().zip(&scan.ranges) {
             let unbounded = range.eq.is_empty() && range.lower.is_empty() && range.upper.is_empty();
-            let (n, c, starts) = if self.rows == 0.0 || interval.keyed.is_none() {
-                (0.0, Confidence::Exact, LOOKUP)
+            // Each interval's `cost` is what starting it costs, before its rows.
+            let one = if self.rows == 0.0 || interval.keyed.is_none() {
+                Estimate::new(0.0, Confidence::Exact, LOOKUP)
             } else if unbounded {
-                (self.rows, Confidence::Exact, 0.0)
+                Estimate::new(self.rows, Confidence::Exact, 0.0)
             } else if self.values.is_some() {
                 self.with_values(interval)?
             } else {
                 self.without_values(interval, range, index)?
             };
-            rows += n;
-            confidence = confidence.max(c);
-            cost += starts + n * per_row;
+            total.rows += one.rows;
+            total.confidence = total.confidence.max(one.confidence);
+            total.cost += one.cost + one.rows * per_row;
         }
-        Ok((rows.min(self.rows), confidence, cost))
+        total.rows = total.rows.min(self.rows);
+        Ok(total)
     }
 
     /// The rows of an interval with the values, as the planner estimates a keyed path; and what starting its prefixes
     /// costs.
-    fn with_values(&mut self, interval: &Interval) -> Result<(f64, Confidence, f64)> {
+    fn with_values(&mut self, interval: &Interval) -> Result<Estimate> {
         let k = interval.keyed.as_ref().expect("a keyed interval");
         let Some(r) = ranges(k, &self.kinds, &self.scalars, &self.lists, self.max_points) else {
-            return Ok((0.0, Confidence::Exact, LOOKUP));
+            return Ok(Estimate::new(0.0, Confidence::Exact, LOOKUP));
         };
         let starts = r.tuples() as f64 * LOOKUP;
         if r.points() {
-            return Ok((r.tuples() as f64, Confidence::Estimated, starts));
+            return Ok(Estimate::new(
+                r.tuples() as f64,
+                Confidence::Estimated,
+                starts,
+            ));
         }
         let mut planning = Planning::new(u64::MAX, self.control);
         let n = estimate_rows(
@@ -249,35 +291,41 @@ impl Estimator<'_, '_> {
             self.rows,
             &mut planning,
         )?;
-        Ok((n, Confidence::Estimated, starts))
+        Ok(Estimate::new(n, Confidence::Estimated, starts))
     }
 
-    /// The rows of an interval without values (PE12).
+    /// The rows of an interval without values (PE12), with what starting it costs.
     fn without_values(
         &mut self,
         interval: &Interval,
         range: &BoundRange,
         index: Option<usize>,
-    ) -> Result<(f64, Confidence, f64)> {
+    ) -> Result<Estimate> {
         let lists = range
             .eq
             .iter()
             .any(|e| matches!(e, BoundEq::Param { list: true, .. }));
         let bounded = !range.lower.is_empty() || !range.upper.is_empty();
         if lists || bounded {
-            return Ok((self.rows, Confidence::UpperBound, LOOKUP));
+            return Ok(Estimate::new(self.rows, Confidence::UpperBound, LOOKUP));
         }
         let k = interval.keyed.as_ref().expect("a keyed interval");
         let columns = &self.plan.columns;
+        // At most one row: equalities with values (not `is_null`, which a unique index admits on many rows) on every
+        // column of the primary key, or on the one column of a unique index. A `table_scan`'s `eq` has at most the
+        // primary key's columns.
         let params_only = range.eq.iter().all(|e| matches!(e, BoundEq::Param { .. }));
-        let whole_primary = index.is_none() && range.eq.len() >= self.plan.key.len();
+        let whole_primary = index.is_none() && range.eq.len() == self.plan.key.len();
         let unique_one = index.is_some_and(|i| {
             let definition = &self.schema.indexes()[i];
             definition.unique && definition.key.len() == 1
-        }) && params_only
-            && !range.eq.is_empty();
-        if whole_primary || unique_one {
-            return Ok((1.0_f64.min(self.rows), Confidence::Estimated, LOOKUP));
+        }) && !range.eq.is_empty();
+        if params_only && (whole_primary || unique_one) {
+            return Ok(Estimate::new(
+                1.0_f64.min(self.rows),
+                Confidence::Estimated,
+                LOOKUP,
+            ));
         }
         let mut rows = self.rows;
         let mut confidence = Confidence::Estimated;
@@ -298,6 +346,6 @@ impl Estimator<'_, '_> {
             };
             rows = rows.min(n);
         }
-        Ok((rows, confidence, LOOKUP))
+        Ok(Estimate::new(rows, confidence, LOOKUP))
     }
 }

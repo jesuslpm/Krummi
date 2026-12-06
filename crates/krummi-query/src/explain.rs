@@ -37,17 +37,37 @@ pub(crate) struct Execution {
     pub spill_bytes: u64,
 }
 
+/// The `outcome` of an execution that finished, and of one that failed (PE11).
+pub(crate) const FINISHED: &str = "finished";
+pub(crate) const FAILED: &str = "failed";
+
+impl Execution {
+    /// Its `outcome`: [`FAILED`] with an error, else [`FINISHED`].
+    pub(crate) fn outcome(&self) -> &'static str {
+        if self.error.is_some() {
+            FAILED
+        } else {
+            FINISHED
+        }
+    }
+}
+
 impl ExplainDoc {
-    /// The document of `explanation`, explained with `args` when it had values.
+    /// The document of `explanation`, explained with `args` when it had values. `args` are those
+    /// [`Statement::explain`](krummi::query::Statement::explain) accepted, which fails a call with a parameter without a
+    /// value: each of them is set.
     pub(crate) fn of(explanation: Explanation, args: Option<&Args>) -> ExplainDoc {
         let args = args.map(|args| {
             (0..args.len())
-                .map(
-                    |at| match args.get(at).expect("an explained value is set") {
+                .map(|at| {
+                    match args
+                        .get(at)
+                        .expect("explain accepts no parameter without a value")
+                    {
                         ArgRef::Scalar(v) => values::write(v),
                         ArgRef::List(list) => list_text(list),
-                    },
-                )
+                    }
+                })
                 .collect()
         });
         let d = explanation.diagnostics;
@@ -130,12 +150,7 @@ pub(crate) fn document(doc: &ExplainDoc) -> String {
     }
     out.push(']');
     if let Some(e) = &doc.execution {
-        let outcome = if e.error.is_some() {
-            "failed"
-        } else {
-            "finished"
-        };
-        let _ = write!(out, ",\"execution\":{{\"outcome\":\"{outcome}\"");
+        let _ = write!(out, ",\"execution\":{{\"outcome\":\"{}\"", e.outcome());
         if let Some(error) = &e.error {
             let _ = write!(out, ",\"error\":{error}");
         }
@@ -168,14 +183,10 @@ pub(crate) fn text(doc: &ExplainDoc) -> String {
         out.push_str(", search truncated");
     }
     if let Some(e) = &doc.execution {
-        let outcome = if e.error.is_some() {
-            "failed"
-        } else {
-            "finished"
-        };
         let _ = write!(
             out,
-            ", executed: {outcome}, {} rows, {} examined, {} pages, cpu {}, {}",
+            ", executed: {}, {} rows, {} examined, {} pages, cpu {}, {}",
+            e.outcome(),
             e.rows,
             e.rows_examined,
             e.pages,
