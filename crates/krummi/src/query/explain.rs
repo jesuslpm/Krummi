@@ -28,6 +28,7 @@ use super::operators::Plan;
 use super::plan::{Planning, choose, counts_rows, total_cost};
 use super::plan_exec::{CompiledPlan, Opening, PlanRows};
 use super::plan_of::{Way, plan_of};
+use super::record::{ExplainRecording, deliver_explained};
 use super::statement::{Args, Compiled};
 
 /// How a statement is explained (PE9).
@@ -140,11 +141,13 @@ pub(crate) struct Call<'a> {
     pub deadline: Option<Instant>,
     pub cancel: Option<CancelToken>,
     pub planning: u64,
+    /// What the record of an explanation with execution keeps, when the store has a sink (PE20).
+    pub record: Option<ExplainRecording>,
 }
 
 impl<'a> Call<'a> {
     /// The values it explains with, if any.
-    fn values(&self) -> Option<&'a [Option<Arg>]> {
+    pub(crate) fn values(&self) -> Option<&'a [Option<Arg>]> {
         self.how.args().map(|args| &args.values[..])
     }
 
@@ -177,6 +180,7 @@ pub(crate) fn explain_query<'t>(
     let samples = tx.samples();
     let schema = table.schema()?.into_owned();
     let mut truncated = false;
+    let mut planned = false;
     let way = if counts_rows(bound) {
         Way::RowCount
     } else {
@@ -205,6 +209,7 @@ pub(crate) fn explain_query<'t>(
                         )
                         .map_err(|e| control.store_error(e))?;
                         truncated = planning.truncated;
+                        planned = true;
                         Way::Candidate {
                             at: chosen.at,
                             used: chosen.ranges.iter().map(|r| r.used()).collect(),
@@ -216,17 +221,26 @@ pub(crate) fn explain_query<'t>(
         }
     };
     let plan = plan_of(&query, bound, &schema, &compiled.candidates, &way);
+    let chosen = Chosen { truncated, planned };
     explain_plan(
         tx,
         table,
         &schema,
         plan,
         Some(query),
-        truncated,
+        chosen,
         call,
         samples,
         control,
     )
+}
+
+/// What the planning of an explained query did: whether it used up its budget, and whether the planner chose its path
+/// (a lookup by the whole primary key or the table's row count need no choice); neither for a plan statement.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Chosen {
+    pub truncated: bool,
+    pub planned: bool,
 }
 
 /// The path a query would take without values: its candidate of least cost with the estimates of PE12, which make an
@@ -269,7 +283,7 @@ fn blind_choice(
 }
 
 /// The access path of a plan of a query's shape: the operator under its chain.
-fn access_path(mut op: &BoundOp) -> &BoundOp {
+pub(crate) fn access_path(mut op: &BoundOp) -> &BoundOp {
     while let BoundNode::Project { input, .. }
     | BoundNode::Limit { input, .. }
     | BoundNode::Sort { input, .. }
@@ -282,9 +296,9 @@ fn access_path(mut op: &BoundOp) -> &BoundOp {
 }
 
 /// Explains `plan` over `table`, whose schema is `schema`: the explanation of a query when `query` is its normalized
-/// query, else of a plan statement. With the values of `call`, the estimates read them, and explained with execution,
-/// it runs the plan with them. `samples` is the store's count of samples when the call started planning, and `control`
-/// its control.
+/// query, else of a plan statement, `chosen` as its planning chose it. With the values of `call`, the estimates read
+/// them, and explained with execution, it runs the plan with them and gives its record to the store's sink, if it has
+/// one. `samples` is the store's count of samples when the call started planning, and `control` its control.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn explain_plan<'t>(
     tx: &'t dyn QueryTx,
@@ -292,7 +306,7 @@ pub(crate) fn explain_plan<'t>(
     schema: &TableSchema,
     plan: Plan,
     query: Option<Query>,
-    truncated: bool,
+    chosen: Chosen,
     call: &Call<'_>,
     samples: u64,
     control: Control,
@@ -306,6 +320,10 @@ pub(crate) fn explain_plan<'t>(
         control.check()?;
     }
     drop(control);
+    // Its number among the transaction's executions, taken as it starts.
+    let sequence = (call.record.as_ref())
+        .filter(|_| call.how.options().is_some())
+        .map(|_| tx.next_execution());
     let (execution, measures) = match call.how {
         Explain::Executed(args, _) => {
             let (execution, measures) = execute(tx, table, &compiled, &args.values, call);
@@ -313,41 +331,71 @@ pub(crate) fn explain_plan<'t>(
         }
         Explain::WithoutValues | Explain::WithValues(_) => (None, None),
     };
-    // Both list the operators of the same plan in preorder: each measure is its estimate's, by the same path.
+    // Both list the operators of the same bound plan in preorder, so each measure is its estimate's, by the same path.
+    // A pairing that breaks that invariant fails with misuse, the class of a broken invariant, rather than a panic
+    // after the execution ran.
     let mut measures = measures.map(Vec::into_iter);
     let nodes = (estimates.into_iter())
         .map(|e: NodeEstimate| {
-            let measured = measures.as_mut().map(|m| {
-                let (path, measured) = m.next().expect("a measure of each operator");
-                assert_eq!(path, e.path, "a measure paired with another operator");
-                measured
-            });
-            NodeDiagnostics {
+            let measured = match measures.as_mut().map(Iterator::next) {
+                None => None,
+                Some(Some((path, measured))) if path == e.path => Some(measured),
+                Some(_) => return Err(unpaired(tx)),
+            };
+            Ok(NodeDiagnostics {
                 node: e.path.into(),
                 est_rows: e.rows,
                 confidence: e.confidence,
                 cost: e.cost,
                 measured,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
+    if measures.is_some_and(|mut m| m.next().is_some()) {
+        return Err(unpaired(tx));
+    }
+    if let (Some(explaining), Some(sequence), Some(execution)) =
+        (&call.record, sequence, &execution)
+    {
+        deliver_explained(
+            explaining,
+            sequence,
+            chosen.planned,
+            &plan,
+            &nodes,
+            execution,
+        );
+    }
     Ok(Explanation {
         plan,
         query,
         diagnostics: Diagnostics {
-            search_truncated: truncated,
+            search_truncated: chosen.truncated,
             nodes,
             execution,
         },
     })
 }
 
-/// The operators' paths of `op` and its inputs, in preorder.
-fn paths(op: &BoundOp, out: &mut Vec<Box<str>>) {
-    out.push(op.path.clone());
-    for input in inputs(op) {
-        paths(input, out);
+/// The failure of measures that do not pair with the estimates of the same operators.
+fn unpaired(tx: &dyn QueryTx) -> Error {
+    Error::Misuse {
+        folder: tx.folder().map(Into::into),
+        reason: "the measures of an explained execution do not pair with its plan's operators",
     }
+}
+
+/// The operators' paths of `op` and its inputs, in preorder.
+pub(crate) fn preorder_paths(op: &BoundOp) -> Vec<Box<str>> {
+    fn walk(op: &BoundOp, out: &mut Vec<Box<str>>) {
+        out.push(op.path.clone());
+        for input in inputs(op) {
+            walk(input, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(op, &mut out);
+    out
 }
 
 /// Executes `compiled` with `values`, reading every row and dropping it, and measures it: what the execution did, and
@@ -359,8 +407,7 @@ fn execute<'t>(
     values: &[Option<Arg>],
     call: &Call<'_>,
 ) -> (ExecutionDiagnostics, Vec<(Box<str>, NodeMeasures)>) {
-    let mut order = Vec::new();
-    paths(&compiled.bound.root, &mut order);
+    let order = preorder_paths(&compiled.bound.root);
     let pages = krummi_tx::thread_pages_read();
     let cpu = krummi_pager::thread_cpu_time();
     let started = Instant::now();
@@ -420,7 +467,7 @@ fn execute<'t>(
     (execution, measures)
 }
 
-fn micros(d: Duration) -> u64 {
+pub(crate) fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
@@ -428,7 +475,7 @@ fn micros(d: Duration) -> u64 {
 /// cursor's stages ran from its `tally`, with the time of the whole execution, `total`; the scan of a lookup by the
 /// primary key from the keys it read, that of the row count unread, and the index scan under a measured `key_lookup` as
 /// that lookup, which reads its entries and their rows as one source.
-fn node_measures(
+pub(crate) fn node_measures(
     plan: &BoundPlan,
     meter: Option<&Meter>,
     tally: &Tally,

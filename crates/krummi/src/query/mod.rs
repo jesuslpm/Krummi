@@ -24,6 +24,7 @@ mod operators;
 mod plan;
 mod plan_exec;
 mod plan_of;
+mod record;
 mod sort;
 mod spill;
 mod statement;
@@ -48,4 +49,7 @@ pub use operators::{
     EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
 };
 pub use plan::Considered;
+pub use record::{
+    ExecutionRecord, ExecutionSink, Origin, Outcome, RecordNode, RecordedStatement, Role,
+};
 pub use statement::{ArgRef, Args, PreparedColumn, QueryShared, Statement, check_value};

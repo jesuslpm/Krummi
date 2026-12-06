@@ -32,6 +32,7 @@ use super::bind::{Bound as BoundQuery, BoundColumn, BoundOutput, Pred};
 use super::compare::{ColumnKind, compare, integer};
 use super::exec::{Arg, Columns, Control, RawRow};
 use super::keyset::{Combine, GIVEN, KeptColumns, KeyOrder, KeyRows, KeySet};
+use super::metrics::measured_input;
 use super::model::{AggregateFn, CmpOp, ParamType, ScalarType};
 use super::sort::SpillPlace;
 
@@ -2038,6 +2039,7 @@ pub(crate) fn source<'t>(
     table: Rc<dyn TableAccess<'t> + 't>,
     rows: &Arc<RowColumns>,
     folder: Option<&Path>,
+    control: &mut Control,
 ) -> (Box<dyn Source<'t> + 't>, Columns) {
     let mut ranges = chosen.ranges.into_iter();
     let overflow = || Overflow {
@@ -2057,9 +2059,12 @@ pub(crate) fn source<'t>(
         ),
         Access::Keyed(k) => keyed_source(k, ranges.next().expect("its ranges"), &table, rows),
         Access::Union(ks) => {
-            let sources = ks
-                .iter()
-                .map(|k| keyed_source(k, ranges.next().expect("its ranges"), &table, rows))
+            let sources = (ks.iter().enumerate())
+                .map(|(at, k)| {
+                    let (source, columns) =
+                        keyed_source(k, ranges.next().expect("its ranges"), &table, rows);
+                    (measured_input(source, control, at), columns)
+                })
                 .collect();
             (
                 Box::new(Union {
@@ -2073,9 +2078,12 @@ pub(crate) fn source<'t>(
             )
         }
         Access::Intersect(a, b) => {
-            let first = keyed_source(a, ranges.next().expect("its ranges"), &table, rows);
+            let (first, first_columns) =
+                keyed_source(a, ranges.next().expect("its ranges"), &table, rows);
+            let first = (measured_input(first, control, 0), first_columns);
             let (second, second_columns) =
                 keyed_source(b, ranges.next().expect("its ranges"), &table, rows);
+            let second = measured_input(second, control, 1);
             (
                 Box::new(Intersect {
                     first: Some(first),

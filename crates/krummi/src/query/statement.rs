@@ -19,17 +19,21 @@ use super::access::{QueryTx, TableAccess};
 use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
 use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
-use super::explain::{Admitted, Call, Explain, Explanation, explain_plan, explain_query};
+use super::explain::{Admitted, Call, Chosen, Explain, Explanation, explain_plan, explain_query};
 use super::limits::{
     ExecuteOptions, ExecutionBudgets, ExecutionLimits, PrepareLimits, QueryLimits, exceeded, names,
 };
-use super::metrics::measured;
+use super::metrics::{Meter, measured};
 use super::model::{Expr, Output, ParamType, Query, ScalarType};
 use super::operators::Plan;
 use super::plan::{
     Candidates, Considered, KeyLookup, Planning, Source, candidates, choose, counts_rows, source,
 };
-use super::plan_exec::PlanStatement;
+use super::plan_exec::{PlanRows, PlanStatement};
+use super::plan_of::Way;
+use super::record::{
+    ExecutionSink, ExplainRecording, Origin, RecordedStatement, Recorder, Recording, Sink, Taken,
+};
 use super::sort::SpillPlace;
 
 /// What a store keeps for its queries: its identity, the count of its live statements and argument sets, and its
@@ -41,10 +45,12 @@ pub struct QueryShared {
     /// The budgets of an execution whose call sets none: the store's, resolved once.
     store_budgets: ExecutionBudgets,
     cache: Mutex<PlanCache>,
+    /// The execution sink the store was opened with (PE20).
+    pub(crate) sink: Option<Arc<Sink>>,
 }
 
 impl QueryShared {
-    pub(crate) fn new(id: u64, limits: QueryLimits) -> QueryShared {
+    pub(crate) fn new(id: u64, limits: QueryLimits, sink: Option<ExecutionSink>) -> QueryShared {
         QueryShared {
             id,
             live: Arc::default(),
@@ -53,6 +59,7 @@ impl QueryShared {
                 .execution(&ExecutionLimits::default())
                 .expect("a call without budgets checks none"),
             cache: Mutex::default(),
+            sink: sink.map(Sink::new),
         }
     }
 
@@ -77,6 +84,13 @@ impl QueryShared {
     /// The entries of the plan cache (a test hook of CS8).
     pub fn cached_plans(&self) -> usize {
         self.cache.lock().expect("not poisoned").len()
+    }
+
+    /// A test hook, not part of the interface (PE23 of the plans and explain PRD, AC-CS16): how many execution records
+    /// the store built, none without a sink.
+    #[doc(hidden)]
+    pub fn records_built(&self) -> u64 {
+        self.sink.as_ref().map_or(0, |sink| sink.built())
     }
 }
 
@@ -134,7 +148,7 @@ pub struct Statement {
 #[derive(Debug)]
 enum Kind {
     Query {
-        query: Query,
+        query: Arc<Query>,
         /// The identities it bound when it was prepared, the table's and its used columns': what every later catalog
         /// must still have to bind it again (CS5), whatever the catalogs it was bound to since added.
         pinned: (u64, Vec<(String, u64)>),
@@ -242,7 +256,7 @@ impl Statement {
             prefix: prefix.into(),
             kind: Kind::Query {
                 pinned: (compiled.bound.table_id, compiled.bound.used.clone()),
-                query,
+                query: Arc::new(query),
                 compiled: Mutex::new(compiled),
             },
             _live: Live::new(shared),
@@ -276,7 +290,7 @@ impl Statement {
     /// The query it was prepared from, as given; `None` for a plan.
     pub fn query(&self) -> Option<&Query> {
         match &self.kind {
-            Kind::Query { query, .. } => Some(query),
+            Kind::Query { query, .. } => Some(query.as_ref()),
             Kind::Plan(_) => None,
         }
     }
@@ -285,7 +299,7 @@ impl Statement {
     pub fn plan(&self) -> Option<&Plan> {
         match &self.kind {
             Kind::Query { .. } => None,
-            Kind::Plan(statement) => Some(&statement.plan),
+            Kind::Plan(statement) => Some(statement.plan.as_ref()),
         }
     }
 
@@ -344,6 +358,14 @@ impl Statement {
         }
     }
 
+    /// What it was prepared from, for the record of an execution (PE21).
+    fn recorded(&self) -> RecordedStatement {
+        match &self.kind {
+            Kind::Query { query, .. } => RecordedStatement::Query(Arc::clone(query)),
+            Kind::Plan(statement) => RecordedStatement::Plan(Arc::clone(&statement.plan)),
+        }
+    }
+
     /// A set of values for its parameters, all unset.
     pub fn args(&self) -> Args {
         Args {
@@ -360,14 +382,28 @@ impl Statement {
     /// the budget of the `in` lists (limit exceeded); then a token already cancelled fails with cancelled. Planning
     /// may wait for a sample of statistics (ST3), and a deadline or a cancellation reached in that wait fails the call
     /// with its class. On the first failure it returns no cursor. A query in a write transaction sees the changes that
-    /// write made before.
+    /// write made before. When the store has an execution sink, the execution gives it its record when it ends (PE20).
     pub fn execute<'t>(
         &self,
         tx: &'t dyn QueryTx,
         args: &Args,
         options: &ExecuteOptions,
     ) -> Result<Cursor<'t>> {
-        self.run(tx, args, options, None, false)
+        self.execute_as(tx, args, options, Origin::Execute)
+    }
+
+    /// Not part of the interface: [`execute`](Self::execute) for the calls of `krummi-query` that execute as part of
+    /// another (PE15, PE16): its record, if the store has a sink, has the origin `origin`.
+    #[doc(hidden)]
+    pub fn execute_as<'t>(
+        &self,
+        tx: &'t dyn QueryTx,
+        args: &Args,
+        options: &ExecuteOptions,
+        origin: Origin,
+    ) -> Result<Cursor<'t>> {
+        let recording = Recording::start(tx, origin);
+        self.run(tx, args, options, None, false, recording)
             .map(|(cursor, ..)| cursor)
     }
 
@@ -375,7 +411,7 @@ impl Statement {
     /// with their costs, whether each gives the order asked for, and which it chooses.
     #[doc(hidden)]
     pub fn considered(&self, tx: &dyn QueryTx, args: &Args) -> Result<Vec<Considered>> {
-        self.run(tx, args, &ExecuteOptions::default(), None, true)
+        self.run(tx, args, &ExecuteOptions::default(), None, true, None)
             .map(|(_, considered, _)| considered)
     }
 
@@ -384,7 +420,7 @@ impl Statement {
     /// execution that the table's row count answers.
     #[doc(hidden)]
     pub fn chosen_position(&self, tx: &dyn QueryTx, args: &Args) -> Result<Option<usize>> {
-        self.run(tx, args, &ExecuteOptions::default(), None, false)
+        self.run(tx, args, &ExecuteOptions::default(), None, false, None)
             .map(|(_, _, at)| at)
     }
 
@@ -410,7 +446,7 @@ impl Statement {
         options: &ExecuteOptions,
         alternative: usize,
     ) -> Result<Cursor<'t>> {
-        self.run(tx, args, options, Some(alternative), false)
+        self.run(tx, args, options, Some(alternative), false, None)
             .map(|(cursor, ..)| cursor)
     }
 
@@ -421,8 +457,12 @@ impl Statement {
     /// executed, also a token already cancelled. A failure fails the call without an explanation. Without execution
     /// it waits for a sample without a limit (PE10); with execution, the wait counts in the execution's time and its
     /// token cancels it, failing the call, and a failure of the execution once it started is in the explanation.
+    /// Explained with execution in a store with an execution sink, the execution gives it its record (PE20).
     pub fn explain(&self, tx: &dyn QueryTx, how: Explain<'_>) -> Result<Explanation> {
         let start = std::time::Instant::now();
+        let recording = (how.options().is_some())
+            .then(|| Recording::start(tx, Origin::Explain))
+            .flatten();
         match how.args() {
             Some(args) => self.check_args(tx, args)?,
             None if tx.store_id() != self.store => {
@@ -433,6 +473,15 @@ impl Statement {
         let options = how.options();
         let limits = options.map(|o| o.limits).unwrap_or_default();
         let budgets = tx.queries().budgets(&limits)?;
+        let record = match (recording, how.args()) {
+            (Some(recording), Some(args)) => Some(ExplainRecording {
+                recording,
+                statement: self.recorded(),
+                args: args.snapshot(),
+                transaction_id: tx.transaction_id(),
+            }),
+            _ => None,
+        };
         let call = Call {
             how,
             start,
@@ -440,8 +489,9 @@ impl Statement {
             deadline: options.and_then(|_| budgets.deadline()),
             cancel: options.and_then(|o| o.cancel.clone()),
             planning: self.planning,
+            record,
         };
-        let values = how.args().map(|a| &a.values[..]);
+        let values = call.values();
         let cancelled_now = || {
             options
                 .and_then(|o| o.cancel.as_ref())
@@ -461,12 +511,7 @@ impl Statement {
                 if cancelled_now() {
                     return Err(cancelled());
                 }
-                let mut normalized = super::bind::normalized(query);
-                normalized.bind = Some(super::model::Bind {
-                    table: pinned.0,
-                    columns: pinned.1.clone(),
-                    at: super::model::Place::default(),
-                });
+                let normalized = normalized_bound(query, pinned);
                 explain_query(tx, table, &compiled, normalized, admitted, &call)
             }
             Kind::Plan(statement) => {
@@ -486,9 +531,10 @@ impl Statement {
                     compiled.bound.root.path.as_ref().into(),
                 );
                 let samples = tx.samples();
-                let plan = statement.plan.clone();
+                let plan = Plan::clone(&statement.plan);
+                let chosen = Chosen::default();
                 explain_plan(
-                    tx, table, &schema, plan, None, false, &call, samples, control,
+                    tx, table, &schema, plan, None, chosen, &call, samples, control,
                 )
             }
         }
@@ -511,6 +557,8 @@ impl Statement {
         Ok(())
     }
 
+    /// Executes the statement (CU14): with the path at `forced` or the paths considered, for the test hooks; with a
+    /// `recording`, the cursor gives the execution's record to the store's sink when it ends (PE20).
     fn run<'t>(
         &self,
         tx: &'t dyn QueryTx,
@@ -518,6 +566,7 @@ impl Statement {
         options: &ExecuteOptions,
         forced: Option<usize>,
         explain: bool,
+        recording: Option<Recording>,
     ) -> Result<(Cursor<'t>, Vec<Considered>, Option<usize>)> {
         self.check_args(tx, args)?;
         let budgets = tx.queries().budgets(&options.limits)?;
@@ -528,7 +577,12 @@ impl Statement {
                 compiled,
             } => (query, pinned, compiled),
             Kind::Plan(statement) => {
-                let cursor = statement.run(tx, &args.values, options, budgets, self.planning)?;
+                let record = recording.is_some();
+                let (mut cursor, taken) =
+                    statement.run(tx, &args.values, options, budgets, self.planning, record)?;
+                if let (Some(recording), Some((taken, schema))) = (recording, taken) {
+                    cursor.attach(self.recorder(tx, recording, args, schema, budgets, taken));
+                }
                 return Ok((cursor, Vec::new(), None));
             }
         };
@@ -541,12 +595,20 @@ impl Statement {
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }
-        let control = Control::new(
+        let mut control = Control::new(
             deadline,
             budgets,
             options.cancel.clone(),
             Arc::clone(&bound.scan_path),
         );
+        // A recorded execution measures its source, which its record's plan names by its access path (PE21).
+        let schema = match &recording {
+            Some(_) => {
+                control.meter = Some(Box::new(Meter::new(vec![bound.paths.scan.as_str().into()])));
+                Some(table.schema()?.into_owned())
+            }
+            None => None,
+        };
         let row_count = if counts_rows(bound) {
             Some(table.row_count().map_err(|e| control.store_error(e))?)
         } else {
@@ -570,8 +632,45 @@ impl Statement {
             planning: self.planning,
             forced,
             explain,
+            record: recording.is_some(),
         };
-        stages.run(tx, table)
+        let (mut cursor, considered, at, taken) = stages.run(tx, table)?;
+        if let (Some(recording), Some(schema), Some((way, planned, from))) =
+            (recording, schema, taken)
+        {
+            let taken = Taken::Query {
+                query: Box::new(normalized_bound(query, pinned)),
+                compiled: Arc::clone(&compiled),
+                way,
+                planned,
+                from,
+            };
+            cursor.attach(self.recorder(tx, recording, args, schema, budgets, taken));
+        }
+        Ok((cursor, considered, at))
+    }
+
+    /// What a recorded execution in `tx` with `args`, which passed the checks of CU14 now, keeps for its record: its
+    /// number in the transaction is taken here.
+    fn recorder(
+        &self,
+        tx: &dyn QueryTx,
+        recording: Recording,
+        args: &Args,
+        schema: TableSchema,
+        budgets: ExecutionBudgets,
+        taken: Taken,
+    ) -> Box<Recorder> {
+        Box::new(Recorder {
+            recording,
+            statement: self.recorded(),
+            args: args.snapshot(),
+            transaction_id: tx.transaction_id(),
+            sequence: tx.next_execution(),
+            schema,
+            budgets,
+            taken,
+        })
     }
 
     /// The table and the compiled statement for the catalog that `tx` sees: the one it has when the table's state is
@@ -597,6 +696,18 @@ impl Statement {
         *slot.lock().expect("not poisoned") = Arc::clone(&compiled);
         Ok((table, compiled))
     }
+}
+
+/// `query` normalized (CU7) with the identities it bound as its `bind`: the query an explanation gives, and the one whose
+/// path a record writes as a plan (PE9, PE21).
+fn normalized_bound(query: &Query, pinned: &(u64, Vec<(String, u64)>)) -> Query {
+    let mut normalized = super::bind::normalized(query);
+    normalized.bind = Some(super::model::Bind {
+        table: pinned.0,
+        columns: pinned.1.clone(),
+        at: super::model::Place::default(),
+    });
+    normalized
 }
 
 /// Admits the values of an execution of `bound` (CU14): fails a null `count` or `offset` (invalid value) and an `in`
@@ -663,16 +774,30 @@ pub(crate) struct Stages<'a> {
     pub planning: u64,
     pub forced: Option<usize>,
     pub explain: bool,
+    /// Whether the execution keeps a record, which needs the path it took.
+    pub record: bool,
 }
+
+/// The path a recorded execution of a query took, as its explanation writes it; whether the planner chose it; and how
+/// its rows came.
+pub(crate) type TakenPath = (Way, bool, PlanRows);
+
+/// What [`Stages::run`] gives: the cursor, the paths considered, the position of the one read, and the path taken.
+pub(crate) type StagesRun<'t> = (
+    Cursor<'t>,
+    Vec<Considered>,
+    Option<usize>,
+    Option<TakenPath>,
+);
 
 impl Stages<'_> {
     /// Chooses the path, unless a lookup or the row count answers, and opens the cursor over `table`: with the paths the
-    /// planner considered for the test hook, and the position of the one it reads.
+    /// planner considered for the test hook, the position of the one it reads, and, for a record, the path it took.
     pub(crate) fn run<'t>(
         self,
         tx: &'t dyn QueryTx,
         table: Rc<dyn TableAccess<'t> + 't>,
-    ) -> Result<(Cursor<'t>, Vec<Considered>, Option<usize>)> {
+    ) -> Result<StagesRun<'t>> {
         let Stages {
             compiled,
             args,
@@ -683,6 +808,7 @@ impl Stages<'_> {
             planning,
             forced,
             explain,
+            record,
         } = self;
         let bound = &compiled.bound;
         let mut chosen = if row_count.is_some() || lookup.is_some() {
@@ -714,6 +840,24 @@ impl Stages<'_> {
             .map(|c| std::mem::take(&mut c.considered))
             .unwrap_or_default();
         let at = lookup.map(|l| l.at).or(chosen.as_ref().map(|c| c.at));
+        let taken = record.then(|| match (&chosen, lookup) {
+            _ if row_count.is_some() => (Way::RowCount, false, PlanRows::RowCount),
+            (_, Some(lookup)) => {
+                let way = Way::Candidate {
+                    at: lookup.at,
+                    used: Vec::new(),
+                };
+                (way, false, PlanRows::Lookup)
+            }
+            (Some(chosen), None) => {
+                let way = Way::Candidate {
+                    at: chosen.at,
+                    used: chosen.ranges.iter().map(|r| r.used()).collect(),
+                };
+                (way, true, PlanRows::Source)
+            }
+            (None, None) => unreachable!("a path, a lookup or the row count"),
+        });
         let table_columns = || Columns::Table(Arc::clone(&compiled.rows));
         let (rows, columns, ordered, filter) = match (lookup, chosen) {
             (Some(lookup), _) => (
@@ -730,6 +874,7 @@ impl Stages<'_> {
                     Rc::clone(&table),
                     &compiled.rows,
                     tx.folder(),
+                    &mut control,
                 );
                 let source = measured(source, &mut control, &bound.paths.scan);
                 (RowsFrom::Source(source), columns, ordered, filter)
@@ -758,7 +903,7 @@ impl Stages<'_> {
                 folder: folder.to_path_buf(),
             }),
         };
-        Ok((Cursor::new(exec, table), considered, at))
+        Ok((Cursor::new(exec, table), considered, at, taken))
     }
 }
 
@@ -1063,6 +1208,16 @@ impl Args {
     /// Unsets every value.
     pub fn clear(&mut self) {
         self.values.iter_mut().for_each(|v| *v = None);
+    }
+
+    /// A copy of these values, for the record of an execution (PE21).
+    pub(crate) fn snapshot(&self) -> Args {
+        Args {
+            store: self.store,
+            types: Arc::clone(&self.types),
+            values: self.values.clone(),
+            _live: Live::join(&self._live.0),
+        }
     }
 
     /// The value of the parameter `at`, if it is set: what an explanation writes in its `args` (PE9).

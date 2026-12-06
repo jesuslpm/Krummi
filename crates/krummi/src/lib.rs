@@ -164,6 +164,9 @@ pub struct StoreOptions {
     /// The budgets of the queries of the store (CU16 of the single-table queries PRD); each one left `None` takes its
     /// default.
     pub queries: query::QueryLimits,
+    /// The sink that receives the record of each execution of the store's statements, for as long as it is open (PE20
+    /// of the plans and explain PRD); without one, no record is built.
+    pub execution_sink: Option<query::ExecutionSink>,
 }
 
 /// An open store. Only one can be open per folder at a time, in any process. It can be used from several threads
@@ -225,7 +228,11 @@ impl Store {
                 work: table::Work::default(),
                 vectors: table::VectorWork::default(),
                 usage: table::Usage::default(),
-                queries: query::QueryShared::new(next_serial(), options.queries),
+                queries: query::QueryShared::new(
+                    next_serial(),
+                    options.queries,
+                    options.execution_sink.clone(),
+                ),
                 this: this.clone(),
             })),
         }
@@ -407,6 +414,7 @@ impl Shared {
             store: self,
             query_tables: std::sync::Mutex::default(),
             own_statistics: std::sync::Mutex::default(),
+            executions: AtomicU64::new(0),
         })
     }
 
@@ -440,6 +448,7 @@ impl Shared {
             private_statistics: RefCell::default(),
             own_statistics: RefCell::default(),
             bulk: false,
+            executions: std::cell::Cell::new(0),
         })
     }
 }
@@ -461,6 +470,8 @@ pub struct ReadTransaction<'s> {
     /// The statistics its estimates sampled and could not share, which serve only it (EC3 of the shared statistics
     /// PRD).
     own_statistics: std::sync::Mutex<table::OwnStatistics>,
+    /// How many of its executions kept a record (PE21 of the plans and explain PRD).
+    executions: AtomicU64,
 }
 
 /// The write transaction of a store. It stays on the thread that opened it. Dropping it without committing
@@ -489,6 +500,8 @@ pub struct WriteTransaction<'s> {
     own_statistics: RefCell<table::OwnStatistics>,
     /// Whether it is a bulk load, whose inserted rows count as loaded in bulk (PE18 of the plans and explain PRD).
     pub(crate) bulk: bool,
+    /// How many of its executions kept a record (PE21 of the plans and explain PRD).
+    executions: std::cell::Cell<u64>,
 }
 
 /// How [`WriteTransaction::open_tree_with`], [`WriteTransaction::open_multi_tree_with`] and
@@ -740,7 +753,8 @@ struct TreeState {
 
 impl<'s> ReadTransaction<'s> {
     /// The transaction's identity (PE21 of the plans and explain PRD): a number unique among the transactions of
-    /// this opening of the store, read or write, with no order promised.
+    /// this opening of the store, read or write, with no order promised. The records of the store's execution sink
+    /// carry it ([`ExecutionRecord::transaction_id`](crate::query::ExecutionRecord::transaction_id)).
     pub fn id(&self) -> u64 {
         self.serial
     }
@@ -1729,18 +1743,24 @@ impl<'s> WriteTransaction<'s> {
             }
             retired = self.finish_tables()?;
         }
-        Ok((self.inner, retired, self.store, usage))
+        Ok(Finished {
+            inner: self.inner,
+            retired,
+            store: self.store,
+            usage,
+        })
     }
 }
 
-/// A write transaction ready to commit: its engine transaction, what it retired, its store and what it wrote to each
-/// table, which counts in the usage counters once it commits.
-type Finished<'s> = (
-    krummi_tx::WriteTransaction<'s>,
-    table::Retired,
-    &'s Shared,
-    Vec<(Arc<table::TableCounters>, table::Pending)>,
-);
+/// A write transaction ready to commit.
+struct Finished<'s> {
+    inner: krummi_tx::WriteTransaction<'s>,
+    /// What it retired: the tables, columns and indexes it deleted or emptied, and the statistics it saved.
+    retired: table::Retired,
+    store: &'s Shared,
+    /// What it wrote to each table, which counts in the usage counters once it commits.
+    usage: Vec<(Arc<table::TableCounters>, table::Pending)>,
+}
 
 impl Shared {
     /// What a commit that applied does to the usage counters (PE18, PE19 of the plans and explain PRD): adds what it
@@ -1767,7 +1787,12 @@ impl WriteTransaction<'_> {
     /// opening: its outcome is unknown, never partial.
     /// A transaction without changes writes nothing, and waits until the commits it saw are durable.
     pub fn commit(self) -> Result<()> {
-        let (inner, retired, store, usage) = self.finish()?;
+        let Finished {
+            inner,
+            retired,
+            store,
+            usage,
+        } = self.finish()?;
         let vectors = retired.vectors;
         // Once the commit passed its point of no return and before it lets go of the turn: only when it applies (R18),
         // and before any later writer or save (R11). What it saved is shared once it is durable, so that a commit that
@@ -1794,7 +1819,12 @@ impl WriteTransaction<'_> {
     /// always together with every later commit and never in part. It may wait, keeping the write turn, while the
     /// journal's queue is full.
     pub fn commit_deferred(self) -> Result<()> {
-        let (inner, retired, store, usage) = self.finish()?;
+        let Finished {
+            inner,
+            retired,
+            store,
+            usage,
+        } = self.finish()?;
         let vectors = retired.vectors;
         inner.commit_applying(false, &mut |txid| {
             store.statistics.commit(&retired, txid, true);

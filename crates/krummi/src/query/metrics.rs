@@ -1,8 +1,9 @@
 //! The measures of an explained execution (PE11, PE13 of the plans and explain PRD): for each operator of its plan, the
 //! rows it gave, whether it gave them all, its time and the memory and spill of its own structures.
 //!
-//! An ordinary execution measures nothing: only an explanation with execution gives its [`Control`] a [`Meter`], and
-//! only then do its sources go through [`Measured`] and its reservations count by operator. The operators that a
+//! An ordinary execution measures nothing: only an explanation with execution, or an execution whose store has a sink
+//! ([`record`](super::record)), gives its [`Control`] a [`Meter`], and only then do its sources go through [`Measured`]
+//! and its reservations count by operator. The operators that a
 //! query's stages run (`filter`, `sort`, `limit`, `project`, `aggregate`) are not sources: the cursor counts them where
 //! its stages change ([`Tally`](super::cursor::Tally)), never per row.
 
@@ -60,6 +61,16 @@ impl Meter {
         self.paths.get(path).copied()
     }
 
+    /// The node of `path`, added after the others when the meter does not have it yet.
+    fn register(&mut self, path: String) -> usize {
+        let next = self.nodes.len();
+        let at = *self.paths.entry(path.into()).or_insert(next);
+        if at == next {
+            self.nodes.push(NodeMeasure::default());
+        }
+        at
+    }
+
     /// `bytes` more kept by the operator at `path`, the execution keeping `total` with them.
     pub(crate) fn reserved(&mut self, bytes: u64, path: &str, total: u64) {
         self.peak = self.peak.max(total);
@@ -113,6 +124,30 @@ pub(crate) fn measured<'t>(
         }
         None => source,
     }
+}
+
+/// The name a meter gives the input `at` of a query's union or intersection, which a recorded execution measures as the
+/// scan at that place under its plan's key set ([`record`](super::record)): not a JSON Pointer, so that it names no
+/// operator of a plan.
+pub(crate) fn input_path(at: usize) -> String {
+    format!("#{at}")
+}
+
+/// `source`, the input `at` of a query's union or intersection, measured when `control` has a meter.
+pub(crate) fn measured_input<'t>(
+    source: Box<dyn Source<'t> + 't>,
+    control: &mut Control,
+    at: usize,
+) -> Box<dyn Source<'t> + 't> {
+    let Some(meter) = control.meter.as_deref_mut() else {
+        return source;
+    };
+    let node = meter.register(input_path(at));
+    meter.nodes[node].measured = true;
+    Box::new(Measured {
+        inner: source,
+        node,
+    })
 }
 
 impl Measured<'_> {

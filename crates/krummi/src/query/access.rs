@@ -71,6 +71,8 @@ pub trait QueryTx {
     /// The transaction's identity (PE21 of the plans and explain PRD): [`ReadTransaction::id`] or
     /// [`WriteTransaction::id`].
     fn transaction_id(&self) -> u64;
+    /// The number of a new execution among the transaction's executions with a record, from 1 (PE21).
+    fn next_execution(&self) -> u64;
 }
 
 /// A table opened for a query. Not part of the interface.
@@ -227,6 +229,11 @@ impl QueryTx for ReadTransaction<'_> {
     fn transaction_id(&self) -> u64 {
         self.id()
     }
+    fn next_execution(&self) -> u64 {
+        self.executions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
     fn queries(&self) -> &super::QueryShared {
         &self.store.queries
     }
@@ -338,6 +345,11 @@ impl QueryTx for WriteTransaction<'_> {
     }
     fn transaction_id(&self) -> u64 {
         self.id()
+    }
+    fn next_execution(&self) -> u64 {
+        let next = self.executions.get() + 1;
+        self.executions.set(next);
+        next
     }
     fn queries(&self) -> &super::QueryShared {
         &self.store.queries

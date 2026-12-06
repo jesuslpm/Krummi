@@ -18,6 +18,7 @@ use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
 use super::compare::ColumnKind;
 use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow};
 use super::plan::{LookupKeys, Source};
+use super::record::{Ended, Outcome, Recorder};
 use super::sort::{Sorter, SpillPlace};
 
 /// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
@@ -81,7 +82,9 @@ pub(crate) struct Tally {
 /// A cursor over the rows of an execution (CU15; CF1, CF2 of the one-row cursor PRD): it borrows its transaction and
 /// lends its rows one at a time, each until its next read. A read without a row is the end, and every read after the
 /// end is the end again. A failed read lends no row, and every read after a failure or a cancellation fails with
-/// misuse. Dropping the cursor ends the execution and removes what it spilled.
+/// misuse. Dropping the cursor ends the execution and removes what it spilled. In a store with an execution sink, the
+/// execution gives the sink its record on the thread that ends it: at its end, its failure, its cancellation, or when the
+/// cursor is dropped before (PE20 of the plans and explain PRD).
 pub struct Cursor<'t> {
     result: Arc<[ResultColumn]>,
     control: Control,
@@ -106,6 +109,8 @@ pub struct Cursor<'t> {
     /// The skip and the count of the rows its stages give, as they started.
     window: (u64, u64),
     tally: Tally,
+    /// What the execution keeps for its record until it ends, when the store has a sink (PE20).
+    recorder: Option<Box<Recorder>>,
 }
 
 /// Where an execution's rows come from.
@@ -247,7 +252,37 @@ impl<'t> Cursor<'t> {
             table,
             window,
             tally: Tally::default(),
+            recorder: None,
         }
+    }
+
+    /// Makes the execution give `recorder`'s record to the store's sink when it ends.
+    pub(crate) fn attach(&mut self, recorder: Box<Recorder>) {
+        self.recorder = Some(recorder);
+    }
+
+    /// Ends the record of the execution, if it keeps one, with `outcome`: the sink receives it now, once.
+    #[cold]
+    fn record(&mut self, outcome: Outcome<'_>) {
+        if let Some(recorder) = self.recorder.take() {
+            let ended = Ended {
+                tally: self.tally(),
+                examined: self.control.examined,
+                meter: self.control.meter.take(),
+                table: &self.table,
+            };
+            recorder.finish(outcome, ended);
+        }
+    }
+
+    /// Not part of the interface: ends a bounded execution that stopped at its maximum of rows (PE15), whose record
+    /// says finished (PE21); every read after it is the end.
+    #[doc(hidden)]
+    pub fn end_bounded(&mut self) {
+        self.settle();
+        self.current = RawRow::Vacant;
+        self.stage = Stage::Done;
+        self.record(Outcome::Finished);
     }
 
     /// What its stages did so far (PE11, PE13).
@@ -319,11 +354,19 @@ impl<'t> Cursor<'t> {
                 map: &self.map,
                 columns: &self.columns,
             })),
-            Ok(false) => Ok(None),
+            Ok(false) => {
+                if self.recorder.is_some() {
+                    self.record(Outcome::Finished);
+                }
+                Ok(None)
+            }
             Err(error) => {
                 self.settle();
                 self.current = RawRow::Vacant;
                 self.stage = Stage::Failed;
+                if self.recorder.is_some() {
+                    self.record(Outcome::of(&error));
+                }
                 Err(error)
             }
         }
@@ -554,6 +597,16 @@ impl<'t> Cursor<'t> {
                 }
                 Stage::Done | Stage::Failed => return Ok(false),
             }
+        }
+    }
+}
+
+/// A cursor dropped before its execution ended gives its record as dropped (PE20). Not while its thread unwinds from a
+/// panic: a panic of the sink then would abort the process.
+impl Drop for Cursor<'_> {
+    fn drop(&mut self) {
+        if self.recorder.is_some() && !std::thread::panicking() {
+            self.record(Outcome::Dropped);
         }
     }
 }

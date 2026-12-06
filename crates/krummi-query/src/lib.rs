@@ -34,8 +34,9 @@ use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
 pub use krummi::query::{
-    Args, CancelToken, Confidence, Cursor, ExecuteOptions, ExecutionLimits, Explain, PrepareLimits,
-    PreparedColumn, Query, QueryLimits, ResultColumn, Row, Statement,
+    Args, CancelToken, Confidence, Cursor, ExecuteOptions, ExecutionLimits, ExecutionRecord,
+    ExecutionSink, Explain, Origin, Outcome, PrepareLimits, PreparedColumn, Query, QueryLimits,
+    RecordNode, RecordedStatement, ResultColumn, Role, Row, Statement,
 };
 /// The types a column of a row is read as (LT2 of the typed reads PRD), and what a typed read asks for.
 pub use krummi::table::projection::{
@@ -518,6 +519,11 @@ pub fn read_value(ty: krummi::query::ScalarType, json: &str) -> Option<Value<'st
 /// Writes a query in Krummi's form.
 pub fn write_query(query: &Query) -> String {
     write::query(query)
+}
+
+/// Writes a plan in Krummi's form, its `plan/1` document: for example the plan of an execution's record (PE21).
+pub fn write_plan(plan: &Plan) -> String {
+    write::plan(plan)
 }
 
 /// The error object of CS10 for `error` (CU19): `class`, `code` (for an invalid document), `path` or `line` and

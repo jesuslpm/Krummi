@@ -20,12 +20,14 @@ use super::bind_plan::{
 };
 use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Control, cancelled, normalize_list};
+use super::explain::preorder_paths;
 use super::limits::{CancelToken, ExecuteOptions, ExecutionBudgets, exceeded, names};
 use super::lower::{Lowered, LoweredRows, Slot, inputs, lower};
 use super::metrics::Meter;
 use super::model::NodePaths;
 use super::operators::{Op, Operator, Plan};
 use super::plan::{counts_rows, max_points};
+use super::record::Taken;
 use super::sort::SpillPlace;
 use super::statement::{Compiled, Stages};
 use super::tree::{Context, Template, Values};
@@ -376,6 +378,7 @@ impl CompiledPlan {
                 planning,
                 forced: None,
                 explain: false,
+                record: false,
             };
             return stages.run(tx, table).map(|(cursor, ..)| cursor);
         }
@@ -487,7 +490,7 @@ fn null_checks(plan: &Plan, prefix: &str) -> Vec<NullCheck> {
 /// What a statement of a plan keeps.
 #[derive(Debug)]
 pub(crate) struct PlanStatement {
-    pub plan: Plan,
+    pub plan: Arc<Plan>,
     prefix: Box<str>,
     nulls: Vec<NullCheck>,
     compiled: Mutex<Arc<CompiledPlan>>,
@@ -508,7 +511,7 @@ impl PlanStatement {
         drop(table);
         Ok(PlanStatement {
             nulls: null_checks(&plan, prefix),
-            plan,
+            plan: Arc::new(plan),
             prefix: prefix.into(),
             compiled: Mutex::new(Arc::new(compiled)),
         })
@@ -559,7 +562,8 @@ impl PlanStatement {
 
     /// Executes the plan in `tx` with `values`, every one set, and `budgets` (CU14, PE8): binds it again for another
     /// catalog, checks its `count`, `offset` and `k` and its lists and points, then the cancellation, and opens its
-    /// cursor.
+    /// cursor. A `record`ed execution measures its operators and gives, for its record (PE21), how it ran and the
+    /// table's schema.
     pub(crate) fn run<'t>(
         &self,
         tx: &'t dyn QueryTx,
@@ -567,7 +571,8 @@ impl PlanStatement {
         options: &ExecuteOptions,
         budgets: ExecutionBudgets,
         planning: u64,
-    ) -> Result<Cursor<'t>> {
+        record: bool,
+    ) -> Result<(Cursor<'t>, Option<(Taken, TableSchema)>)> {
         let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx)?;
         self.check_nulls(values)?;
@@ -575,14 +580,26 @@ impl PlanStatement {
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }
+        let taken = match record {
+            true => {
+                let taken = Taken::Plan {
+                    compiled: Arc::clone(&compiled),
+                    prefix: self.prefix.clone(),
+                    from: compiled.rows_from(&lists),
+                };
+                Some((taken, table.schema()?.into_owned()))
+            }
+            false => None,
+        };
         let opened = Opening {
             deadline,
             budgets,
             cancel: options.cancel.clone(),
             planning,
-            meter: None,
+            meter: (record).then(|| Box::new(Meter::new(preorder_paths(&compiled.bound.root)))),
         };
-        compiled.open(tx, table, kept, lists, opened)
+        let cursor = compiled.open(tx, table, kept, lists, opened)?;
+        Ok((cursor, taken))
     }
 
     /// The route an execution with `values` takes, for the test hook: `general`, `lookup`, or the stages of a query
