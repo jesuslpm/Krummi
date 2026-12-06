@@ -13,13 +13,16 @@ mod cursor;
 mod exact;
 mod exec;
 mod limits;
+mod lower;
 pub mod model;
 mod normalize;
 mod operators;
 mod plan;
+mod plan_exec;
 mod sort;
 mod spill;
 mod statement;
+mod tree;
 
 pub use access::{QueryTx, TableAccess};
 pub use bind::{ResultColumn, normalized};
@@ -32,6 +35,8 @@ pub use limits::{
     ExecutionLimits, JSON_NESTING, PrepareLimits, QueryLimits,
 };
 pub use model::*;
-pub use operators::*;
+pub use operators::{
+    EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
+};
 pub use plan::Considered;
 pub use statement::{Args, PreparedColumn, QueryShared, Statement, check_value};

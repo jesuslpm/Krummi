@@ -110,8 +110,9 @@ fn only_kinds(node: &Node, kinds: &[Kind]) -> Result<()> {
     .into())
 }
 
-/// Prepares the `query/1` document `document` in `tx` with the store's budgets (CU13, CU19, CU21): it reads it,
-/// validates it against the catalog `tx` sees, normalizes it and plans it.
+/// Prepares the `query/1` or `plan/1` document `document` in `tx` with the store's budgets (CU13, CU19, CU21, PE1): it
+/// reads it and validates it against the catalog `tx` sees; a query is normalized and planned, a plan compiled as it is,
+/// without planning. Another kind of document fails with `unsupported_version`.
 pub fn prepare(tx: &dyn QueryTx, document: impl AsRef<[u8]>) -> Result<Statement> {
     prepare_with(tx, document, &PrepareLimits::default())
 }
@@ -124,7 +125,10 @@ pub fn prepare_with(
 ) -> Result<Statement> {
     let budgets = budgets(tx, limits)?;
     let node = read::parse(document.as_ref(), &budgets)?;
-    only_kinds(&node, &[Kind::Query])?;
+    only_kinds(&node, &[Kind::Query, Kind::Plan])?;
+    if kind_named(&node) == Some("plan") {
+        return Statement::prepare_plan(tx, read_plan(&node, &budgets)?, "", limits);
+    }
     let query = read_query(&node, &budgets)?;
     Statement::prepare(tx, query, "", limits)
 }
@@ -283,10 +287,10 @@ fn execution_limits(limits: Option<&Node>) -> Result<ExecutionLimits> {
     Ok(out)
 }
 
-/// Executes the `execution/1` document `document` in `tx` (CU4): its statement is prepared with the paths of its errors
-/// under `/statement`, its `args` are read after the statement is valid (a value in another form fails with invalid
-/// value at `/args/i`), and each budget of its `limits` takes the place of the one `options` gives; a budget that
-/// neither gives takes the store's. `options` also gives the batch size and the cancellation token.
+/// Executes the `execution/1` or `execution/1.1` document `document` in `tx` (CU4, PE22): its statement, a query or a
+/// plan, is prepared with the paths of its errors under `/statement`, its `args` are read after the statement is valid
+/// (a value in another form fails with invalid value at `/args/i`), and each budget of its `limits` takes the place of
+/// the one `options` gives; a budget that neither gives takes the store's. `options` also gives the batch size and the cancellation token.
 pub fn execute<'t>(
     tx: &'t dyn QueryTx,
     document: impl AsRef<[u8]>,
@@ -294,23 +298,11 @@ pub fn execute<'t>(
 ) -> Result<Cursor<'t>> {
     let budgets = budgets(tx, &PrepareLimits::default())?;
     let doc = read_execution(&read::parse(document.as_ref(), &budgets)?, &budgets)?;
-    let query = match doc.statement {
-        StatementDoc::Query(query) => query,
-        StatementDoc::Plan(plan) => {
-            // Preparing a plan as a statement comes with its execution (PE1): until then, a plan is validated and
-            // refused as preparing refuses it.
-            krummi::query::validate_plan(tx, &plan, "/statement")?;
-            return Err(QueryError::document(
-                DocumentCode::UnsupportedVersion,
-                "/statement/krummi",
-                Some(Detail::text(version::expected(Kind::Query))),
-                Some(Detail::text("plan/1")),
-                "a plan cannot be executed yet",
-            )
-            .into());
-        }
+    let limits = PrepareLimits::default();
+    let statement = match doc.statement {
+        StatementDoc::Query(query) => Statement::prepare(tx, query, "/statement", &limits)?,
+        StatementDoc::Plan(plan) => Statement::prepare_plan(tx, plan, "/statement", &limits)?,
     };
-    let statement = Statement::prepare(tx, query, "/statement", &PrepareLimits::default())?;
     let mut args = statement.args();
     for (at, node) in doc.args.iter().enumerate() {
         let ty = args.param_type(at).expect("as many args as params");
@@ -447,7 +439,7 @@ pub fn validate(tx: &dyn QueryTx, document: impl AsRef<[u8]>) -> Result<String> 
     }
     let query = read_query(&node, &budgets)?;
     let statement = Statement::prepare(tx, query, "", &PrepareLimits::default())?;
-    let mut query = krummi::query::normalized(statement.query());
+    let mut query = krummi::query::normalized(statement.query().expect("a query statement"));
     let (table, columns) = statement.bound_identities();
     query.bind = Some(krummi::query::Bind {
         table,

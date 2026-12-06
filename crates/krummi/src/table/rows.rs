@@ -1499,6 +1499,26 @@ impl WriteTransaction<'_> {
         Ok(update.count_changed)
     }
 
+    /// A test hook, not part of the interface (PE23 of the plans and explain PRD): removes the row of `table` whose
+    /// primary key is `key` and leaves its index entries, so that a lookup by an entry's key finds no row, as damage
+    /// would; returns whether the row was there.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn remove_row_keeping_entries(
+        &mut self,
+        table: &WriteTable<'_>,
+        key: &[Value<'_>],
+    ) -> Result<bool> {
+        let (rows_root, reader) = self.live_rows(table)?;
+        let key = reader
+            .lookup_key(key)
+            .map_err(|fault| fault.error(self.folder, &self.table_name(table)))?;
+        let update = krummi_tree::remove(&mut self.inner, rows_root, &key)?;
+        let removed = u64::from(update.count_changed);
+        self.apply_rows(table, update.root, RowCount::Removed(removed))?;
+        Ok(update.count_changed)
+    }
+
     /// The two phases of a write of `row` (document 2): the check phase, which changes nothing, then the write. An
     /// insert, and an insert or update of a missing row, add the row with the columns it does not give filled (for an
     /// insert, the check phase filled them already); an update, and an insert or update of a row that is there, merge

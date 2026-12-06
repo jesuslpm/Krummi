@@ -196,7 +196,7 @@ pub fn json_schema(kind: DocumentKind) -> String {
   "title": "query/1", "$ref": "#/$defs/query", "$defs": {{{defs}}}}}"##
         ),
         DocumentKind::Execution => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/execution/1",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/execution/1.1",
   "title": "execution/1.1", "type": "object",
   "properties": {{
     "krummi": {{"type": "string", "pattern": "^execution/1(\\.(0|[1-9][0-9]*))?$"}},

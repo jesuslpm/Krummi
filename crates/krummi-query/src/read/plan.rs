@@ -64,16 +64,17 @@ impl Reader<'_> {
         };
         let plan = self.plan(node, path);
         if version.is_some_and(|v| v < EXECUTION_OF_PLANS) {
+            let needed = version::written(Kind::Execution, EXECUTION_OF_PLANS);
             self.fault(
                 k.order,
                 DocumentCode::UnsupportedVersion,
                 &format!("{path}/krummi"),
                 text(&format!(
-                    "{}; a plan from execution/1.1 on",
+                    "{}; a plan from {needed} on",
                     version::expected(Kind::Query)
                 )),
                 Some(Detail::Text(t.as_str().into())),
-                format!("a {t} statement needs execution/1.1"),
+                format!("a {t} statement needs {needed}"),
             );
             return None;
         }

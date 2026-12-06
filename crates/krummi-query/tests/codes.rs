@@ -88,10 +88,10 @@ fn ac_cu9_the_codes_of_the_syntax_phase() {
 
 #[test]
 fn ac_cu9_the_codes_of_the_structure_phase() {
+    // `plan/1` is prepared since 17.2 (PE1): its document is read as a plan, in `plans.rs`.
     for kind in [
         "query/2",
         "query/1.1",
-        "plan/1",
         "explain/1",
         "store/1",
         "query",

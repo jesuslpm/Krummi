@@ -40,7 +40,8 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
 | T1 | S1, S2 | delegated (writer, context backstop) | done | see L4 |
-| T2 | S3 | delegated (writer, context backstop) | pending | |
+| T2 | S3 | delegated (writer, context backstop) | done | see L6 |
+| T2b | S3 (PE4 for key sets) | delegated (writer) | pending | see L6 |
 | T3 | S4, S5 | delegated (writer, context backstop) | pending | |
 | T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | pending | |
 | T5 | S9 | delegated (writer, context backstop) | pending | |
@@ -81,3 +82,18 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - T1c 4cc961d5 + correction e1882217 (16d7da05..), lenses risk, readability, reliability: correction_required, then approved after targeted validation; lineage review-ae94bb99cf735c94, acknowledged. Blocking: readability CRITICAL R2-duplicate-column-message and reliability CRITICAL R3-dup-column-message: the shared names helper changed the 17.1 duplicate-column message of a query's columns; fixed in the correction (a verb per caller). Non-blocking, pending for T2: WARNING R2-hardcoded-execution-version (message hardcodes execution/1.1); WARNING R3-missing-op-fault (an operator without op reports unknown members first: compare with queries); SUGGESTION R2-empty-flag-name; SUGGESTION R2-unexplained-section-ref. Kept: WARNING R2-ranges-fault-path (too_many_ranges at path "" is what the PRD codes table says, the document); WARNING R3-signature-callers (crate-internal, the workspace builds); WARNING R3-plan-untested (tests in the last slice).
   - T1d 4b4dbc2c (e1882217..), lenses risk, readability, reliability: approved, lineage review-680e20670374680d, acknowledged. Non-blocking, pending for T2: WARNING R3-rewrite-dispatch-change (rewrite of an execution whose krummi text is malformed now dispatches by kind_named: check the 17.1 error stays the same); WARNING R2-schema-id-title-mismatch / R3 same (execution schema $id says execution/1, title execution/1.1); WARNING R2-dup-krummi-member-lookup (only_kinds repeats the krummi lookup); SUGGESTION R2-stringly-kind-dispatch; SUGGESTION R2-split-bracket-contract; SUGGESTION R3-hardcoded-found-plan. Superseded by T2: WARNING R2-overloaded-unsupported-version (execute refusing plans is temporary). Kept: WARNING R3-only-kinds-error-shift (deliberate: another kind fails first with unsupported_version, L4); WARNING R3-missing-plan-coverage (tests in the last slice).
   - T1e 1bb18c78 (4b4dbc2c..), lenses reliability, readability: approved, lineage review-fd31869a114dcec9, acknowledged. Non-blocking, pending for T2: WARNING R2-self-referential-expected / R3-001 (the removed-construct case compares `expected` with itself); WARNING R2-positional-plans-coupling (tests pick PLANS by position); SUGGESTION R2-misleading-included-column-comment; SUGGESTION R2-alias-p-duplicates-plan-doc; SUGGESTION R2-refs-identity-case-mixes-mutations.
+- L6 (T2, worker): plans prepare and execute. Lowering (`crates/krummi/src/query/lower.rs`) of the shape
+  `project? (aggregate | limit? sort?) filter? (table_scan | index_scan | key_lookup over index_scan)` with one interval
+  onto the 17.1 stage cursor, and the key lookup; a general pull executor (`tree.rs`) for the rest; `plan_exec.rs`
+  (`PlanStatement`, `Route`); `Statement::prepare_plan`, `Statement::query()` now `Option`; the planner caps a path's
+  points at `in_list`; the PE23 hook `remove_row_keeping_entries`. Admission order: misuse and options, rebind,
+  null count/offset/k in document order, `in` lists and scan points in preorder, cancellation. T1 findings fixed
+  (dead_code allow, lazy `leaf_mismatch`, module doc, explicit re-exports, execution/1.1 text from the constant, schema
+  `$id`, the removed-construct test); R3-missing-op-fault and R3-rewrite-dispatch-change verified unchanged and pinned by
+  tests. Tests: `plan_execution.rs` (AC-PE3 with a reference interpreter, AC-PE5, AC-PE6, AC-PE18 first case, the
+  lowering routes), `plans.rs` (AC-PE1 execution), `allocations.rs`. Worker checks: fmt, clippy, workspace tests pass
+  (the doctest it fixed passed in `--doc`); parent spot check: `plan_execution` 8 and `plans` 14 passed.
+  Deviation found by the parent: `key_union`/`key_intersect` run only in the general executor, while PE4 asks that a
+  plan of the union or intersection shape use the 17.1 path like its query. Decision: T2b gives the 17.1 union and
+  intersection a key set that spills past the memory budget, shared by queries and plans, and lowers those shapes onto
+  it (queries then spill there instead of failing with limit exceeded, the behavior PE3 fixes for plans).

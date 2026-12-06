@@ -23,9 +23,11 @@ use super::limits::{
     ExecuteOptions, ExecutionBudgets, ExecutionLimits, PrepareLimits, QueryLimits, exceeded, names,
 };
 use super::model::{Expr, Output, ParamType, Query, ScalarType};
+use super::operators::Plan;
 use super::plan::{
-    Candidates, Considered, Planning, Source, candidates, choose, counts_rows, source,
+    Candidates, Considered, KeyLookup, Planning, Source, candidates, choose, counts_rows, source,
 };
+use super::plan_exec::PlanStatement;
 use super::sort::SpillPlace;
 
 /// What a store keeps for its queries: its identity, the count of its live statements and argument sets, and its
@@ -111,8 +113,8 @@ pub(crate) struct Compiled {
     pub rows: Arc<RowColumns>,
 }
 
-/// A prepared query (CS5): it belongs to its store and can be executed in any of its transactions, also from several
-/// threads at once. The store cannot close while it lives.
+/// A prepared query or plan (CS5, PE1): it belongs to its store and can be executed in any of its transactions, also
+/// from several threads at once. The store cannot close while it lives.
 #[derive(Debug)]
 pub struct Statement {
     store: u64,
@@ -120,14 +122,23 @@ pub struct Statement {
     /// path's prefix, past which the planner keeps the best plan so far. The budgets of the document itself apply where
     /// it is read (`krummi-query`).
     planning: u64,
-    query: Query,
     prefix: Box<str>,
     params: Arc<[ParamType]>,
-    /// The identities it bound when it was prepared, the table's and its used columns': what every later catalog must
-    /// still have to bind it again (CS5), whatever the catalogs it was bound to since added.
-    pinned: (u64, Vec<(String, u64)>),
-    compiled: Mutex<Arc<Compiled>>,
+    kind: Kind,
     _live: Live,
+}
+
+/// What a statement was prepared from.
+#[derive(Debug)]
+enum Kind {
+    Query {
+        query: Query,
+        /// The identities it bound when it was prepared, the table's and its used columns': what every later catalog
+        /// must still have to bind it again (CS5), whatever the catalogs it was bound to since added.
+        pinned: (u64, Vec<(String, u64)>),
+        compiled: Mutex<Arc<Compiled>>,
+    },
+    Plan(PlanStatement),
 }
 
 fn misuse(tx: &dyn QueryTx, reason: &'static str) -> Error {
@@ -226,17 +237,64 @@ impl Statement {
             store: shared.id,
             planning: budgets.planning,
             params: query.params.iter().map(|p| p.ty).collect(),
-            query,
             prefix: prefix.into(),
-            pinned: (compiled.bound.table_id, compiled.bound.used.clone()),
-            compiled: Mutex::new(compiled),
+            kind: Kind::Query {
+                pinned: (compiled.bound.table_id, compiled.bound.used.clone()),
+                query,
+                compiled: Mutex::new(compiled),
+            },
             _live: Live::new(shared),
         })
     }
 
-    /// The query it was prepared from, as given.
-    pub fn query(&self) -> &Query {
-        &self.query
+    /// Prepares `plan` in `tx` (PE1, PE7): binds it to the catalog that `tx` sees now, checks its types and its
+    /// invariants, and compiles it, without planning it or waiting for a sample. `prefix` goes before every path of its
+    /// errors (`/statement` for the plan of an execution document). Fails as [`validate_plan`](super::validate_plan)
+    /// does.
+    pub fn prepare_plan(
+        tx: &dyn QueryTx,
+        plan: Plan,
+        prefix: &str,
+        limits: &PrepareLimits,
+    ) -> Result<Statement> {
+        let shared = tx.queries();
+        let budgets = shared.limits.document(limits)?;
+        let params = plan.params.iter().map(|p| p.ty).collect();
+        let statement = PlanStatement::prepare(tx, plan, prefix)?;
+        Ok(Statement {
+            store: shared.id,
+            planning: budgets.planning,
+            params,
+            prefix: prefix.into(),
+            kind: Kind::Plan(statement),
+            _live: Live::new(shared),
+        })
+    }
+
+    /// The query it was prepared from, as given; `None` for a plan.
+    pub fn query(&self) -> Option<&Query> {
+        match &self.kind {
+            Kind::Query { query, .. } => Some(query),
+            Kind::Plan(_) => None,
+        }
+    }
+
+    /// The plan it was prepared from, as given; `None` for a query.
+    pub fn plan(&self) -> Option<&Plan> {
+        match &self.kind {
+            Kind::Query { .. } => None,
+            Kind::Plan(statement) => Some(&statement.plan),
+        }
+    }
+
+    /// The columns of its result for the catalog it was last bound to.
+    fn result(&self) -> Arc<[ResultColumn]> {
+        match &self.kind {
+            Kind::Query { compiled, .. } => {
+                Arc::clone(&compiled.lock().expect("not poisoned").bound.result)
+            }
+            Kind::Plan(statement) => Arc::clone(&statement.compiled().bound.result),
+        }
     }
 
     /// A column of its result prepared to be read as `T` (LT5 of the typed reads PRD): `at` is the column's position in
@@ -247,7 +305,7 @@ impl Statement {
     /// one's when it was obtained: the same columns, names and types, with their parameters and collations, in the
     /// same order; whether they admit nulls does not count.
     pub fn column<T: ReadAs>(&self, at: usize) -> Result<PreparedColumn<T>> {
-        let result = Arc::clone(&self.compiled.lock().expect("not poisoned").bound.result);
+        let result = self.result();
         let Some(column) = result.get(at) else {
             return Err(out_of_range(at, result.len()));
         };
@@ -264,17 +322,24 @@ impl Statement {
     /// The columns of its result (CU9), for the catalog it was prepared against, or bound to again by its last
     /// execution (CS5).
     pub fn columns(&self) -> Vec<ResultColumn> {
-        self.compiled
-            .lock()
-            .expect("not poisoned")
-            .bound
-            .result
-            .to_vec()
+        self.result().to_vec()
     }
 
-    /// The identities it bound, by the names of its columns (its `bind`) and the table's identity.
+    /// The identities it bound, by the names of its columns (its `bind`) and the table's identity; for a plan, those
+    /// of its `refs`.
     pub fn bound_identities(&self) -> (u64, Vec<(String, u64)>) {
-        self.pinned.clone()
+        match &self.kind {
+            Kind::Query { pinned, .. } => pinned.clone(),
+            Kind::Plan(statement) => {
+                let refs = &statement.plan.refs[0];
+                let columns = refs
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.id))
+                    .collect();
+                (refs.id, columns)
+            }
+        }
     }
 
     /// A set of values for its parameters, all unset.
@@ -321,6 +386,17 @@ impl Statement {
             .map(|(_, _, at)| at)
     }
 
+    /// A test hook, not part of the interface (PE4): the route an execution of a plan with `args` takes: `general` for
+    /// the general executor, `lookup` for the lookup by the primary key, `row count` for the `count(*)` the table's row
+    /// count answers, or `stages over` the path of a query's stages; `None` for a query.
+    #[doc(hidden)]
+    pub fn plan_route(&self, args: &Args) -> Option<String> {
+        match &self.kind {
+            Kind::Query { .. } => None,
+            Kind::Plan(statement) => Some(statement.route(&args.values)),
+        }
+    }
+
     /// A test hook, not part of the interface (AC-CS1): executes with the path the planner considered at `alternative`
     /// in the order of [`considered`](Self::considered).
     #[doc(hidden)]
@@ -356,10 +432,21 @@ impl Statement {
             return Err(misuse(tx, "a parameter of the statement has no value"));
         }
         let budgets = tx.queries().budgets(&options.limits)?;
+        let (query, pinned, slot) = match &self.kind {
+            Kind::Query {
+                query,
+                pinned,
+                compiled,
+            } => (query, pinned, compiled),
+            Kind::Plan(statement) => {
+                let cursor = statement.run(tx, &args.values, options, budgets, self.planning)?;
+                return Ok((cursor, Vec::new(), None));
+            }
+        };
         // The deadline counts from here, before the statement is bound to the catalog: only checks of the call in
         // memory come before it.
         let deadline = budgets.deadline();
-        let (table, compiled) = self.compiled_for(tx)?;
+        let (table, compiled) = self.compiled_for(tx, query, pinned, slot)?;
         let bound = &compiled.bound;
         let values = |p: usize| args.values[p].as_ref().expect("set");
         if let BoundOutput::Rows { count, offset, .. } = &bound.output {
@@ -426,21 +513,96 @@ impl Statement {
                 .lookup(bound, &*table, &kept, &in_values, self.planning)
                 .map_err(|e| control.store_error(e))?
         };
+        let stages = Stages {
+            compiled: &compiled,
+            args: kept,
+            lists: in_values,
+            control,
+            row_count,
+            lookup,
+            planning: self.planning,
+            forced,
+            explain,
+        };
+        stages.run(tx, table)
+    }
+
+    /// The table and the compiled statement for the catalog that `tx` sees: the one it has when the table's state is
+    /// the same, else the query bound again, requiring the identities it bound (CS5).
+    #[allow(clippy::type_complexity)]
+    fn compiled_for<'t>(
+        &self,
+        tx: &'t dyn QueryTx,
+        query: &Query,
+        pinned: &(u64, Vec<(String, u64)>),
+        slot: &Mutex<Arc<Compiled>>,
+    ) -> Result<(Rc<dyn TableAccess<'t> + 't>, Arc<Compiled>)> {
+        let current = Arc::clone(&slot.lock().expect("not poisoned"));
+        let table = open(tx, query, Some(pinned.0))?;
+        let schema = table.schema()?;
+        if same_state(&current.bound, &schema) {
+            drop(schema);
+            return Ok((table, current));
+        }
+        check_bind(&query.table, pinned.0, &pinned.1, Some(&schema))?;
+        let compiled = compile(tx.queries(), query, &schema, &self.prefix)?;
+        drop(schema);
+        *slot.lock().expect("not poisoned") = Arc::clone(&compiled);
+        Ok((table, compiled))
+    }
+}
+
+/// An execution of a bound query, or of a plan lowered onto one, through the stages of its cursor: what is left once its
+/// values are admitted.
+pub(crate) struct Stages<'a> {
+    pub compiled: &'a Compiled,
+    pub args: Vec<Arg>,
+    pub lists: Vec<Option<Vec<Value<'static>>>>,
+    pub control: Control,
+    /// The table's row count, for aggregates that it answers.
+    pub row_count: Option<u64>,
+    /// The lookup by the primary key the execution is, if any.
+    pub lookup: Option<&'a KeyLookup>,
+    pub planning: u64,
+    pub forced: Option<usize>,
+    pub explain: bool,
+}
+
+impl Stages<'_> {
+    /// Chooses the path, unless a lookup or the row count answers, and opens the cursor over `table`: with the paths the
+    /// planner considered for the test hook, and the position of the one it reads.
+    pub(crate) fn run<'t>(
+        self,
+        tx: &'t dyn QueryTx,
+        table: Rc<dyn TableAccess<'t> + 't>,
+    ) -> Result<(Cursor<'t>, Vec<Considered>, Option<usize>)> {
+        let Stages {
+            compiled,
+            args,
+            lists,
+            control,
+            row_count,
+            lookup,
+            planning,
+            forced,
+            explain,
+        } = self;
+        let bound = &compiled.bound;
         let mut chosen = if row_count.is_some() || lookup.is_some() {
             None
         } else {
             let samples = tx.samples();
             let mut planning = Planning {
                 work: 0,
-                budget: self.planning,
+                budget: planning,
                 control: &control,
             };
             let chosen = choose(
                 &compiled.candidates,
                 bound,
                 &*table,
-                &kept,
-                &in_values,
+                &args,
+                &lists,
                 &mut planning,
                 forced,
                 explain,
@@ -488,8 +650,8 @@ impl Statement {
             !ordered && matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
         let exec = Execution {
             bound: Arc::clone(bound),
-            args: kept,
-            lists: in_values,
+            args,
+            lists,
             rows,
             columns,
             ordered,
@@ -502,32 +664,6 @@ impl Statement {
             }),
         };
         Ok((Cursor::new(exec, table), considered, at))
-    }
-
-    /// The table and the compiled statement for the catalog that `tx` sees: the one it has when the table's state is
-    /// the same, else the query bound again, requiring the identities it bound (CS5).
-    #[allow(clippy::type_complexity)]
-    fn compiled_for<'t>(
-        &self,
-        tx: &'t dyn QueryTx,
-    ) -> Result<(Rc<dyn TableAccess<'t> + 't>, Arc<Compiled>)> {
-        let current = Arc::clone(&self.compiled.lock().expect("not poisoned"));
-        let table = open(tx, &self.query, Some(self.pinned.0))?;
-        let schema = table.schema()?;
-        if same_state(&current.bound, &schema) {
-            drop(schema);
-            return Ok((table, current));
-        }
-        check_bind(
-            &self.query.table,
-            self.pinned.0,
-            &self.pinned.1,
-            Some(&schema),
-        )?;
-        let compiled = compile(tx.queries(), &self.query, &schema, &self.prefix)?;
-        drop(schema);
-        *self.compiled.lock().expect("not poisoned") = Arc::clone(&compiled);
-        Ok((table, compiled))
     }
 }
 

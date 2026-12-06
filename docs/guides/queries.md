@@ -114,8 +114,8 @@ another form fails with invalid value at `/args/i`.
 ## Plans
 
 A `plan/1` document says how to run a query instead of what it gives: a tree of operators over one table, which a tool
-or an agent writes and Krummi checks. Krummi validates and rewrites plans; preparing and executing them comes later in
-17.2, and until then `prepare` fails with `unsupported_version` at `/krummi`.
+or an agent writes and Krummi checks. Krummi validates, rewrites, prepares and executes plans: `prepare` takes a
+`plan/1` document as it takes a query, and runs it as it is written, without planning.
 
 ```json
 { "krummi": "plan/1",
@@ -152,17 +152,21 @@ among the columns its input gives; the input of `key_lookup` and `top_k`, and ea
 Validating a plan checks its `refs` against the catalog, as a `bind`: a table, column or index that no longer has its
 identity, or a schema change, fails with different schema at the pinned value, with `expected` the pinned identity and
 `found` the current one, or null when the name is gone. An index created later changes nothing; a vector index is not
-an index of a plan. `validate` returns the plan in Krummi's form, not normalized:
+an index of a plan. `validate` returns the plan in Krummi's form, not normalized, and `prepare` gives a statement
+that executes it:
 
 ```rust
-use krummi::table::value::ColumnType;
+use krummi::table::value::{ColumnType, Value};
 use krummi::{Column, Schema, Store, StoreOptions, TableMode};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open_temporary(&StoreOptions::default())?;
     let mut write = store.write()?;
     let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
-    write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    for id in 0..5i64 {
+        write.insert_row(&t, &[("id", Value::I64(id))])?;
+    }
     write.commit()?;
     let read = store.read()?;
     let t = read.describe_table("t")?;
@@ -175,9 +179,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         id(t.column("id").unwrap().id),
     );
     assert_eq!(krummi_query::validate(&read, &plan)?, plan);
+
+    // The ids from 2 on, backward.
+    let statement = krummi_query::prepare(&read, &plan)?;
+    let mut args = statement.args();
+    args.set(0, Value::I64(2))?;
+    let mut cursor = statement.execute(&read, &args, &Default::default())?;
+    let mut ids = Vec::new();
+    while let Some(row) = cursor.next()? {
+        if let Some(Value::I64(id)) = row.value(0) {
+            ids.push(id);
+        }
+    }
+    assert_eq!(ids, [4, 3, 2]);
     Ok(())
 }
 ```
+
+A plan gives the rows its operators say, in the order they say: a scan gives each entry that falls in one of its
+intervals once, in the order of the entries in its `dir`, even when the intervals overlap or come unordered; a null in
+`eq` or in a bound matches no entry, and a null or empty list leaves its interval without points. `top_k` gives the
+`k` rows after `offset` in the order of its keys, ties broken by the primary key ascending; `key_union` and
+`key_intersect` give each primary key once, in ascending order. Sorts, `top_k`, `key_union` and `key_intersect` spill
+past their memory as a query's sort does. An `aggregate` of `count` alone over a `table_scan` of the whole table counts
+its rows without reading them. A `key_lookup` that does not find the row of a key its input gave fails with damaged:
+in a snapshot, an index entry always has its row. A plan that has the shape of a query runs as that query would on the
+same path, with its speed.
 
 An `execution/1.1` document can carry a plan as its `statement`; an `"execution/1"` one with a plan fails with
 `unsupported_version` at `/statement/krummi`. Krummi writes each document with the lowest version that has what it
@@ -239,7 +266,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Executing checks, in this order: that the statement is of the transaction's store and every parameter has a value
 (misuse), the options (invalid options), the catalog the transaction sees (a statement binds again after a schema
 change, or fails with different schema when a column it uses was renamed, dropped or replaced), the values of `count`
-and `offset` (a null is an invalid value) and the size of the `in` lists (limit exceeded). A query in a write
+and `offset` (a null is an invalid value) and the size of the `in` lists (limit exceeded). A plan is checked the same
+way, with the `count` and `offset` of its `limit` and the `k` and `offset` of its `top_k` in the order they appear in
+the document, and with the **points** of each scan: the values its `eq` lists fix, one per combination of their values
+after removing repeated ones, summed over its intervals, may not pass the `in_list` budget (limit exceeded, at the
+scan). The planner never chooses a path with more points than `in_list` for a query. A statement in a write
 transaction sees the changes the write made before it.
 
 ## The cursor
@@ -425,7 +456,9 @@ for plans, invariants) and, within one, by the order in which the document is re
 input that does not give the primary key from the table). A call given a kind of document it does not take fails with
 `unsupported_version` at `/krummi`. An execution's failure has the path of the node whose work
 failed: the `scan` for the rows examined and a failure reading the store, the `sort` for its memory and its spill, the
-`in` expression for its list. `krummi_query::error_object(&error)` writes the error as the JSON object of the queries:
+`in` expression for its list. In a plan, the scan or the `key_lookup` for the rows examined, a damage or a failure
+reading the store; the `sort`, `top_k`, `key_union` or `key_intersect` for its memory and its spill; the scan for its
+points; the `limit` or `top_k` for a null `count`, `k` or `offset`. `krummi_query::error_object(&error)` writes the error as the JSON object of the queries:
 
 ```rust
 use krummi::table::value::ColumnType;
@@ -457,9 +490,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 |---|---|
 | `krummi_query::describe_store(&tx)` | The `store/1` description: each table with its identity, schema version and state, columns, primary key, indexes and vector indexes. |
 | `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or a plan in Krummi's form, or its error, without executing it. |
-| `krummi_query::rewrite(document)` | A `query/1`, `plan/1` or `execution/1` document in Krummi's form, not normalized. |
+| `krummi_query::rewrite(document)` | A `query/1`, `plan/1`, `execution/1` or `execution/1.1` document in Krummi's form, not normalized. |
 | `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of `query/1`, `plan/1`, `execution/1.1` (which also describes `execution/1`) or `store/1`. |
-| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document. |
+| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, or of an `execution/1.1` one, whose statement may be a plan. |
 
 A document with a `bind` pins the identities of its table and columns: if one no longer matches, also after the
 table was dropped, it fails with different schema instead of binding to other columns. `validate` writes the `bind`.

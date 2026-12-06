@@ -27,7 +27,7 @@ use crate::table::value::{ColumnType, Decimal, Value};
 use crate::table::{Condition, Direction, Look, Nulls, Order, TableSchema};
 
 use super::access::{Entries, Rows, TableAccess};
-use super::bind::{Bound as BoundQuery, BoundOutput, Pred};
+use super::bind::{Bound as BoundQuery, BoundColumn, BoundOutput, Pred};
 use super::compare::{ColumnKind, compare, integer};
 use super::exec::{Arg, Columns, Control, RawRow};
 use super::model::{AggregateFn, CmpOp, ParamType, ScalarType};
@@ -83,7 +83,7 @@ fn refill<'t>(rows: &mut Rows<'t>, slot: &mut RawRow<'t>) -> Result<bool> {
 
 /// What fixes the value of one key column in a path's prefix.
 #[derive(Debug, Clone, PartialEq)]
-enum Point {
+pub(crate) enum Point {
     /// `eq` with the parameter.
     Param(usize),
     /// `in` with the list of this slot.
@@ -111,6 +111,38 @@ pub(crate) struct Keyed {
     unique: bool,
     /// The leaves of the top-level conjunction that the path's prefix and bounds express.
     consumed: Vec<usize>,
+}
+
+impl Keyed {
+    /// A keyed path as a plan's interval gives it (PE6 of the plans and explain PRD), not as the planner derives it
+    /// from a predicate: `index` with its position and name, or `None` for the primary key; `key` its key columns
+    /// ([`key_columns`]); `prefix` and the bounds what the interval fixes and bounds on them; `consumed` the leaves of
+    /// the predicate's top-level conjunction that they express.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        index: Option<(usize, &str)>,
+        unique: bool,
+        key: Vec<(usize, KeyColumn)>,
+        prefix: Vec<Point>,
+        lower: Vec<(usize, bool)>,
+        upper: Vec<(usize, bool)>,
+        reverse: bool,
+        covering: Option<Vec<usize>>,
+        consumed: Vec<usize>,
+    ) -> Keyed {
+        Keyed {
+            index: index.map(|(at, _)| at),
+            index_name: index.map(|(_, name)| name.into()),
+            key,
+            prefix,
+            lower,
+            upper,
+            reverse,
+            covering,
+            unique,
+            consumed,
+        }
+    }
 }
 
 /// An access path.
@@ -231,7 +263,14 @@ const MAX_EXACT_ELEMENT: usize = 17;
 /// The lookup by the primary key that `bound` is, when the first keyed one of its candidates, at `at`, is one that needs
 /// no sort, no conversion of its values and no filter. A list competes with the full scan by its cost, so that must be the
 /// only other candidate.
-fn key_lookup(bound: &BoundQuery, candidates: &[Candidate], at: usize) -> Option<KeyLookup> {
+/// `list_alone` says whether a list may be looked up: a query's competes with the full scan by its cost, so that must be
+/// the only other candidate; a plan's is its own path.
+fn key_lookup(
+    bound: &BoundQuery,
+    candidates: &[Candidate],
+    at: usize,
+    list_alone: bool,
+) -> Option<KeyLookup> {
     let ordered = candidates[at].ordered;
     let Access::Keyed(k) = &candidates[at].access else {
         return None;
@@ -254,7 +293,7 @@ fn key_lookup(bound: &BoundQuery, candidates: &[Candidate], at: usize) -> Option
     };
     let keys = match (&k.prefix[..], &leaves[..]) {
         ([Point::List(slot)], [Pred::In { param, .. }])
-            if plain(*param, &k.key[0].1) && candidates.len() == 2 && !k.reverse =>
+            if plain(*param, &k.key[0].1) && list_alone && !k.reverse =>
         {
             LookupKeys::List(*slot)
         }
@@ -314,6 +353,60 @@ impl Candidates {
     }
 }
 
+impl Candidates {
+    /// The one candidate of a plan lowered onto the stages of a query (PE4 of the plans and explain PRD): its `access`,
+    /// whether it gives the order of `bound`'s sort keys, and the lookup by the primary key it is, if any, a list too.
+    pub(crate) fn lowered(bound: &BoundQuery, schema: &TableSchema, access: Access) -> Candidates {
+        let leaves = conjunction(bound.predicate.as_ref());
+        let fixed = fixed_columns(&leaves);
+        let order = match &access {
+            Access::FullScan { reverse } => {
+                let mut full = keyed(&[], bound, schema, None);
+                full.reverse = *reverse;
+                provided(&full, bound, schema)
+            }
+            Access::Keyed(k) => provided(k, bound, schema),
+            Access::Union(_) | Access::Intersect(..) => Vec::new(),
+        };
+        let ordered = gives_order(&order, bound, &fixed);
+        let first_keyed = matches!(access, Access::Keyed(_)).then_some(0);
+        let list = vec![Candidate { access, ordered }];
+        let lookup = first_keyed.and_then(|at| key_lookup(bound, &list, at, true));
+        Candidates {
+            descriptions: list.iter().map(|c| c.access.describe(schema)).collect(),
+            list,
+            primary: key_columns(&bound.columns, schema, None),
+            leaves: leaves.len(),
+            first_keyed,
+            lookup,
+            covered: false,
+        }
+    }
+
+    /// The lookup by the primary key of a lowered plan, when it is one: always for the parameters of each column, and for
+    /// a list with as many keys as a path takes.
+    pub(crate) fn plan_lookup(&self, lists: &[Option<Vec<Value<'static>>>]) -> Option<&KeyLookup> {
+        let lookup = self.lookup.as_ref()?;
+        match lookup.keys {
+            LookupKeys::List(slot) if lists[slot].as_ref().map_or(0, Vec::len) > MAX_POINTS => None,
+            _ => Some(lookup),
+        }
+    }
+
+    /// The description of the candidate at `at`, as the test hook of the planner gives it.
+    pub(crate) fn description(&self, at: usize) -> &str {
+        &self.descriptions[at]
+    }
+}
+
+/// The most points, key tuples, a path builds from the `in` lists of its prefix with the budget `in_list` (PE8 of the
+/// plans and explain PRD): no more than the budget, so that the plan of its explanation fits it, and at least one.
+pub(crate) fn max_points(in_list: u64) -> usize {
+    usize::try_from(in_list)
+        .unwrap_or(usize::MAX)
+        .clamp(1, MAX_POINTS)
+}
+
 /// The rows that the limit of `bound` and its offset need, if it has one.
 fn row_limit(bound: &BoundQuery, args: &[Arg]) -> Option<u64> {
     let BoundOutput::Rows {
@@ -355,15 +448,14 @@ fn conjunction(pred: Option<&Pred>) -> Vec<&Pred> {
     }
 }
 
-/// The key columns of the primary key, or of the index at `index`, with their schema positions.
-fn key_columns(
-    bound: &BoundQuery,
+/// The key columns of the primary key, or of the index at `index`, with their positions in `columns`, the table's.
+pub(crate) fn key_columns(
+    columns: &[BoundColumn],
     schema: &TableSchema,
     index: Option<usize>,
 ) -> Vec<(usize, KeyColumn)> {
     let position = |id: u64| {
-        bound
-            .columns
+        columns
             .iter()
             .position(|c| c.id == id)
             .expect("a live column")
@@ -374,7 +466,7 @@ fn key_columns(
             .iter()
             .map(|id| {
                 let at = position(*id);
-                (at, KeyColumn::primary(bound.columns[at].kind.ty))
+                (at, KeyColumn::primary(columns[at].kind.ty))
             })
             .collect(),
         Some(i) => schema.indexes()[i]
@@ -382,7 +474,7 @@ fn key_columns(
             .iter()
             .map(|k| {
                 let at = position(k.id);
-                let c = &bound.columns[at];
+                let c = &columns[at];
                 (
                     at,
                     KeyColumn {
@@ -424,12 +516,12 @@ fn needed(bound: &BoundQuery) -> HashSet<usize> {
     out
 }
 
-/// The entry position of each schema position for an index whose entries hold every needed column.
-fn covering(bound: &BoundQuery, schema: &TableSchema, index: usize) -> Option<Vec<usize>> {
+/// The positions in `columns`, the table's, of the columns of an entry of the index at `index`, in the entry's order:
+/// its key columns, its included columns and the primary key's columns that are not in its key.
+fn entry_order(columns: &[BoundColumn], schema: &TableSchema, index: usize) -> Vec<usize> {
     let ix = &schema.indexes()[index];
     let position = |id: u64| {
-        bound
-            .columns
+        columns
             .iter()
             .position(|c| c.id == id)
             .expect("a live column")
@@ -441,15 +533,33 @@ fn covering(bound: &BoundQuery, schema: &TableSchema, index: usize) -> Option<Ve
             order.push(position(*id));
         }
     }
+    order
+}
+
+/// The entry position of each schema position in `order`, an [`entry_order`]; `usize::MAX` for a column the entry
+/// does not hold.
+fn entry_positions(order: &[usize], columns: usize) -> Vec<usize> {
+    let mut map = vec![usize::MAX; columns];
+    for (entry_at, col) in order.iter().enumerate() {
+        map[*col] = entry_at;
+    }
+    map
+}
+
+/// The entry position of each position of `columns`, the table's, in an entry of the index at `index`; `usize::MAX`
+/// for a column the entry does not hold: how a scan of its entries reads them ([`Columns::Entry`]).
+pub(crate) fn entry_map(columns: &[BoundColumn], schema: &TableSchema, index: usize) -> Vec<usize> {
+    entry_positions(&entry_order(columns, schema, index), columns.len())
+}
+
+/// The entry position of each schema position for an index whose entries hold every needed column.
+fn covering(bound: &BoundQuery, schema: &TableSchema, index: usize) -> Option<Vec<usize>> {
+    let order = entry_order(&bound.columns, schema, index);
     let needed = needed(bound);
     if !needed.iter().all(|c| order.contains(c)) {
         return None;
     }
-    let mut map = vec![usize::MAX; bound.columns.len()];
-    for (entry_at, col) in order.iter().enumerate() {
-        map[*col] = entry_at;
-    }
-    Some(map)
+    Some(entry_positions(&order, bound.columns.len()))
 }
 
 /// The keyed path of the primary key, or of the index `index`, from the leaves: its key columns and index name, the
@@ -460,7 +570,7 @@ fn keyed(
     schema: &TableSchema,
     index: Option<usize>,
 ) -> Keyed {
-    let key = key_columns(bound, schema, index);
+    let key = key_columns(&bound.columns, schema, index);
     let mut prefix = Vec::new();
     let mut consumed = Vec::new();
     let (mut lower, mut upper) = (Vec::new(), Vec::new());
@@ -574,11 +684,9 @@ fn gives_order(order: &[(usize, bool, Nulls)], bound: &BoundQuery, fixed: &HashS
     true
 }
 
-/// The candidates of `bound` over `schema`.
-pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates {
-    let leaves = conjunction(bound.predicate.as_ref());
-    // The columns an `eq` or `is_null` of the conjunction fixes: they order nothing.
-    let fixed: HashSet<usize> = leaves
+/// The columns an `eq` or `is_null` of a top-level conjunction fixes: they order nothing.
+fn fixed_columns(leaves: &[&Pred]) -> HashSet<usize> {
+    leaves
         .iter()
         .filter_map(|l| match l {
             Pred::Cmp {
@@ -587,7 +695,13 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
             | Pred::IsNull { col } => Some(*col),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// The candidates of `bound` over `schema`.
+pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates {
+    let leaves = conjunction(bound.predicate.as_ref());
+    let fixed = fixed_columns(&leaves);
     let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
     let mut list = Vec::new();
     let full = keyed(&[], bound, schema, None);
@@ -672,7 +786,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
     let first_keyed = list
         .iter()
         .position(|c| matches!(c.access, Access::Keyed(_)));
-    let lookup = first_keyed.and_then(|at| key_lookup(bound, &list, at));
+    let lookup = first_keyed.and_then(|at| key_lookup(bound, &list, at, list.len() == 2));
     let unlimited = matches!(
         &bound.output,
         BoundOutput::Rows { count: None, .. } | BoundOutput::Aggregate(_)
@@ -686,7 +800,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
     Candidates {
         list,
         descriptions,
-        primary: key_columns(bound, schema, None),
+        primary: key_columns(&bound.columns, schema, None),
         leaves: leaves.len(),
         first_keyed,
         lookup,
@@ -878,6 +992,11 @@ pub(crate) struct Ranges {
 }
 
 impl Ranges {
+    /// Whether the prefixes and bounds hold exactly the rows of the leaves the path consumes, for these values.
+    pub(crate) fn exact(&self) -> bool {
+        self.exact
+    }
+
     /// The ranges of a path that no row can be in.
     fn empty() -> Ranges {
         Ranges {
@@ -954,12 +1073,14 @@ fn tighter(
     }
 }
 
-/// The ranges of `k` with the execution's values; `None` when no row can be in them.
-fn ranges(
+/// The ranges of `k` with the execution's values, with at most `max_points` prefixes ([`max_points`]); `None` when no row
+/// can be in them.
+pub(crate) fn ranges(
     k: &Keyed,
     kinds: &[ColumnKind],
     args: &[Arg],
     lists: &[Option<Vec<Value<'static>>>],
+    max_points: usize,
 ) -> Option<Ranges> {
     let mut prefixes: Vec<Vec<Value<'static>>> = vec![Vec::with_capacity(k.prefix.len())];
     let mut size = 0usize;
@@ -1001,7 +1122,7 @@ fn ranges(
             .map(|v| column.element_len(v))
             .max()
             .unwrap_or(0);
-        if size + longest > MAX_KEY || prefixes.len().saturating_mul(values.len()) > MAX_POINTS {
+        if size + longest > MAX_KEY || prefixes.len().saturating_mul(values.len()) > max_points {
             break;
         }
         size += longest;
@@ -1250,6 +1371,7 @@ pub(crate) fn choose(
     explain: bool,
 ) -> Result<Chosen> {
     let kinds = &bound.kinds;
+    let max_points = max_points(planning.control.budgets.in_list);
     let limit = row_limit(bound, args);
     let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
     // `Candidates::lookup` repeats the rules below for a lookup by the primary key: change them together.
@@ -1275,7 +1397,7 @@ pub(crate) fn choose(
         let Access::Keyed(k) = &c.access else {
             unreachable!("a keyed candidate")
         };
-        let (r, empty) = match ranges(k, kinds, args, lists) {
+        let (r, empty) = match ranges(k, kinds, args, lists, max_points) {
             Some(r) => (r, false),
             None => (Ranges::empty(), true),
         };
@@ -1316,7 +1438,7 @@ pub(crate) fn choose(
         let mut all = Vec::with_capacity(paths.len());
         let mut empty = false;
         for k in &paths {
-            match ranges(k, kinds, args, lists) {
+            match ranges(k, kinds, args, lists, max_points) {
                 Some(r) => all.push(r),
                 None => {
                     empty = true;
@@ -1726,7 +1848,7 @@ impl<'t> Source<'t> for Intersect<'t> {
 }
 
 /// The source of a keyed path and how its rows hold the columns.
-fn keyed_source<'t>(
+pub(crate) fn keyed_source<'t>(
     k: &Keyed,
     ranges: Ranges,
     table: &Rc<dyn TableAccess<'t> + 't>,

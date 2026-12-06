@@ -344,19 +344,21 @@ pub(crate) fn leaves(predicate: &Expr) -> Vec<&Expr> {
     out
 }
 
-/// The type error of the comparison or `in` `leaf` on the column `name` of `kind`, when its parameter does not match
-/// it or the column has no order (CU5, CU8); `is_null` admits every column.
+/// Notes in `first` the type error of the comparison or `in` `leaf` on the column `name` of `kind`, when its parameter
+/// does not match it or the column has no order (CU5, CU8); `is_null` admits every column. The error is built only when
+/// it is the first so far.
 pub(crate) fn leaf_mismatch(
+    first: &mut First,
     leaf: &Expr,
     name: &str,
     kind: &ColumnKind,
     params: &[Param],
     prefix: &str,
-) -> Option<Error> {
+) {
     let (value, list) = match leaf {
         Expr::Cmp { value, .. } => (value, false),
         Expr::In { values, .. } => (values, true),
-        _ => return None,
+        _ => return,
     };
     let ty = param(params, value).ty;
     let ok = kind.ty.is_orderable()
@@ -365,29 +367,31 @@ pub(crate) fn leaf_mismatch(
             _ => false,
         };
     if ok {
-        return None;
+        return;
     }
-    let expected = if kind.ty.is_orderable() {
-        format!(
-            "a {}parameter that matches a {} column",
-            if list { "list " } else { "" },
-            kind.ty
+    first.note(leaf.at().order, || {
+        let expected = if kind.ty.is_orderable() {
+            format!(
+                "a {}parameter that matches a {} column",
+                if list { "list " } else { "" },
+                kind.ty
+            )
+        } else {
+            format!("is_null on a {} column", kind.ty)
+        };
+        invalid(
+            DocumentCode::TypeMismatch,
+            leaf.at(),
+            prefix,
+            expected,
+            format!("{} with a {ty} parameter", leaf.op()),
+            format!(
+                "{} on column {name} of type {} with a parameter of type {ty}",
+                leaf.op(),
+                kind.ty
+            ),
         )
-    } else {
-        format!("is_null on a {} column", kind.ty)
-    };
-    Some(invalid(
-        DocumentCode::TypeMismatch,
-        leaf.at(),
-        prefix,
-        expected,
-        format!("{} with a {ty} parameter", leaf.op()),
-        format!(
-            "{} on column {name} of type {} with a parameter of type {ty}",
-            leaf.op(),
-            kind.ty
-        ),
-    ))
+    });
 }
 
 /// Whether the aggregate `func` admits a column of `ty` (CU12).
@@ -424,9 +428,7 @@ fn check_types(
             unreachable!("a leaf")
         };
         let c = column(col);
-        if let Some(error) = leaf_mismatch(leaf, &c.name, &c.kind, &query.params, prefix) {
-            first.note(leaf.at().order, || error);
-        }
+        leaf_mismatch(&mut first, leaf, &c.name, &c.kind, &query.params, prefix);
     }
     match &query.chain.output {
         Output::Rows { sort, limit, .. } => {

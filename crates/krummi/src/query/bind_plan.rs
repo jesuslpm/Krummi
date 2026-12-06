@@ -1,5 +1,5 @@
-//! The binding, type and invariant phases of a plan (PE5, PE7 and the table of the plans' codes of the plans and
-//! explain PRD): the identities of its `refs` checked against the catalog a transaction sees, its intervals against the
+//! The binding, type and invariant phases of a plan (PE5, PE7 and the table of plan codes in the plans and explain
+//! PRD): the identities of its `refs` checked against the catalog a transaction sees, its intervals against the
 //! keys they read, the types of its parameters, keys and aggregates, and the columns each operator uses against those
 //! its input gives, with the primary key that a lookup by key needs coming from the table.
 //!
@@ -7,9 +7,6 @@
 //! checked before anything else, as a query's `bind` is: a plan whose catalog changed fails with different schema
 //! (the [invalidation table](../../../../docs/prd/krummi/queries/queries.prd.md)), not with what the other catalog
 //! would make of it. A plan that passes is bound into a [`BoundPlan`], the tree its executions and its explanations read.
-
-// The executor and the explanation of plans read the bound tree; until they do, validating a plan only builds it.
-#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -184,7 +181,7 @@ fn different(path: String, message: String, expected: Detail, found: Detail) -> 
 }
 
 /// The one table of `refs`: a hand-built plan with another number fails as a document would (17.2 has one table).
-fn single_ref<'p>(plan: &'p Plan, prefix: &str) -> Result<&'p TableRef> {
+pub(crate) fn single_ref<'p>(plan: &'p Plan, prefix: &str) -> Result<&'p TableRef> {
     match plan.refs.as_slice() {
         [refs] => Ok(refs),
         other => Err(QueryError::document(
@@ -833,11 +830,14 @@ impl Binder<'_> {
                     match resolve(&bound, &col.name) {
                         Resolved::Known(at) => {
                             let c = &bound.op.output[at];
-                            if let Some(error) =
-                                leaf_mismatch(leaf, &c.name, &c.kind, self.params, self.prefix)
-                            {
-                                self.types.note(leaf.at().order, || error);
-                            }
+                            leaf_mismatch(
+                                &mut self.types,
+                                leaf,
+                                &c.name,
+                                &c.kind,
+                                self.params,
+                                self.prefix,
+                            );
                         }
                         Resolved::Unknown(_) => {}
                         Resolved::Missing => self.not_given(col, &bound),
