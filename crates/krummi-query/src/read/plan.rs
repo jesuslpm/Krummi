@@ -27,6 +27,195 @@ impl StatementDoc {
             StatementDoc::Plan(p) => &p.params,
         }
     }
+
+    /// Takes `base`, the statement's path in its execution document, off the start of every place of the statement,
+    /// once its reading succeeded: the engine's places are the statement's own pointers (`/root/...`), and preparing it
+    /// with `base` as the prefix of its errors gives them the paths of the document sent (CU19), while its record and
+    /// its explanation name its operators by their pointers in the statement (PE11, PE21).
+    pub(crate) fn relative_to(&mut self, base: &str) {
+        let mut rebase = |at: &mut Place| {
+            if let Some(rest) = at.path.strip_prefix(base) {
+                at.path = rest.into();
+            }
+        };
+        match self {
+            StatementDoc::Query(query) => places::query(query, &mut rebase),
+            StatementDoc::Plan(plan) => places::plan(plan, &mut rebase),
+        }
+    }
+}
+
+/// Every place of a query or a plan, given to a function that may change it.
+pub(crate) mod places {
+    use krummi::query::{
+        Aggregate, ColumnRef, EqValue, Expr, Limit, Op, Operator, Output, Param, ParamRef, Place,
+        Plan, Query, SortKey,
+    };
+
+    type Visit<'f> = &'f mut dyn FnMut(&mut Place);
+
+    pub(crate) fn query(query: &mut Query, f: Visit<'_>) {
+        if let Some(bind) = &mut query.bind {
+            f(&mut bind.at);
+        }
+        params(&mut query.params, f);
+        if let Some(filter) = &mut query.chain.filter {
+            expr(&mut filter.predicate, f);
+        }
+        match &mut query.chain.output {
+            Output::Rows {
+                sort,
+                limit: lim,
+                project,
+            } => {
+                keys(sort.iter_mut().flatten(), f);
+                if let Some(l) = lim {
+                    limit(l, f);
+                }
+                columns(project.iter_mut().flatten(), f);
+            }
+            Output::Aggregate(list) => aggregates(list, f),
+        }
+    }
+
+    pub(crate) fn plan(plan: &mut Plan, f: Visit<'_>) {
+        for table in &mut plan.refs {
+            f(&mut table.at);
+            for pinned in table.columns.iter_mut().chain(&mut table.indexes) {
+                f(&mut pinned.at);
+            }
+        }
+        params(&mut plan.params, f);
+        operator(&mut plan.root, f);
+    }
+
+    fn operator(o: &mut Operator, f: Visit<'_>) {
+        f(&mut o.at);
+        match &mut o.op {
+            Op::TableScan(scan) | Op::IndexScan(scan) => {
+                f(&mut scan.source.at);
+                for range in &mut scan.ranges {
+                    f(&mut range.at);
+                    for eq in &mut range.eq {
+                        match eq {
+                            EqValue::Param(p) => param_ref(p, f),
+                            EqValue::IsNull(at) => f(at),
+                        }
+                    }
+                    for bound in range.lower.iter_mut().chain(&mut range.upper) {
+                        param_ref(&mut bound.value, f);
+                    }
+                }
+                columns(&mut scan.cols, f);
+            }
+            Op::KeyLookup { table, cols, input } => {
+                f(&mut table.at);
+                columns(cols, f);
+                operator(input, f);
+            }
+            Op::Filter { predicate, input } => {
+                expr(predicate, f);
+                operator(input, f);
+            }
+            Op::Project {
+                columns: list,
+                input,
+            } => {
+                columns(list, f);
+                operator(input, f);
+            }
+            Op::Sort { keys: list, input } => {
+                keys(list, f);
+                operator(input, f);
+            }
+            Op::Limit { limit: l, input } => {
+                limit(l, f);
+                operator(input, f);
+            }
+            Op::Aggregate {
+                aggregates: list,
+                input,
+            } => {
+                aggregates(list, f);
+                operator(input, f);
+            }
+            Op::TopK {
+                keys: list,
+                k,
+                offset,
+                input,
+            } => {
+                keys(list, f);
+                param_ref(k, f);
+                if let Some(offset) = offset {
+                    param_ref(offset, f);
+                }
+                operator(input, f);
+            }
+            Op::KeyUnion { inputs } | Op::KeyIntersect { inputs } => {
+                inputs.iter_mut().for_each(|i| operator(i, f));
+            }
+        }
+    }
+
+    fn params(list: &mut [Param], f: Visit<'_>) {
+        list.iter_mut().for_each(|p| f(&mut p.at));
+    }
+
+    fn param_ref(p: &mut ParamRef, f: Visit<'_>) {
+        f(&mut p.at);
+    }
+
+    fn columns<'c>(list: impl IntoIterator<Item = &'c mut ColumnRef>, f: Visit<'_>) {
+        list.into_iter().for_each(|c| f(&mut c.at));
+    }
+
+    fn keys<'k>(list: impl IntoIterator<Item = &'k mut SortKey>, f: Visit<'_>) {
+        list.into_iter().for_each(|k| f(&mut k.col.at));
+    }
+
+    fn limit(l: &mut Limit, f: Visit<'_>) {
+        for p in l.count.iter_mut().chain(&mut l.offset) {
+            param_ref(p, f);
+        }
+    }
+
+    fn aggregates(list: &mut [Aggregate], f: Visit<'_>) {
+        for a in list {
+            f(&mut a.at);
+            f(&mut a.name_at);
+            if let Some(col) = &mut a.col {
+                f(&mut col.at);
+            }
+        }
+    }
+
+    fn expr(e: &mut Expr, f: Visit<'_>) {
+        match e {
+            Expr::Cmp { col, value, at, .. }
+            | Expr::In {
+                col,
+                values: value,
+                at,
+            } => {
+                f(&mut col.at);
+                param_ref(value, f);
+                f(at);
+            }
+            Expr::IsNull { col, at } => {
+                f(&mut col.at);
+                f(at);
+            }
+            Expr::And { args, at } | Expr::Or { args, at } => {
+                args.iter_mut().for_each(|a| expr(a, f));
+                f(at);
+            }
+            Expr::Not { arg, at } => {
+                expr(arg, f);
+                f(at);
+            }
+        }
+    }
 }
 
 /// The members of a `refs` entry, all required, in Krummi's order (PE2).
@@ -682,5 +871,65 @@ impl Reader<'_> {
             }
         }
         ok.then_some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krummi::query::{PrepareLimits, QueryLimits};
+
+    use crate::read::{StatementDoc, parse};
+
+    /// Reads the execution document of `statement`, with `args` null values, and gives its statement as the engine
+    /// receives it.
+    fn statement(statement: &str, args: usize) -> String {
+        let args = vec!["null"; args].join(",");
+        let document =
+            format!(r#"{{"krummi":"execution/1.1","statement":{statement},"args":[{args}]}}"#);
+        let budgets = QueryLimits::default()
+            .document(&PrepareLimits::default())
+            .unwrap();
+        let node = parse(document.as_bytes(), &budgets).unwrap();
+        match crate::read_execution(&node, &budgets).unwrap().statement {
+            StatementDoc::Query(query) => format!("{query:?}"),
+            StatementDoc::Plan(plan) => format!("{plan:?}"),
+        }
+    }
+
+    #[test]
+    fn every_place_of_an_execution_statement_is_its_own_pointer() {
+        let id = "0123456789abcdef";
+        let rows = format!(
+            r#"{{"krummi":"query/1","table":"t","bind":{{"table":"{id}","columns":{{"a":"{id}","b":"{id}"}}}},"params":[],"root":{{"op":"project","columns":["a"],"input":{{"op":"limit","count":{{"param":0}},"offset":{{"param":1}},"input":{{"op":"sort","keys":[{{"col":"b"}}],"input":{{"op":"filter","predicate":{{"op":"or","args":[{{"op":"and","args":[{{"op":"eq","col":"a","value":{{"param":2}}}},{{"op":"in","col":"b","values":{{"param":3}}}}]}},{{"op":"not","arg":{{"op":"is_null","col":"a"}}}}]}},"input":{{"op":"scan"}}}}}}}}}}}}"#
+        );
+        let rows = rows.replace(
+            r#""params":[]"#,
+            r#""params":[{"type":"u64"},{"type":"u64"},{"type":"i64"},{"type":"list","element":{"type":"i64"}}]"#,
+        );
+        let aggregate = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"count","as":"n"},{"fn":"min","col":"a","as":"low"}],"input":{"op":"scan"}}}"#;
+        let refs = format!(
+            r#"[{{"table":"t","id":"{id}","schema_state":"{id}","schema_version":1,"columns":{{"a":"{id}","b":"{id}"}},"indexes":{{"ix":"{id}"}}}}]"#
+        );
+        let scan = |table: &str| {
+            format!(
+                r#"{{"op":"table_scan","table":"{table}","ranges":[{{"eq":[{{"param":0}},{{"is_null":true}}],"lower":[{{"value":{{"param":1}},"inclusive":true}}],"upper":[{{"value":{{"param":1}},"inclusive":false}}]}}],"dir":"forward","cols":["a"]}}"#
+            )
+        };
+        let index =
+            r#"{"op":"index_scan","index":"ix","ranges":[{}],"dir":"backward","cols":["a"]}"#;
+        let root = format!(
+            r#"{{"op":"project","columns":["a"],"input":{{"op":"limit","count":{{"param":2}},"offset":{{"param":2}},"input":{{"op":"sort","keys":[{{"col":"a"}}],"input":{{"op":"filter","predicate":{{"op":"is_null","col":"a"}},"input":{{"op":"aggregate","aggregates":[{{"fn":"max","col":"a","as":"a"}}],"input":{{"op":"top_k","keys":[{{"col":"b"}}],"k":{{"param":2}},"offset":{{"param":2}},"input":{{"op":"key_lookup","table":"t","cols":["b"],"input":{{"op":"key_union","inputs":[{},{{"op":"key_intersect","inputs":[{},{}]}}]}}}}}}}}}}}}}}}}"#,
+            scan("t"),
+            scan("t"),
+            index
+        );
+        let plan = format!(
+            r#"{{"krummi":"plan/1","refs":{refs},"params":[{{"type":"list","element":{{"type":"i64"}}}},{{"type":"i64"}},{{"type":"u64"}}],"root":{root}}}"#
+        );
+        for (document, args) in [(rows.as_str(), 4), (aggregate, 0), (plan.as_str(), 3)] {
+            let read = statement(document, args);
+            assert!(read.contains(r#"path: "/root"#), "{read}");
+            assert!(!read.contains("/statement"), "{read}");
+        }
     }
 }

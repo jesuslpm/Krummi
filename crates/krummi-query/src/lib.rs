@@ -146,10 +146,17 @@ struct ExecutionDoc {
     limits: Option<Node>,
 }
 
+/// The path of an execution document's statement, before the paths of its errors.
+const STATEMENT: &str = "/statement";
+
+/// Reads the execution document `node` through its structure phase; its statement's places are then its own pointers,
+/// without [`STATEMENT`] (see [`StatementDoc::relative_to`]).
 fn read_execution(node: &Node, budgets: &DocumentBudgets) -> Result<ExecutionDoc> {
     let mut reader = Reader::new(budgets);
     let doc = execution_structure(&mut reader, node);
-    reader.result(doc)
+    let mut doc = reader.result(doc)?;
+    doc.statement.relative_to(STATEMENT);
+    Ok(doc)
 }
 
 fn execution_structure(reader: &mut Reader<'_>, node: &Node) -> Option<ExecutionDoc> {
@@ -163,7 +170,7 @@ fn execution_structure(reader: &mut Reader<'_>, node: &Node) -> Option<Execution
         &["krummi", "statement", "args"],
     );
     let version = reader.kind_of(node, Kind::Execution);
-    let statement = get("statement").and_then(|s| reader.statement(s, "/statement", version));
+    let statement = get("statement").and_then(|s| reader.statement(s, STATEMENT, version));
     let args = get("args").and_then(|a| match &a.value {
         Json::Array(items) => Some((a, items.clone())),
         _ => {
@@ -313,8 +320,8 @@ pub(crate) fn prepare_execution(
     let doc = read_execution(&read::parse(document, &budgets)?, &budgets)?;
     let limits = PrepareLimits::default();
     let statement = match doc.statement {
-        StatementDoc::Query(query) => Statement::prepare(tx, query, "/statement", &limits)?,
-        StatementDoc::Plan(plan) => Statement::prepare_plan(tx, plan, "/statement", &limits)?,
+        StatementDoc::Query(query) => Statement::prepare(tx, query, STATEMENT, &limits)?,
+        StatementDoc::Plan(plan) => Statement::prepare_plan(tx, plan, STATEMENT, &limits)?,
     };
     let mut args = statement.args();
     for (at, node) in doc.args.iter().enumerate() {

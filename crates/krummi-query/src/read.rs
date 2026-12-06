@@ -7,6 +7,8 @@ mod explain;
 mod plan;
 
 pub(crate) use plan::StatementDoc;
+#[cfg(test)]
+pub(crate) use plan::places;
 
 use krummi::query::{
     Aggregate, AggregateFn, Bind, Chain, CmpOp, ColumnRef, DocumentBudgets, Expr, Filter, Limit,
