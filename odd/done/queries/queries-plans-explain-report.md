@@ -1,7 +1,7 @@
 # Planes y explicación de consultas: planes ejecutables, explicación, ejecución acotada, comparación, contadores y registros
 
 Informe de cierre de `queries-plans-explain` (2026-12-06). Enfoque de ejecución: ODD.
-Origen: [queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md) (17.2, v1.0).
+Origen: [queries-plans-explain.prd.md](../../../docs/prd/krummi/queries/queries-plans-explain.prd.md) (17.2, v1.0).
 Documento de ejecución: [queries-plans-explain.md](queries-plans-explain.md).
 
 En la rama `feat/queries-plans-explain`, último commit de código `63e598d2`. Sin fusionar y sin publicar.
@@ -33,11 +33,11 @@ En la rama `feat/queries-plans-explain`, último commit de código `63e598d2`. S
 - **Revisiones y verificación:** 35 revisiones RDD, una por tramo de hasta unas 1.000 líneas: todas aprobadas, tres
   tras su corrección y dos «escaladas» por un hallazgo de causalidad desconocida descartado con evidencia (tabla RDD).
   Codex: cuatro rondas sobre `6385e995..e27adee1`, sus correcciones y el arreglo de rendimiento; la tercera y la cuarta aprobadas, sin hallazgos abiertos
-  ([2026-12-06-code.md](../../docs/reviews/queries-plans-explain/2026-12-06-code.md),
-  [2026-12-06-code-02.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-02.md),
-  [2026-12-06-code-03.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-03.md),
-  [2026-12-06-code-04.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-04.md),
-  [resoluciones](../../docs/reviews/queries-plans-explain/2026-12-06-code-resolutions.md)).
+  ([2026-12-06-code.md](../../../docs/reviews/queries-plans-explain/2026-12-06-code.md),
+  [2026-12-06-code-02.md](../../../docs/reviews/queries-plans-explain/2026-12-06-code-02.md),
+  [2026-12-06-code-03.md](../../../docs/reviews/queries-plans-explain/2026-12-06-code-03.md),
+  [2026-12-06-code-04.md](../../../docs/reviews/queries-plans-explain/2026-12-06-code-04.md),
+  [resoluciones](../../../docs/reviews/queries-plans-explain/2026-12-06-code-resolutions.md)).
 - **Hallazgos corregidos por el camino:**
   - Las uniones e intersecciones de 17.1 fallaban con `limit_exceeded` al pasar el presupuesto de memoria; PE4 pide
     que un plan de esa forma tome el camino de su consulta, y PE3 que un plan derrame: un conjunto de claves común que
