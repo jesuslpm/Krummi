@@ -47,7 +47,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T5 | S9 | delegated (writer, context backstop) | done | see L14 |
 | T6 | S6, S7 | delegated (writer, context backstop) | done | see L16 |
 | T7 | S10, S12 | delegated (writer, context backstop) | done | see L18 |
-| T8 | S11 | inline (runner) | pending | |
+| T8 | S11 | inline (runner) | in progress | see L20 |
 | T9 | closing: RDD of the last slice, Codex review, report | inline | pending | |
 
 ## Log
@@ -256,4 +256,25 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - T7a 9817a47a (cea8cf5b..), lenses risk, reliability, readability: approved, lineage review-85e71ed539ed6cff, acknowledged. Pending for the closing cleanup: readability WARNING R2-dead-places-reexport (`pub(crate) use plan::places` without a consumer); WARNING R2-places-visitor-not-compiler-enforced and reliability SUGGESTIONS R3-001/R3-002 (a place the visitor misses keeps its prefix silently: assert in debug that every place was made relative); SUGGESTION R2-strip-prefix-no-boundary.
   - T7b 51da4f9a (9817a47a..), lenses resilience, reliability, readability: approved, lineage review-74a937d060821f8c, acknowledged. Kept: resilience WARNING R4-walk-budget-boundary and reliability WARNING R3-001 (charging the walk before it runs makes a comparison near its memory budget fail where it fitted before: the budget now counts memory the walk really holds, an upper bound; the comparison is new in this branch). Pending for the closing cleanup: SUGGESTIONS R2-plan-version-literal / R3-002 (the unreachable fallback names a made-up version), R2-walk-doc-window.
   - T7c 2953b923..ecbdb968 (51da4f9a..), lenses reliability, readability, risk: approved, lineage review-89caeeb11030cac1, acknowledged. Pending for the closing cleanup: SUGGESTIONS R2-repeated-op-implicit-first-word, R2-local-shadows-at-helper, R2-fixture-index-magic-numbers.
+- L20 (T8, parent, inline): preparing AC-PE16 found that the plan explained *without values* of W34 read the whole
+  table (1,493 rows examined against 50 for its query): without values an interval is an upper bound (PE12), so the
+  primary-key range cost one seek more than the full scan and lost the tie. Fixed in 7911aca9: in `blind_choice` a
+  candidate's rank leaves out one seek (`LOOKUP`) and wins a tie with the full scan (RED observed:
+  `pe9_without_values_an_interval_of_the_primary_key_wins_the_tie_with_the_full_scan`). W35's plan without values
+  stays the full scan with a sort (the limit is a parameter, the non-covering `ix_ts` costs more at the upper bound): a
+  legitimate choice by PE12. Decision: AC-PE16 measures the plan explained *with values* like those of each load (the
+  smallest `ulid`, the first `ts`, a count of 100), which takes the same path as its query (PE4, PE9), so the
+  measurement compares the plan executor with the query executor. Bench hook `KRUMMI_BENCH_STATEMENT=plan`
+  (1146bea3, `prepare_as`; test
+  `the_explained_plans_of_the_query_loads_give_the_checksums_of_their_queries`: same checksums and rows examined).
+  Checks: fmt, clippy, `cargo test --workspace` 1681 passed. Linux: base binary of `main` 6385e995
+  (`work/runner/20261206T144153.287Z-6385e995effc-run`); the A/B of the branch 1146bea3 runs `ab_loads.py` with 20
+  rounds of W23–W35 against `main` and 20 rounds of W33–W35 query against explained plan. RDD: 7911aca9..1146bea3
+  (c7df2495..), lenses reliability, readability: approved, lineage review-2d709facf511514a, acknowledged; the WARNINGs
+  R2-blind-choice-rank-bias and R3-001 (the comment explained only the tie, not the one-seek discount) fixed in
+  352c5da8. Closing cleanup 352c5da8 (the L19 and T8 notes: a debug assertion and a segment boundary when making places
+  relative, the walk doc, the blind choice comment, the fuzz names, the bench doc; R2-dead-places-reexport dismissed:
+  the re-export is `#[cfg(test)]` and used by `comparison.rs` tests; R2-plan-version-literal kept: unreachable, commented),
+  lenses reliability, readability: approved, lineage review-d9c2dc79e896118a, acknowledged; its notes kept
+  (R2-dup-boundary-predicate, R2-plans-index-comment, R3-1: the stricter rebase is what the reader guarantees).
 
