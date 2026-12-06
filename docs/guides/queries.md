@@ -549,6 +549,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Usage counters
+
+`store.usage()` gives a copy of the store's usage counters: for each table, what happened to its rows, and how its
+primary key and each of its indexes were read and written. They count what the application does, through the tables'
+functions and through queries.
+
+| Counter | Counts |
+|---|---|
+| `rows.inserted`, `rows.updated`, `rows.deleted` | Rows by what happened to each, when the write commits. An update that leaves a row as it was counts as updated; emptying a table counts its rows as deleted. |
+| `rows.bulk_loaded` | Rows a `bulk_load` inserted; they do not count as inserted. |
+| `seeks` | Reads that start at a key: reading a key, an interval with an equality or a bound on the side it starts from, each row a `key_lookup` or an index's rows read from the primary key. |
+| `scans` | Reads that start at an end of the tree. |
+| `entries_read` | The entries a read decodes, when it decodes them, also in an open cursor and in a transaction that aborts. |
+| `entries_written` | Entries written when the write commits: one inserted or deleted counts one, one whose key changes two, one whose value changes one; an unchanged entry none. Emptying a table counts every entry of its primary key and of its indexes. |
+
+- Only the application's reads and writes count. Krummi's own do not: sampling and estimating statistics, creating an
+  index, checking the store, and the `count(*)` that the table's row count answers.
+- Vector indexes have no counters.
+- They live in memory: they start at zero when the store opens, are not saved and are never reset. Subtract two
+  copies to measure a period.
+- Tables and indexes come in the order of the bytes of their names. A renamed table keeps its counters; a deleted
+  table or index is gone with them.
+- A copy has every read made and every write committed before the call; those made at the same time may be in it or
+  not. A counter that reaches `u64::MAX` stays there.
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, Schema, Store, StoreOptions, TableMode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    for id in 0..5i64 {
+        write.insert_row(&t, &[("id", Value::I64(id))])?;
+    }
+    write.commit()?;
+
+    let before = store.usage()?;
+    let read = store.read()?;
+    let t = read.open_table("t")?;
+    read.get_row(&t, &[Value::I64(3)])?;
+    assert_eq!(read.range_rows(&t, &[], Value::I64(2)..)?.count(), 3);
+
+    let after = store.usage()?;
+    let (before, after) = (before.table("t").unwrap(), after.table("t").unwrap());
+    assert_eq!(after.rows.inserted, 5);
+    assert_eq!(after.primary_key.seeks - before.primary_key.seeks, 2);
+    assert_eq!(after.primary_key.entries_read - before.primary_key.entries_read, 4);
+    Ok(())
+}
+```
+
 ## Errors
 
 An invalid document fails with the class invalid document and a code (`malformed_json`, `unknown_member`,

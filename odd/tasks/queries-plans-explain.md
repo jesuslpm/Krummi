@@ -43,7 +43,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T2 | S3 | delegated (writer, context backstop) | done | see L6 |
 | T2b | S3 (PE4 for key sets), T2 review findings | delegated (writer, context backstop) | done | see L8 |
 | T3 | S4, S5, T2b review findings | delegated (writer, context backstop) | done | see L10 |
-| T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | pending | |
+| T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | done | see L12 |
 | T5 | S9 | delegated (writer, context backstop) | pending | |
 | T6 | S6, S7 | delegated (writer, context backstop) | pending | |
 | T7 | S10, S12 | delegated (writer, context backstop) | pending | |
@@ -144,4 +144,26 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - T3d 8eb1f3cf (3028fd28..), lenses reliability, readability, resilience: approved, lineage review-0e2798b4bcd3e869, acknowledged. Pending for T4: resilience WARNING R4-001, readability WARNING R2-002, reliability SUGGESTION R3-blind-error-mapping (`blind_choice` returns store errors without `control.store_error`); readability WARNING R2-001 (`Call.executed` and the values can disagree, dropping an execution silently); reliability WARNING R3-measure-index-alignment and SUGGESTION R2-004 (measures paired with estimates by index: assert the paths); WARNING R3-aggregate-completed (an unmetered grouped aggregate is not completed unless it returned one row: check against PE13); WARNING R3-blind-choice-default (all-infinite or NaN costs fall to candidate 0); SUGGESTION R2-003 (positional `None, false` to `choose`). Kept: WARNING R3-no-tests (tests in 3cd728a5); WARNING R3-undeclared-modules (declared files exist from the earlier slices).
   - T3e 2daaa40f (8eb1f3cf..), lenses risk, reliability, readability: approved, lineage review-7e38c15cf7fd9005, acknowledged. Pending for T4: readability WARNING R2-implicit-executed-flag (a nodes entry's execution members inferred from the member count); SUGGESTION R2-duplicated-outcome-mapping; reliability WARNING R3-explain-args-expect-panic (`ExplainDoc::of` expects every argument set). Kept: WARNING R3-missing-explain-tests (tests in 3cd728a5).
   - T3f 3cd728a5 (2daaa40f..), lenses reliability, readability: approved, lineage review-0eb78c9eef40fdb6, acknowledged. Pending for T4: readability WARNINGs R2-dead-first-second, R2-dead-depth-enumerate, R2-comment-overstates-assertions and reliability WARNING R3-pe7-per-operator-rows-unasserted (assert every operator's rows); reliability WARNING R3-pe10-wait-timing-race (take the start instant before spawning the releaser); WARNING R3-pe10-wait-not-interrupted (assert the deadline and cancellation return before the release); WARNING R3-cpu-us-windows-flaky (`cpu_us > 0` at ~15 ms ticks: make the work long enough or bound it differently); SUGGESTIONS R2-unexplained-member-counts, R3-pe2-other-values-silent-skip.
+- L12 (T4, worker): usage counters and transaction identity, plus the T3 review findings (Part 0). Counters
+  (`crates/krummi/src/table/usage.rs`): 16 cache-line-aligned shards picked per thread, Relaxed `fetch_add`, read as
+  `base` plus the shards saturating at `u64::MAX` (the PE23 hook `Store::set_usage_counter`, `#[doc(hidden)]`, sets
+  `base`); `Store::usage()` gives `UsageCounters` (tables in byte order of name, `TableUsage`, `RowUsage`, `TreeUsage`,
+  `IndexUsage`). Decisions: row counts are kept per table in a `Pending` and applied at commit (an abort counts no
+  rows), reads count when made; a read is a seek when it starts at a bound or an equality and a scan when it starts at an
+  end of the tree, counted at the first step of each end; a row read through an index also counts one primary-key seek
+  and entry, as `key_lookup`; emptying a table counts its rows deleted and their entries written in every tree; an
+  identical update counts an updated row with 0 entries written; vector search and Krummi's own reads (sampling,
+  estimates, index creation, the count(*) shortcut) are not counted; deleted tables and removed indexes leave the
+  registry on commit, a renamed table keeps its counters. Transaction identity: the existing process-unique serial
+  (`ReadTransaction::id`, `WriteTransaction::id`, `QueryTx::transaction_id`), unique within one opening, no promised
+  order (PE21). Hot-path cost (one `Arc` clone per scan, one Relaxed add per entry) is measured in T8. Part 0: every T3
+  finding fixed except three dismissed with evidence: R3-aggregate-completed (an aggregate gives exactly one row, after
+  its input ended: consistent with PE13, pinned in ac_pe8), R3-single-input-key-union-reroute (a one-input `key_union`
+  fails at prepare with `invalid_arity`, pinned by `pe4_a_key_union_of_one_scan_is_not_a_plan`),
+  R3-pe10-wait-not-interrupted (PE10 refers to CU14/AC-CU17: the call fails when the sample is released, asserted at
+  400 ms or more). Tests: `crates/krummi-query/tests/usage.rs` (AC-PE14, AC-PE19, PE21 identity), Part 0 tests in
+  `tree.rs` (RED observed), `estimate_tests.rs`, `explain.rs`, `plan_execution.rs`, `random_plans.rs`. Usage tests were
+  written after the code (no RED). Guides: `queries.md` *Usage counters*, `transactions.md` *Transaction identity*.
+  Worker checks: fmt, clippy, `cargo test --workspace` (1630 passed), with `test-hooks` (1099 passed); parent spot check:
+  `usage` 6 passed.
 

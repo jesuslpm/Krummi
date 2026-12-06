@@ -444,6 +444,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Transaction identity
+
+`id()` gives a transaction's identity, read or write: a number unique among the transactions of one opening of the
+store, with no order promised. Two transactions open at once, or one after another, never share it; after the store is
+closed and opened again, numbers may repeat.
+
+```rust
+use krummi::{Store, StoreOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let (a, b) = (store.read()?, store.read()?);
+    assert_ne!(a.id(), b.id());
+    let write = store.write()?;
+    assert!(write.id() != a.id() && write.id() != b.id());
+    Ok(())
+}
+```
+
 ## Rules and limits at a glance
 
 | Rule | Behavior |
@@ -454,6 +473,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Waiting limit | None with `write`; `write_with_timeout`: zero to 24 hours always accepted, `Duration::MAX` is misuse. |
 | Read transaction across threads | Yes (`Send` and `Sync`). |
 | Write transaction across threads | No; the compiler refuses it. |
+| Transaction identity | `id()`: unique among the transactions of one opening of the store, no order. |
 | Close with a transaction open | Does not compile. |
 | Drop a write without committing | Rolled back. |
 | Values read in a write | Live until the next operation that may change the transaction. |
