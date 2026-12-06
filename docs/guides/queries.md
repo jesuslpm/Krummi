@@ -565,7 +565,7 @@ functions and through queries.
 | `entries_written` | Entries written when the write commits: one inserted or deleted counts one, one whose key changes two, one whose value changes one; an unchanged entry none. Emptying a table counts every entry of its primary key and of its indexes. |
 
 - Only the application's reads and writes count. Krummi's own do not: sampling and estimating statistics, creating an
-  index, checking the store, and the `count(*)` that the table's row count answers.
+  index, and the `count(*)` that the table's row count answers.
 - Vector indexes have no counters.
 - They live in memory: they start at zero when the store opens, are not saved and are never reset. Subtract two
   copies to measure a period.
@@ -599,6 +599,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(after.rows.inserted, 5);
     assert_eq!(after.primary_key.seeks - before.primary_key.seeks, 2);
     assert_eq!(after.primary_key.entries_read - before.primary_key.entries_read, 4);
+    Ok(())
+}
+```
+
+## Execution sink
+
+A store can give each execution's record to a sink, a function the application passes when it opens the store, in
+`StoreOptions::execution_sink`. There is one per store. Krummi calls it once for each execution that passed the checks
+of executing, when the execution ends, on the thread that ends it, and from several threads at once:
+
+- a cursor that gives its end (`finished`), fails (`failed`, with its error), is cancelled (`cancelled`) or is dropped
+  before its end (`dropped`); a cursor gives one record, so dropping it after its end gives none;
+- the execution of an explanation with execution, whose record has the explanation's rows, rows examined and rows of
+  each operator.
+
+A call that fails before it returns a cursor, as a parameter without a value or a token already cancelled, gives no
+record. Without a sink, Krummi builds nothing: executing costs one check of the store.
+
+A record, `ExecutionRecord`, has:
+
+| Member | What it is |
+|---|---|
+| `statement` | The query or the plan, as it was prepared. |
+| `plan` | The plan it executed: a plan statement's own, or the plan of the path a query took, as its explanation writes it. `krummi_query::write_plan` writes its `plan/1` document. |
+| `planned` | Whether the planner chose the path in this execution. False for a plan statement, a lookup by the whole primary key and the `count(*)` the row count answers. |
+| `origin` | `execute` or `explain`; `bounded` and `compare`, with its role `r`, `q` or `c`, for the agents' calls. |
+| `transaction_id`, `sequence` | The identity of its transaction (`id()`) and its number among that transaction's executions, from 1. |
+| `args` | The values of its parameters. |
+| `outcome` | `finished`, `failed` with its error, `cancelled` or `dropped`. |
+| `started_at`, `duration_us` | The wall-clock instant of the call, and the time from the call to the end. |
+| `cpu_us`, `pages` | The CPU time and the logical pages of the thread from the call to the end. |
+| `rows`, `rows_examined` | The rows it gave and the rows it examined. |
+| `memory_bytes`, `spill_bytes` | The most memory it kept at once, and what it wrote to disk. |
+| `nodes` | For each operator of `plan`, in preorder: its pointer (`/root/input`), its estimated rows with the execution's values, the rows it gave and whether it gave all it had to (`completed`). |
+
+The sink returns nothing and the execution waits for it, so it should be quick: copy what it needs and send it
+elsewhere. It may read the usage counters. A panic in it loses that record and does not change the execution's
+result.
+
+```rust
+use std::sync::{Arc, Mutex};
+
+use krummi::table::value::ColumnType;
+use krummi::{Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::{ExecuteOptions, ExecutionSink};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    let sink = ExecutionSink::new(move |record| {
+        let what = (record.origin.name(), record.outcome.name(), record.sequence, record.rows);
+        kept.lock().unwrap().push((what, krummi_query::write_plan(&record.plan)));
+    });
+    let options = StoreOptions { execution_sink: Some(sink), ..StoreOptions::default() };
+    let store = Store::open_temporary(&options)?;
+    let mut write = store.write()?;
+    let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
+    write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    write.commit()?;
+
+    let read = store.read()?;
+    let statement = krummi_query::prepare(&read, r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#)?;
+    let mut cursor = statement.execute(&read, &statement.args(), &ExecuteOptions::default())?;
+    while cursor.next()?.is_some() {}
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].0, ("execute", "finished", 1, 0));
+    assert!(seen[0].1.starts_with(r#"{"krummi":"plan/1","#));
     Ok(())
 }
 ```

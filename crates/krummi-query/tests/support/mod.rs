@@ -18,7 +18,12 @@ pub fn s(text: &str) -> Value<'static> {
 /// A temporary store with the table `t (id i64 key, n i32, name string)` and `rows` rows: `n` is `id % 10`, and
 /// `name` is null when `id` is a multiple of 7.
 pub fn numbers(rows: i64) -> Store {
-    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    numbers_with(rows, &StoreOptions::default())
+}
+
+/// [`numbers`] in a temporary store opened with `options`.
+pub fn numbers_with(rows: i64, options: &StoreOptions) -> Store {
+    let store = Store::open_temporary(options).unwrap();
     let mut write = store.write().unwrap();
     let schema = Schema::new(
         vec![

@@ -44,7 +44,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T2b | S3 (PE4 for key sets), T2 review findings | delegated (writer, context backstop) | done | see L8 |
 | T3 | S4, S5, T2b review findings | delegated (writer, context backstop) | done | see L10 |
 | T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | done | see L12 |
-| T5 | S9 | delegated (writer, context backstop) | pending | |
+| T5 | S9 | delegated (writer, context backstop) | done | see L14 |
 | T6 | S6, S7 | delegated (writer, context backstop) | pending | |
 | T7 | S10, S12 | delegated (writer, context backstop) | pending | |
 | T8 | S11 | inline (runner) | pending | |
@@ -170,4 +170,29 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - T4a f3876941..268b2311 (8c14c72a..), lenses reliability, readability, resilience: approved, lineage review-fac36b43ed005bb2, acknowledged. Pending for T5: resilience WARNING R4-measure-pairing-panic (the path pairing `expect`/`assert_eq` panics after the execution ran: return an error or a debug-only check); readability WARNING R2-001 (`Estimate.cost` is the start cost for an interval but the whole cost for an operator); SUGGESTION R2-002 (`Statement::explain` still derives its own values: use `call.values()`); SUGGESTION R2-003 (`&NODE[..4]`: name the estimate members); reliability WARNING R3-without-values-unique-row-estimate-untested (the one-row shortcut change has no test); SUGGESTIONS R3-scan-covering-flip-untested, R3-window-non-u64-confidence (test a limit with offset past the input).
   - T4b c3853ac7 (268b2311..), four lenses: approved, lineage review-86022e3a6e1c40ea, acknowledged. Pending for T5: resilience WARNING R4-usage-counter-resurrection-leak and reliability WARNING R3-stale-snapshot-counter-resurrection (a read transaction with a snapshot older than a table or index drop re-creates its counters after `Usage::retire`: check whether `Store::usage` can show it, and fix the leak); readability WARNING R2-overlapping-counter-indices (tree and row counter constants share 0..3 through untyped `usize`); SUGGESTIONS R2-misleading-wrap-comment, R2-finished-tuple-alias, R2-duplicated-state-lookup. WARNING R3-missing-usage-tests: tests in 724dd4d8.
   - T4c 724dd4d8 (c3853ac7..), lenses reliability, readability: approved, lineage review-5564dea187c9606e, acknowledged. Pending for T5: reliability WARNING R3-bulk-load-index-entries-unasserted; SUGGESTIONS R3-upsert-update-path-untested, R3-doc-claims-unpinned (checking the store and vector indexes count nothing), R3-sequential-identity-unasserted, R2-saturation-doc-overstates, R2-absolute-entries-read-unexplained.
+- L14 (T5, worker): execution sink and records, plus the T4 review findings (Part 0). Sink
+  (`crates/krummi/src/query/record.rs`): `StoreOptions::execution_sink: Option<ExecutionSink>`
+  (`ExecutionSink::new(Fn(&ExecutionRecord) + Send + Sync)`), one per store, called on the thread that ends the execution:
+  at the cursor's end (`Finished`), on failure (`Failed`, or `Cancelled` when the error is a cancellation), when the
+  cursor is dropped before its end (`Dropped`, through `impl Drop for Cursor`), and after an explanation with execution.
+  No record for calls that fail the CU14 checks (no sequence number taken), for a cursor dropped while its thread panics,
+  or for the test-hook executions. A panicking sink is contained (`catch_unwind`): the record is lost, the result
+  unchanged. `ExecutionRecord` members: `statement` (query or plan), `plan` (the path taken, through `plan_of`),
+  `planned`, `origin` (`Execute`, `Explain`, `Bounded`, `Compare(Role)`), `transaction_id`, `sequence` (from 1), `args`,
+  `outcome`, `started_at`, `duration_us`, `cpu_us`, `pages`, `rows`, `rows_examined`, `memory_bytes`, `spill_bytes`, and
+  `nodes` (`node`, `est_rows`, `rows`, `completed`). No document kind (the PRD gives records none); new public
+  `krummi_query::write_plan`. Without a sink: one `Option` check at the start and at the cursor's end or drop, no lock, no
+  allocation. Decisions: `planned` is true only when the query's planner chose the path in this execution (false for
+  plans, primary-key lookups and the row-count `count(*)`); estimates are computed when the execution ends with its
+  values (`est_rows` `None` if that fails); `pages` and `cpu_us` are the thread's deltas from the call (`Cursor` is
+  `!Send`); the sequence is taken when CU14 passes or when an explanation's execution starts. Part 0: every L13 finding
+  fixed; the counter resurrection was a memory leak, not a visible bug (`Store::usage` lists only the live catalog and
+  identities are never reused), fixed with tombstones of retired identities (8 bytes each until the store closes; RED
+  observed: `a_deleted_table_stays_retired_for_a_reader_that_still_sees_it`, `..._removed_index_...`); measure pairing
+  returns misuse instead of panicking; typed counter indices; `IntervalEstimate { start_cost }`; "checking the store"
+  dropped from the guide (no public API checks the store). Tests: `crates/krummi-query/tests/records.rs` (AC-PE15
+  without bounded and compare, which are T6; AC-PE8 dropped cursor; AC-PE19 four threads with a spilling sort), Part 0
+  tests in `explain.rs` and `usage.rs`. Records tests were written after the code. Worker checks: fmt, clippy,
+  `cargo test --workspace` (1645 passed), `cargo test -p krummi --features test-hooks` (905 passed); parent spot check:
+  `records` 7 passed.
 

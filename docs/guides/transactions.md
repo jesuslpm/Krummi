@@ -448,7 +448,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `id()` gives a transaction's identity, read or write: a number unique among the transactions of one opening of the
 store, with no order promised. Two transactions open at once, or one after another, never share it; after the store is
-closed and opened again, numbers may repeat.
+closed and opened again, numbers may repeat. The records of a store's execution sink carry the identity of the
+transaction each execution ran in (`transaction_id`; see the queries guide, *Execution sink*).
 
 ```rust
 use krummi::{Store, StoreOptions};
