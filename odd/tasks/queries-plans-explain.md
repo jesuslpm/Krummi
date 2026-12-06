@@ -277,4 +277,16 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   the re-export is `#[cfg(test)]` and used by `comparison.rs` tests; R2-plan-version-literal kept: unreachable, commented),
   lenses reliability, readability: approved, lineage review-d9c2dc79e896118a, acknowledged; its notes kept
   (R2-dup-boundary-predicate, R2-plans-index-comment, R3-1: the stricter rebase is what the reader guarantees).
+- L21 (Codex cross review, T9): range `6385e995..e27adee1`. Round 1 `docs/reviews/queries-plans-explain/2026-12-06-code.md`:
+  findings R1–R6 (sorted-row reservations outliving their branch; comparison copying before admission; explained
+  execution failing with `in_list` 0; explained errors at `/plan` paths; a fulfilled inner limit reported incomplete;
+  no record for a cursor dropped while unwinding), all fixed test-first by a delegated writer (de54d082, 36f37ca3,
+  7aae7f00, 59db8ded; RDD approved, lineage review-39db9be8e2818266). Round 2 `...-code-02.md`: R3, R4, R6 verified;
+  R1 (top-k final cut), R2 (covering-index `ci` text copied to measure it) and R5 (unstarted zero quotas completed)
+  still open, fixed in 976c43b9 and 43714a59 (RDD approved, lineage review-cfa8612f10b97fd9). Round 3 `...-code-03.md`:
+  approved, no finding open. Product question Q1 (`in_list` 0 and replaying the plan of an explained full scan):
+  decided by the agent (the user asked for no questions) to keep PE6/PE8 literal, documented in the guide (ab05443e),
+  listed for the user in the closing report. Resolutions: `docs/reviews/queries-plans-explain/2026-12-06-code-resolutions.md`.
+  Since the measured commit 1146bea3 only the query module changed (`git diff --stat 1146bea3 HEAD -- crates/`), so
+  W23–W32 stand and W33–W35 and the plan comparison are measured again on the final code.
 
