@@ -6,6 +6,7 @@
 mod checked;
 #[cfg(feature = "test-hooks")]
 mod counting;
+mod cpu;
 mod error;
 pub mod format;
 mod journal;
@@ -21,6 +22,7 @@ mod temp;
 mod transfer;
 
 pub use checked::{CHECKED_SLOTS, set_remember_checked};
+pub use cpu::thread_cpu_time;
 pub use error::{
     ColumnRead, Error, ErrorKind, JsonCause, JsonFault, Result, SchemaDifference, SchemaRule,
     SizeSubject, TreeKind, ValueRule,

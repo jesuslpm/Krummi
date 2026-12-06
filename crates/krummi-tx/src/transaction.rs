@@ -24,6 +24,25 @@ use crate::{
     meta_is_blank, slot_offset,
 };
 
+thread_local! {
+    /// The logical pages, value runs and meta slots that transactions read on this thread, in the cache or from the
+    /// disk ([`thread_pages_read`]).
+    static THREAD_PAGES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many logical pages, value runs and meta slots the transactions of this thread have read since it started, in
+/// the cache or from the disk: what a query's explanation counts as its `pages` (PE11 of the plans and explain PRD), the
+/// difference across an execution that runs on one thread. It only grows, and wraps past `u64::MAX`.
+pub fn thread_pages_read() -> u64 {
+    THREAD_PAGES_READ.with(std::cell::Cell::get)
+}
+
+/// Counts one logical read on this thread ([`thread_pages_read`]).
+#[inline]
+fn count_thread_read() {
+    THREAD_PAGES_READ.with(|count| count.set(count.get().wrapping_add(1)));
+}
+
 /// A read transaction: a snapshot of the store as it was when it opened (T2). It can be sent to and shared
 /// between threads (T6); it ends when it is dropped.
 pub struct ReadTransaction<'e> {
@@ -54,7 +73,9 @@ impl<'e> ReadTransaction<'e> {
         self.pages_read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[inline]
     fn count_read(&self) {
+        count_thread_read();
         #[cfg(feature = "test-hooks")]
         self.pages_read
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1042,7 +1063,9 @@ impl<'e> WriteTransaction<'e> {
         self.pages_read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[inline]
     fn count_read(&self) {
+        count_thread_read();
         #[cfg(feature = "test-hooks")]
         self.pages_read
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

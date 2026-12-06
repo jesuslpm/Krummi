@@ -160,7 +160,7 @@ impl<'t> Sorter<'t> {
         {
             let before = self.memory;
             self.cut(keep, control)?;
-            control.release((before - self.memory) as u64);
+            control.release_at((before - self.memory) as u64, &self.path);
         }
         Ok(())
     }
@@ -210,6 +210,7 @@ impl<'t> Sorter<'t> {
     /// Counts `bytes` more written to disk: past the spill budget fails.
     fn count_spilled(&mut self, bytes: u64, control: &mut Control) -> Result<()> {
         self.spilled += bytes;
+        control.spilled(bytes, &self.path);
         if self.spilled > self.budgets.spill_bytes {
             control.check()?;
             return Err(exceeded(
@@ -231,7 +232,7 @@ impl<'t> Sorter<'t> {
         let keep = usize::try_from(self.keep).unwrap_or(usize::MAX);
         let before = self.memory;
         self.cut(keep.min(self.rows.len()), control)?;
-        control.release((before - self.memory) as u64);
+        control.release_at((before - self.memory) as u64, &self.path);
         let folder = self
             .spill
             .as_ref()
@@ -257,7 +258,7 @@ impl<'t> Sorter<'t> {
             self.count_spilled(written, control)?;
         }
         self.runs.push(writer.finish()?);
-        control.release(self.memory as u64);
+        control.release_at(self.memory as u64, &self.path);
         self.memory = 0;
         Ok(())
     }

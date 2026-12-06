@@ -22,6 +22,7 @@ use super::bind::{BoundAggregate, Pred, ResultColumn};
 use super::compare::{ColumnKind, compare, float, integer};
 use super::exact::{DecimalSum, ExactSum};
 use super::limits::{CancelToken, ExecutionBudgets, exceeded, names};
+use super::metrics::Meter;
 use super::model::{AggregateFn, CmpOp};
 
 /// The value of a parameter in an execution: a scalar, or the list of an `in` (`None` when the list is null), sorted
@@ -49,6 +50,9 @@ pub(crate) struct Control {
     /// The memory the execution keeps for its sort, union or intersection (CU16), shared with the operators that give
     /// theirs back when they are dropped ([`Held`]).
     memory: Rc<Cell<u64>>,
+    /// The measures of an explained execution, by operator (PE11 of the plans and explain PRD); `None` in an ordinary
+    /// one, which measures nothing.
+    pub(crate) meter: Option<Box<Meter>>,
     /// The rows its sort moved, for the test hooks.
     #[cfg(feature = "test-hooks")]
     sorted: u64,
@@ -72,6 +76,7 @@ impl Control {
             scan_path,
             budgets,
             memory: Rc::default(),
+            meter: None,
             #[cfg(feature = "test-hooks")]
             sorted: testing::started(),
         }
@@ -87,6 +92,9 @@ impl Control {
     pub(crate) fn reserve_at(&mut self, bytes: u64, path: &str) -> Result<()> {
         let memory = self.memory.get().saturating_add(bytes);
         self.memory.set(memory);
+        if let Some(meter) = &mut self.meter {
+            meter.reserved(bytes, path, memory);
+        }
         if memory > self.budgets.memory_bytes {
             self.check()?;
             return Err(exceeded(
@@ -103,9 +111,26 @@ impl Control {
         self.memory.get()
     }
 
-    /// Gives back `bytes` of the memory kept.
+    /// Gives back `bytes` of the memory kept at the scan's path, as [`reserve`](Self::reserve) kept it.
     pub(crate) fn release(&mut self, bytes: u64) {
+        let path = Arc::clone(&self.scan_path);
+        self.release_at(bytes, &path);
+    }
+
+    /// Gives back `bytes` of the memory kept for the work of the node at `path`.
+    pub(crate) fn release_at(&mut self, bytes: u64, path: &str) {
         self.memory.set(self.memory.get().saturating_sub(bytes));
+        if let Some(meter) = &mut self.meter {
+            meter.released(bytes, path);
+        }
+    }
+
+    /// `bytes` written to disk for the work of the node at `path`, which only an explained execution counts here: the
+    /// spill budget is its operator's.
+    pub(crate) fn spilled(&mut self, bytes: u64, path: &str) {
+        if let Some(meter) = &mut self.meter {
+            meter.spilled(bytes, path);
+        }
     }
 
     /// An empty account of memory for an operator, which gives back what it holds when it is dropped.
@@ -230,11 +255,11 @@ impl Held {
         control.reserve_at(bytes, path)
     }
 
-    /// Gives back `bytes` of those it holds.
-    pub(crate) fn release(&mut self, control: &mut Control, bytes: u64) {
+    /// Gives back `bytes` of those it holds for the work of the node at `path`.
+    pub(crate) fn release(&mut self, control: &mut Control, bytes: u64, path: &str) {
         let bytes = bytes.min(self.bytes);
         self.bytes -= bytes;
-        control.release(bytes);
+        control.release_at(bytes, path);
     }
 }
 

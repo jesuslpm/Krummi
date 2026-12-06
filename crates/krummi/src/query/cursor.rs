@@ -63,6 +63,21 @@ enum Stage<'t> {
     Failed,
 }
 
+/// What the stages of a cursor did, for an explained execution (PE11, PE13 of the plans and explain PRD): counted where
+/// its stages change, never for each row of a stream.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Tally {
+    /// The rows that passed the filter: those the stream skipped or gave, those the sort or the aggregates took, or the
+    /// rows a lookup found.
+    pub passed: u64,
+    /// Whether the stages read their source, or their keys, to the end.
+    pub ended: bool,
+    /// The rows the sort gave, those its offset skipped among them, once it sorted.
+    pub sorted: Option<u64>,
+    /// The rows the cursor gave.
+    pub returned: u64,
+}
+
 /// A cursor over the rows of an execution (CU15; CF1, CF2 of the one-row cursor PRD): it borrows its transaction and
 /// lends its rows one at a time, each until its next read. A read without a row is the end, and every read after the
 /// end is the end again. A failed read lends no row, and every read after a failure or a cancellation fails with
@@ -88,6 +103,9 @@ pub struct Cursor<'t> {
     map: Arc<[usize]>,
     /// The table, which the lookups use; dropped after the stages, which borrow it.
     table: Rc<dyn TableAccess<'t> + 't>,
+    /// The skip and the count of the rows its stages give, as they started.
+    window: (u64, u64),
+    tally: Tally,
 }
 
 /// Where an execution's rows come from.
@@ -153,6 +171,7 @@ impl<'t> Cursor<'t> {
     pub(crate) fn new(exec: Execution<'t>, table: Rc<dyn TableAccess<'t> + 't>) -> Cursor<'t> {
         let bound = exec.bound;
         let kinds = Arc::clone(&bound.kinds);
+        let mut window = (0, u64::MAX);
         let (stage, map) = match &bound.output {
             BoundOutput::Aggregate(aggregates) => (
                 Stage::ToAggregate {
@@ -173,6 +192,7 @@ impl<'t> Cursor<'t> {
                 };
                 let skip = value(offset).unwrap_or(0);
                 let remaining = value(count).unwrap_or(u64::MAX);
+                window = (skip, remaining);
                 // The projection maps the rows of both stages: a sort's rows are the source's, or rows read back from
                 // its spill, which hold their values at the same positions.
                 if sort.is_empty() || exec.ordered {
@@ -225,6 +245,43 @@ impl<'t> Cursor<'t> {
             current: RawRow::Vacant,
             map,
             table,
+            window,
+            tally: Tally::default(),
+        }
+    }
+
+    /// What its stages did so far (PE11, PE13).
+    pub(crate) fn tally(&mut self) -> Tally {
+        self.settle();
+        self.tally.clone()
+    }
+
+    /// The execution's control: its rows examined and, when explained, its meter.
+    pub(crate) fn control_mut(&mut self) -> &mut Control {
+        &mut self.control
+    }
+
+    /// Counts in the tally what the current stage did, from its window: the rows its stream, its lookups or its sort
+    /// gave and skipped.
+    fn settle(&mut self) {
+        let (skip0, count0) = self.window;
+        let gave =
+            |skip: u64, remaining: u64| ((skip0 - skip) + (count0 - remaining), count0 - remaining);
+        match &self.stage {
+            Stage::Stream {
+                skip, remaining, ..
+            }
+            | Stage::Keys {
+                skip, remaining, ..
+            } => (self.tally.passed, self.tally.returned) = gave(*skip, *remaining),
+            Stage::Sorted {
+                skip, remaining, ..
+            } => {
+                let (sorted, returned) = gave(*skip, *remaining);
+                self.tally.sorted = Some(sorted);
+                self.tally.returned = returned;
+            }
+            _ => {}
         }
     }
 
@@ -264,6 +321,7 @@ impl<'t> Cursor<'t> {
             })),
             Ok(false) => Ok(None),
             Err(error) => {
+                self.settle();
                 self.current = RawRow::Vacant;
                 self.stage = Stage::Failed;
                 Err(error)
@@ -319,6 +377,8 @@ impl<'t> Cursor<'t> {
             *remaining -= 1;
             return Ok(true);
         }
+        self.tally.ended = *remaining > 0;
+        self.settle();
         self.stage = Stage::Done;
         Ok(false)
     }
@@ -366,6 +426,8 @@ impl<'t> Cursor<'t> {
             self.current = RawRow::Table(row);
             return Ok(true);
         }
+        self.tally.ended = *remaining > 0;
+        self.settle();
         self.stage = Stage::Done;
         Ok(false)
     }
@@ -398,9 +460,11 @@ impl<'t> Cursor<'t> {
                     };
                     while let Some(row) = source.next(&mut self.control)? {
                         if passes(&self.columns, &row) {
+                            self.tally.passed += 1;
                             sorter.push(&self.columns, row, &mut self.control)?;
                         }
                     }
+                    self.tally.ended = true;
                     drop(source);
                     let rows = sorter.finish(&self.columns, &mut self.control)?;
                     self.stage = Stage::Sorted {
@@ -415,10 +479,12 @@ impl<'t> Cursor<'t> {
                     remaining,
                 } => loop {
                     if *remaining == 0 {
+                        self.settle();
                         self.stage = Stage::Done;
                         return Ok(false);
                     }
                     let Some(row) = rows.next().transpose()? else {
+                        self.settle();
                         self.stage = Stage::Done;
                         return Ok(false);
                     };
@@ -453,11 +519,13 @@ impl<'t> Cursor<'t> {
                                 if !passes(&self.columns, &row) {
                                     continue;
                                 }
+                                self.tally.passed += 1;
                                 for (acc, a) in accumulators.iter_mut().zip(aggregates) {
                                     let value = a.col.map(|at| self.columns.value(&row, at));
                                     acc.add(a, a.col.map(|at| &self.kinds[at]), value);
                                 }
                             }
+                            self.tally.ended = true;
                             accumulators
                                 .into_iter()
                                 .zip(aggregates)
@@ -471,6 +539,7 @@ impl<'t> Cursor<'t> {
                 Stage::Aggregated(row) => {
                     return Ok(match row.take() {
                         Some(row) => {
+                            self.tally.returned = 1;
                             self.current = RawRow::Aggregate(row);
                             true
                         }

@@ -19,9 +19,11 @@ use super::access::{QueryTx, TableAccess};
 use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
 use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
+use super::explain::{Admitted, Call, Explain, Explanation, explain_plan, explain_query};
 use super::limits::{
     ExecuteOptions, ExecutionBudgets, ExecutionLimits, PrepareLimits, QueryLimits, exceeded, names,
 };
+use super::metrics::measured;
 use super::model::{Expr, Output, ParamType, Query, ScalarType};
 use super::operators::Plan;
 use super::plan::{
@@ -412,14 +414,88 @@ impl Statement {
             .map(|(cursor, ..)| cursor)
     }
 
-    fn run<'t>(
-        &self,
-        tx: &'t dyn QueryTx,
-        args: &Args,
-        options: &ExecuteOptions,
-        forced: Option<usize>,
-        explain: bool,
-    ) -> Result<(Cursor<'t>, Vec<Considered>, Option<usize>)> {
+    /// Explains the statement in `tx` (PE9–PE13): the plan Krummi chooses for it, without values or with `args`, with
+    /// the estimates of each of its operators, and, explained with execution, what the execution and each operator
+    /// did. The call checks what [`execute`](Self::execute) checks that does not depend on executing: without values,
+    /// the statement and the catalog; with values, also the values and the budgets of the `in` lists and the points;
+    /// executed, also a token already cancelled. A failure fails the call without an explanation. Without execution
+    /// it waits for a sample without a limit (PE10); with execution, the wait counts in the execution's time and its
+    /// token cancels it, failing the call, and a failure of the execution once it started is in the explanation.
+    pub fn explain(&self, tx: &dyn QueryTx, how: Explain<'_>) -> Result<Explanation> {
+        let start = std::time::Instant::now();
+        match how.args() {
+            Some(args) => self.check_args(tx, args)?,
+            None if tx.store_id() != self.store => {
+                return Err(misuse(tx, "the statement is of another store"));
+            }
+            None => {}
+        }
+        let options = how.options();
+        let limits = options.map(|o| o.limits).unwrap_or_default();
+        let budgets = tx.queries().budgets(&limits)?;
+        let call = Call {
+            start,
+            budgets,
+            deadline: options.and_then(|_| budgets.deadline()),
+            cancel: options.and_then(|o| o.cancel.clone()),
+            planning: self.planning,
+            executed: options.is_some(),
+        };
+        let values = how.args().map(|a| &a.values[..]);
+        let cancelled_now = || {
+            options
+                .and_then(|o| o.cancel.as_ref())
+                .is_some_and(|c| c.is_cancelled())
+        };
+        match &self.kind {
+            Kind::Query {
+                query,
+                pinned,
+                compiled,
+            } => {
+                let (table, compiled) = self.compiled_for(tx, query, pinned, compiled)?;
+                let admitted = match values {
+                    Some(values) => Some((values, admit(&compiled.bound, values, budgets)?)),
+                    None => None,
+                };
+                if cancelled_now() {
+                    return Err(cancelled());
+                }
+                let mut normalized = super::bind::normalized(query);
+                normalized.bind = Some(super::model::Bind {
+                    table: pinned.0,
+                    columns: pinned.1.clone(),
+                    at: super::model::Place::default(),
+                });
+                explain_query(tx, table, &compiled, normalized, admitted, &call)
+            }
+            Kind::Plan(statement) => {
+                let (table, compiled) = statement.compiled_for(tx)?;
+                if let Some(values) = values {
+                    statement.check_nulls(values)?;
+                    compiled.admit(values, budgets)?;
+                }
+                if cancelled_now() {
+                    return Err(cancelled());
+                }
+                let schema = table.schema()?.into_owned();
+                let control = Control::new(
+                    call.deadline,
+                    budgets,
+                    call.cancel.clone(),
+                    compiled.bound.root.path.as_ref().into(),
+                );
+                let samples = tx.samples();
+                let plan = statement.plan.clone();
+                explain_plan(
+                    tx, table, &schema, plan, None, values, false, &call, samples, control,
+                )
+            }
+        }
+    }
+
+    /// Fails with misuse a call with values of another store or statement, or without a value for a parameter.
+    fn check_args(&self, tx: &dyn QueryTx, args: &Args) -> Result<()> {
         if tx.store_id() != self.store || args.store != self.store {
             return Err(misuse(
                 tx,
@@ -432,6 +508,18 @@ impl Statement {
         if args.values.iter().any(Option::is_none) {
             return Err(misuse(tx, "a parameter of the statement has no value"));
         }
+        Ok(())
+    }
+
+    fn run<'t>(
+        &self,
+        tx: &'t dyn QueryTx,
+        args: &Args,
+        options: &ExecuteOptions,
+        forced: Option<usize>,
+        explain: bool,
+    ) -> Result<(Cursor<'t>, Vec<Considered>, Option<usize>)> {
+        self.check_args(tx, args)?;
         let budgets = tx.queries().budgets(&options.limits)?;
         let (query, pinned, slot) = match &self.kind {
             Kind::Query {
@@ -449,52 +537,10 @@ impl Statement {
         let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx, query, pinned, slot)?;
         let bound = &compiled.bound;
-        let values = |p: usize| args.values[p].as_ref().expect("set");
-        if let BoundOutput::Rows { count, offset, .. } = &bound.output {
-            for p in [count, offset].into_iter().flatten() {
-                if matches!(values(*p), Arg::Scalar(Value::Null)) {
-                    return Err(QueryError::new(
-                        ErrorKind::InvalidValue,
-                        "count and offset cannot be null",
-                    )
-                    .at(bound.paths.limit.clone().unwrap_or_default())
-                    .found(Detail::Null)
-                    .into());
-                }
-            }
-        }
-        let mut lists = Vec::new();
-        if let Some(pred) = &bound.predicate {
-            in_lists(pred, &mut lists);
-        }
-        for (_, param, _, path) in &lists {
-            if let Arg::List(Some(list)) = values(*param)
-                && list.len() as u64 > budgets.in_list
-            {
-                return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
-            }
-        }
+        let (kept, in_values) = admit(bound, &args.values, budgets)?;
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }
-        // The list of each `in`, normalized for its own column (CU7).
-        let mut in_values = if bound.lists == 0 {
-            Vec::new()
-        } else {
-            vec![None; bound.lists]
-        };
-        for (col, param, slot, _) in &lists {
-            if let Arg::List(Some(list)) = values(*param) {
-                in_values[*slot] = Some(normalize_list(&bound.columns[*col].kind, list.clone()));
-            }
-        }
-        // The execution reads its lists in `in_values`.
-        let kept: Vec<Arg> = (0..args.values.len())
-            .map(|p| match values(p) {
-                Arg::Scalar(value) => Arg::Scalar(value.clone()),
-                Arg::List(_) => Arg::List(None),
-            })
-            .collect();
         let control = Control::new(
             deadline,
             budgets,
@@ -553,6 +599,56 @@ impl Statement {
     }
 }
 
+/// Admits the values of an execution of `bound` (CU14): fails a null `count` or `offset` (invalid value) and an `in`
+/// list longer than the budget (limit exceeded), and gives the scalars and each list normalized for its column (CU7)
+/// in its slot.
+fn admit(bound: &Bound, args: &[Option<Arg>], budgets: ExecutionBudgets) -> Result<Admitted> {
+    let values = |p: usize| args[p].as_ref().expect("set");
+    if let BoundOutput::Rows { count, offset, .. } = &bound.output {
+        for p in [count, offset].into_iter().flatten() {
+            if matches!(values(*p), Arg::Scalar(Value::Null)) {
+                return Err(QueryError::new(
+                    ErrorKind::InvalidValue,
+                    "count and offset cannot be null",
+                )
+                .at(bound.paths.limit.clone().unwrap_or_default())
+                .found(Detail::Null)
+                .into());
+            }
+        }
+    }
+    let mut lists = Vec::new();
+    if let Some(pred) = &bound.predicate {
+        in_lists(pred, &mut lists);
+    }
+    for (_, param, _, path) in &lists {
+        if let Arg::List(Some(list)) = values(*param)
+            && list.len() as u64 > budgets.in_list
+        {
+            return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
+        }
+    }
+    // The list of each `in`, normalized for its own column (CU7).
+    let mut in_values = if bound.lists == 0 {
+        Vec::new()
+    } else {
+        vec![None; bound.lists]
+    };
+    for (col, param, slot, _) in &lists {
+        if let Arg::List(Some(list)) = values(*param) {
+            in_values[*slot] = Some(normalize_list(&bound.columns[*col].kind, list.clone()));
+        }
+    }
+    // The execution reads its lists in `in_values`.
+    let kept: Vec<Arg> = (0..args.len())
+        .map(|p| match values(p) {
+            Arg::Scalar(value) => Arg::Scalar(value.clone()),
+            Arg::List(_) => Arg::List(None),
+        })
+        .collect();
+    Ok((kept, in_values))
+}
+
 /// An execution of a bound query, or of a plan lowered onto one, through the stages of its cursor: what is left once its
 /// values are admitted.
 pub(crate) struct Stages<'a> {
@@ -581,7 +677,7 @@ impl Stages<'_> {
             compiled,
             args,
             lists,
-            control,
+            mut control,
             row_count,
             lookup,
             planning,
@@ -593,11 +689,7 @@ impl Stages<'_> {
             None
         } else {
             let samples = tx.samples();
-            let mut planning = Planning {
-                work: 0,
-                budget: planning,
-                control: &control,
-            };
+            let mut planning = Planning::new(planning, &control);
             let chosen = choose(
                 &compiled.candidates,
                 bound,
@@ -639,6 +731,7 @@ impl Stages<'_> {
                     &compiled.rows,
                     tx.folder(),
                 );
+                let source = measured(source, &mut control, &bound.paths.scan);
                 (RowsFrom::Source(source), columns, ordered, filter)
             }
             (None, None) => (
@@ -971,6 +1064,21 @@ impl Args {
     pub fn clear(&mut self) {
         self.values.iter_mut().for_each(|v| *v = None);
     }
+
+    /// The value of the parameter `at`, if it is set: what an explanation writes in its `args` (PE9).
+    pub fn get(&self, at: usize) -> Option<ArgRef<'_>> {
+        self.values.get(at)?.as_ref().map(|arg| match arg {
+            Arg::Scalar(value) => ArgRef::Scalar(value),
+            Arg::List(list) => ArgRef::List(list.as_deref()),
+        })
+    }
+}
+
+/// The value of a parameter that [`Args`] holds: a scalar, or the elements of a list, `None` for a null list.
+#[derive(Debug, Clone, Copy)]
+pub enum ArgRef<'a> {
+    Scalar(&'a Value<'static>),
+    List(Option<&'a [Value<'static>]>),
 }
 
 fn arg_misuse(reason: &'static str) -> Error {
