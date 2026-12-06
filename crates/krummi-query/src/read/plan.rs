@@ -324,7 +324,7 @@ impl Reader<'_> {
         refs: &mut Refs,
         empty: bool,
     ) -> Option<Vec<ColumnRef>> {
-        let cols = self.names(node, path, refs, empty)?;
+        let cols = self.names(node, path, refs, empty, "named")?;
         refs.read.extend(cols.iter().cloned());
         Some(cols)
     }

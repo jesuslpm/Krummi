@@ -1032,16 +1032,18 @@ impl Reader<'_> {
     }
 
     fn columns(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<ColumnRef>> {
-        self.names(node, path, refs, false)
+        self.names(node, path, refs, false, "projected")
     }
 
-    /// A list of distinct column names; `empty` allows none.
+    /// A list of distinct column names; `empty` allows none, and `verb` says what a repeated name is
+    /// (`projected` in a query's `columns`).
     fn names(
         &mut self,
         node: &Node,
         path: &str,
         refs: &mut Refs,
         empty: bool,
+        verb: &str,
     ) -> Option<Vec<ColumnRef>> {
         let items = if empty {
             self.array(node, path)?
@@ -1058,9 +1060,9 @@ impl Reader<'_> {
                             col.at.order,
                             DocumentCode::DuplicateName,
                             &col.at.path,
-                            text("a column not named before"),
+                            text(&format!("a column not {verb} before")),
                             Some(Detail::Text(col.name.as_str().into())),
-                            format!("the column {} is named twice", col.name),
+                            format!("the column {} is {verb} twice", col.name),
                         );
                     }
                     out.push(col);
