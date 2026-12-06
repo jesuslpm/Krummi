@@ -48,7 +48,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T6 | S6, S7 | delegated (writer, context backstop) | done | see L16 |
 | T7 | S10, S12 | delegated (writer, context backstop) | done | see L18 |
 | T8 | S11 | inline (runner); fix delegated (writer, context backstop) | done | see L20, L22 |
-| T9 | closing: RDD of the last slice, Codex review, report | inline | pending | |
+| T9 | closing: RDD of the last slice, Codex review, report | inline | done | see L23 |
 
 ## Log
 
@@ -309,3 +309,10 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   Linux (`work/runner/20261206T214440.977Z-63e598d27ca6-run`, `sqlite.txt`) `consulta-lecturas` 2.83,
   `consulta-intervalos` 3.19, `consulta-intervalos-de-indice` 3.86, `intervalo-de-n-por-ts-descendente` 27.07; Windows
   with the bench power plan (`work/pe16w/sqlite.txt`) 5.70, 4.17, 10.28 and 64.73.
+- L23 (T9, closing): Codex round 4 on `281c496c..ea93b6fe` (the per-execution cost fix): approved, no finding open, Q1
+  still for the user (`docs/reviews/queries-plans-explain/2026-12-06-code-04.md`, recorded in the resolutions).
+  Final checks at 1cea3107: fmt and clippy clean, `cargo test --workspace` 1,688 passed, 0 failed, 38 ignored;
+  `cargo test -p krummi --features test-hooks` 906 passed. RDD of the last slice 63e598d2..1cea3107 (8a4c7366..),
+  lenses reliability, readability: approved, lineage review-fefcd5c0b5b59f69; SUGGESTIONs R2-stale-own-assert /
+  R3-own-count-pin (the unit test's last assertion pins the internal `own` value) kept as pending. Closing report:
+  [queries-plans-explain-report.md](queries-plans-explain-report.md).

@@ -8,3 +8,43 @@
 2026-12-06T07:50:39+00:00	mark	review	RDD T1d
 2026-12-06T07:56:02+00:00	mark	implement	T2
 2026-12-06T09:00:45+00:00	mark	review	RDD T2
+2026-12-06T09:06:26+00:00	mark	implement	T2b
+2026-12-06T09:51:08+00:00	mark	review	RDD T2b
+2026-12-06T09:53:53+00:00	mark	implement	T3
+2026-12-06T10:54:49+00:00	mark	review	RDD T3
+2026-12-06T11:02:12+00:00	mark	implement	T4
+2026-12-06T11:50:00+00:00	mark	review	RDD T4
+2026-12-06T11:53:32+00:00	mark	implement	T5
+2026-12-06T12:38:58+00:00	mark	review	RDD T5
+2026-12-06T12:42:09+00:00	mark	implement	T6
+2026-12-06T13:36:48+00:00	mark	review	RDD T6
+2026-12-06T13:52:53+00:00	mark	implement	T7
+2026-12-06T14:32:46+00:00	mark	review	RDD T7
+2026-12-06T14:52:49+00:00	mark	acceptance	T8 PE25 Linux
+2026-12-06T14:52:49+00:00	bg-start	acceptance	PE25 A/B Linux
+2026-12-06T14:55:55+00:00	bg-start	review	codex-R1
+2026-12-06T15:09:33+00:00	bg-end	review	codex-R1
+2026-12-06T15:48:40+00:00	mark	review	RDD Codex R1 fixes
+2026-12-06T15:50:25+00:00	bg-start	review	codex-R2
+2026-12-06T16:03:02+00:00	bg-end	review	codex-R2
+2026-12-06T16:22:06+00:00	bg-start	review	codex-R3
+2026-12-06T16:27:08+00:00	bg-end	review	codex-R3
+2026-12-06T16:31:04+00:00	bg-start	acceptance	PE25 A/B Windows
+2026-12-06T18:27:35+00:00	bg-end	acceptance	PE25 A/B Linux
+2026-12-06T18:27:56+00:00	mark	explore	T8
+2026-12-06T18:31:30+00:00	bg-end	acceptance	PE25 A/B Windows
+2026-12-06T18:32:15+00:00	mark	fix	T8
+2026-12-06T19:31:10+00:00	bg-start	acceptance	PE25 A/B Linux final
+2026-12-06T19:31:16+00:00	mark	review	T8
+2026-12-06T21:43:43+00:00	bg-end	acceptance	PE25 A/B Linux final
+2026-12-06T21:44:38+00:00	bg-start	acceptance	CU22 SQLite Linux
+2026-12-06T21:45:17+00:00	bg-start	acceptance	CU22 SQLite Windows
+2026-12-06T21:48:56+00:00	bg-end	acceptance	CU22 SQLite Linux
+2026-12-06T22:05:58+00:00	bg-end	acceptance	CU22 SQLite Windows
+2026-12-06T22:06:19+00:00	bg-start	review	codex-R4
+2026-12-06T22:10:45+00:00	bg-end	review	codex-R4
+2026-12-06T22:11:05+00:00	mark	checks	T9
+2026-12-06T22:27:54+00:00	end		
+2026-12-06T22:29:38+00:00	mark	review	T9
+2026-12-06T22:30:20+00:00	mark	close	T9
+2026-12-06T22:30:26+00:00	end		
