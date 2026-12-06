@@ -189,11 +189,8 @@ pub(crate) fn explain_query<'t>(
                 let lookup = (compiled.candidates)
                     .lookup(bound, &*table, kept, lists, call.planning)
                     .map_err(|e| control.store_error(e))?;
-                match lookup {
-                    Some(lookup) => Way::Candidate {
-                        at: lookup.at,
-                        used: Vec::new(),
-                    },
+                let chosen = match lookup {
+                    Some(_) => None,
                     None => {
                         let mut planning = Planning::new(call.planning, &control);
                         let (forced, considered) = (None, false);
@@ -210,12 +207,10 @@ pub(crate) fn explain_query<'t>(
                         .map_err(|e| control.store_error(e))?;
                         truncated = planning.truncated;
                         planned = true;
-                        Way::Candidate {
-                            at: chosen.at,
-                            used: chosen.ranges.iter().map(|r| r.used()).collect(),
-                        }
+                        Some(chosen)
                     }
-                }
+                };
+                Way::taken(lookup, chosen.as_ref())
             }
             None => blind_choice(compiled, &query, &schema, &*table, &control)?,
         }
@@ -321,9 +316,8 @@ pub(crate) fn explain_plan<'t>(
     }
     drop(control);
     // Its number among the transaction's executions, taken as it starts.
-    let sequence = (call.record.as_ref())
-        .filter(|_| call.how.options().is_some())
-        .map(|_| tx.next_execution());
+    // Only an explanation with execution keeps a record.
+    let sequence = call.record.as_ref().map(|_| tx.next_execution());
     let (execution, measures) = match call.how {
         Explain::Executed(args, _) => {
             let (execution, measures) = execute(tx, table, &compiled, &args.values, call);

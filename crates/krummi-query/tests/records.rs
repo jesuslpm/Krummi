@@ -1,6 +1,6 @@
 //! AC-PE15, the records of AC-PE19 and the dropped cursor of AC-PE8 (PE20, PE21 of the plans and explain PRD): the
 //! execution sink of a store and the record of each execution, built only with a sink; when an execution gives it, on
-//! which thread, and every member of it. The bounded executions and the comparisons are T6's.
+//! which thread, and every member of it, also for the bounded executions and the three executions of a comparison.
 
 mod support;
 
@@ -13,7 +13,7 @@ use krummi::table::value::{ColumnType, Value};
 use krummi::{Column, ErrorKind, Schema, Store, StoreOptions, TableMode};
 use krummi_query::{
     CancelToken, ExecuteOptions, ExecutionLimits, ExecutionRecord, ExecutionSink, Explain, Origin,
-    RecordNode, RecordedStatement, Statement,
+    RecordNode, RecordedStatement, Role, Statement,
 };
 use support::{numbers_with, rows, s};
 
@@ -32,7 +32,6 @@ struct Seen {
     error: Option<ErrorKind>,
     started_at: SystemTime,
     duration_us: u64,
-    cpu_us: u64,
     pages: u64,
     rows: u64,
     rows_examined: u64,
@@ -62,7 +61,6 @@ impl Seen {
             },
             started_at: record.started_at,
             duration_us: record.duration_us,
-            cpu_us: record.cpu_us,
             pages: record.pages,
             rows: record.rows,
             rows_examined: record.rows_examined,
@@ -109,8 +107,26 @@ fn by_n(read: &dyn QueryTx, n: i32) -> (Statement, krummi_query::Args) {
     (statement, args)
 }
 
+/// The execution document of [`BY_N`] with `n`.
+fn by_n_document(n: i32) -> String {
+    format!(r#"{{"krummi":"execution/1","statement":{BY_N},"args":[{n}]}}"#)
+}
+
 fn count(cursor: &mut krummi_query::Cursor<'_>) -> u64 {
     rows(cursor).len() as u64
+}
+
+/// Each operator of a record: its pointer, its rows and whether it completed.
+fn operators(record: &Seen) -> Vec<(String, u64, bool)> {
+    (record.nodes.iter())
+        .map(|n| (n.node.clone(), n.rows, n.completed))
+        .collect()
+}
+
+/// Whether `instant` is between `from` and now, with a second of slack each way for a wall clock that steps.
+fn around(instant: SystemTime, from: SystemTime) -> bool {
+    let slack = std::time::Duration::from_secs(1);
+    instant + slack >= from && instant <= SystemTime::now() + slack
 }
 
 #[test]
@@ -127,6 +143,9 @@ fn ac_pe15_without_a_sink_no_record_is_built() {
     krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
     let dropped = statement.execute(&read, &args, &options).unwrap();
     drop(dropped);
+    let by_three = by_n_document(3);
+    krummi_query::execute_bounded(&read, &by_three, 5, &options).unwrap();
+    krummi_query::compare(&read, &by_three, &by_three, &options).unwrap();
     assert_eq!(read.queries().records_built(), 0);
 
     // With a sink, each of those builds one.
@@ -220,12 +239,19 @@ fn ac_pe15_each_execution_gives_its_record_on_the_thread_that_ends_it() {
     let mut cursor = statement.execute(&read, &args, &cancelling).unwrap();
     assert!(cursor.next().unwrap().is_some());
     token.cancel();
-    let error = loop {
-        if let Err(error) = cursor.next() {
-            break error;
+    // The next read sees the cancellation; the loop ends at the end too, so that it cannot run forever.
+    let mut failed = None;
+    loop {
+        match cursor.next() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
         }
-    };
-    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    }
+    assert_eq!(failed.map(|e| e.kind()), Some(ErrorKind::Cancelled));
     drop(cursor);
     // Dropped before its end.
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
@@ -293,12 +319,7 @@ fn ac_pe15_an_explained_execution_records_what_its_explanation_shows() {
             (n.node.replacen("/plan", "", 1), m.rows, m.completed)
         })
         .collect();
-    let recorded = |r: &Seen| -> Vec<(String, u64, bool)> {
-        (r.nodes.iter())
-            .map(|n| (n.node.clone(), n.rows, n.completed))
-            .collect()
-    };
-    assert_eq!(recorded(record), shown);
+    assert_eq!(operators(record), shown);
     assert_eq!(record.plan, krummi_query::write_plan(&explained.plan));
 
     // The same query executed through its cursor records the same operators, rows and estimates.
@@ -307,7 +328,7 @@ fn ac_pe15_an_explained_execution_records_what_its_explanation_shows() {
     let got = taken(&seen);
     let executed = &got[0];
     assert_eq!((executed.origin, executed.sequence), (Origin::Execute, 2));
-    assert_eq!(recorded(executed), shown);
+    assert_eq!(operators(executed), shown);
     assert_eq!(executed.plan, record.plan);
     assert_eq!(executed.rows_examined, record.rows_examined);
     let estimated: Vec<Option<f64>> = (explained.diagnostics.nodes.iter())
@@ -387,16 +408,11 @@ fn ac_pe8_a_dropped_cursor_records_the_operators_that_did_not_reach_their_end() 
     let mut args = statement.args();
     args.set(0, Value::U64(10)).unwrap();
     let options = ExecuteOptions::default();
-    let completed = |r: &Seen| -> Vec<(String, u64, bool)> {
-        (r.nodes.iter())
-            .map(|n| (n.node.clone(), n.rows, n.completed))
-            .collect()
-    };
 
     // Read to its end, the limit finished and the scan it stopped did not.
     count(&mut statement.execute(&read, &args, &options).unwrap());
     let got = taken(&seen);
-    let ends = completed(&got[0]);
+    let ends = operators(&got[0]);
     assert_eq!(ends.len(), 2, "{ends:?}");
     assert_eq!(ends[0], ("/root".to_owned(), 10, true));
     assert!(!ends[1].2, "{ends:?}");
@@ -409,7 +425,7 @@ fn ac_pe8_a_dropped_cursor_records_the_operators_that_did_not_reach_their_end() 
     drop(cursor);
     let got = taken(&seen);
     assert_eq!(got[0].outcome, "dropped");
-    let ends = completed(&got[0]);
+    let ends = operators(&got[0]);
     assert_eq!(ends[0], ("/root".to_owned(), 3, false));
     assert!(!ends[1].2, "{ends:?}");
 
@@ -421,7 +437,7 @@ fn ac_pe8_a_dropped_cursor_records_the_operators_that_did_not_reach_their_end() 
     assert_eq!(rows(&mut cursor), [[Value::U64(2_000)]]);
     let got = taken(&seen);
     assert!(!got[0].planned);
-    let ends = completed(&got[0]);
+    let ends = operators(&got[0]);
     assert_eq!(ends[0], ("/root".to_owned(), 1, true), "{ends:?}");
     assert_eq!((ends[1].1, ends[1].2), (0, false), "{ends:?}");
 }
@@ -491,7 +507,7 @@ fn ac_pe19_executions_on_several_threads_each_give_a_whole_record() {
         );
         assert!(record.plan.contains(r#""op":"sort""#), "{}", record.plan);
         assert!(record.planned);
-        assert!(record.started_at >= started && record.started_at <= SystemTime::now());
+        assert!(around(record.started_at, started), "{record:?}");
         assert!(record.duration_us > 0 && record.pages > 0, "{record:?}");
         assert_eq!((record.rows, record.rows_examined), (6_000, 6_000));
         assert!(
@@ -505,7 +521,151 @@ fn ac_pe19_executions_on_several_threads_each_give_a_whole_record() {
                 .iter()
                 .all(|n| n.completed && n.est_rows.is_some())
         );
-        // CPU time is counted in ticks on Windows: a short execution may read 0.
-        let _ = record.cpu_us;
     }
+}
+
+#[test]
+fn ac_pe21_a_lookup_by_the_whole_primary_key_is_not_planned() {
+    let (sink, seen) = keeping();
+    let store = numbers_with(100, &with_sink(sink));
+    let read = store.read().unwrap();
+    let by_id = r#"{"krummi":"query/1","table":"t","params":[{"type":"i64"}],"root":{"op":"filter","predicate":{"op":"eq","col":"id","value":{"param":0}},"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, by_id).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I64(42)).unwrap();
+    let mut cursor = statement
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    assert_eq!(count(&mut cursor), 1);
+    let got = taken(&seen);
+    assert_eq!((got[0].outcome, got[0].planned), ("finished", false));
+    assert_eq!(operators(&got[0])[0], ("/root".to_owned(), 1, true));
+
+    // A cursor dropped while its thread unwinds from a panic gives no record.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut cursor = statement
+            .execute(&read, &args, &ExecuteOptions::default())
+            .unwrap();
+        assert!(cursor.next().unwrap().is_some());
+        panic!("a panic while the cursor lives");
+    }));
+    assert!(unwound.is_err());
+    assert!(taken(&seen).is_empty());
+}
+
+/// T5 review, R4-001 and R3-estimates-on-drop: the record's estimates never sample the statistics, which could read the
+/// whole table or wait for another sample, when the execution ends, also on a drop or a cancellation: an estimate that
+/// needs one is left out.
+#[test]
+fn ac_pe21_a_record_never_samples_statistics_when_its_execution_ends() {
+    let (sink, seen) = keeping();
+    let store = support::documents::plans_fixture_with(&with_sink(sink));
+    let read = store.read().unwrap();
+    let plan = support::documents::plan_doc(
+        &store,
+        &["country", "id", "status"],
+        &["ix_country"],
+        r#"[{"type":"string"}]"#,
+        r#"{"op":"index_scan","index":"ix_country","ranges":[{"eq":[{"param":0}]}],"dir":"forward","cols":["country","id"]}"#,
+    );
+    let statement = krummi_query::prepare(&read, &plan).unwrap();
+    let mut args = statement.args();
+    args.set(0, support::s("ES")).unwrap();
+    let samples = read.samples();
+    let mut cursor = statement
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    assert!(cursor.next().unwrap().is_some());
+    drop(cursor);
+    assert_eq!(read.samples(), samples, "the record sampled");
+    let got = taken(&seen);
+    assert_eq!(got[0].outcome, "dropped");
+    assert_eq!(got[0].nodes[0].est_rows, None, "{:?}", got[0]);
+}
+
+/// T5 review, R3-meter-only-scan-path: the memory and the spill of a recorded query count those of its sort, as its
+/// explanation with execution does.
+#[test]
+fn ac_pe21_a_spilling_sort_records_the_memory_and_spill_of_its_explanation() {
+    let (sink, seen) = keeping();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = padded(tmp.path(), &with_sink(sink), 3_000);
+    let read = store.read().unwrap();
+    let by_pad = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"sort","keys":[{"col":"pad","desc":true}],"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, by_pad).unwrap();
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(128 << 10),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let args = statement.args();
+    let explained = statement
+        .explain(&read, Explain::Executed(&args, &options))
+        .unwrap();
+    let execution = explained.diagnostics.execution.unwrap();
+    assert!(execution.spill_bytes > 0 && execution.memory_bytes > 0);
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    assert_eq!(count(&mut cursor), 3_000);
+    let got = taken(&seen);
+    let (explain, executed) = (&got[0], &got[1]);
+    assert_eq!(
+        (explain.memory_bytes, explain.spill_bytes),
+        (execution.memory_bytes, execution.spill_bytes)
+    );
+    assert_eq!(
+        (executed.memory_bytes, executed.spill_bytes),
+        (execution.memory_bytes, execution.spill_bytes),
+        "{executed:?}"
+    );
+}
+
+#[test]
+fn ac_pe15_bounded_executions_and_the_three_of_a_comparison_give_their_records() {
+    let (sink, seen) = keeping();
+    let store = numbers_with(100, &with_sink(sink));
+    let read = store.read().unwrap();
+    let options = ExecuteOptions::default();
+    let by_three = by_n_document(3);
+    // One stopped at its maximum, which says finished, and one read to its end.
+    krummi_query::execute_bounded(&read, &by_three, 4, &options).unwrap();
+    krummi_query::execute_bounded(&read, &by_three, 1_000, &options).unwrap();
+    let got = taken(&seen);
+    let summary: Vec<(Origin, &str, u64, u64)> = (got.iter())
+        .map(|r| (r.origin, r.outcome, r.sequence, r.rows))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Origin::Bounded, "finished", 1, 5),
+            (Origin::Bounded, "finished", 2, 10)
+        ]
+    );
+    assert!(
+        got.iter()
+            .all(|r| r.transaction_id == read.id() && r.arg0.is_some())
+    );
+
+    // A comparison: three records, of R, Q and C in this order, R's of its reference plan.
+    let result = krummi_query::compare(&read, &by_three, &by_three, &options).unwrap();
+    assert!(result.contains(r#""verdict":"admissible""#), "{result}");
+    let got = taken(&seen);
+    let summary: Vec<(Origin, &str, &str, u64, u64)> = (got.iter())
+        .map(|r| (r.origin, r.statement, r.outcome, r.sequence, r.rows))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Origin::Compare(Role::Reference), "plan", "finished", 3, 10),
+            (Origin::Compare(Role::Query), "query", "finished", 4, 10),
+            (Origin::Compare(Role::Candidate), "query", "finished", 5, 10),
+        ]
+    );
+    assert!(
+        got[0].plan.contains(r#""op":"table_scan""#),
+        "{}",
+        got[0].plan
+    );
+    assert!(got.iter().all(|r| r.transaction_id == read.id()));
 }

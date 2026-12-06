@@ -18,7 +18,7 @@ use super::model::{Aggregate, ColumnRef, Expr, Limit, Output, ParamRef, Place, Q
 use super::operators::{
     EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
 };
-use super::plan::{Access, Candidates, Keyed, Point};
+use super::plan::{Access, Candidates, Chosen, KeyLookup, Keyed, Point};
 
 /// The path an execution of a query reads, as its explanation writes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +28,24 @@ pub(crate) enum Way {
     /// The candidate at `at`; for each of its keyed paths, the columns of its prefix that the values fix, `None` for all
     /// of them.
     Candidate { at: usize, used: Vec<Option<usize>> },
+}
+
+impl Way {
+    /// The path a query with values takes: its lookup by the primary key, which needs no choice, or else the path the
+    /// planner chose, with the columns of each prefix its values fix.
+    pub(crate) fn taken(lookup: Option<&KeyLookup>, chosen: Option<&Chosen>) -> Way {
+        match (lookup, chosen) {
+            (Some(lookup), _) => Way::Candidate {
+                at: lookup.at,
+                used: Vec::new(),
+            },
+            (None, Some(chosen)) => Way::Candidate {
+                at: chosen.at,
+                used: chosen.ranges.iter().map(|r| r.used()).collect(),
+            },
+            (None, None) => unreachable!("a query with values takes a lookup or a chosen path"),
+        }
+    }
 }
 
 /// What a plan writes over its access path, from its root down.

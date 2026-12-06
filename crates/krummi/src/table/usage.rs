@@ -234,7 +234,8 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    /// Counts `n` rows of the counter `which`, which wrote no entry.
+    /// Counts `n` rows of the counter `which`; the entries they wrote count apart, in [`primary`](Self::primary) and
+    /// with [`index`](Self::index).
     pub(crate) fn rows(&mut self, which: Rows, n: u64) {
         self.rows[which.at()] += n;
     }

@@ -635,15 +635,11 @@ impl Statement {
             record: recording.is_some(),
         };
         let (mut cursor, considered, at, taken) = stages.run(tx, table)?;
-        if let (Some(recording), Some(schema), Some((way, planned, from))) =
-            (recording, schema, taken)
-        {
+        if let (Some(recording), Some(schema), Some(path)) = (recording, schema, taken) {
             let taken = Taken::Query {
                 query: Box::new(normalized_bound(query, pinned)),
                 compiled: Arc::clone(&compiled),
-                way,
-                planned,
-                from,
+                path,
             };
             cursor.attach(self.recorder(tx, recording, args, schema, budgets, taken));
         }
@@ -778,9 +774,15 @@ pub(crate) struct Stages<'a> {
     pub record: bool,
 }
 
-/// The path a recorded execution of a query took, as its explanation writes it; whether the planner chose it; and how
-/// its rows came.
-pub(crate) type TakenPath = (Way, bool, PlanRows);
+/// The path a recorded execution of a query took (PE21).
+pub(crate) struct TakenPath {
+    /// The path, as its explanation writes it.
+    pub way: Way,
+    /// Whether the planner chose it in this execution.
+    pub planned: bool,
+    /// How its rows came.
+    pub from: PlanRows,
+}
 
 /// What [`Stages::run`] gives: the cursor, the paths considered, the position of the one read, and the path taken.
 pub(crate) type StagesRun<'t> = (
@@ -833,6 +835,8 @@ impl Stages<'_> {
             if tx.samples() != samples {
                 control.check()?;
             }
+            // What planning read is not the execution's, as in its explanation, which plans before it executes (PE11).
+            control.pages_from = krummi_tx::thread_pages_read();
             Some(chosen)
         };
         let considered = chosen
@@ -840,23 +844,20 @@ impl Stages<'_> {
             .map(|c| std::mem::take(&mut c.considered))
             .unwrap_or_default();
         let at = lookup.map(|l| l.at).or(chosen.as_ref().map(|c| c.at));
-        let taken = record.then(|| match (&chosen, lookup) {
-            _ if row_count.is_some() => (Way::RowCount, false, PlanRows::RowCount),
-            (_, Some(lookup)) => {
-                let way = Way::Candidate {
-                    at: lookup.at,
-                    used: Vec::new(),
-                };
-                (way, false, PlanRows::Lookup)
-            }
-            (Some(chosen), None) => {
-                let way = Way::Candidate {
-                    at: chosen.at,
-                    used: chosen.ranges.iter().map(|r| r.used()).collect(),
-                };
-                (way, true, PlanRows::Source)
-            }
-            (None, None) => unreachable!("a path, a lookup or the row count"),
+        let taken = record.then(|| match row_count {
+            Some(_) => TakenPath {
+                way: Way::RowCount,
+                planned: false,
+                from: PlanRows::RowCount,
+            },
+            None => TakenPath {
+                way: Way::taken(lookup, chosen.as_ref()),
+                planned: lookup.is_none(),
+                from: match lookup {
+                    Some(_) => PlanRows::Lookup,
+                    None => PlanRows::Source,
+                },
+            },
         });
         let table_columns = || Columns::Table(Arc::clone(&compiled.rows));
         let (rows, columns, ordered, filter) = match (lookup, chosen) {

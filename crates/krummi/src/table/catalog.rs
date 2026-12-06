@@ -532,8 +532,9 @@ impl<'s> WriteTransaction<'s> {
         Ok(self.live_table(table)?.schema.clone())
     }
 
-    /// The state of the table of `table`, a live handle of this transaction.
-    pub(super) fn joined_state(&mut self, table: &WriteTable<'_>) -> &mut TableState {
+    /// The state of the table of `table`, a live handle of this transaction, to change: [`live_table`](Self::live_table)
+    /// without its check of the handle, which the caller made.
+    pub(super) fn live_table_mut(&mut self, table: &WriteTable<'_>) -> &mut TableState {
         (self.tables.get_mut().get_mut(table.id)).expect("a live handle")
     }
 

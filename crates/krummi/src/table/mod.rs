@@ -56,7 +56,9 @@ pub use catalog::{ReadTable, TableMode, WriteTable};
 pub use collation::Collation;
 pub use distance::VectorMetric;
 pub use estimate::{Condition, Estimate};
-pub(crate) use estimate::{OwnStatistics, PrivateStatistics, Retired, StatsMemory};
+pub(crate) use estimate::{
+    OwnStatistics, PrivateStatistics, Retired, StatsMemory, without_sampling,
+};
 pub use filter::FilterCondition;
 pub use index::{
     IndexDefinition, IndexKey, IndexMode, SchemaIndex, SchemaIndexColumn, SchemaIndexKey,

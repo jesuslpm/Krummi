@@ -583,6 +583,7 @@ impl PlanStatement {
         let taken = match record {
             true => {
                 let taken = Taken::Plan {
+                    plan: Arc::clone(&self.plan),
                     compiled: Arc::clone(&compiled),
                     prefix: self.prefix.clone(),
                     from: compiled.rows_from(&lists),

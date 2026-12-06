@@ -33,8 +33,9 @@ use super::metrics::{Meter, input_path};
 use super::model::Query;
 use super::operators::Plan;
 use super::plan_exec::{CompiledPlan, PlanRows};
-use super::plan_of::{Way, plan_of};
-use super::statement::{Args, Compiled};
+use super::plan_of::plan_of;
+use super::statement::{Args, Compiled, TakenPath};
+use crate::table::without_sampling;
 
 /// The function a store calls with the record of each execution (PE20): it returns nothing, and what it takes, the
 /// execution takes. It may read the store's usage counters. A panic in it does not change the execution's result nor
@@ -279,16 +280,15 @@ impl Recording {
 
 /// The route an execution took, which its record's plan and operators come from.
 pub(crate) enum Taken {
-    /// A query's stages: `query` normalized with its `bind`, compiled as `compiled`, over the path `way`.
+    /// A query's stages: `query` normalized with its `bind`, compiled as `compiled`, over the path it took.
     Query {
         query: Box<Query>,
         compiled: Arc<Compiled>,
-        way: Way,
-        planned: bool,
-        from: PlanRows,
+        path: TakenPath,
     },
-    /// A plan statement's compiled plan, whose paths start with `prefix`.
+    /// A plan statement's plan, compiled as `compiled`, whose paths start with `prefix`.
     Plan {
+        plan: Arc<Plan>,
         compiled: Arc<CompiledPlan>,
         prefix: Box<str>,
         from: PlanRows,
@@ -317,14 +317,26 @@ pub(crate) struct Ended<'c, 't> {
 }
 
 impl Recorder {
-    /// Builds the record of an execution that ended with `outcome` and gives it to the sink.
+    /// Builds the record of an execution that ended with `outcome` and gives it to the sink. Building it writes the
+    /// plan and estimates its operators: a panic there loses the record, as a panic of the sink does, and goes no
+    /// further than here, also when the cursor's drop ends the execution (PE20).
     pub(crate) fn finish(self, outcome: Outcome<'_>, ended: Ended<'_, '_>) {
+        let sink = Arc::clone(&self.recording.sink);
+        let _lost = catch_unwind(AssertUnwindSafe(|| {
+            let record = self.record(outcome, ended);
+            sink.deliver(&record);
+        }));
+    }
+
+    /// The record of an execution that ended with `outcome`.
+    fn record<'o>(self, outcome: Outcome<'o>, ended: Ended<'_, '_>) -> ExecutionRecord<'o> {
         let total = self.recording.start.elapsed();
         let (pages, cpu_us) = self.recording.thread_work();
         let values = &self.args.values[..];
         let meter = ended.meter.as_deref();
         let (plan, nodes, planned) = match &self.taken {
             Taken::Plan {
+                plan,
                 compiled,
                 prefix,
                 from,
@@ -332,27 +344,19 @@ impl Recorder {
                 let estimates = self.estimates(&compiled.bound, &**ended.table);
                 let measures =
                     node_measures(&compiled.bound, meter, &ended.tally, *from, total, values);
-                let plan = match &self.statement {
-                    RecordedStatement::Plan(plan) => Arc::clone(plan),
-                    RecordedStatement::Query(_) => {
-                        unreachable!("a plan statement records its plan")
-                    }
-                };
-                (plan, nodes(estimates, measures, prefix), false)
+                (Arc::clone(plan), nodes(estimates, measures, prefix), false)
             }
             Taken::Query {
                 query,
                 compiled,
-                way,
-                planned,
-                from,
+                path,
             } => {
                 let plan = plan_of(
                     query,
                     &compiled.bound,
                     &self.schema,
                     &compiled.candidates,
-                    way,
+                    &path.way,
                 );
                 let nodes = match bind_plan(&plan, &self.schema, "") {
                     Ok(bound) => {
@@ -363,7 +367,7 @@ impl Recorder {
                             &bound,
                             meter.as_ref(),
                             &ended.tally,
-                            *from,
+                            path.from,
                             total,
                             values,
                         );
@@ -372,10 +376,10 @@ impl Recorder {
                     // The plan of a query's path binds to the schema the query was bound to (PE9).
                     Err(_) => Vec::new(),
                 };
-                (Arc::new(plan), nodes, *planned)
+                (Arc::new(plan), nodes, path.planned)
             }
         };
-        let record = ExecutionRecord {
+        ExecutionRecord {
             statement: self.statement.clone(),
             plan,
             planned,
@@ -390,21 +394,25 @@ impl Recorder {
             pages,
             rows: ended.tally.returned,
             rows_examined: ended.examined,
+            // The meter's totals count every operator's reservations and spill, the sort's and the key sets' included,
+            // whatever operators it knows by their paths.
             memory_bytes: meter.map_or(0, |m| m.peak),
             spill_bytes: meter.map_or(0, |m| m.spilled),
             nodes,
-        };
-        self.recording.sink.deliver(&record);
+        }
     }
 
-    /// The estimates of `plan`'s operators with the execution's values, `None` when they fail.
+    /// The estimates of `plan`'s operators with the execution's values, `None` when they fail or need a sample of
+    /// statistics: an execution that ends, also when its cursor is dropped or cancelled, never waits for a sample nor
+    /// reads the table to take one (PE20).
     fn estimates(
         &self,
         plan: &BoundPlan,
         table: &dyn TableAccess<'_>,
     ) -> Option<Vec<NodeEstimate>> {
         let control = Control::new(None, self.budgets, None, plan.root.path.as_ref().into());
-        estimate_plan(plan, &self.schema, table, Some(&self.args.values), &control).ok()
+        let values = Some(&self.args.values[..]);
+        without_sampling(|| estimate_plan(plan, &self.schema, table, values, &control)).ok()
     }
 }
 
@@ -478,11 +486,27 @@ pub(crate) fn deliver_explained(
     nodes: &[super::explain::NodeDiagnostics],
     execution: &super::explain::ExecutionDiagnostics,
 ) {
+    // A panic while it is built loses the record and goes no further, as one of the sink does (PE20).
+    let _lost = catch_unwind(AssertUnwindSafe(|| {
+        let record = explained_record(explaining, sequence, planned, plan, nodes, execution);
+        explaining.recording.sink.deliver(&record);
+    }));
+}
+
+/// The record of the execution of an explanation.
+fn explained_record<'e>(
+    explaining: &ExplainRecording,
+    sequence: u64,
+    planned: bool,
+    plan: &Plan,
+    nodes: &[super::explain::NodeDiagnostics],
+    execution: &'e super::explain::ExecutionDiagnostics,
+) -> ExecutionRecord<'e> {
     let outcome = execution
         .error
         .as_ref()
         .map_or(Outcome::Finished, Outcome::of);
-    let record = ExecutionRecord {
+    ExecutionRecord {
         statement: explaining.statement.clone(),
         plan: Arc::new(plan.clone()),
         planned,
@@ -516,6 +540,5 @@ pub(crate) fn deliver_explained(
                 }
             })
             .collect(),
-    };
-    explaining.recording.sink.deliver(&record);
+    }
 }

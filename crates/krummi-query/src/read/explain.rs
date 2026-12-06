@@ -30,6 +30,31 @@ const NODE_EXECUTED: &[&str] = &[
     "spill_bytes",
 ];
 
+// An entry with execution has the members of one without it first, in the same order (PE11).
+const _: () = {
+    let mut at = 0;
+    while at < NODE_ESTIMATED.len() {
+        assert!(const_eq(NODE_ESTIMATED[at], NODE_EXECUTED[at]));
+        at += 1;
+    }
+};
+
+/// Whether two texts are equal, in a constant.
+const fn const_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
 /// The members of `execution`, in Krummi's order.
 const EXECUTION: &[&str] = &[
     "outcome",

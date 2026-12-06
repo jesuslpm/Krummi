@@ -935,6 +935,36 @@ impl crate::Shared {
     }
 }
 
+thread_local! {
+    /// Whether this thread's estimates may sample: not while an execution's record is built ([`without_sampling`]).
+    static NO_SAMPLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the estimates of this thread unable to sample: one that needs a sample fails at once instead of
+/// reading the table or waiting for it (ST3). The record of an execution estimates its operators this way when the
+/// execution ends, so that recording it never blocks (PE20 of the plans and explain PRD).
+pub(crate) fn without_sampling<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_SAMPLING.with(|n| n.set(self.0));
+        }
+    }
+    let _restore = Restore(NO_SAMPLING.with(|n| n.replace(true)));
+    f()
+}
+
+/// Fails an estimate that would sample while [`without_sampling`] forbids it.
+fn sampling_allowed() -> Result<()> {
+    if NO_SAMPLING.with(std::cell::Cell::get) {
+        return Err(Error::Misuse {
+            folder: None,
+            reason: "an estimate that needs a sample of statistics while sampling is not allowed",
+        });
+    }
+    Ok(())
+}
+
 impl ReadTransaction<'_> {
     /// An estimate of how many rows of `table` meet `condition` (ST2). It uses the statistics of the column the
     /// store shares, stale or not; without any, or with those of fewer than 500 rows when the table has more than
@@ -1034,6 +1064,7 @@ impl ReadTransaction<'_> {
 
     /// Samples `table` for an estimate (ST3) and shares what it can (EC2, EC3).
     fn sample(&self, table: &ReadTable<'_>) -> Result<Built> {
+        sampling_allowed()?;
         let own = || (self.own_statistics.lock()).unwrap_or_else(PoisonError::into_inner);
         let room = self.store.reserve_own(&table.schema, &mut own())?;
         let sampled = (self.build_statistics(table, None))
@@ -1197,6 +1228,7 @@ impl WriteTransaction<'_> {
         schema: &TableSchema,
         stats: TableStats,
     ) -> Result<Built> {
+        sampling_allowed()?;
         let changed = self.live_table(table)?.changed_any();
         // Before any room is reserved, so that nothing fails between the reservation and keeping the sample.
         let count = self.row_count(table)?;

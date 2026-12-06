@@ -949,7 +949,12 @@ fn explained_route(store: &Store, query: &str, set: impl Fn(&mut Args)) -> Strin
 /// A store with `p (id i64 key, a i32, b i32, c i32)`, the indexes `ix_a (a)`, `ix_b (b)` and `ix_ab (a, b) include
 /// c`, and 20,000 rows, so that the planner prefers each keyed path where it is selective.
 fn paths_store() -> Store {
-    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    paths_store_with(&StoreOptions::default())
+}
+
+/// [`paths_store`] opened with `options`.
+fn paths_store_with(options: &StoreOptions) -> Store {
+    let store = Store::open_temporary(options).unwrap();
     let mut write = store.write().unwrap();
     let schema = Schema::new(
         vec![
@@ -1094,4 +1099,87 @@ fn the_plan_of_an_explanation_takes_the_route_of_its_query_on_each_path() {
         routes.iter().any(|r| r.contains("index ix_b")),
         "{routes:?}"
     );
+}
+
+/// The pointers of the operators of the plan `plan`, a `plan/1` document, in preorder, under `/plan`.
+fn preorder_pointers(plan: &str) -> Vec<String> {
+    fn walk(op: &Json, at: String, out: &mut Vec<String>) {
+        out.push(at.clone());
+        if let Some(input) = op.get("input") {
+            walk(input, format!("{at}/input"), out);
+        }
+        for (i, input) in (op
+            .get("inputs")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten())
+        .enumerate()
+        {
+            walk(input, format!("{at}/inputs/{i}"), out);
+        }
+    }
+    let plan: Json = serde_json::from_str(plan).unwrap();
+    let mut out = Vec::new();
+    walk(&plan["root"], "/plan/root".to_owned(), &mut out);
+    out
+}
+
+/// A query's union keeps the shape of its explanation (T5 review, R3-explain-union-extra-wrappers): one entry per
+/// operator of its plan, in preorder, with the scans under the key set measured as they read; the measures a recorded
+/// execution of the query takes for the inputs of its union do not reach the explanation. And the record of the same
+/// query executed through its cursor has the rows and completion of each operator its explanation shows (AC-PE15).
+#[test]
+fn a_union_explains_one_entry_per_operator_and_records_what_its_explanation_shows() {
+    use std::sync::Mutex;
+    type Operators = Vec<(String, u64, bool)>;
+    let seen: Arc<Mutex<Vec<Operators>>> = Arc::default();
+    let kept = Arc::clone(&seen);
+    let sink = krummi_query::ExecutionSink::new(move |record| {
+        let nodes = (record.nodes.iter())
+            .map(|n| (n.node.clone(), n.rows, n.completed))
+            .collect();
+        kept.lock().unwrap().push(nodes);
+    });
+    let store = paths_store_with(&StoreOptions {
+        execution_sink: Some(sink),
+        ..StoreOptions::default()
+    });
+    let read = store.read().unwrap();
+    let union = r#"{"krummi":"query/1","table":"p","params":[{"type":"i32"},{"type":"i32"}],"root":{"op":"filter","predicate":{"op":"or","args":[{"op":"eq","col":"a","value":{"param":0}},{"op":"eq","col":"b","value":{"param":1}}]},"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, union).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I32(5)).unwrap();
+    args.set(1, Value::I32(9)).unwrap();
+    let options = ExecuteOptions::default();
+    let explained = statement
+        .explain(&read, Explain::Executed(&args, &options))
+        .unwrap();
+    let plan = krummi_query::write_plan(&explained.plan);
+    assert!(plan.contains(r#""op":"key_union""#), "{plan}");
+    let pointers: Vec<&str> = explained
+        .diagnostics
+        .nodes
+        .iter()
+        .map(|n| n.node.as_str())
+        .collect();
+    assert_eq!(pointers, preorder_pointers(&plan), "{plan}");
+    let shown: Vec<(String, u64, bool)> = (explained.diagnostics.nodes.iter())
+        .map(|n| {
+            let m = n.measured.unwrap();
+            (n.node.replacen("/plan", "", 1), m.rows, m.completed)
+        })
+        .collect();
+    // The two scans under the key set read their entries: 20 rows of `a = 5` and 14 of `b = 9`, to their end.
+    let scans: Vec<(u64, bool)> = (shown.iter())
+        .filter(|(node, ..)| node.contains("/inputs/"))
+        .map(|(_, rows, completed)| (*rows, *completed))
+        .collect();
+    assert_eq!(scans, [(20, true), (14, true)], "{shown:?}");
+    let explained_record = seen.lock().unwrap().remove(0);
+    assert_eq!(explained_record, shown);
+
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    assert_eq!(rows(&mut cursor).len(), 34);
+    let executed = seen.lock().unwrap().remove(0);
+    assert_eq!(executed, shown);
 }

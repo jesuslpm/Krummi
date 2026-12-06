@@ -1467,14 +1467,14 @@ impl WriteTransaction<'_> {
     /// of `table`, each with its entry written in the primary key, once the transaction commits (PE18 of the plans and
     /// explain PRD).
     pub(super) fn count_rows(&mut self, table: &WriteTable<'_>, which: Rows, rows: u64) {
-        let pending = &mut self.joined_state(table).pending;
+        let pending = &mut self.live_table_mut(table).pending;
         pending.rows(which, rows);
         pending.primary += rows;
     }
 
     /// Counts `rows` rows of the counter `which` that wrote nothing.
     fn count_rows_unwritten(&mut self, table: &WriteTable<'_>, which: Rows, rows: u64) {
-        self.joined_state(table).pending.rows(which, rows);
+        self.live_table_mut(table).pending.rows(which, rows);
     }
 
     /// The row of `table` whose primary key is `key`, with this transaction's changes, or `None`, with the failures
