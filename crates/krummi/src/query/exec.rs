@@ -766,3 +766,27 @@ pub mod testing {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Memory;
+
+    /// The count kept before an operator shares it carries over to the shared cell, and what the operator gives back
+    /// through it is what the execution then reads.
+    #[test]
+    fn a_count_kept_before_it_is_shared_carries_over_to_the_shared_cell() {
+        let memory = Memory::default();
+        memory.cell().set(40);
+        let shared = memory.share();
+        assert_eq!(shared.get(), 40);
+        shared.set(shared.get() + 2);
+        assert_eq!(memory.cell().get(), 42);
+        memory.cell().set(memory.cell().get() - 42);
+        assert_eq!(memory.share().get(), 0);
+        assert_eq!(
+            memory.own.get(),
+            40,
+            "the own count is no longer used once shared"
+        );
+    }
+}
