@@ -204,7 +204,9 @@ intervals once, in the order of the entries in its `dir`, even when the interval
 past their memory as a query's sort does. An `aggregate` of `count` alone over a `table_scan` of the whole table counts
 its rows without reading them. A `key_lookup` that does not find the row of a key its input gave fails with damaged:
 in a snapshot, an index entry always has its row. A plan that has the shape of a query runs as that query would on the
-same path, with its speed.
+same path, with its speed: also a `key_lookup` over the `key_union` of two or more scans, or the `key_intersect` of two,
+each with one interval, under a query's filter, sort, limit, aggregates and projection, which reads its keys through the
+same key set a query's union or intersection spills to.
 
 An `execution/1.1` document can carry a plan as its `statement`; an `"execution/1"` one with a plan fails with
 `unsupported_version` at `/statement/krummi`. Krummi writes each document with the lowest version that has what it
@@ -394,7 +396,8 @@ and plans one of `ranges` (the intervals of all their scans: 10,000 by default, 
 `too_many_ranges`. In a plan, `nodes` counts its operators and expressions, and `depth` their nesting.
 Set them for the store in `StoreOptions::queries`, for one document with `prepare_with`, and for one execution in
 `ExecuteOptions::limits`; a budget above its hard maximum fails with invalid options naming it and its maximum. A sort
-past its memory spills to files of its own in the store's `krummi.sort` folder, which it removes when it ends; a
+past its memory spills to files of its own in the store's `krummi.sort` folder, which it removes when it ends, and so do
+the union of an `or` and the intersection of an `and`, which give the same rows in the same order as in memory; a
 temporary store, which cannot spill, fails with limit exceeded. A budget fails where it is passed: the row examined
 past it, or the memory or spill that would pass it. An execution notices its cancellation at every read of the cursor,
 and its deadline at the first read; both also every 1,024 rows it examines or its sort moves, so a long read, such as a

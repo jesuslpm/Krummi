@@ -6,18 +6,24 @@
 //! or an optional `limit` over an optional `sort`; then an optional `filter`; then a `table_scan`, an `index_scan`, or a
 //! `key_lookup` over an `index_scan`, with one interval. Its query is the conjunction of the interval's leaves and the
 //! filter's, its access path the interval's ([`Candidates::lowered`]). Explaining a query writes the inverse: the path
-//! it chose as a plan of this shape, which lowers onto the same path. Every other plan runs in the general executor
-//! ([`tree`](super::tree)).
+//! it chose as a plan of this shape, which lowers onto the same path.
+//!
+//! The same chain over a `key_lookup` of the key set of a query's union or intersection (a `key_union` of two or more
+//! scans, or a `key_intersect` of two, each with one interval) runs on the stages of its query too, over that
+//! `key_lookup` read as the general executor reads it: the key set a query's union and intersection spill to
+//! ([`KeySet`](super::keyset::KeySet)), which gives the keys in the ascending order PE3 fixes, and the lookup of their
+//! rows. Every other plan runs in the general executor ([`tree`](super::tree)).
 
 use std::sync::Arc;
 
 use crate::table::TableSchema;
 
-use super::bind::{Bound as BoundQuery, BoundColumn, BoundKey, BoundOutput, Pred};
+use super::bind::{Bound as BoundQuery, BoundAggregate, BoundColumn, BoundKey, BoundOutput, Pred};
 use super::bind_plan::{BoundEq, BoundNode, BoundOp, BoundPlan, BoundRange, BoundScan};
 use super::compare::ColumnKind;
 use super::model::{CmpOp, NodePaths};
 use super::plan::{Access, Candidates, Keyed, Point, entry_map, key_columns};
+use super::tree::Template;
 
 /// A slot of an execution's lists: the parameter whose list it holds and the kind it is normalized for (CU7).
 #[derive(Debug, Clone, PartialEq)]
@@ -224,15 +230,52 @@ fn interval(
     }
 }
 
-/// A plan lowered onto a query's stages: its query, its one candidate, and whether its aggregates are the `count(*)`
-/// of a whole `table_scan`, which the table's row count answers (PE8).
+/// A plan lowered onto a query's stages: its query, where its rows come from, and whether its aggregates are the
+/// `count(*)` of a whole `table_scan`, which the table's row count answers (PE8).
 #[derive(Debug)]
 pub(crate) struct Lowered {
     pub query: BoundQuery,
-    pub candidates: Candidates,
+    pub rows: LoweredRows,
     pub count_rows: bool,
-    /// The list slots of the plan: its filter's, then its interval's.
+    /// The list slots of the plan: its filter's, then its intervals'.
     pub slots: Vec<Slot>,
+}
+
+/// Where the rows of a lowered plan come from.
+#[derive(Debug)]
+pub(crate) enum LoweredRows {
+    /// A query's access path: its one candidate.
+    Path(Candidates),
+    /// The `key_lookup` of a key set, read by the general executor, and how `stages over` names it.
+    KeySet {
+        template: Template,
+        description: String,
+    },
+}
+
+/// How `stages over` names the key set `op`, when it is one a query's union or intersection reads: a `key_union` of two
+/// or more scans, or a `key_intersect` of two, each with one interval.
+fn key_set(op: &BoundOp) -> Option<String> {
+    let (name, inputs, between) = match &op.node {
+        BoundNode::KeyUnion { inputs, .. } => ("key union", inputs, ", "),
+        BoundNode::KeyIntersect { inputs, .. } if inputs.len() == 2 => {
+            ("key intersection", inputs, " and ")
+        }
+        _ => return None,
+    };
+    let scans = inputs
+        .iter()
+        .map(|input| {
+            let (name, scan) = match &input.node {
+                BoundNode::TableScan(scan) => ("primary key".to_owned(), scan),
+                BoundNode::IndexScan { index, scan, .. } => (format!("index {index}"), scan),
+                _ => return None,
+            };
+            let backward = if scan.backward { " backward" } else { "" };
+            (scan.ranges.len() == 1).then(|| format!("{name}{backward}"))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(format!("{name} of {}", scans.join(between)))
 }
 
 /// The table's position of each column `op` gives: lowered plans give only the table's columns.
@@ -338,6 +381,26 @@ pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
         filter = Some(remap(predicate, &table_positions(input)?));
         op = input;
     }
+    // A key set's lookup: its rows are the `key_lookup`'s, with nothing to filter but the filter's.
+    if let BoundNode::KeyLookup { input, .. } = &op.node
+        && let Some(description) = key_set(input)
+    {
+        paths.scan = op.path.to_string();
+        let template = Template::of(plan, op, schema);
+        let slots = template.slots.clone();
+        let rows = LoweredRows::KeySet {
+            template,
+            description,
+        };
+        let output = output(aggregates, sort, count, offset, root)?;
+        let query = query(plan, Vec::new(), filter, output, slots.len(), paths);
+        return Some(Lowered {
+            query,
+            rows,
+            count_rows: false,
+            slots,
+        });
+    }
     let mut fetch = None;
     if let BoundNode::KeyLookup { input, .. } = &op.node {
         fetch = Some(op.path.clone());
@@ -374,6 +437,48 @@ pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
     } else {
         Access::Keyed(keyed)
     };
+    let output = output(aggregates, sort, count, offset, root)?;
+    let query = query(plan, leaves, filter, output, slots.len(), paths);
+    let count_rows = index.is_none() && unbounded && query.predicate.is_none();
+    let candidates = Candidates::lowered(&query, schema, access);
+    Some(Lowered {
+        query,
+        rows: LoweredRows::Path(candidates),
+        count_rows,
+        slots,
+    })
+}
+
+/// The output of a lowered plan: its aggregates, or its rows sorted, cut and projected onto `project`, the table's
+/// positions of its root's columns, which a query's rows need.
+fn output(
+    aggregates: Option<Vec<BoundAggregate>>,
+    sort: Vec<BoundKey>,
+    count: Option<usize>,
+    offset: Option<usize>,
+    project: Option<Vec<usize>>,
+) -> Option<BoundOutput> {
+    Some(match aggregates {
+        Some(a) => BoundOutput::Aggregate(a),
+        None => BoundOutput::Rows {
+            sort,
+            count,
+            offset,
+            project: project?.into(),
+        },
+    })
+}
+
+/// The query of a lowered plan: the conjunction of `leaves` and `filter`, with `output`, `lists` list slots and the
+/// paths of its stages.
+fn query(
+    plan: &BoundPlan,
+    leaves: Vec<Pred>,
+    filter: Option<Pred>,
+    output: BoundOutput,
+    lists: usize,
+    paths: NodePaths,
+) -> BoundQuery {
     let mut conjunction = leaves;
     match filter {
         Some(Pred::And(args)) => conjunction.extend(args),
@@ -385,37 +490,20 @@ pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
         1 => conjunction.pop(),
         _ => Some(Pred::And(conjunction)),
     };
-    let count_rows = index.is_none() && unbounded && predicate.is_none();
-    let output = match aggregates {
-        Some(a) => BoundOutput::Aggregate(a),
-        None => BoundOutput::Rows {
-            sort,
-            count,
-            offset,
-            project: root?.into(),
-        },
-    };
     let scan_path: Arc<str> = paths.scan.as_str().into();
-    let query = BoundQuery {
+    BoundQuery {
         table_id: plan.table_id,
         schema_state: plan.schema_state,
         index_state: plan.index_state,
         columns: plan.columns.clone(),
         kinds: plan.columns.iter().map(|c| c.kind).collect(),
         predicate,
-        lists: slots.len(),
+        lists,
         output,
         params: plan.params.clone(),
         result: Arc::clone(&plan.result),
         used: Vec::new(),
         paths,
         scan_path,
-    };
-    let candidates = Candidates::lowered(&query, schema, access);
-    Some(Lowered {
-        query,
-        candidates,
-        count_rows,
-        slots,
-    })
+    }
 }

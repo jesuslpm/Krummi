@@ -41,7 +41,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 |---|---|---|---|---|
 | T1 | S1, S2 | delegated (writer, context backstop) | done | see L4 |
 | T2 | S3 | delegated (writer, context backstop) | done | see L6 |
-| T2b | S3 (PE4 for key sets), T2 review findings | delegated (writer, context backstop) | in progress | see L6, L7 |
+| T2b | S3 (PE4 for key sets), T2 review findings | delegated (writer, context backstop) | done | see L8 |
 | T3 | S4, S5 | delegated (writer, context backstop) | pending | |
 | T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | pending | |
 | T5 | S9 | delegated (writer, context backstop) | pending | |
@@ -101,3 +101,16 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - T2a 99437cda (b47e203a..), lenses risk, resilience, reliability, readability: approved, lineage review-5297e489b6da70bc, acknowledged. Non-blocking, pending for T2b: resilience WARNING R4-merge-reservation-leak (Merge head reservations not released when a parent stops early or on error); readability WARNING R2-001 and reliability SUGGESTION R3-key-encode-ignored (Keys::key drops encode errors, Merge expects them); readability WARNING R2-002 and reliability WARNING R3-limit-arg (u64_arg maps another shape to no limit: state the binding invariant or fail); reliability WARNING R3-error-then-empty (after an error a later next() gives a clean end: check the cursor turns it into misuse, CF); reliability WARNING R3-topk-layout (top_k layout vs the bound output: verify they agree); SUGGESTION R2-003 (OWNED rule). WARNING R3-no-tests: tests in 5dfde027.
   - T2b eb96afd9 (99437cda..), four lenses: escalated (review completed with an inconclusive severe finding, maintainer action informational), lineage review-751647e11bed180d. The only finding, reliability R3-missing-tree-module, was downgraded by the tool (unverified location): dismissed, `tree.rs` is in the slice's base (added by 99437cda, `git cat-file -e 99437cda:crates/krummi/src/query/tree.rs`). The other lenses' findings were not surfaced by the escalated state.
   - T2c 5dfde027 (eb96afd9..), lenses reliability, readability: approved, lineage review-06f8e7dfb3e77dec, acknowledged. Non-blocking, pending for T2b: readability WARNING R2-001 (the reference `sum` counts a non-i64 as 0: make it unreachable); SUGGESTION R2-002 (the reference maps null count/k to unlimited/0: unreachable); SUGGESTION R2-003 (two null-placement polarities in the reference); SUGGESTION R2-004 (enum `Eq` shadows the trait); reliability SUGGESTION R3-001 (the ranges maximum case only checks prepare; executed in ac_pe6).
+- L8 (T2b, worker): a shared key set (`crates/krummi/src/query/keyset.rs`) that spills past the memory budget, used by
+  the 17.1 union and intersection (in memory as before; past the budget the keys go to the spilling sort, keeping the
+  query's order: concatenation for a union, the second path's for an intersection) and by the plans' key sets (primary
+  key order). Queries now spill there instead of failing with limit exceeded; a temporary store still fails with
+  `memory_bytes` at the same paths. A `key_lookup` over a `key_union` of two or more scans, or a `key_intersect` of two,
+  each an index or primary-key scan with one interval, is lowered to the query stages (`Route::KeySet`). `Control`'s
+  memory counter is shared and `Held` gives reservations back on drop (fixes R4-merge-reservation-leak). T2 review
+  findings fixed: key encoding through the shared key set, `u64_arg` invariant, reads after an error fail with misuse,
+  `top_k` compared key columns by output position instead of input position (a real bug, now covered), `OWNED` named,
+  the reference interpreter's nits. Tests: `spill.rs` (query union and intersection spill with the same rows, order and
+  rows examined), `plan_execution.rs` (routes, plan key sets spilling), unit tests in `tree.rs`. The worker wrote the
+  tests after the code (no RED observed). Worker checks: fmt, clippy, `cargo test --workspace` pass; parent spot check:
+  `spill` 10 and `plan_execution` 8 passed.

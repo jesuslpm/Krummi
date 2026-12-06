@@ -6,6 +6,7 @@ mod support;
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use krummi::query::{ExecutionLimits, PrepareLimits};
 use krummi::table::value::{ColumnType, Value};
@@ -157,16 +158,16 @@ impl L {
     }
 }
 
-/// An element of `eq`.
+/// An element of `eq`: what it fixes a key column to.
 #[derive(Clone)]
-enum Eq {
+enum Fixed {
     V(L),
     Null,
 }
 
 #[derive(Clone, Default)]
 struct Rg {
-    eq: Vec<Eq>,
+    eq: Vec<Fixed>,
     lower: Vec<(L, bool)>,
     upper: Vec<(L, bool)>,
 }
@@ -306,8 +307,8 @@ impl Doc {
                         if !r.eq.is_empty() {
                             let eq: Vec<String> = (r.eq.iter())
                                 .map(|e| match e {
-                                    Eq::V(l) => self.p(l),
-                                    Eq::Null => r#"{"is_null":true}"#.to_owned(),
+                                    Fixed::V(l) => self.p(l),
+                                    Fixed::Null => r#"{"is_null":true}"#.to_owned(),
                                 })
                                 .collect();
                             members.push(format!(r#""eq":[{}]"#, eq.join(",")));
@@ -428,12 +429,12 @@ fn plan(store: &Store, op: &Op) -> (String, String) {
     (text, format!("[{}]", args.join(",")))
 }
 
-/// The key of an index's entries: each column's position, whether it is descending and whether its nulls are first,
+/// The key of an index's entries: each column's position, whether it is descending and whether its nulls are last,
 /// then the primary key.
 fn index_key(index: &str) -> Vec<(usize, bool, bool)> {
     match index {
-        "ix_country" => vec![(1, false, true), (2, false, true), (0, false, true)],
-        "ix_created" => vec![(3, true, false), (0, false, true)],
+        "ix_country" => vec![(1, false, false), (2, false, false), (0, false, false)],
+        "ix_created" => vec![(3, true, true), (0, false, false)],
         _ => unreachable!("an index of the table"),
     }
 }
@@ -448,22 +449,22 @@ fn cmp(a: &Value<'_>, b: &Value<'_>) -> Ordering {
     }
 }
 
-/// The order of two values of a key column, nulls first or last.
-fn key_cmp(a: &Value<'_>, b: &Value<'_>, desc: bool, nulls_first: bool) -> Ordering {
+/// The order of two values of a key column, nulls last or first.
+fn key_cmp(a: &Value<'_>, b: &Value<'_>, desc: bool, nulls_last: bool) -> Ordering {
     match (a == &Value::Null, b == &Value::Null) {
         (true, true) => Ordering::Equal,
         (true, false) => {
-            if nulls_first {
-                Ordering::Less
-            } else {
+            if nulls_last {
                 Ordering::Greater
+            } else {
+                Ordering::Less
             }
         }
         (false, true) => {
-            if nulls_first {
-                Ordering::Greater
-            } else {
+            if nulls_last {
                 Ordering::Less
+            } else {
+                Ordering::Greater
             }
         }
         (false, false) if desc => cmp(b, a),
@@ -486,13 +487,13 @@ fn holds(r: &Rg, e: &[Value<'_>], key: &[(usize, bool, bool)]) -> bool {
     for (i, eq) in r.eq.iter().enumerate() {
         let v = &e[key[i].0];
         let ok = match eq {
-            Eq::Null => v == &Value::Null,
-            Eq::V(l) if l.is_list() => {
+            Fixed::Null => v == &Value::Null,
+            Fixed::V(l) if l.is_list() => {
                 v != &Value::Null
                     && l.list()
                         .is_some_and(|list| list.iter().any(|x| cmp(v, x).is_eq()))
             }
-            Eq::V(l) => v != &Value::Null && l.value().is_some_and(|x| cmp(v, &x).is_eq()),
+            Fixed::V(l) => v != &Value::Null && l.value().is_some_and(|x| cmp(v, &x).is_eq()),
         };
         if !ok {
             return false;
@@ -584,7 +585,7 @@ fn sort_by(names: &[&str], rows: &mut [Vec<Value<'static>>], keys: &[Key]) {
         for k in keys {
             let i = at(names, k.col);
             // `nulls` says where the nulls go in the result, whatever the direction.
-            let o = key_cmp(&a[i], &b[i], k.desc, !k.nulls_last);
+            let o = key_cmp(&a[i], &b[i], k.desc, k.nulls_last);
             if o.is_ne() {
                 return o;
             }
@@ -611,15 +612,15 @@ fn reference(op: &Op, table: &[Vec<Value<'static>>]) -> Rows {
             backward,
             cols,
         } => {
-            let key = index.map_or(vec![(0, false, true)], index_key);
+            let key = index.map_or(vec![(0, false, false)], index_key);
             let mut entries: Vec<Vec<Value<'static>>> = table
                 .iter()
                 .filter(|e| ranges.iter().any(|r| holds(r, e, &key)))
                 .cloned()
                 .collect();
             entries.sort_by(|a, b| {
-                for &(c, desc, nulls_first) in &key {
-                    let o = key_cmp(&a[c], &b[c], desc, nulls_first);
+                for &(c, desc, nulls_last) in &key {
+                    let o = key_cmp(&a[c], &b[c], desc, nulls_last);
                     if o.is_ne() {
                         return o;
                     }
@@ -664,8 +665,8 @@ fn reference(op: &Op, table: &[Vec<Value<'static>>]) -> Rows {
         }
         Op::Limit(count, offset, input) => {
             let (names, rows) = reference(input, table);
-            let skip = offset.as_ref().and_then(L::count).unwrap_or(0);
-            let take = count.as_ref().and_then(L::count).unwrap_or(u64::MAX);
+            let skip = offset.as_ref().map_or(0, admitted);
+            let take = count.as_ref().map_or(u64::MAX, admitted);
             let rows = rows
                 .into_iter()
                 .skip(skip as usize)
@@ -701,7 +702,7 @@ fn reference(op: &Op, table: &[Vec<Value<'static>>]) -> Rows {
                             .iter()
                             .map(|v| match v {
                                 Value::I64(x) => *x,
-                                _ => 0,
+                                _ => unreachable!("the tests sum i64 columns: {v:?}"),
                             })
                             .sum(),
                     ),
@@ -717,8 +718,8 @@ fn reference(op: &Op, table: &[Vec<Value<'static>>]) -> Rows {
                 all.push(key("id", false, false));
             }
             sort_by(&names, &mut rows, &all);
-            let skip = offset.as_ref().and_then(L::count).unwrap_or(0);
-            let take = k.count().unwrap_or(0);
+            let skip = offset.as_ref().map_or(0, admitted);
+            let take = admitted(k);
             let rows = rows
                 .into_iter()
                 .skip(skip.min(usize::MAX as u64) as usize)
@@ -755,6 +756,13 @@ fn reference(op: &Op, table: &[Vec<Value<'static>>]) -> Rows {
             )
         }
     }
+}
+
+/// The value of a `count`, `offset` or `k` of an execution the reference runs: admission fails a null one (PE8), so
+/// the reference never sees it.
+fn admitted(l: &L) -> u64 {
+    l.count()
+        .unwrap_or_else(|| unreachable!("admission fails a null count, offset or k"))
 }
 
 /// Whether the plan fixes the order of its rows: a sort by keys that hold the primary key, or an operator whose order
@@ -856,7 +864,7 @@ fn compositions() -> Vec<Op> {
             scan(
                 Some("ix_country"),
                 vec![Rg {
-                    eq: vec![Eq::V(Ss(Some(vec!["ES", "DE"])))],
+                    eq: vec![Fixed::V(Ss(Some(vec!["ES", "DE"])))],
                     ..Rg::default()
                 }],
                 false,
@@ -880,7 +888,7 @@ fn compositions() -> Vec<Op> {
             Box::new(scan(
                 Some("ix_country"),
                 vec![Rg {
-                    eq: vec![Eq::Null],
+                    eq: vec![Fixed::Null],
                     ..Rg::default()
                 }],
                 false,
@@ -912,7 +920,7 @@ fn compositions() -> Vec<Op> {
                     ..Rg::default()
                 },
                 Rg {
-                    eq: vec![Eq::Null],
+                    eq: vec![Fixed::Null],
                     ..Rg::default()
                 },
             ],
@@ -941,15 +949,15 @@ fn compositions() -> Vec<Op> {
             None,
             vec![
                 Rg {
-                    eq: vec![Eq::V(Is(None))],
+                    eq: vec![Fixed::V(Is(None))],
                     ..Rg::default()
                 },
                 Rg {
-                    eq: vec![Eq::V(Is(Some(vec![30, 3, 1, 3, 500])))],
+                    eq: vec![Fixed::V(Is(Some(vec![30, 3, 1, 3, 500])))],
                     ..Rg::default()
                 },
                 Rg {
-                    eq: vec![Eq::V(i(30))],
+                    eq: vec![Fixed::V(i(30))],
                     ..Rg::default()
                 },
             ],
@@ -961,13 +969,13 @@ fn compositions() -> Vec<Op> {
             Some("ix_country"),
             vec![
                 Rg {
-                    eq: vec![Eq::V(S(None))],
+                    eq: vec![Fixed::V(S(None))],
                     ..Rg::default()
                 },
                 Rg {
                     eq: vec![
-                        Eq::V(Ss(Some(vec!["FR", "ES"]))),
-                        Eq::V(Ss(Some(vec!["C", "A"]))),
+                        Fixed::V(Ss(Some(vec!["FR", "ES"]))),
+                        Fixed::V(Ss(Some(vec!["C", "A"]))),
                     ],
                     ..Rg::default()
                 },
@@ -980,12 +988,12 @@ fn compositions() -> Vec<Op> {
             Some("ix_country"),
             vec![
                 Rg {
-                    eq: vec![Eq::V(st("ES"))],
+                    eq: vec![Fixed::V(st("ES"))],
                     lower: vec![(S(None), true)],
                     ..Rg::default()
                 },
                 Rg {
-                    eq: vec![Eq::V(st("DE"))],
+                    eq: vec![Fixed::V(st("DE"))],
                     lower: vec![(st("B"), true)],
                     ..Rg::default()
                 },
@@ -1020,14 +1028,14 @@ fn compositions() -> Vec<Op> {
             vec![
                 Rg {
                     eq: vec![
-                        Eq::V(st("ES")),
-                        Eq::V(st("A")),
-                        Eq::V(Is(Some(vec![1, 7, 10, 22]))),
+                        Fixed::V(st("ES")),
+                        Fixed::V(st("A")),
+                        Fixed::V(Is(Some(vec![1, 7, 10, 22]))),
                     ],
                     ..Rg::default()
                 },
                 Rg {
-                    eq: vec![Eq::V(st("ES")), Eq::V(st("B"))],
+                    eq: vec![Fixed::V(st("ES")), Fixed::V(st("B"))],
                     lower: vec![(i(20), true)],
                     ..Rg::default()
                 },
@@ -1047,7 +1055,7 @@ fn compositions() -> Vec<Op> {
                     scan(
                         Some("ix_country"),
                         vec![Rg {
-                            eq: vec![Eq::V(Ss(Some(vec!["FR", "DE"])))],
+                            eq: vec![Fixed::V(Ss(Some(vec!["FR", "DE"])))],
                             ..Rg::default()
                         }],
                         false,
@@ -1056,7 +1064,7 @@ fn compositions() -> Vec<Op> {
                     scan(
                         Some("ix_created"),
                         vec![Rg {
-                            eq: vec![Eq::Null],
+                            eq: vec![Fixed::Null],
                             ..Rg::default()
                         }],
                         true,
@@ -1065,13 +1073,78 @@ fn compositions() -> Vec<Op> {
                     scan(
                         None,
                         vec![Rg {
-                            eq: vec![Eq::V(Is(Some(vec![1, 2, 3])))],
+                            eq: vec![Fixed::V(Is(Some(vec![1, 2, 3])))],
                             ..Rg::default()
                         }],
                         false,
                         &["id"],
                     ),
                 ])),
+            )),
+        ),
+        // A limit over the key_lookup of a key_intersect, in the order of the keys, and aggregates over the key_lookup of a
+        // key_union: the key sets of a query's intersection and union.
+        Op::Limit(
+            Some(u(4)),
+            Some(u(1)),
+            Box::new(Op::Lookup(
+                vec!["id", "created"],
+                Box::new(Op::Intersect(vec![
+                    scan(
+                        Some("ix_country"),
+                        vec![Rg {
+                            eq: vec![Fixed::V(Ss(Some(vec!["ES", "DE"])))],
+                            ..Rg::default()
+                        }],
+                        false,
+                        &["id"],
+                    ),
+                    scan(
+                        Some("ix_created"),
+                        vec![Rg {
+                            lower: vec![(i(10), true)],
+                            ..Rg::default()
+                        }],
+                        true,
+                        &["id"],
+                    ),
+                ])),
+            )),
+        ),
+        Op::Aggregate(
+            vec![("count", None, "n"), ("max", Some("name"), "m")],
+            Box::new(Op::Lookup(
+                vec!["name"],
+                Box::new(Op::Union(vec![
+                    scan(
+                        None,
+                        vec![Rg {
+                            eq: vec![Fixed::V(Is(Some(vec![3, 5, 7])))],
+                            ..Rg::default()
+                        }],
+                        false,
+                        &["id"],
+                    ),
+                    scan(
+                        Some("ix_created"),
+                        vec![Rg {
+                            eq: vec![Fixed::Null],
+                            ..Rg::default()
+                        }],
+                        false,
+                        &["id"],
+                    ),
+                ])),
+            )),
+        ),
+        // A key_lookup over a top_k whose key is also a sort key: its output is its keys alone (PE5).
+        Op::Lookup(
+            vec!["name", "id"],
+            Box::new(Op::TopK(
+                vec![key("id", true, false)],
+                u(4),
+                Some(u(3)),
+                Box::new(scan(Some("ix_country"), all(), false, &["id", "country"])),
             )),
         ),
         // A sort over an aggregate, and a project of its columns.
@@ -1123,7 +1196,7 @@ fn compositions() -> Vec<Op> {
                     Box::new(scan(
                         Some("ix_country"),
                         vec![Rg {
-                            eq: vec![Eq::V(st("ES"))],
+                            eq: vec![Fixed::V(st("ES"))],
                             lower: vec![(st("A"), false)],
                             ..Rg::default()
                         }],
@@ -1145,7 +1218,7 @@ fn compositions() -> Vec<Op> {
             Box::new(scan(
                 Some("ix_country"),
                 vec![Rg {
-                    eq: vec![Eq::V(st("ES"))],
+                    eq: vec![Fixed::V(st("ES"))],
                     ..Rg::default()
                 }],
                 false,
@@ -1184,7 +1257,7 @@ fn pe4_a_plan_of_a_querys_shape_takes_that_querys_path() {
         scan(
             None,
             vec![Rg {
-                eq: vec![Eq::V(eq)],
+                eq: vec![Fixed::V(eq)],
                 ..Rg::default()
             }],
             false,
@@ -1193,7 +1266,7 @@ fn pe4_a_plan_of_a_querys_shape_takes_that_querys_path() {
     };
     let es = || {
         vec![Rg {
-            eq: vec![Eq::V(S(Some("ES")))],
+            eq: vec![Fixed::V(S(Some("ES")))],
             ..Rg::default()
         }]
     };
@@ -1254,7 +1327,70 @@ fn pe4_a_plan_of_a_querys_shape_takes_that_querys_path() {
             ),
             "stages over index ix_created entries (all)",
         ),
+        // The key sets of a query's union and intersection, under its stages.
+        (
+            Op::Project(
+                vec!["name"],
+                Box::new(Op::Lookup(
+                    vec!["id", "name"],
+                    Box::new(Op::Union(vec![
+                        scan(Some("ix_country"), es(), false, &["id"]),
+                        scan(Some("ix_created"), all(), true, &["id"]),
+                        by_id(I(Some(3))),
+                    ])),
+                )),
+            ),
+            "stages over key union of index ix_country, index ix_created backward, primary key",
+        ),
+        (
+            Op::Limit(
+                Some(U(Some(2))),
+                None,
+                Box::new(Op::Sort(
+                    vec![key("name", false, false)],
+                    Box::new(Op::Lookup(
+                        vec!["name"],
+                        Box::new(Op::Intersect(vec![
+                            scan(Some("ix_country"), es(), false, &["id"]),
+                            by_id(Is(Some(vec![1, 2, 6]))),
+                        ])),
+                    )),
+                )),
+            ),
+            "stages over key intersection of index ix_country and primary key",
+        ),
         // Other shapes run in the general executor.
+        (
+            Op::Lookup(
+                vec!["name"],
+                Box::new(Op::Intersect(vec![
+                    scan(Some("ix_country"), es(), false, &["id"]),
+                    by_id(I(Some(1))),
+                    by_id(I(Some(2))),
+                ])),
+            ),
+            "general",
+        ),
+        (
+            Op::Lookup(
+                vec!["name"],
+                Box::new(Op::Union(vec![
+                    scan(Some("ix_country"), es(), false, &["id"]),
+                    scan(None, vec![Rg::default(), Rg::default()], false, &["id"]),
+                ])),
+            ),
+            "general",
+        ),
+        (
+            Op::Lookup(
+                vec!["name"],
+                Box::new(Op::Union(vec![
+                    scan(Some("ix_country"), es(), false, &["id"]),
+                    Op::Filter(Pr::IsNull("name"), Box::new(by_id(I(Some(4))))),
+                ])),
+            ),
+            "general",
+        ),
         (
             Op::TopK(
                 vec![key("name", false, false)],
@@ -1412,13 +1548,13 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
                 vec![
                     Rg {
                         eq: vec![
-                            Eq::V(st_list(countries)),
-                            Eq::V(Ss(Some(vec!["A", "B", "C"]))),
+                            Fixed::V(st_list(countries)),
+                            Fixed::V(Ss(Some(vec!["A", "B", "C"]))),
                         ],
                         ..Rg::default()
                     },
                     Rg {
-                        eq: vec![Eq::Null],
+                        eq: vec![Fixed::Null],
                         ..Rg::default()
                     },
                 ],
@@ -1508,7 +1644,7 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
         Box::new(scan(
             Some("ix_country"),
             vec![Rg {
-                eq: vec![Eq::V(S(Some("ES")))],
+                eq: vec![Fixed::V(S(Some("ES")))],
                 ..Rg::default()
             }],
             false,
@@ -1593,6 +1729,25 @@ fn ac_pe6_a_large_top_k_spills_and_gives_the_rows_of_a_sort_with_limit() {
     assert_eq!(path(&error), Some("/root"));
 }
 
+/// The rows of `cursor`, read to its end and dropped, and whether its spill's files were in `folder`'s `krummi.sort`
+/// while it was read; none are left after.
+fn rows_spilling(
+    mut cursor: krummi_query::Cursor<'_>,
+    folder: &Path,
+) -> (Vec<Vec<Value<'static>>>, bool) {
+    let files =
+        || std::fs::read_dir(folder.join("krummi.sort")).is_ok_and(|mut d| d.next().is_some());
+    let mut out = Vec::new();
+    let mut spilled = false;
+    while let Some(row) = cursor.next().unwrap() {
+        out.push(row.values().into_iter().map(Value::into_owned).collect());
+        spilled |= files();
+    }
+    drop(cursor);
+    assert!(!files(), "the files of the spill are removed");
+    (out, spilled)
+}
+
 #[test]
 fn pe3_key_union_and_key_intersect_spill_past_their_memory() {
     let folder = tempfile::tempdir().unwrap();
@@ -1610,7 +1765,20 @@ fn pe3_key_union_and_key_intersect_spill_past_their_memory() {
         scan(Some("ix_created"), all(), true, &["id"]),
         scan(Some("ix_country"), all(), false, &["id"]),
     ]);
-    for op in [union, intersect] {
+    // Also the key sets a query's union and intersection read, under a key_lookup on the stages of a query.
+    let looked_up = |set: &Op| Op::Lookup(vec!["id", "name"], Box::new(set.clone()));
+    let cases = [
+        (looked_up(&union), "/root/input", "stages over key union"),
+        (
+            looked_up(&intersect),
+            "/root/input",
+            "stages over key intersection",
+        ),
+        (union, "/root", "general"),
+        (intersect, "/root", "general"),
+    ];
+    for (op, at, route_prefix) in cases {
+        assert!(route(&store, &op).starts_with(route_prefix));
         let (doc, args) = plan(&store, &op);
         let read = store.read().unwrap();
         let statement = krummi_query::prepare(&read, &doc).unwrap();
@@ -1620,15 +1788,21 @@ fn pe3_key_union_and_key_intersect_spill_past_their_memory() {
             limits: small,
             ..ExecuteOptions::default()
         };
-        let mut cursor = statement.execute(&read, &values, &options).unwrap();
-        let got = rows(&mut cursor);
+        let cursor = statement.execute(&read, &values, &options).unwrap();
+        let (got, spilled) = rows_spilling(cursor, folder.path());
+        assert!(spilled, "{doc}");
+        assert_eq!(got.len(), 6_000);
         assert_eq!(rows_text(&got), rows_text(&reference(&op, &table_rows).1));
         // Without a place to spill, they fail at their path.
         let temporary = table(6_000, None);
         let (doc, args) = plan(&temporary, &op);
         let error = execution_error(&temporary, &doc, &args, small);
         assert_eq!(error.kind(), ErrorKind::LimitExceeded);
-        assert_eq!(path(&error), Some("/root"));
+        assert_eq!(
+            error.query().unwrap().found,
+            Some(Detail::text("memory_bytes"))
+        );
+        assert_eq!(path(&error), Some(at), "{doc}");
     }
 }
 
@@ -1643,7 +1817,7 @@ fn ac_pe5_a_prepared_plan_against_the_invalidation_table() {
         Box::new(scan(
             Some("ix_country"),
             vec![Rg {
-                eq: vec![Eq::V(S(Some("ES")))],
+                eq: vec![Fixed::V(S(Some("ES")))],
                 ..Rg::default()
             }],
             false,

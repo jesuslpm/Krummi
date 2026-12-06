@@ -1,6 +1,7 @@
 //! Statements of plans (PE1, PE4, PE7, PE8 of the plans and explain PRD): a plan bound to the catalog a transaction
-//! sees, compiled into a query's stages when its shape is one of a query's ([`lower`](super::lower)) or into the tree of
-//! the general executor ([`tree`](super::tree)), and its executions admitted as PE8 says.
+//! sees, compiled into a query's stages when its shape is one of a query's ([`lower`](super::lower)), over a query's path
+//! or over the lookup of a key set, or into the tree of the general executor ([`tree`](super::tree)), and its executions
+//! admitted as PE8 says.
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,7 @@ use super::bind_plan::{
 use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Control, cancelled, normalize_list};
 use super::limits::{ExecuteOptions, ExecutionBudgets, exceeded, names};
-use super::lower::{Lowered, Slot, inputs, lower};
+use super::lower::{Lowered, LoweredRows, Slot, inputs, lower};
 use super::model::NodePaths;
 use super::operators::{Op, Operator, Plan};
 use super::plan::{counts_rows, max_points};
@@ -35,6 +36,13 @@ pub(crate) enum Route {
     Lowered {
         compiled: Compiled,
         count_rows: bool,
+    },
+    /// On the stages of `bound`, a query, over the rows of `template`, the general executor's `key_lookup` of a key set,
+    /// which `description` names.
+    KeySet {
+        template: Template,
+        bound: Arc<BoundQuery>,
+        description: String,
     },
     /// In the general executor, whose root the cursor reads through `bound`, a query that only projects.
     General {
@@ -126,7 +134,7 @@ impl CompiledPlan {
         let (route, slots) = match lower(&bound, schema) {
             Some(Lowered {
                 query,
-                candidates,
+                rows: LoweredRows::Path(candidates),
                 count_rows,
                 slots,
             }) => {
@@ -142,6 +150,23 @@ impl CompiledPlan {
                     },
                     slots,
                 )
+            }
+            Some(Lowered {
+                query,
+                rows:
+                    LoweredRows::KeySet {
+                        template,
+                        description,
+                    },
+                slots,
+                ..
+            }) => {
+                let route = Route::KeySet {
+                    template,
+                    bound: Arc::new(query),
+                    description,
+                };
+                (route, slots)
             }
             None => {
                 let template = Template::new(&bound, schema);
@@ -182,7 +207,7 @@ impl CompiledPlan {
         };
         let rows = match &route {
             Route::Lowered { compiled, .. } => Arc::clone(&compiled.rows),
-            Route::General { .. } => Arc::default(),
+            Route::KeySet { .. } | Route::General { .. } => Arc::default(),
         };
         Ok(CompiledPlan {
             bound,
@@ -393,7 +418,10 @@ impl PlanStatement {
                 };
                 stages.run(tx, table).map(|(cursor, ..)| cursor)
             }
-            Route::General { template, bound } => {
+            Route::KeySet {
+                template, bound, ..
+            }
+            | Route::General { template, bound } => {
                 let control = Control::new(
                     deadline,
                     budgets,
@@ -401,28 +429,39 @@ impl PlanStatement {
                     Arc::clone(&bound.scan_path),
                 );
                 let folder = tx.folder().map(|f| f.to_path_buf());
+                let spill = folder.clone().map(|folder| SpillPlace { folder });
+                // The stages of a key set's lookup read the values too; the general executor's root only projects.
+                let (args, stage_lists, filter) = match &compiled.route {
+                    Route::KeySet { .. } => {
+                        (kept.clone(), lists.clone(), bound.predicate.is_some())
+                    }
+                    _ => (Vec::new(), Vec::new(), false),
+                };
                 let context = Context {
                     table: Rc::clone(&table),
                     rows: Arc::clone(&compiled.rows),
                     kinds: Arc::clone(&bound.kinds),
                     values: Rc::new(Values { args: kept, lists }),
                     budgets,
-                    spill: folder.clone().map(|folder| SpillPlace { folder }),
+                    spill: spill.clone(),
                     folder,
                     max_points: max_points(budgets.in_list),
                 };
                 let (root, columns) = template.open(&context);
+                // Only a sort of the stages spills.
+                let sorts =
+                    matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
                 let exec = Execution {
                     bound: Arc::clone(bound),
-                    args: Vec::new(),
-                    lists: Vec::new(),
+                    args,
+                    lists: stage_lists,
                     rows: RowsFrom::Source(root),
                     columns,
-                    ordered: true,
-                    filter: false,
+                    ordered: false,
+                    filter,
                     row_count: None,
                     control,
-                    spill: None,
+                    spill: spill.filter(|_| sorts),
                 };
                 Ok(Cursor::new(exec, table))
             }
@@ -435,6 +474,7 @@ impl PlanStatement {
         let compiled = self.compiled();
         match &compiled.route {
             Route::General { .. } => "general".to_owned(),
+            Route::KeySet { description, .. } => format!("stages over {description}"),
             Route::Lowered {
                 compiled: lowered,
                 count_rows,
