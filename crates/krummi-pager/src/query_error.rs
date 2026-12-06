@@ -9,8 +9,9 @@ use std::fmt;
 
 use crate::{Error, ErrorKind};
 
-/// The code of an [`ErrorKind::InvalidDocument`] error (the table of codes of the single-table queries PRD), in the
-/// order of its phases: syntax, structure, binding, types.
+/// The code of an [`ErrorKind::InvalidDocument`] error (the table of codes of the single-table queries PRD and the table
+/// of the plans' codes of the plans and explain PRD), in the order of its phases: syntax, structure, binding, types and,
+/// for plans, invariants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DocumentCode {
@@ -60,11 +61,29 @@ pub enum DocumentCode {
     /// A `bind` whose identities are not 16 lowercase hexadecimal digits, or that does not have exactly the columns the
     /// query uses.
     InvalidBind,
+    /// A plan's `refs` with an identity or a state that is not 16 lowercase hexadecimal digits, a `schema_version` that
+    /// is not a non-negative integer, other than one table, or not exactly the columns and indexes of PE2; or a `table`,
+    /// `index` or name of `cols` of a scan or a lookup that is not in `refs`.
+    InvalidRefs,
+    /// More entries in the `ranges` of a plan than the `ranges` budget; the path is `""`.
+    TooManyRanges,
+    /// When rewriting an explanation, a `node` that does not point at an operator of its plan, or not one entry per
+    /// operator; the path is the `node` or `nodes`.
+    InvalidDiagnostics,
     /// A column the table does not have, in a document without `bind`.
     UnknownColumn,
+    /// An interval of a plan with more elements in `eq` than its key has columns, or with bounds when `eq` already
+    /// covers the whole key; the path is the interval.
+    InvalidRange,
     /// A parameter that does not match its column, a `count` or `offset` that is not `u64`, or an operation that its
     /// column does not admit.
     TypeMismatch,
+    /// An operator of a plan that uses a column its input does not give, or a `cols` that names a column its scan
+    /// cannot give; the path is the name.
+    UnavailableColumn,
+    /// The input of a `key_lookup`, `top_k`, `key_union` or `key_intersect` that does not give the whole primary key
+    /// of the table; the path is the input.
+    MissingKey,
 }
 
 impl DocumentCode {
@@ -93,8 +112,14 @@ impl DocumentCode {
             DocumentCode::InvalidArgs => "invalid_args",
             DocumentCode::InvalidName => "invalid_name",
             DocumentCode::InvalidBind => "invalid_bind",
+            DocumentCode::InvalidRefs => "invalid_refs",
+            DocumentCode::TooManyRanges => "too_many_ranges",
+            DocumentCode::InvalidDiagnostics => "invalid_diagnostics",
             DocumentCode::UnknownColumn => "unknown_column",
+            DocumentCode::InvalidRange => "invalid_range",
             DocumentCode::TypeMismatch => "type_mismatch",
+            DocumentCode::UnavailableColumn => "unavailable_column",
+            DocumentCode::MissingKey => "missing_key",
         }
     }
 }
@@ -322,7 +347,7 @@ mod tests {
         }
     }
 
-    /// Every code has the name of the table of codes of the single-table queries PRD.
+    /// Every code has the name of the table of codes of the single-table queries PRD or of the plans' codes.
     #[test]
     fn code_names_follow_the_table_of_codes() {
         use DocumentCode as C;
@@ -349,8 +374,14 @@ mod tests {
             (C::InvalidArgs, "invalid_args"),
             (C::InvalidName, "invalid_name"),
             (C::InvalidBind, "invalid_bind"),
+            (C::InvalidRefs, "invalid_refs"),
+            (C::TooManyRanges, "too_many_ranges"),
+            (C::InvalidDiagnostics, "invalid_diagnostics"),
             (C::UnknownColumn, "unknown_column"),
+            (C::InvalidRange, "invalid_range"),
             (C::TypeMismatch, "type_mismatch"),
+            (C::UnavailableColumn, "unavailable_column"),
+            (C::MissingKey, "missing_key"),
         ];
         for (code, name) in names {
             assert_eq!(code.name(), name);

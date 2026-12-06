@@ -39,6 +39,12 @@ const PARAMS: Budget = Budget {
     default: Some(1_024),
     max: Some(65_536),
 };
+/// The entries of the `ranges` of a plan (PE8 of the plans and explain PRD).
+const RANGES: Budget = Budget {
+    name: "ranges",
+    default: Some(10_000),
+    max: Some(1_000_000),
+};
 const PLANNING: Budget = Budget {
     name: "planning",
     default: Some(65_536),
@@ -87,6 +93,8 @@ pub struct PrepareLimits {
     pub nodes: Option<u64>,
     pub params: Option<u64>,
     pub planning: Option<u64>,
+    /// The entries of all the `ranges` of a plan (PE8 of the plans and explain PRD).
+    pub ranges: Option<u64>,
 }
 
 /// The budgets of an execution (CU4, CU16): memory, spill, rows examined, time from the call that executes until the
@@ -146,6 +154,7 @@ pub struct DocumentBudgets {
     pub nodes: u64,
     pub params: u64,
     pub planning: u64,
+    pub ranges: u64,
 }
 
 /// The resolved budgets of an execution; `None` is no limit.
@@ -178,6 +187,7 @@ impl QueryLimits {
         checked(&NODES, p.nodes)?;
         checked(&PARAMS, p.params)?;
         checked(&PLANNING, p.planning)?;
+        checked(&RANGES, p.ranges)?;
         checked(&IN_LIST, e.in_list)?;
         checked(&MEMORY_BYTES, e.memory_bytes)?;
         checked(&SPILL_BYTES, e.spill_bytes)?;
@@ -201,6 +211,7 @@ impl QueryLimits {
             nodes: get(&NODES, call.nodes, s.nodes)?,
             params: get(&PARAMS, call.params, s.params)?,
             planning: get(&PLANNING, call.planning, s.planning)?,
+            ranges: get(&RANGES, call.ranges, s.ranges)?,
         })
     }
 

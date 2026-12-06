@@ -112,7 +112,7 @@ pub(crate) struct Bound {
 }
 
 /// An invalid document error of `code` at `at`.
-fn invalid(
+pub(crate) fn invalid(
     code: DocumentCode,
     at: &Place,
     prefix: &str,
@@ -131,16 +131,17 @@ fn invalid(
 }
 
 /// The first failure of a phase, by the reading order of the value that fails.
-struct First(Option<(u32, Error)>);
+#[derive(Default)]
+pub(crate) struct First(Option<(u32, Error)>);
 
 impl First {
-    fn note(&mut self, order: u32, error: impl FnOnce() -> Error) {
+    pub(crate) fn note(&mut self, order: u32, error: impl FnOnce() -> Error) {
         if self.0.as_ref().is_none_or(|(o, _)| order < *o) {
             self.0 = Some((order, error()));
         }
     }
 
-    fn result(self) -> Result<()> {
+    pub(crate) fn result(self) -> Result<()> {
         match self.0 {
             Some((_, error)) => Err(error),
             None => Ok(()),
@@ -257,16 +258,7 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
             .position(|c| c.name == col.name)
             .expect("a resolved column")
     };
-    let columns: Vec<BoundColumn> = schema
-        .columns()
-        .iter()
-        .map(|c| BoundColumn {
-            name: c.name.clone(),
-            id: c.id,
-            kind: ColumnKind::of(c),
-            nullable: c.nullable,
-        })
-        .collect();
+    let columns = bound_columns(schema);
     let paths = query.chain.paths();
     check_types(query, &columns, &position, prefix, &paths)?;
     let mut used: Vec<(String, u64)> = refs
@@ -305,6 +297,20 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     })
 }
 
+/// The columns of `schema`, in schema order, as a bound query or plan has them.
+pub(crate) fn bound_columns(schema: &TableSchema) -> Vec<BoundColumn> {
+    schema
+        .columns()
+        .iter()
+        .map(|c| BoundColumn {
+            name: c.name.clone(),
+            id: c.id,
+            kind: ColumnKind::of(c),
+            nullable: c.nullable,
+        })
+        .collect()
+}
+
 fn prefixed(paths: NodePaths, prefix: &str) -> NodePaths {
     let p = |s: String| format!("{prefix}{s}");
     NodePaths {
@@ -320,6 +326,77 @@ fn prefixed(paths: NodePaths, prefix: &str) -> NodePaths {
 /// The parameter a reference names; the structure phase checked that it exists.
 fn param<'q>(params: &'q [Param], r: &ParamRef) -> &'q Param {
     &params[r.index]
+}
+
+/// The comparisons, `in` and `is_null` of a predicate, in the order of the document.
+pub(crate) fn leaves(predicate: &Expr) -> Vec<&Expr> {
+    fn walk<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
+        match e {
+            Expr::And { args, .. } | Expr::Or { args, .. } => {
+                args.iter().for_each(|a| walk(a, out))
+            }
+            Expr::Not { arg, .. } => walk(arg, out),
+            leaf => out.push(leaf),
+        }
+    }
+    let mut out = Vec::new();
+    walk(predicate, &mut out);
+    out
+}
+
+/// The type error of the comparison or `in` `leaf` on the column `name` of `kind`, when its parameter does not match
+/// it or the column has no order (CU5, CU8); `is_null` admits every column.
+pub(crate) fn leaf_mismatch(
+    leaf: &Expr,
+    name: &str,
+    kind: &ColumnKind,
+    params: &[Param],
+    prefix: &str,
+) -> Option<Error> {
+    let (value, list) = match leaf {
+        Expr::Cmp { value, .. } => (value, false),
+        Expr::In { values, .. } => (values, true),
+        _ => return None,
+    };
+    let ty = param(params, value).ty;
+    let ok = kind.ty.is_orderable()
+        && match (ty, list) {
+            (ParamType::Scalar(s), false) | (ParamType::List(s), true) => matches(s, &kind.ty),
+            _ => false,
+        };
+    if ok {
+        return None;
+    }
+    let expected = if kind.ty.is_orderable() {
+        format!(
+            "a {}parameter that matches a {} column",
+            if list { "list " } else { "" },
+            kind.ty
+        )
+    } else {
+        format!("is_null on a {} column", kind.ty)
+    };
+    Some(invalid(
+        DocumentCode::TypeMismatch,
+        leaf.at(),
+        prefix,
+        expected,
+        format!("{} with a {ty} parameter", leaf.op()),
+        format!(
+            "{} on column {name} of type {} with a parameter of type {ty}",
+            leaf.op(),
+            kind.ty
+        ),
+    ))
+}
+
+/// Whether the aggregate `func` admits a column of `ty` (CU12).
+pub(crate) fn admits(func: AggregateFn, ty: &ColumnType) -> bool {
+    match func {
+        AggregateFn::Count => true,
+        AggregateFn::Min | AggregateFn::Max => ty.is_orderable(),
+        AggregateFn::Sum | AggregateFn::Avg => summable(ty),
+    }
 }
 
 /// The type phase (CU5, CU8, CU11, CU12): the first failure in reading order.
@@ -342,59 +419,13 @@ fn check_types(
             message,
         )
     };
-    fn walk<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
-        match e {
-            Expr::And { args, .. } | Expr::Or { args, .. } => {
-                args.iter().for_each(|a| walk(a, out))
-            }
-            Expr::Not { arg, .. } => walk(arg, out),
-            leaf => out.push(leaf),
-        }
-    }
-    let mut leaves = Vec::new();
-    if let Some(filter) = &query.chain.filter {
-        walk(&filter.predicate, &mut leaves);
-    }
-    for leaf in leaves {
-        let (col, value, list) = match leaf {
-            Expr::Cmp { col, value, .. } => (col, Some(value), false),
-            Expr::In { col, values, .. } => (col, Some(values), true),
-            Expr::IsNull { .. } => continue,
-            _ => unreachable!("a leaf"),
+    for leaf in query.chain.filter.iter().flat_map(|f| leaves(&f.predicate)) {
+        let (Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. }) = leaf else {
+            unreachable!("a leaf")
         };
         let c = column(col);
-        let ty = param(&query.params, value.expect("a parameter")).ty;
-        let ok = c.kind.ty.is_orderable()
-            && match (ty, list) {
-                (ParamType::Scalar(s), false) | (ParamType::List(s), true) => {
-                    matches(s, &c.kind.ty)
-                }
-                _ => false,
-            };
-        if !ok {
-            let at = leaf.at();
-            first.note(at.order, || {
-                let expected = if c.kind.ty.is_orderable() {
-                    format!(
-                        "a {}parameter that matches a {} column",
-                        if list { "list " } else { "" },
-                        c.kind.ty
-                    )
-                } else {
-                    format!("is_null on a {} column", c.kind.ty)
-                };
-                mismatch(
-                    at,
-                    expected,
-                    format!("{} with a {ty} parameter", leaf.op()),
-                    format!(
-                        "{} on column {} of type {} with a parameter of type {ty}",
-                        leaf.op(),
-                        c.name,
-                        c.kind.ty
-                    ),
-                )
-            });
+        if let Some(error) = leaf_mismatch(leaf, &c.name, &c.kind, &query.params, prefix) {
+            first.note(leaf.at().order, || error);
         }
     }
     match &query.chain.output {
@@ -436,12 +467,7 @@ fn check_types(
                 let Some(col) = &a.col else { continue };
                 let c = column(col);
                 let ty = c.kind.ty;
-                let ok = match a.func {
-                    AggregateFn::Count => true,
-                    AggregateFn::Min | AggregateFn::Max => ty.is_orderable(),
-                    AggregateFn::Sum | AggregateFn::Avg => summable(&ty),
-                };
-                if !ok {
+                if !admits(a.func, &ty) {
                     first.note(col.at.order, || {
                         mismatch(
                             &Place::new(node.as_str(), col.at.order),
@@ -480,7 +506,7 @@ fn summable(ty: &ColumnType) -> bool {
 }
 
 /// A normalized expression compiled with its columns' positions; each `in` takes the next slot of `lists`.
-fn compile(
+pub(crate) fn compile(
     expr: &Expr,
     position: &dyn Fn(&ColumnRef) -> usize,
     prefix: &str,
@@ -515,7 +541,7 @@ fn compile(
 }
 
 /// The type of the result of an aggregate over a column of `ty` (CU12).
-fn aggregate_type(func: AggregateFn, ty: Option<ColumnType>) -> ColumnType {
+pub(crate) fn aggregate_type(func: AggregateFn, ty: Option<ColumnType>) -> ColumnType {
     match (func, ty) {
         (AggregateFn::Count, _) => ColumnType::U64,
         (AggregateFn::Min | AggregateFn::Max, Some(ty)) => ty,
