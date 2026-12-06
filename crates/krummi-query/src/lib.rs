@@ -28,7 +28,7 @@ mod values;
 mod version;
 mod write;
 
-use krummi::query::{DocumentBudgets, EXECUTION_BUDGETS, ParamType, QueryTx};
+use krummi::query::{DocumentBudgets, EXECUTION_BUDGETS, ParamType, Plan, QueryTx};
 use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
@@ -47,20 +47,67 @@ pub use store::describe_store;
 pub use version::with_reader_version;
 
 use json::{Json, Node};
-use read::Reader;
-use version::Kind;
+use read::{Reader, StatementDoc};
+use version::{EXECUTION_OF_PLANS, Kind};
 
 /// The budgets of a document for `tx`'s store and `limits`.
 fn budgets(tx: &dyn QueryTx, limits: &PrepareLimits) -> Result<DocumentBudgets> {
     tx.queries().limits().document(limits)
 }
 
-/// Reads a `query/1` document through its syntax and structure phases.
-fn read_query(text: &[u8], budgets: &DocumentBudgets) -> Result<Query> {
-    let node = read::parse(text, budgets)?;
+/// Reads the `query/1` document `node` through its structure phase.
+fn read_query(node: &Node, budgets: &DocumentBudgets) -> Result<Query> {
     let mut reader = Reader::new(budgets);
-    let query = reader.query(&node, "");
+    let query = reader.query(node, "");
     reader.result(query)
+}
+
+/// Reads the `plan/1` document `node` through its structure phase.
+fn read_plan(node: &Node, budgets: &DocumentBudgets) -> Result<Plan> {
+    let mut reader = Reader::new(budgets);
+    let plan = reader.plan(node, "");
+    reader.result(plan)
+}
+
+/// The kind the `krummi` member of the document `node` names, when it has one in the form of a kind and a version:
+/// what a call that accepts several kinds reads it as. Any other document is read as a query, which reports what is
+/// wrong with it.
+fn kind_named(node: &Node) -> Option<&str> {
+    let Json::Object(members) = &node.value else {
+        return None;
+    };
+    members.iter().find_map(|(n, v)| match &v.value {
+        Json::String(t) if n == "krummi" => version::kind_named(t),
+        _ => None,
+    })
+}
+
+/// Fails with `unsupported_version` at `/krummi` when the document `node` names a kind that is not one of `kinds`
+/// (PE1, PE22): its other members belong to that kind, so they are not read as one of `kinds`.
+fn only_kinds(node: &Node, kinds: &[Kind]) -> Result<()> {
+    let Some(named) = kind_named(node) else {
+        return Ok(());
+    };
+    if kinds.iter().any(|k| k.name() == named) {
+        return Ok(());
+    }
+    let expected: Vec<String> = kinds.iter().map(|k| version::expected(*k)).collect();
+    let found = match &node.value {
+        Json::Object(members) => members.iter().find_map(|(n, v)| match &v.value {
+            Json::String(t) if n == "krummi" => Some(t.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    }
+    .unwrap_or(named);
+    Err(QueryError::document(
+        DocumentCode::UnsupportedVersion,
+        "/krummi",
+        Some(Detail::text(expected.join(" or "))),
+        Some(Detail::text(found)),
+        format!("this call does not take {found} documents"),
+    )
+    .into())
 }
 
 /// Prepares the `query/1` document `document` in `tx` with the store's budgets (CU13, CU19, CU21): it reads it,
@@ -76,21 +123,22 @@ pub fn prepare_with(
     limits: &PrepareLimits,
 ) -> Result<Statement> {
     let budgets = budgets(tx, limits)?;
-    let query = read_query(document.as_ref(), &budgets)?;
+    let node = read::parse(document.as_ref(), &budgets)?;
+    only_kinds(&node, &[Kind::Query])?;
+    let query = read_query(&node, &budgets)?;
     Statement::prepare(tx, query, "", limits)
 }
 
 /// An `execution/1` document read through its structure phase.
 struct ExecutionDoc {
-    query: Query,
+    statement: StatementDoc,
     args: Vec<Node>,
     limits: Option<Node>,
 }
 
-fn read_execution(text: &[u8], budgets: &DocumentBudgets) -> Result<ExecutionDoc> {
-    let node = read::parse(text, budgets)?;
+fn read_execution(node: &Node, budgets: &DocumentBudgets) -> Result<ExecutionDoc> {
     let mut reader = Reader::new(budgets);
-    let doc = execution_structure(&mut reader, &node);
+    let doc = execution_structure(&mut reader, node);
     reader.result(doc)
 }
 
@@ -104,8 +152,8 @@ fn execution_structure(reader: &mut Reader<'_>, node: &Node) -> Option<Execution
         &["krummi", "statement", "args", "limits"],
         &["krummi", "statement", "args"],
     );
-    let kind_ok = reader.kind_of(node, Kind::Execution);
-    let query = get("statement").and_then(|s| reader.query(s, "/statement"));
+    let version = reader.kind_of(node, Kind::Execution);
+    let statement = get("statement").and_then(|s| reader.statement(s, "/statement", version));
     let args = get("args").and_then(|a| match &a.value {
         Json::Array(items) => Some((a, items.clone())),
         _ => {
@@ -117,12 +165,13 @@ fn execution_structure(reader: &mut Reader<'_>, node: &Node) -> Option<Execution
     if let Some(limits) = &limits {
         reader.limits_structure(limits);
     }
-    let (query, (args_node, args)) = (query?, args?);
-    if args.len() != query.params.len() {
-        reader.invalid_args(args_node, args.len(), query.params.len());
+    let (statement, (args_node, args)) = (statement?, args?);
+    let params = statement.params().len();
+    if args.len() != params {
+        reader.invalid_args(args_node, args.len(), params);
     }
-    kind_ok.then_some(ExecutionDoc {
-        query,
+    version.is_some().then_some(ExecutionDoc {
+        statement,
         args,
         limits,
     })
@@ -244,8 +293,24 @@ pub fn execute<'t>(
     options: &ExecuteOptions,
 ) -> Result<Cursor<'t>> {
     let budgets = budgets(tx, &PrepareLimits::default())?;
-    let doc = read_execution(document.as_ref(), &budgets)?;
-    let statement = Statement::prepare(tx, doc.query, "/statement", &PrepareLimits::default())?;
+    let doc = read_execution(&read::parse(document.as_ref(), &budgets)?, &budgets)?;
+    let query = match doc.statement {
+        StatementDoc::Query(query) => query,
+        StatementDoc::Plan(plan) => {
+            // Preparing a plan as a statement comes with its execution (PE1): until then, a plan is validated and
+            // refused as preparing refuses it.
+            krummi::query::validate_plan(tx, &plan, "/statement")?;
+            return Err(QueryError::document(
+                DocumentCode::UnsupportedVersion,
+                "/statement/krummi",
+                Some(Detail::text(version::expected(Kind::Query))),
+                Some(Detail::text("plan/1")),
+                "a plan cannot be executed yet",
+            )
+            .into());
+        }
+    };
+    let statement = Statement::prepare(tx, query, "/statement", &PrepareLimits::default())?;
     let mut args = statement.args();
     for (at, node) in doc.args.iter().enumerate() {
         let ty = args.param_type(at).expect("as many args as params");
@@ -273,6 +338,7 @@ pub fn set_args(args: &mut Args, values: impl AsRef<[u8]>) -> Result<()> {
         nodes: u64::MAX,
         params: u64::MAX,
         planning: 0,
+        ranges: u64::MAX,
     };
     let node = read::parse(values.as_ref(), &budgets)?;
     let Json::Array(items) = &node.value else {
@@ -302,25 +368,34 @@ pub fn set_args(args: &mut Args, values: impl AsRef<[u8]>) -> Result<()> {
     Ok(())
 }
 
-/// Rewrites a `query/1` or `execution/1` document in Krummi's form, without normalizing it (CU20). An execution's
-/// values are written in the forms Krummi writes, and its limits as given.
+/// Rewrites a `query/1`, `plan/1` or `execution/1` document in Krummi's form, without normalizing it (CU20, PE22). An
+/// execution's values are written in the forms Krummi writes, and its limits as given; it is written as
+/// `execution/1.1` when its statement is a plan, the lowest version that has one, and as `execution/1` otherwise.
 pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
     let budgets = QueryLimits::default().document(&PrepareLimits::default())?;
     let text = document.as_ref();
     let node = read::parse(text, &budgets)?;
-    let is_execution = matches!(&node.value, Json::Object(m) if m.iter().any(|(n, v)| n == "krummi"
-        && matches!(&v.value, Json::String(s) if s.starts_with("execution/"))));
-    if !is_execution {
-        return Ok(write::query(&read_query(text, &budgets)?));
+    only_kinds(&node, &[Kind::Query, Kind::Plan, Kind::Execution])?;
+    match kind_named(&node) {
+        Some("execution") => {}
+        Some("plan") => return Ok(write::plan(&read_plan(&node, &budgets)?)),
+        _ => return Ok(write::query(&read_query(&node, &budgets)?)),
     }
-    let doc = read_execution(text, &budgets)?;
+    let doc = read_execution(&node, &budgets)?;
+    let needed = match doc.statement {
+        StatementDoc::Plan(_) => EXECUTION_OF_PLANS,
+        StatementDoc::Query(_) => (1, 0),
+    };
     let mut out = format!(
         "{{\"krummi\":{},\"statement\":",
-        values::string(&version::written("execution"))
+        values::string(&version::written(Kind::Execution, needed))
     );
-    write::write_query(&mut out, &doc.query);
+    match &doc.statement {
+        StatementDoc::Query(query) => write::write_query(&mut out, query),
+        StatementDoc::Plan(plan) => write::write_plan(&mut out, plan),
+    }
     out.push_str(",\"args\":[");
-    for (at, (node, param)) in doc.args.iter().zip(&doc.query.params).enumerate() {
+    for (at, (node, param)) in doc.args.iter().zip(doc.statement.params()).enumerate() {
         if at > 0 {
             out.push(',');
         }
@@ -358,10 +433,20 @@ fn canonical_arg(at: usize, ty: ParamType, node: &Node) -> Result<String> {
     })
 }
 
-/// Validates the `query/1` document `document` against the catalog `tx` sees, without executing it, and returns its
-/// normalized form with its `bind` (CU7, CU20), or the error.
+/// Validates the `query/1` or `plan/1` document `document` against the catalog `tx` sees, without executing it (CU7,
+/// CU20, PE22): a query returns its normalized form with its `bind`, a plan itself in Krummi's form, not normalized; or
+/// the error. Another kind of document fails with `unsupported_version`.
 pub fn validate(tx: &dyn QueryTx, document: impl AsRef<[u8]>) -> Result<String> {
-    let statement = prepare(tx, document)?;
+    let budgets = budgets(tx, &PrepareLimits::default())?;
+    let node = read::parse(document.as_ref(), &budgets)?;
+    only_kinds(&node, &[Kind::Query, Kind::Plan])?;
+    if kind_named(&node) == Some("plan") {
+        let plan = read_plan(&node, &budgets)?;
+        krummi::query::validate_plan(tx, &plan, "")?;
+        return Ok(write::plan(&plan));
+    }
+    let query = read_query(&node, &budgets)?;
+    let statement = Statement::prepare(tx, query, "", &PrepareLimits::default())?;
     let mut query = krummi::query::normalized(statement.query());
     let (table, columns) = statement.bound_identities();
     query.bind = Some(krummi::query::Bind {
@@ -392,6 +477,7 @@ pub fn read_value(ty: krummi::query::ScalarType, json: &str) -> Option<Value<'st
         nodes: u64::MAX,
         params: u64::MAX,
         planning: 0,
+        ranges: u64::MAX,
     };
     let node = read::parse(json.as_bytes(), &budgets).ok()?;
     values::read(ty, &node)
