@@ -1,50 +1,59 @@
-//! Kinds and versions of documents (CS3 of the queries PRD, CU19 and CU23 of the single-table queries PRD): the
-//! member `krummi` names a kind and its `major.minor` version; one reader, the current one, accepts any earlier version
-//! of a kind, fails on a later one, and fails on a construct that a version removed. A test hook changes the reader's
-//! version and its removed constructs, so that the tests can simulate versions that do not exist yet.
+//! Kinds and versions of documents (CS3 of the queries PRD, CU19 and CU23 of the single-table queries PRD, PE22 of the
+//! plans and explain PRD): the member `krummi` names a kind and its `major.minor` version; the reader of each kind, the
+//! current version of that kind, accepts any earlier version, fails on a later one, and fails on a construct that a
+//! version removed. Krummi writes each document with the lowest version of its kind that has every construct it uses,
+//! so that `execution/1.1`, which added a plan as its statement, leaves the executions of queries as `execution/1`. A
+//! test hook sets the reader's version of every kind and its removed constructs, so that the tests can simulate
+//! versions that do not exist yet.
 
 use std::cell::RefCell;
+
+/// A version: its major and minor numbers.
+pub(crate) type Version = (u32, u32);
 
 /// The kinds of documents a call accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Query,
     Execution,
+    Plan,
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::Query => "query",
             Kind::Execution => "execution",
+            Kind::Plan => "plan",
+        }
+    }
+
+    /// The current version of the kind.
+    fn current(self) -> Version {
+        match self {
+            Kind::Query | Kind::Plan => (1, 0),
+            Kind::Execution => (1, 1),
         }
     }
 }
 
-/// The reader's version of every kind, and the constructs a version removed.
+/// The version of `execution` that accepts a plan as its statement.
+pub(crate) const EXECUTION_OF_PLANS: Version = (1, 1);
+
+/// The test hook's reader: the version of every kind, and the constructs a version removed.
 #[derive(Debug, Clone)]
-struct Reader {
-    major: u32,
-    minor: u32,
+struct Hook {
+    version: Version,
     removed: Vec<(String, u32, u32)>,
 }
 
-impl Default for Reader {
-    fn default() -> Reader {
-        Reader {
-            major: 1,
-            minor: 0,
-            removed: Vec::new(),
-        }
-    }
-}
-
 thread_local! {
-    static READER: RefCell<Reader> = RefCell::new(Reader::default());
+    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
-/// A test hook, not part of the interface (CU23): runs `f` with a reader of version `major.minor` for which each of
-/// `removed`, `(construct, major, minor)`, was removed in that version.
+/// A test hook, not part of the interface (CU23): runs `f` with a reader of version `major.minor` for every kind,
+/// which also writes that version, and for which each of `removed`, `(construct, major, minor)`, was removed in that
+/// version.
 #[doc(hidden)]
 pub fn with_reader_version<R>(
     major: u32,
@@ -52,47 +61,57 @@ pub fn with_reader_version<R>(
     removed: &[(&str, u32, u32)],
     f: impl FnOnce() -> R,
 ) -> R {
-    let previous = READER.with(|r| {
-        r.replace(Reader {
-            major,
-            minor,
+    let previous = HOOK.with(|r| {
+        r.replace(Some(Hook {
+            version: (major, minor),
             removed: removed
                 .iter()
                 .map(|(c, ma, mi)| ((*c).to_owned(), *ma, *mi))
                 .collect(),
-        })
+        }))
     });
-    struct Restore(Option<Reader>);
+    struct Restore(Option<Hook>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            if let Some(previous) = self.0.take() {
-                READER.with(|r| r.replace(previous));
-            }
+            let previous = self.0.take();
+            HOOK.with(|r| r.replace(previous));
         }
     }
-    let _restore = Restore(Some(previous));
+    let _restore = Restore(previous);
     f()
 }
 
-/// The version text Krummi writes for `kind`: `query/1` for 1.0, `query/1.2` otherwise.
-pub(crate) fn written(kind: &str) -> String {
-    READER.with(|r| {
-        let r = r.borrow();
-        if r.minor == 0 {
-            format!("{kind}/{}", r.major)
-        } else {
-            format!("{kind}/{}.{}", r.major, r.minor)
-        }
-    })
+/// The reader's version of `kind`: the hook's, else the kind's current one.
+fn reader(kind: Kind) -> Version {
+    HOOK.with(|r| r.borrow().as_ref().map(|h| h.version))
+        .unwrap_or_else(|| kind.current())
+}
+
+/// A kind and version as a document writes it: `query/1` for 1.0, `execution/1.1` otherwise.
+fn text(kind: Kind, (major, minor): Version) -> String {
+    if minor == 0 {
+        format!("{}/{major}", kind.name())
+    } else {
+        format!("{}/{major}.{minor}", kind.name())
+    }
+}
+
+/// The version text Krummi writes for a document of `kind` whose constructs need `needed`: that version, the lowest
+/// with them; the test hook's reader writes its own.
+pub(crate) fn written(kind: Kind, needed: Version) -> String {
+    let version = HOOK
+        .with(|r| r.borrow().as_ref().map(|h| h.version))
+        .unwrap_or(needed);
+    text(kind, version)
 }
 
 /// What `expected` says of a `krummi` member.
 pub(crate) fn expected(kind: Kind) -> String {
-    format!("{} at most", written(kind.name()))
+    format!("{} at most", text(kind, reader(kind)))
 }
 
-/// Checks the `krummi` member `text` for a document of `kind`.
-pub(crate) fn check(text: &str, kind: Kind) -> Result<(), String> {
+/// Checks the `krummi` member `text` for a document of `kind`, and gives its version.
+pub(crate) fn check(text: &str, kind: Kind) -> Result<Version, String> {
     let Some((name, version)) = text.split_once('/') else {
         return Err("not a kind and a version".to_owned());
     };
@@ -106,17 +125,19 @@ pub(crate) fn check(text: &str, kind: Kind) -> Result<(), String> {
     if name != kind.name() {
         return Err(format!("a {name} document is not accepted here"));
     }
-    READER.with(|r| {
-        let r = r.borrow();
-        if (major, minor) > (r.major, r.minor) {
-            Err(format!(
-                "a version later than the reader's {}.{}",
-                r.major, r.minor
-            ))
-        } else {
-            Ok(())
-        }
-    })
+    let (rmajor, rminor) = reader(kind);
+    if (major, minor) > (rmajor, rminor) {
+        Err(format!(
+            "a version later than the reader's {rmajor}.{rminor}"
+        ))
+    } else {
+        Ok((major, minor))
+    }
+}
+
+/// The kind a `krummi` member names, whatever its version: what a call that takes several kinds reads it as.
+pub(crate) fn kind_named(text: &str) -> Option<&str> {
+    text.split_once('/').map(|(name, _)| name)
 }
 
 /// A version number: digits without leading zeros.
@@ -132,11 +153,12 @@ fn number(text: &str) -> Option<u32> {
 
 /// The version that removed `construct`, if the reader has one.
 pub(crate) fn removed(construct: &str) -> Option<String> {
-    READER.with(|r| {
-        r.borrow()
-            .removed
-            .iter()
-            .find(|(c, _, _)| c == construct)
-            .map(|(_, ma, mi)| format!("{ma}.{mi}"))
+    HOOK.with(|r| {
+        r.borrow().as_ref().and_then(|h| {
+            h.removed
+                .iter()
+                .find(|(c, _, _)| c == construct)
+                .map(|(_, ma, mi)| format!("{ma}.{mi}"))
+        })
     })
 }

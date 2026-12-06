@@ -1,16 +1,21 @@
 //! The structure phase of `query/1` and `execution/1` documents (CU2–CU5 and CU19 of the single-table queries PRD):
 //! the kind and version, the members and operations, arity, the chain of nodes, the declarations, the references to
 //! parameters, names, `bind` and the budgets of nodes, depth and parameters. The first failure in reading order wins.
+//! Plans (`plan/1`) have theirs in [`plan`].
+
+mod plan;
+
+pub(crate) use plan::StatementDoc;
 
 use krummi::query::{
     Aggregate, AggregateFn, Bind, Chain, CmpOp, ColumnRef, DocumentBudgets, Expr, Filter, Limit,
-    Output, Param, ParamRef, ParamType, Place, Query, ScalarType, SortKey,
+    NameRef, Output, Param, ParamRef, ParamType, Place, Query, ScalarType, SortKey,
 };
 use krummi::table::Nulls;
 use krummi::{Detail, DocumentCode, Error, QueryError};
 
 use crate::json::{self, Json, Node, SyntaxError};
-use crate::version::{self, Kind};
+use crate::version::{self, Kind, Version};
 
 /// The most bytes of a table name in UTF-8 (B4), and of a column name (E18).
 const MAX_NAME: usize = 1024;
@@ -289,10 +294,19 @@ fn last_order(node: &Node) -> u32 {
     }
 }
 
-/// What the structure phase reads of a query before its parameters are known.
+/// What the structure phase reads of a query or a plan before its parameters and its `refs` are known.
+#[derive(Default)]
 struct Refs {
     params: Vec<ParamRef>,
     columns: Vec<ColumnRef>,
+    /// A plan's names of tables and of indexes.
+    tables: Vec<NameRef>,
+    indexes: Vec<NameRef>,
+    /// The names of the `cols` of a plan's scans and lookups.
+    read: Vec<ColumnRef>,
+    /// The entries of a plan's `ranges` so far, and the place of the first past the budget.
+    ranges: u64,
+    over_ranges: Option<u32>,
 }
 
 impl Reader<'_> {
@@ -301,10 +315,11 @@ impl Reader<'_> {
         self.object(node, "", allowed, required);
     }
 
-    /// The `krummi` member of the top object `node`.
-    pub(crate) fn kind_of(&mut self, node: &Node, accepted: Kind) -> bool {
+    /// The `krummi` member of the top object `node`: its version, when it is of the kind `accepted` and the reader
+    /// knows it.
+    pub(crate) fn kind_of(&mut self, node: &Node, accepted: Kind) -> Option<Version> {
         let Json::Object(members) = &node.value else {
-            return false;
+            return None;
         };
         let top = Members {
             path: String::new(),
@@ -338,17 +353,13 @@ impl Reader<'_> {
         );
     }
 
-    /// The `krummi` member of a document: its kind, accepted here, and a version the reader knows.
-    fn kind(&mut self, top: &Members<'_>, accepted: Kind) -> bool {
-        let Some(node) = top.get("krummi") else {
-            return false;
-        };
+    /// The `krummi` member of a document: its kind, accepted here, and a version the reader knows, which it gives.
+    fn kind(&mut self, top: &Members<'_>, accepted: Kind) -> Option<Version> {
+        let node = top.get("krummi")?;
         let path = top.at("krummi");
-        let Some(t) = self.string(node, &path) else {
-            return false;
-        };
+        let t = self.string(node, &path)?;
         match version::check(t, accepted) {
-            Ok(()) => true,
+            Ok(version) => Some(version),
             Err(why) => {
                 self.fault(
                     node.order,
@@ -358,7 +369,7 @@ impl Reader<'_> {
                     Some(Detail::Text(t.into())),
                     format!("unsupported document kind or version {t}: {why}"),
                 );
-                false
+                None
             }
         }
     }
@@ -385,29 +396,14 @@ impl Reader<'_> {
             &["krummi", "table", "bind", "params", "root"],
             &["krummi", "table", "params", "root"],
         )?;
-        let kind_ok = self.kind(&top, Kind::Query);
-        let table = top.get("table").and_then(|n| {
-            let at = top.at("table");
-            let t = self.string(n, &at)?;
-            if t.is_empty() || t.len() > MAX_NAME {
-                self.fault(
-                    n.order,
-                    DocumentCode::InvalidName,
-                    &at,
-                    text("a table name of 1 to 1,024 bytes"),
-                    Some(Detail::Text(t.into())),
-                    "the table name is empty or longer than 1,024 bytes",
-                );
-            }
-            Some(t.to_owned())
-        });
+        let kind_ok = self.kind(&top, Kind::Query).is_some();
+        let table = top
+            .get("table")
+            .and_then(|n| self.table_name(n, &top.at("table")));
         let params = top
             .get("params")
             .and_then(|n| self.params(n, &top.at("params")));
-        let mut refs = Refs {
-            params: Vec::new(),
-            columns: Vec::new(),
-        };
+        let mut refs = Refs::default();
         let chain = top
             .get("root")
             .and_then(|n| self.chain(n, &top.at("root"), &mut refs));
@@ -415,33 +411,7 @@ impl Reader<'_> {
         let params = params?;
         // A chain that failed did not collect all its references: its failure is the document's.
         chain.as_ref()?;
-        // References and parameters, now that both are known.
-        let mut used = vec![false; params.len()];
-        for r in &refs.params {
-            match used.get_mut(r.index) {
-                Some(u) => *u = true,
-                None => self.fault(
-                    r.at.order,
-                    DocumentCode::InvalidParamRef,
-                    &r.at.path,
-                    text(&format!("a parameter below {}", params.len())),
-                    text(&r.index.to_string()),
-                    format!("parameter {} is not declared", r.index),
-                ),
-            }
-        }
-        for (i, p) in params.iter().enumerate() {
-            if !used[i] {
-                self.fault(
-                    p.at.order,
-                    DocumentCode::UnusedParam,
-                    &p.at.path,
-                    text("a parameter that the query uses"),
-                    text(&format!("parameter {i}")),
-                    format!("parameter {i} is declared and not used"),
-                );
-            }
-        }
+        self.param_uses(&params, &refs, "query");
         if let (Some(bind), Some(chain_cols)) = (&bind, Some(&refs.columns)) {
             let mut used: Vec<&str> = chain_cols.iter().map(|c| c.name.as_str()).collect();
             used.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
@@ -477,6 +447,53 @@ impl Reader<'_> {
             params,
             chain: chain?,
         })
+    }
+
+    /// The references to parameters and the declarations, now that both are known: a reference to one that is not
+    /// declared, and a declared one that the document of kind `what` does not use.
+    fn param_uses(&mut self, params: &[Param], refs: &Refs, what: &str) {
+        let mut used = vec![false; params.len()];
+        for r in &refs.params {
+            match used.get_mut(r.index) {
+                Some(u) => *u = true,
+                None => self.fault(
+                    r.at.order,
+                    DocumentCode::InvalidParamRef,
+                    &r.at.path,
+                    text(&format!("a parameter below {}", params.len())),
+                    text(&r.index.to_string()),
+                    format!("parameter {} is not declared", r.index),
+                ),
+            }
+        }
+        for (i, p) in params.iter().enumerate() {
+            if !used[i] {
+                self.fault(
+                    p.at.order,
+                    DocumentCode::UnusedParam,
+                    &p.at.path,
+                    text(&format!("a parameter that the {what} uses")),
+                    text(&format!("parameter {i}")),
+                    format!("parameter {i} is declared and not used"),
+                );
+            }
+        }
+    }
+
+    /// A table's name: 1 to 1,024 bytes, else `invalid_name`.
+    fn table_name(&mut self, node: &Node, path: &str) -> Option<String> {
+        let t = self.string(node, path)?;
+        if t.is_empty() || t.len() > MAX_NAME {
+            self.fault(
+                node.order,
+                DocumentCode::InvalidName,
+                path,
+                text("a table name of 1 to 1,024 bytes"),
+                Some(Detail::Text(t.into())),
+                "the table name is empty or longer than 1,024 bytes",
+            );
+        }
+        Some(t.to_owned())
     }
 
     fn params(&mut self, node: &Node, path: &str) -> Option<Vec<Param>> {
@@ -787,25 +804,8 @@ impl Reader<'_> {
                     ok &= sort.is_some();
                 }
                 "limit" => {
-                    let count = o
-                        .get("count")
-                        .and_then(|c| self.param_ref(c, &o.at("count"), refs));
-                    let offset = o
-                        .get("offset")
-                        .and_then(|c| self.param_ref(c, &o.at("offset"), refs));
-                    if o.get("count").is_none() && o.get("offset").is_none() {
-                        self.fault(
-                            last_order(node),
-                            DocumentCode::MissingMember,
-                            &at,
-                            text("count or offset"),
-                            text("neither"),
-                            format!("the limit at {at} has neither count nor offset"),
-                        );
-                    }
-                    ok &= o.get("count").is_none_or(|_| count.is_some())
-                        && o.get("offset").is_none_or(|_| offset.is_some());
-                    limit = Some(Limit { count, offset });
+                    limit = self.limit(&o, node, &at, refs);
+                    ok &= limit.is_some();
                 }
                 "project" => {
                     project = o
@@ -835,6 +835,29 @@ impl Reader<'_> {
             filter: filter.map(|predicate| Filter { predicate }),
             output,
         })
+    }
+
+    /// The members of a `limit` node or operator `node` at `at`: `count`, `offset` or both.
+    fn limit(&mut self, o: &Members<'_>, node: &Node, at: &str, refs: &mut Refs) -> Option<Limit> {
+        let count = o
+            .get("count")
+            .and_then(|c| self.param_ref(c, &o.at("count"), refs));
+        let offset = o
+            .get("offset")
+            .and_then(|c| self.param_ref(c, &o.at("offset"), refs));
+        if o.get("count").is_none() && o.get("offset").is_none() {
+            self.fault(
+                last_order(node),
+                DocumentCode::MissingMember,
+                at,
+                text("count or offset"),
+                text("neither"),
+                format!("the limit at {at} has neither count nor offset"),
+            );
+        }
+        let ok = o.get("count").is_none_or(|_| count.is_some())
+            && o.get("offset").is_none_or(|_| offset.is_some());
+        ok.then_some(Limit { count, offset })
     }
 
     fn expr(&mut self, node: &Node, path: &str, depth: u64, refs: &mut Refs) -> Option<Expr> {
@@ -1009,7 +1032,22 @@ impl Reader<'_> {
     }
 
     fn columns(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<ColumnRef>> {
-        let items = self.list(node, path, "column")?;
+        self.names(node, path, refs, false)
+    }
+
+    /// A list of distinct column names; `empty` allows none.
+    fn names(
+        &mut self,
+        node: &Node,
+        path: &str,
+        refs: &mut Refs,
+        empty: bool,
+    ) -> Option<Vec<ColumnRef>> {
+        let items = if empty {
+            self.array(node, path)?
+        } else {
+            self.list(node, path, "column")?
+        };
         let mut out: Vec<ColumnRef> = Vec::new();
         let mut ok = true;
         for (i, item) in items.iter().enumerate() {
@@ -1020,9 +1058,9 @@ impl Reader<'_> {
                             col.at.order,
                             DocumentCode::DuplicateName,
                             &col.at.path,
-                            text("a column not projected before"),
+                            text("a column not named before"),
                             Some(Detail::Text(col.name.as_str().into())),
-                            format!("the column {} is projected twice", col.name),
+                            format!("the column {} is named twice", col.name),
                         );
                     }
                     out.push(col);
