@@ -3,9 +3,10 @@
 A **query** says which rows of one table you want: filtered, sorted, limited, with some of their columns or with
 aggregates over all the filtered rows. You write it as a JSON document or build it with a fluent Rust API; Krummi
 validates it, plans it by cost over the primary key, the indexes or the whole table, and returns the rows through a
-cursor. Queries live in the crate `krummi-query`, next to `krummi`. This guide covers the documents, preparing and
-executing them, the cursor, the planner, the budgets and the cancellation, the errors, and the functions for tools and
-agents. Queries of several tables, writes, grouping and explicit plans come in later versions.
+cursor. Queries live in the crate `krummi-query`, next to `krummi`. This guide covers the documents, the plans that say
+how to run a query, the explanation of a statement, preparing and executing them, the cursor, the planner, the budgets
+and the cancellation, the usage counters, the execution sink, the errors, the bounded execution and the comparison, and
+the functions for tools and agents. Queries of several tables, writes and grouping come in later versions.
 
 ## Quick path
 
@@ -253,8 +254,9 @@ an equality that is not exact takes the average frequency, and a range or an `in
 With execution, each entry also has the `rows` the operator gave, `completed`, its `time_us` with its inputs,
 `memory_bytes`, the most its own structures kept, and `spill_bytes`, what it wrote to disk; `execution` has its
 `outcome` (`finished` or `failed`, with its `error` object), the `rows` it gave, `rows_examined`, the logical `pages`
-it read, cached or not, `cpu_us`, the CPU time of its thread (zero where the platform does not give it),
-`duration_us` and the most memory and spill of the whole execution. An operator is completed when it gave every row it
+it read, cached or not, from its start (the reads of its planning are not its own), `cpu_us`, the CPU time of its
+thread (zero where the platform does not give it, and in steps of about 15 ms on Windows), `duration_us` and the most
+memory and spill of the whole execution. An operator is completed when it gave every row it
 had to give: under a `limit` that stopped it, the `table_scan` of a `count(*)` the row count answers, or an input of
 `key_intersect` no longer needed, it is not; an operator that was never read has its rows at zero. Counts, times and
 bytes are `u64` in their text form; `est_rows` and `cost` are numbers.
@@ -612,7 +614,9 @@ of executing, when the execution ends, on the thread that ends it, and from seve
 - a cursor that gives its end (`finished`), fails (`failed`, with its error), is cancelled (`cancelled`) or is dropped
   before its end (`dropped`); a cursor gives one record, so dropping it after its end gives none;
 - the execution of an explanation with execution, whose record has the explanation's rows, rows examined and rows of
-  each operator.
+  each operator;
+- a bounded execution (`bounded`), also when it stopped at its maximum (`finished`), and each of the three executions
+  of a comparison (`compare`, in the order `r`, `q`, `c`).
 
 A call that fails before it returns a cursor, as a parameter without a value or a token already cancelled, gives no
 record. Without a sink, Krummi builds nothing: an execution checks whether the store has one when it starts, and its
@@ -630,7 +634,7 @@ A record, `ExecutionRecord`, has:
 | `args` | The values of its parameters. |
 | `outcome` | `finished`, `failed` with its error, `cancelled` or `dropped`. |
 | `started_at`, `duration_us` | The wall-clock instant of the call, and the time from the call to the end. |
-| `cpu_us`, `pages` | The CPU time and the logical pages of the thread from the call to the end. |
+| `cpu_us`, `pages` | The CPU time and the logical pages of the thread from the call to the end, with what its planning read for the statistics and the estimates; an explanation's `execution` and a comparison's work count from the execution's start instead, so the same execution may show fewer pages there. |
 | `rows`, `rows_examined` | The rows it gave and the rows it examined. |
 | `memory_bytes`, `spill_bytes` | The most memory it kept at once, and what it wrote to disk. |
 | `nodes` | For each operator of `plan`, in preorder: its pointer (`/root/input`), its estimated rows with the execution's values, the rows it gave and whether it gave all it had to (`completed`). |
@@ -679,18 +683,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 An invalid document fails with the class invalid document and a code (`malformed_json`, `unknown_member`,
 `unknown_op`, `invalid_chain`, `unknown_column`, `type_mismatch` and the rest of the table of codes of the queries
 PRD), the JSON Pointer of the failure in the document as sent, what was expected and what was found; a document that
-is not JSON has a line and a column instead. The first failure wins, by phase (syntax, structure, binding, types and,
+is not JSON has a line and a column instead. In an execution document the statement's paths are under `/statement`
+(`/statement/root/columns/0`), and in a comparison under `/candidate` or `/reference`
+(`/candidate/statement/root/columns/0`). The first failure wins, by phase (syntax, structure, binding, types and,
 for plans, invariants) and, within one, by the order in which the document is read. Plans have codes of their own:
 `invalid_refs` (a `refs` not in the form or with other columns or indexes than the plan uses, or a name not in it),
 `too_many_ranges`, `invalid_range` (an interval with more `eq` values than its key has columns, or with bounds when
 `eq` fixes the whole key), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an
 input that does not give the primary key from the table); rewriting an explanation, `invalid_diagnostics` (a `node`
-that is not the pointer of the operator at its place, at that `node`, or not one entry per operator, at `nodes`). A call given a kind of document it does not take fails with
-`unsupported_version` at `/krummi`. An execution's failure has the path of the node whose work
-failed: the `scan` for the rows examined and a failure reading the store, the `sort` for its memory and its spill, the
-`in` expression for its list. In a plan, the scan or the `key_lookup` for the rows examined, a damage or a failure
-reading the store; the `sort`, `top_k`, `key_union` or `key_intersect` for its memory and its spill; the scan for its
-points; the `limit` or `top_k` for a null `count`, `k` or `offset`. `krummi_query::error_object(&error)` writes the error as the JSON object of the queries:
+that is not the pointer of the operator at its place, at that `node`, or not one entry per operator, at `nodes`). A
+call given a kind of document it does not take fails with `unsupported_version` at `/krummi`. An execution's failure
+has the path of the node whose work failed: the `scan` for the rows examined and a failure reading the store, the
+`sort` for its memory and its spill, the `in` expression for its list. In a plan, the scan or the `key_lookup` for the
+rows examined, a damage or a failure reading the store; the `sort`, `top_k`, `key_union` or `key_intersect` for its
+memory and its spill; the scan for its points; the `limit` or `top_k` for a null `count`, `k` or `offset`.
+`krummi_query::error_object(&error)` writes the error as the JSON object of the queries:
 
 ```rust
 use krummi::table::value::ColumnType;
@@ -721,10 +728,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `krummi_query::execute_bounded` executes an execution document as `execute` does, with at most `max_rows` rows, and
 writes its `result/1` document: `columns`, each `{"name", "type", "nullable"}` with the type descriptor of `store/1`;
 `rows`, each the list of its values in the order of `columns`; and `truncated`, true when the statement, with its own
-`limit`, had more rows than `max_rows`. It reads one row more than `max_rows` to know (one with 0), and a failure of the
-execution, also on that row, fails the call without the rows read. A `max_rows` above
-`krummi_query::MAX_BOUNDED_ROWS` (10,000) fails with invalid options, as the other options of the execution do. Its
-record, with a sink, has the origin `bounded` and says `finished` also when it stopped at its maximum.
+`limit`, had more rows than `max_rows`. To know whether there are more, it reads one row past `max_rows` (so one row
+when `max_rows` is 0), and a failure of the execution, also on that row, fails the call without the rows read. A
+`max_rows` above `krummi_query::MAX_BOUNDED_ROWS` (10,000) fails with invalid options, checked with the other options
+of the execution: after the document is prepared and before it executes, so it leaves no record. The rows of the
+document do not count in the execution's memory. Its record, with a sink, has the origin `bounded` and says `finished`
+also when it stopped at its maximum.
 
 The values have the forms of the value table, and two more that Krummi only writes: a vector is the list of its
 elements (`f32` as a float, `f16` as the shortest number that reads back as the same `f16`, `i8` as an integer without
@@ -749,8 +758,9 @@ any order, also across the edge of a `limit`: position by position, each row of 
 taken, among R's rows with the sort keys of R's row at that position. The first position that cannot gives `order` when
 its row is still among R's untaken rows, and `row` when R does not have it, or has it fewer times.
 
-R and Q run with the reference's limits and C with its own; their results count together in the reference's
-`memory_bytes`, apart from each execution's memory, and passing it fails the call with limit exceeded, without a path.
+R and Q run with the reference's limits and C with its own; their results, and what comparing them holds, count
+together in the reference's `memory_bytes`, apart from each execution's memory, and passing it fails the call with
+limit exceeded, without a path (`expected` the budget, `found` `memory_bytes`, as an execution's budget).
 A failure of the store (damaged, I/O, disk full, out of memory) or a cancellation fails the call, as does a failure of
 the reference, with its path under `/reference`; a reference whose statement is a plan fails with
 `unsupported_version` at `/reference/statement/krummi`. Each of the three executions gives the sink a record with the

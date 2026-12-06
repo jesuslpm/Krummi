@@ -46,7 +46,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | done | see L12 |
 | T5 | S9 | delegated (writer, context backstop) | done | see L14 |
 | T6 | S6, S7 | delegated (writer, context backstop) | done | see L16 |
-| T7 | S10, S12 | delegated (writer, context backstop) | pending | |
+| T7 | S10, S12 | delegated (writer, context backstop) | done | see L18 |
 | T8 | S11 | inline (runner) | pending | |
 | T9 | closing: RDD of the last slice, Codex review, report | inline | pending | |
 
@@ -232,4 +232,24 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - T6b 340669b2 + correction 25ea983b (a0dd6a2a..), lenses risk, reliability, readability: correction_required, then approved after targeted validation (the first validation attempt failed in the reviewer transport and was relaunched on the same reoffered slot); lineage review-3439563610ee5bd1, acknowledged. Blocking: reliability CRITICAL R3-missing-comparison-module (the slice declared `mod comparison` whose file is in the next slice): fixed in 25ea983b by moving the declaration and re-export into the comparison commit. Pending for T7: reliability WARNING R3-pe21-record-untested (covered by `ac_pe15_bounded_executions_...` in ce84b50b: verify); readability findings on `vector_text` (the bit arm indexes, the others truncate) and the test column names `i8`/`u8`; SUGGESTION R3-comparison-schema-untested (covered in ce84b50b).
   - T6c 3d4959d3 (25ea983b..), four lenses: approved, lineage review-d4ab124cf84da7fe, acknowledged. Pending for T7: resilience WARNING R4-plan-reference-panic (`reference_is_query` parses with default limits and returns Ok on failure; `compare` can then panic for a plan reference: must fail with an error); WARNING R4-difference-uncounted-memory (the walk's `groups`, `untaken` and `total` are not charged to the memory budget); readability WARNING R2-budget-error-details-swapped (compare the limit-exceeded `expected`/`found` with the 17.1 form); SUGGESTIONS R2-placeholder-misnamed, R2-sort-group-literal-folded, R3-reference-error-path-unmapped (sub-paths of synthesized scan nodes). Kept: risk SUGGESTION R1-001 and readability WARNING R2-test-hook-in-production-path (the PE23 hooks are `#[doc(hidden)]` without a feature gate, like `hold_statistics`, by the existing convention). WARNING R3-no-comparison-tests: tests in ce84b50b.
   - T6d ce84b50b (3d4959d3..), lenses reliability, readability: approved, lineage review-0312a666ba044b18, acknowledged. Pending for T7: reliability WARNING R3-001 (the cancelled-candidate test cancels before R runs: cancel during C); SUGGESTIONS R3-002 (tighten the binding error path once the `/statement/statement` defect is fixed), R3-003 (`unsupported_version` for `result/1` and `comparison/1` on every entry point), R2-misplaced-ranked-doc, R2-invalid-options-fragment, R2-bounded-read-ahead-wording.
+- L18 (T7, worker): fuzz, schemas and guides, plus the T6 review findings and the `/statement/statement` defect
+  (Part 0). AC-CS3 for plans: `fuzz.rs::ac_cs3_mutated_plans_never_panic_and_fail_with_their_classes`, 100,000 mutated
+  plans with seed 17, reusing the query fuzzer (it now takes a word list; the plan seeds are the `PLANS` executions and
+  the plan and args of each `QUERIES` explanation; the query fuzz keeps its random sequence); every error path must
+  resolve in its document. AC-PE17: more refused forms for `plan/1` and `execution/1.1` (`agents.rs`); the schemas now
+  give `refs` `maxItems: 1` and execution an `anyOf` (a query statement, or version 1.1 or later with a plan): risk item
+  3 noted, but both forms were never valid by the PRD and `plan/1` is unpublished outside this branch. PE23 hooks, each
+  used by a test: `records_built`, `remove_row_keeping_entries`, `with_altered_reference`, `set_usage_counter`,
+  `hold_statistics`. S12: `queries.md` and `errors.md` checked against the code (the new codes, the error path rule
+  `/statement`, `/candidate`, `/reference`); `transactions.md` unchanged. Part 0: the `/statement/statement` defect fixed
+  (`read_execution` makes the statement's places relative to `/statement`; also fixes record node paths and reference
+  error paths; RED observed: `tests/statement_paths.rs`, `every_place_of_an_execution_statement_is_its_own_pointer`);
+  R4-plan-reference-panic not reproducible and now impossible (an error instead of an unwrap); the comparison walk is
+  charged to the memory budget; R2-budget-error-details-swapped dismissed (same `expected`/`found` form as CU19, now
+  pinned); reference sub-paths remapped; R3-002 pages kept and documented (the PRD leaves it to the implementation: a
+  record counts its planning's pages, an explanation those of its execution; pinned by
+  `pe21_a_record_counts_the_pages_of_its_planning_and_an_explanation_those_of_its_execution`); the sequence guard,
+  `vector_text`, the test column names, `cpu_us`, cancellation during C, `unsupported_version` on every entry point and
+  the doc nits fixed. Worker checks: fmt, clippy, `cargo test --workspace` (1,678 passed), `--features test-hooks` (905
+  passed); parent spot check: `statement_paths` 4 and `comparison` 10 passed.
 
