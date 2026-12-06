@@ -10,16 +10,20 @@ mod bind;
 mod bind_plan;
 mod compare;
 mod cursor;
+mod diagnose;
 mod exact;
 mod exec;
+mod explain;
 mod keyset;
 mod limits;
 mod lower;
+mod metrics;
 pub mod model;
 mod normalize;
 mod operators;
 mod plan;
 mod plan_exec;
+mod plan_of;
 mod sort;
 mod spill;
 mod statement;
@@ -29,8 +33,12 @@ pub use access::{QueryTx, TableAccess};
 pub use bind::{ResultColumn, normalized};
 pub use bind_plan::validate_plan;
 pub use cursor::{Cursor, Row};
+pub use diagnose::Confidence;
 #[cfg(feature = "test-hooks")]
 pub use exec::testing;
+pub use explain::{
+    Diagnostics, ExecutionDiagnostics, Explain, Explanation, NodeDiagnostics, NodeMeasures,
+};
 pub use limits::{
     CancelToken, DocumentBudgets, EXECUTION_BUDGETS, ExecuteOptions, ExecutionBudgets,
     ExecutionLimits, JSON_NESTING, PrepareLimits, QueryLimits,
@@ -40,4 +48,4 @@ pub use operators::{
     EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
 };
 pub use plan::Considered;
-pub use statement::{Args, PreparedColumn, QueryShared, Statement, check_value};
+pub use statement::{ArgRef, Args, PreparedColumn, QueryShared, Statement, check_value};
