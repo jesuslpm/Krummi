@@ -741,6 +741,13 @@ fn estimate_with(
     }
 }
 
+/// The rows that an equality with an unknown value meets on average, of `rows` with the statistics `found`.
+fn average_with(found: &ColumnStats, rows: u64) -> f64 {
+    let rows = rows as f64;
+    let values = (1.0 - found.nulls - found.large).clamp(0.0, 1.0) * rows;
+    (values / found.distinct.max(1.0)).clamp(0.0, rows)
+}
+
 /// Whether the column `column` is by itself the primary key or the key of a unique index of `schema`.
 pub(crate) fn alone_unique(schema: &TableSchema, column: u64) -> bool {
     let key = schema.primary_key();
@@ -968,6 +975,27 @@ impl ReadTransaction<'_> {
         ))
     }
 
+    /// The rows of `table` that an equality on `column` with a value not known yet meets on average: the column's
+    /// rows that are neither null nor large over its distinct values, from the statistics an estimate uses or a sample
+    /// (ST3). What an explanation without values estimates an equality with (PE12 of the plans and explain PRD).
+    pub(crate) fn average_rows(&self, table: &ReadTable<'_>, column: &str) -> Result<f64> {
+        self.check_table(table)?;
+        let column = stats_column(self.folder, &table.name, &table.schema, column)?;
+        let rows = self.row_count(table)?;
+        if rows == 0 {
+            return Ok(0.0);
+        }
+        let found = match self.used_statistics(table, Target::Column(column.id), true)? {
+            (Some(found), own) if own || !too_small(&found, rows) => found,
+            _ => {
+                let built = self.sample(table)?;
+                let found = built.columns.into_iter().find(|(id, _)| *id == column.id);
+                found.expect("every column but vectors").1
+            }
+        };
+        Ok(average_with(&found, rows))
+    }
+
     /// The statistics of `target` of `table` that the transaction uses (EC1, EC3), and whether they are its own; the
     /// saved ones are read from its snapshot, which has those of the last commit that changed them since the store
     /// opened, as every commit that changes them sets them (EC4). For an estimate, a failure to read them gives none,
@@ -1072,6 +1100,34 @@ impl WriteTransaction<'_> {
         Ok(estimate_with(
             &schema, &column, &checked, &found, rows, stale,
         ))
+    }
+
+    /// The rows of `table` that an equality on `column` with a value not known yet meets on average, as
+    /// [`ReadTransaction::average_rows`] gives them, counting the rows this write sees.
+    pub(crate) fn average_rows(&self, table: &WriteTable<'_>, column: &str) -> Result<f64> {
+        self.check_write_table(table)?;
+        let state = self.live_table(table)?;
+        let column = stats_column(self.folder, &state.name, &state.schema, column)?.clone();
+        let (rows, stats, name, schema, id) = (
+            state.count,
+            state.stats,
+            state.name.clone(),
+            state.schema.clone(),
+            state.id(),
+        );
+        drop(state);
+        if rows == 0 {
+            return Ok(0.0);
+        }
+        let found = match self.used_statistics(table, Target::Column(column.id), true)? {
+            (Some(found), own) if own || !too_small(&found, rows) => found,
+            _ => {
+                let built = self.sample_built(table, id, &name, &schema, stats)?;
+                let found = built.columns.into_iter().find(|(c, _)| *c == column.id);
+                found.expect("every column but vectors").1
+            }
+        };
+        Ok(average_with(&found, rows))
     }
 
     /// The statistics of `target` of `table` that this write uses, and whether they are its own (EC1, EC3): those

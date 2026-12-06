@@ -100,6 +100,8 @@ pub trait TableAccess<'t> {
         reverse: bool,
     ) -> Result<Entries<'t>>;
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate>;
+    /// The rows an equality on `column` with an unknown value meets on average (PE12 of the plans and explain PRD).
+    fn average_rows(&self, column: &str) -> Result<f64>;
     /// Goes on with `look` at an interval of an index.
     fn look_at_index(
         &self,
@@ -197,6 +199,9 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
     }
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
         self.tx.estimate(&self.table, condition)
+    }
+    fn average_rows(&self, column: &str) -> Result<f64> {
+        self.tx.average_rows(&self.table, column)
     }
     fn look_at_index(
         &self,
@@ -303,6 +308,9 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
     }
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
         self.tx.estimate(&self.table, condition)
+    }
+    fn average_rows(&self, column: &str) -> Result<f64> {
+        self.tx.average_rows(&self.table, column)
     }
     fn look_at_index(
         &self,
