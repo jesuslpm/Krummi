@@ -80,3 +80,53 @@ Checks after the fixes: `cargo fmt --all --check` and `cargo clippy --workspace 
 `cargo test --workspace --no-fail-fast` 1,686 passed, 0 failed (one unrelated `krummi-tx` fault-hook test failed once in
 a parallel run and passed alone); focused `explain` 19, `records` 13, `plan_execution` 11, `allocations` 1 passed. RDD of
 the fixes: approved, lineage `review-39db9be8e2818266`.
+
+## 2026-12-06 (verification)
+
+Follow-up report: [2026-12-06-code-02.md](2026-12-06-code-02.md), fix range `e27adee1..e1344568`, wrapper status
+`findings` (R1, R2, R5), threadId `01a24c0c-ad61-7630-b6ff-e6eb782bee7b`. Telemetry: coordinator `gpt-6.1-sol` with
+`high` effort, reviewer `krummi-review-critical` on `gpt-6-astra` with `xhigh` effort. Verdict quoted: "Changes
+required." Per-ID outcome quoted from its table: R3 "Original false executed-explanation failure verified resolved";
+R4 "Verified resolved, including generated-tree depth changes and `/statement` prefixes"; R6 "Verified resolved";
+R1 "still open for final top-k truncation"; R2 "still open for original collated text read from a covering index";
+R5 "correction introduces the zero-quota regression above, so the finding remains open". Open product question Q1
+(zero `in_list` and replaying an explained full scan): pending for the user, asked after the loop.
+
+## 2026-12-06 (round 2 fixes)
+
+Fix commits: `976c43b9` (R1), `43714a59` (R2, R5). Each reproduced first by a public-interface test that failed on
+`e1344568`.
+
+### R1 — major: final top-k truncation leaves discarded rows charged
+
+- Disposition: fixed.
+- Fix: `976c43b9`. `Sorter::cut` gives back the memory of the rows it drops, for the periodic cut, the spill cut and
+  the final in-memory cut of `merge` alike (the two earlier explicit releases moved into it).
+- Evidence: `plan_execution.rs::pe4_a_dropped_input_gives_back_the_memory_of_its_sort` now also runs the report's
+  `top_k` union (ids 1–100, k 60): it returned `LimitExceeded` at 40,000 bytes before the fix and 100 rows after it.
+- Status: claimed fixed, unverified until a follow-up review.
+
+### R2 — major: comparison size measurement still copies large index text before admission
+
+- Disposition: fixed.
+- Fix: `43714a59`. A hidden `Row::value_len(at)` measures text, bytes, vector and JSON values through the borrowing
+  `Columns::held` / `IndexEntry::value_held`, without copying; `Keys::admitted` uses it.
+- Evidence: a new section of `allocations.rs::ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked`
+  (the report's covering `ix_pad` with a four MiB `ci_ai` value, 65,536-byte budget) measured largest 4,194,305 and
+  peak 4,093,750 bytes before the fix; after it the call fails with `LimitExceeded` with both under one MiB.
+- Status: claimed fixed, unverified until a follow-up review.
+
+### R5 — major: unstarted zero-sized limits are reported as completed
+
+- Disposition: fixed.
+- Fix: `43714a59`. Completion by a filled quota also requires that the operator was asked for at least one row:
+  `NodeMeasure.started` is set on a read (`Measured::count`), not when the wrapper is built; `Tally.started` carries the
+  cursor's own flag on the unmetered path; `node_measures` requires it on both (PE11).
+- Evidence: `explain.rs::pe11_an_operator_never_asked_for_a_row_is_not_completed_even_with_a_quota_of_0` (the
+  report's `limit(0, limit(0, ...))` and `limit(0, top_k(0, ...))`, explained and executed, cursors dropped before their
+  first read, a query's `limit` 0) gave the inner limit completed before the fix; the count=1 test still passes.
+- Status: claimed fixed, unverified until a follow-up review.
+
+Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` pass; `cargo test --workspace
+--no-fail-fast` 1,687 passed, 0 failed; focused `explain` 20 and `allocations` 1 rerun by the parent. RDD of
+`cad1047e..43714a59`: approved, lineage `review-cfa8612f10b97fd9`.
