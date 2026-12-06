@@ -609,12 +609,15 @@ impl<'t> Cursor<'t> {
     }
 }
 
-/// A cursor dropped before its execution ended gives its record as dropped (PE20). Not while its thread unwinds from a
-/// panic: a panic of the sink then would abort the process.
+/// A cursor dropped before its execution ended gives its record as dropped (PE20), also while its thread unwinds from a
+/// panic the application may recover from. Nothing panics out of the drop: a panic while settling the tally, building
+/// the record or in the sink is caught here and loses the record, so a drop during unwinding never aborts the process.
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
-        if self.recorder.is_some() && !std::thread::panicking() {
-            self.record(Outcome::Dropped);
+        if self.recorder.is_some() {
+            let _lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.record(Outcome::Dropped)
+            }));
         }
     }
 }

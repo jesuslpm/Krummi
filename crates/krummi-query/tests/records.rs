@@ -546,7 +546,8 @@ fn ac_pe21_a_lookup_by_the_whole_primary_key_is_not_planned() {
     assert_eq!((got[0].outcome, got[0].planned), ("finished", false));
     assert_eq!(operators(&got[0])[0], ("/root".to_owned(), 1, true));
 
-    // A cursor dropped while its thread unwinds from a panic gives no record.
+    // Code review R6: a cursor dropped while its thread unwinds from a panic the application recovers from still gives
+    // its record as dropped (PE20).
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut cursor = statement
             .execute(&read, &args, &ExecuteOptions::default())
@@ -555,7 +556,39 @@ fn ac_pe21_a_lookup_by_the_whole_primary_key_is_not_planned() {
         panic!("a panic while the cursor lives");
     }));
     assert!(unwound.is_err());
-    assert!(taken(&seen).is_empty());
+    let got = taken(&seen);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].outcome, got[0].planned), ("dropped", false));
+    assert_eq!(got[0].rows, 1);
+}
+
+/// Code review R6: a sink that panics while the cursor is dropped during an unwinding loses that record, and neither
+/// panic leaves the drop: the application recovers from its own panic and the store keeps working.
+#[test]
+fn ac_pe20_a_panicking_sink_during_an_unwinding_drop_loses_its_record_only() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = std::sync::Arc::clone(&calls);
+    let sink = ExecutionSink::new(move |_record| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        panic!("a panicking sink");
+    });
+    let store = numbers_with(10, &with_sink(sink));
+    let read = store.read().unwrap();
+    let scan = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
+    let statement = krummi_query::prepare(&read, scan).unwrap();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut cursor = statement
+            .execute(&read, &statement.args(), &ExecuteOptions::default())
+            .unwrap();
+        assert!(cursor.next().unwrap().is_some());
+        panic!("a panic while the cursor lives");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let mut cursor = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .unwrap();
+    assert_eq!(count(&mut cursor), 10);
 }
 
 /// T5 review, R4-001 and R3-estimates-on-drop: the record's estimates never sample the statistics, which could read the
