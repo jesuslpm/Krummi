@@ -1,10 +1,10 @@
 //! The JSON Schemas of the kinds of documents of 17.1 (CU20 of the single-table queries PRD; U6 of design document
-//! 11) and of `plan/1`, `execution/1.1`, `explain/1`, `result/1` and `comparison/1` (17.2), draft 2020-12, for generators and documentation. They describe the grammar and the members; Krummi's validator
-//! stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
+//! 11) and of `plan/1`, `execution/1.1`, `explain/1`, `result/1` and `comparison/1` (17.2), draft 2020-12, for
+//! generators and documentation. They describe the grammar and the members; Krummi's validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
 //! not in them. They are not distributed as files.
 
 /// The kinds that have a JSON Schema. `Execution` describes `execution/1.1`, whose statement is a query or a plan;
-/// a document of `execution/1` is valid against it too.
+/// a document of `execution/1` is valid against it too, with a query (PE22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentKind {
     Query,
@@ -180,7 +180,7 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
       "type": "object",
       "properties": {
         "krummi": {"type": "string", "pattern": "^plan/1(\\.(0|[1-9][0-9]*))?$"},
-        "refs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/table_ref"}},
+        "refs": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/table_ref"}},
         "params": {"type": "array", "items": {"$ref": "#/$defs/param_type"}},
         "root": {"$ref": "#/$defs/operator"}
       },
@@ -302,6 +302,8 @@ pub fn json_schema(kind: DocumentKind) -> String {
       "in_list": {{"$ref": "#/$defs/u64"}}}}, "additionalProperties": false}}
   }},
   "required": ["krummi", "statement", "args"], "additionalProperties": false,
+  "anyOf": [{{"properties": {{"statement": {{"$ref": "#/$defs/query"}}}}}},
+    {{"properties": {{"krummi": {{"pattern": "^execution/1\\.[1-9][0-9]*$"}}}}}}],
   "$defs": {{"u64": {{"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}, {defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1",

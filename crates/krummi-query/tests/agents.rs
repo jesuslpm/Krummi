@@ -338,4 +338,46 @@ fn ac_pe17_the_json_schemas_of_plans_and_executions_validate_the_reference_docum
     }
     let single = r#"{"krummi":"plan/1","refs":[],"params":[],"root":{"op":"key_union","inputs":[{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":[]}]}}"#;
     assert!(!valid(&plan, &serde_json::from_str(single).unwrap()));
+    // More plans the grammar rejects: two tables in `refs` (one in 17.2), and operators without a member they need.
+    let lookup = &support::documents::PLANS[5];
+    let lookup_plan = lookup.plan(&store);
+    let top_k = support::documents::PLANS[12].plan(&store);
+    let mut two_tables: serde_json::Value = serde_json::from_str(&good).unwrap();
+    let table = two_tables["refs"][0].clone();
+    two_tables["refs"].as_array_mut().unwrap().push(table);
+    for bad in [
+        two_tables.to_string(),
+        good.replace(r#""refs":["#, r#""refs":[],"unused":["#),
+        lookup_plan.replace(r#""cols":["created","name"]"#, r#""cols":[]"#),
+        top_k.replace(r#","k":{"param":0}"#, ""),
+        good.replace(
+            r#""cols":["id","name"]"#,
+            r#""cols":["id","name"],"input":{"op":"table_scan"}"#,
+        ),
+    ] {
+        assert!(!valid(&plan, &serde_json::from_str(&bad).unwrap()), "{bad}");
+    }
+    // Executions the grammar rejects: a plan in an `execution/1` (PE22), and members out of their form.
+    let run = support::documents::PLANS[0].execution(&store);
+    assert!(valid(&execution, &serde_json::from_str(&run).unwrap()));
+    let query_run = support::documents::QUERIES[0].execution();
+    for bad in [
+        run.replace("execution/1.1", "execution/1"),
+        run.replace("execution/1.1", "execution/1.0"),
+        run.replace(r#","args":[]"#, ""),
+        run.replace(r#""args":[]"#, r#""args":[],"extra":1"#),
+        run.replace(
+            r#""args":[]"#,
+            r#""args":[],"limits":{"memory_bytes":4096}"#,
+        ),
+        run.replace(r#""args":[]"#, r#""args":[],"limits":{"pages":"1"}"#),
+        query_run.replace("execution/1", "execution/2"),
+    ] {
+        assert!(
+            !valid(&execution, &serde_json::from_str(&bad).unwrap()),
+            "{bad}"
+        );
+    }
+    let later = run.replace("execution/1.1", "execution/1.2");
+    assert!(valid(&execution, &serde_json::from_str(&later).unwrap()));
 }
