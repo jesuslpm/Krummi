@@ -138,6 +138,10 @@ Spanish authoritative): T4: the timeout class also covers the expired deadline o
 authoritative): T11: the misuse errors of the typed reads of rows are not internal misuses: they do not invalidate
 the transaction, which can commit.*
 
+*Annotation of 2026-12-06 from the plans and explanation
+([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE21; Spanish original): each transaction
+has an identity, unique among those of one opening of the store, which the log of each query execution includes.*
+
 ### Starting state
 
 Verified on 2026-10-22:

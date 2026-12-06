@@ -139,6 +139,11 @@ referencia y su ejecución reducida tiene las cantidades de esa referencia.*
 leen sus filas con columnas preparadas de su sentencia, como W26 y W27 con una proyección, pero las obtienen fuera
 del tiempo medido, con la sentencia.*
 
+*Anotación del 2026-12-06 desde los planes y la explicación
+([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE25): K13: en 17.2, un empeoramiento de más
+de un 5 % de cualquiera de W23 a W35 frente a `main`, con 20 rondas alternadas en Linux, impide cerrar; K13 sigue
+valiendo para los umbrales frente a Voron y de 0,80.*
+
 ### Estado de partida
 
 Verificado el 2026-11-03 en el repositorio y en las fuentes públicas de cada motor:

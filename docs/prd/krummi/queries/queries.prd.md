@@ -106,6 +106,17 @@ en una que todavía ve el estado anterior.
 *Salida*: la aplicación lee el cursor fila a fila, no por lotes (CF1). Fila de 17.2 del reparto: la explicación da por
 operador las filas, el tiempo, la memoria y el desbordamiento, sin lotes (CF8).*
 
+*Anotación del 2026-12-06 desde los planes y la explicación
+([queries-plans-explain.prd.md](queries-plans-explain.prd.md)): CS3 y AC-CS2: hay siete tipos de documento; `result/1`
+y `comparison/1` solo los escribe Krummi, no se leen y no se reescriben, y Krummi escribe la menor versión de cada
+tipo que tiene sus construcciones (PE22). CS6: la explicación sin valores da un plan válido con cualquier valor que no
+falle por PE8, y un plan fija también la versión de esquema (PE7, PE9). CS7: los puntos de un plan (`in_list`) también
+pueden fallar con un plan y no con otro (PE8). CS8: `k` y `offset` de `top_k` no tienen techo, y `top_k` desborda a
+disco (PE3; el `k` de los vecinos más cercanos lo fija 17.4); el presupuesto de los intervalos de un plan se llama
+`ranges`, es de documento y tiene 1.000.000 de máximo duro; los puntos de un recorrido los limita el de las listas de
+`in` (PE8). CS12: la ejecución acotada da de 0 a 10.000 filas (PE15). CS13: el registro y los contadores son los de
+PE18–PE21, y cuenta también la clave primaria. La celda *Fija* de 17.2 del reparto queda fijada en 17.2.*
+
 ### Estado de partida
 
 Verificado el 2026-11-28 en el código, en los PRD de los ascendientes y en los documentos de diseño. *Anotación del

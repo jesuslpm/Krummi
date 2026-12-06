@@ -164,6 +164,11 @@ cosa. Las cargas, sus sumas de comprobación y sus umbrales no cambian (PY7).*
 - *E3, E5 y E13: vaciar la tabla, quitar una columna y la carga masiva con un índice vectorial siguen VI10.*
 - *E20: el formato sube en uno (VI14).*
 
+*Anotación del 2026-12-06 desde los planes y la explicación
+([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE18): las filas que la aplicación inserta,
+actualiza, borra o carga en masa, y las búsquedas, los recorridos y las entradas leídas y escritas de la clave
+primaria, cuentan en los contadores de uso del almacén.*
+
 ### Estado de partida
 
 - No hay tablas ni secuencias en el código: el catálogo guarda árboles normales, multivalor y de tamaño fijo, cada

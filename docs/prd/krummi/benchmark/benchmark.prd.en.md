@@ -142,6 +142,11 @@ start from their reference's store and their reduced run has that reference's qu
 authoritative): K7: W33 to W35 read their rows with prepared columns of their statement, like W26 and W27 with a
 projection, but obtain them outside the measured time, with the statement.*
 
+*Annotation of 2026-12-06 from the plans and explanation
+([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE25; Spanish original): K13: in 17.2, a
+regression of more than 5 % in any of W23 to W35 against `main`, with 20 alternated rounds on Linux, blocks closing;
+K13 still applies to the thresholds against Voron and of 0.80.*
+
 ### Starting state
 
 Verified on 2026-11-03 in the repository and in the public sources of each engine:

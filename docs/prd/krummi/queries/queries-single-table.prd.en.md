@@ -65,6 +65,15 @@ range disappears. AC-CU11: rows are read one at a time, without the batches of 1
 65,537 (AC-CF1, AC-CF3, AC-CF5). The annotation of 2026-11-30: the rows read as Rust types are those the cursor
 lends (CF6).*
 
+*Annotation of 2026-12-06 from the plans and explanation ([queries-plans-explain.prd.md](queries-plans-explain.prd.md);
+Spanish original): CU4: `execution/1.1` accepts a plan in `statement` (PE22). CU14: the checks of `k` and of the
+points (PE8). CU16 and the limits table: the `ranges` budget is configured at open and at prepare, and `in_list` also
+limits the points of a scan of a plan (PE8). CU19, AC-CU9 and the codes table: the invariants phase and the new codes
+(PE7); `unsupported_version` no longer covers `plan/1` at prepare and always covers `result/1` and `comparison/1`.
+CU20: rewriting and validating without executing accept plans, and the JSON Schemas cover the new kinds (PE22). CU21:
+the planner never chooses a path with more points than `in_list` (PE8), and the wait when explaining is that of PE10.
+CU24: there are seven document kinds.*
+
 ### Forms of values
 
 | Type | Form Krummi writes | Also accepts | Rejects (everything else; for example) |

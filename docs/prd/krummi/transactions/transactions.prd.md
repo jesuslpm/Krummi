@@ -137,6 +137,10 @@ T4: la clase de tiempo de espera agotado cubre también el tiempo agotado de una
 usos incorrectos de la lectura tipada de las filas no son usos incorrectos internos: no invalidan la transacción,
 que puede confirmar.*
 
+*Anotación del 2026-12-06 desde los planes y la explicación
+([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE21): cada transacción tiene una identidad,
+única entre las de una apertura del almacén, que el registro de cada ejecución de una consulta incluye.*
+
 ### Estado de partida
 
 Verificado el 2026-10-22:

@@ -107,6 +107,17 @@ authoritative):*
 step 3, and *Output*: the application reads the cursor one row at a time, not in batches (CF1). Row 17.2 of the split:
 the explanation gives per operator the rows, time, memory and spill, without batches (CF8).*
 
+*Annotation of 2026-12-06 from the plans and explanation ([queries-plans-explain.prd.md](queries-plans-explain.prd.md);
+Spanish original): CS3 and AC-CS2: there are seven document kinds; `result/1` and `comparison/1` are only written by
+Krummi, never read and never rewritten, and Krummi writes the lowest version of each kind that has its constructs
+(PE22). CS6: explaining without values gives a plan that is valid with any value that does not fail by PE8, and a plan
+also pins the schema version (PE7, PE9). CS7: the points of a plan (`in_list`) can also fail with one plan and not
+with another (PE8). CS8: `k` and `offset` of `top_k` have no ceiling, and `top_k` spills to disk (PE3; the `k` of
+nearest neighbors is fixed by 17.4); the budget for the intervals of a plan is called `ranges`, is a document budget
+and has a hard maximum of 1,000,000; the points of a scan are limited by the budget for `in` lists (PE8). CS12:
+bounded execution gives 0 to 10,000 rows (PE15). CS13: the log and the counters are those of PE18–PE21, and the
+primary key counts too. The *Fixes* cell of 17.2 in the breakdown is fixed in 17.2.*
+
 ### Starting state
 
 Verified on 2026-11-28 in the code, in the PRDs of the ancestry and in the design documents. *Annotation of

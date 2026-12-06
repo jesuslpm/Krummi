@@ -61,6 +61,15 @@ lote fuera de su intervalo. AC-CU11: se lee fila a fila, sin los lotes de 1, 256
 (AC-CF1, AC-CF3, AC-CF5). La anotación del 2026-11-30: las filas que se leen como tipos de Rust son las que presta el
 cursor (CF6).*
 
+*Anotación del 2026-12-06 desde los planes y la explicación
+([queries-plans-explain.prd.md](queries-plans-explain.prd.md)): CU4: `execution/1.1` acepta un plan en `statement`
+(PE22). CU14: las comprobaciones de `k` y de los puntos (PE8). CU16 y la tabla de límites: el presupuesto `ranges` se
+configura al abrir y al preparar, e `in_list` limita también los puntos de un recorrido de un plan (PE8). CU19, AC-CU9
+y la tabla de códigos: la fase de invariantes y los códigos nuevos (PE7); `unsupported_version` ya no cubre `plan/1`
+al preparar y cubre siempre `result/1` y `comparison/1`. CU20: reescribir y validar sin ejecutar aceptan planes, y los
+JSON Schema cubren los tipos nuevos (PE22). CU21: el planificador no elige un camino con más puntos que `in_list`
+(PE8), y la espera al explicar es la de PE10. CU24: hay siete tipos de documento.*
+
 ### Formas de los valores
 
 | Tipo | Forma que escribe Krummi | También acepta | Rechaza (todo lo demás; por ejemplo) |

@@ -110,6 +110,11 @@ authoritative):*
 Spanish authoritative): IX2: creating an index deletes only its own files in `krummi.sort`, and the folder when it is
 left empty, because query executions may spill there at the same time.*
 
+*Annotation of 2026-12-06 from the plans and explanation
+([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE6, PE18; Spanish original): the seeks,
+scans and entries read and written of each index count in the usage counters of the store; an interval of a plan can
+also fix with `eq` primary-key columns after those of the index.*
+
 ### Starting state
 
 Verified on 2026-11-16 in the code and in the design documents:

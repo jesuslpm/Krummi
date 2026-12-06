@@ -178,6 +178,11 @@ authoritative):*
 - *E3, E5 and E13: emptying the table, removing a column and the bulk load with a vector index follow VI10.*
 - *E20: the format goes up by one (VI14).*
 
+*Annotation of 2026-12-06 from the plans and explanation
+([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE18; Spanish original): the rows the
+application inserts, updates, deletes or bulk-loads, and the seeks, scans and entries read and written of the primary
+key, count in the usage counters of the store.*
+
 ### Starting state
 
 - There are no tables or sequences in the code: the catalog stores normal, multi-value and fixed-size trees, each
