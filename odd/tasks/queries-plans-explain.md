@@ -47,7 +47,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T5 | S9 | delegated (writer, context backstop) | done | see L14 |
 | T6 | S6, S7 | delegated (writer, context backstop) | done | see L16 |
 | T7 | S10, S12 | delegated (writer, context backstop) | done | see L18 |
-| T8 | S11 | inline (runner) | in progress | see L20 |
+| T8 | S11 | inline (runner); fix delegated (writer, context backstop) | done | see L20, L22 |
 | T9 | closing: RDD of the last slice, Codex review, report | inline | pending | |
 
 ## Log
@@ -289,4 +289,23 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   listed for the user in the closing report. Resolutions: `docs/reviews/queries-plans-explain/2026-12-06-code-resolutions.md`.
   Since the measured commit 1146bea3 only the query module changed (`git diff --stat 1146bea3 HEAD -- crates/`), so
   W23–W32 stand and W33–W35 and the plan comparison are measured again on the final code.
-
+- L22 (T8, AC-PE16): Linux A/B on 1146bea3, 20 rounds (`work/runner/20261206T145252.295Z-1146bea34908-run`): W23–W32
+  0.963–0.997 of `main`, W34 0.967, W35 0.986, but **W33 0.904** and its explained plan 0.942 of its query. A read-only
+  explorer found the per-execution costs on the point-lookup path: an `Rc` allocated per execution in `Control`, the
+  cursor (520 bytes) moved through tuples (two more moves on the plan route), and a lazily initialised thread local in
+  the usage shards. Fixed by a delegated writer (context backstop) in 8a4c7366 with no behavior change: the memory count
+  is shared only when an operator holds memory, the cursor is returned alone with the opening details in an out
+  parameter, the shard thread local is `const`; regression pin in `allocations.rs` (peak bytes 298 → 274, RED observed
+  with the old `exec.rs`). The usage counters' two adds per lookup stay (PE18). RDD 8a4c7366 (d0f4de39..), lenses
+  reliability, readability, resilience: approved, lineage review-d33340f2333b3a04; R3-002 (copy on share untested)
+  fixed in 63e598d2; WARNINGs R2-peak-byte-literal / R3-001 (the pin is a measured byte count) kept as pending. Linux
+  on 8a4c7366, 20 rounds (`work/runner/20261206T193113.260Z-8a4c7366e9e0-run`): W33 0.984, W34 0.987, W35 0.983 of
+  `main`; explained plans against their queries 0.984, 0.986, 0.996. W23–W32 keep the 1146bea3 figures: since then
+  their code changed only by the cheaper shard thread local and an `#[inline]`. The Windows A/B on d0f4de39 was stopped
+  (the code was changing) before writing its report; the writer's Windows check on the fix gave W33 0.964 of `main` and
+  the plan 0.980 of its query (10 rounds, orientative). Voron (K7) was not run again: Voron does not change, so each
+  Krummi ÷ Voron ratio of W23–W35 moves by the branch ÷ `main` factor above (K13: a Voron threshold does not block).
+  CU22 again on 63e598d2 (prepared statements, WAL, 1,000,000 rows, rows read per second, Krummi ÷ SQLite, `--completa`):
+  Linux (`work/runner/20261206T214440.977Z-63e598d27ca6-run`, `sqlite.txt`) `consulta-lecturas` 2.83,
+  `consulta-intervalos` 3.19, `consulta-intervalos-de-indice` 3.86, `intervalo-de-n-por-ts-descendente` 27.07; Windows
+  with the bench power plan (`work/pe16w/sqlite.txt`) 5.70, 4.17, 10.28 and 64.73.
