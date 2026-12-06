@@ -53,6 +53,9 @@ pub(crate) struct Control {
     /// The measures of an explained execution, by operator (PE11 of the plans and explain PRD); `None` in an ordinary
     /// one, which measures nothing.
     pub(crate) meter: Option<Box<Meter>>,
+    /// The logical pages this thread had read when the execution opened, from which a comparison counts its pages as
+    /// its explanation does (PE16).
+    pub(crate) pages_from: u64,
     /// The rows its sort moved, for the test hooks.
     #[cfg(feature = "test-hooks")]
     sorted: u64,
@@ -77,6 +80,7 @@ impl Control {
             budgets,
             memory: Rc::default(),
             meter: None,
+            pages_from: krummi_tx::thread_pages_read(),
             #[cfg(feature = "test-hooks")]
             sorted: testing::started(),
         }

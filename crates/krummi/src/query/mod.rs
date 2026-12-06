@@ -53,3 +53,10 @@ pub use record::{
     ExecutionRecord, ExecutionSink, Origin, Outcome, RecordNode, RecordedStatement, Role,
 };
 pub use statement::{ArgRef, Args, PreparedColumn, QueryShared, Statement, check_value};
+
+/// Not part of the interface: how many logical pages the transactions of this thread have read since it started, which
+/// `krummi-query` counts across the executions of a comparison as their `pages` (PE16). It only grows, and wraps.
+#[doc(hidden)]
+pub fn thread_pages_read() -> u64 {
+    krummi_tx::thread_pages_read()
+}

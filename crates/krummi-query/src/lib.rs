@@ -7,6 +7,7 @@
 //! `krummi::query`.
 
 mod bounded;
+mod comparison;
 mod explain;
 pub mod fluent;
 mod json;
@@ -35,6 +36,7 @@ use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
 pub use bounded::{MAX_BOUNDED_ROWS, execute_bounded};
+pub use comparison::{compare, with_altered_reference};
 pub use krummi::query::{
     Args, CancelToken, Confidence, Cursor, ExecuteOptions, ExecutionLimits, ExecutionRecord,
     ExecutionSink, Explain, Origin, Outcome, PrepareLimits, PreparedColumn, Query, QueryLimits,
