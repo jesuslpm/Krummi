@@ -61,6 +61,15 @@ pub(crate) enum Combine {
     Intersect { inputs: usize },
 }
 
+/// The order in which a key set gives its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyOrder {
+    /// In the ascending order of their primary keys, as a plan's `key_union` and `key_intersect` give them (PE3).
+    Keys,
+    /// In the order they came, as a query's union and intersection give them in memory.
+    Arrival,
+}
+
 /// The key column of the numbers a key set gives its rows, in the order they came.
 fn sequence() -> KeyColumn {
     KeyColumn::primary(ColumnType::U64)
@@ -71,8 +80,7 @@ fn sequence() -> KeyColumn {
 /// that.
 pub(crate) struct KeySet<'t> {
     combine: Combine,
-    /// Whether the rows come out in the order they went in, else in the order of their keys.
-    in_order: bool,
+    order: KeyOrder,
     kept: KeptColumns,
     /// The positions a spilled row holds: the kept columns, its input and its number.
     project: Arc<[usize]>,
@@ -84,10 +92,10 @@ pub(crate) struct KeySet<'t> {
 }
 
 impl<'t> KeySet<'t> {
-    /// A key set whose memory and spill failures are at `path`.
+    /// A key set that gives its rows in `order`, whose memory and spill failures are at `path`.
     pub(crate) fn new(
         combine: Combine,
-        in_order: bool,
+        order: KeyOrder,
         kept: KeptColumns,
         budgets: ExecutionBudgets,
         spill: Option<SpillPlace>,
@@ -109,7 +117,7 @@ impl<'t> KeySet<'t> {
         );
         KeySet {
             combine,
-            in_order,
+            order,
             kept,
             project,
             sorter,
@@ -177,12 +185,12 @@ impl<'t> KeySet<'t> {
                 inputs: Vec::new(),
             }),
         };
-        if !self.in_order {
+        if self.order == KeyOrder::Keys {
             return Ok(selected);
         }
         // The rows kept in memory move to the second sort, which counts them as it takes them: given back first, so
         // that both never count at once and the second sort can spill as soon as it passes the budget.
-        control.release(held);
+        control.release_at(held, &self.path);
         let mut by_input = Sorter::new(
             vec![(width + 1, sequence())],
             self.project,

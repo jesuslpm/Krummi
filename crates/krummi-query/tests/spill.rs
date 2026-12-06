@@ -504,3 +504,54 @@ fn a_querys_union_and_intersection_spill_and_give_the_same_rows_in_the_same_orde
         .collect();
     assert!(keys.is_sorted(), "{keys:?}");
 }
+
+/// R4/R3-union-spill-error-state of T2b's review: a union that fails while it hands its rows to a key set, past its spill
+/// budget, fails with limit exceeded at the scan's path; every later read of its cursor fails with misuse, never a clean
+/// end or rows the union gave before (CF1, CF2 of the one-row cursor PRD), and no spill file is left.
+#[test]
+fn a_union_that_fails_while_spilling_turns_later_reads_into_misuse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = indexed(Some(tmp.path()));
+    let doc = r#"{"krummi":"query/1","table":"u","params":[{"type":"i32"},{"type":"i32"}],"root":{"op":"project","columns":["id","b","pad"],"input":{"op":"filter","predicate":{"op":"or","args":[{"op":"lt","col":"a","value":{"param":0}},{"op":"lt","col":"b","value":{"param":1}}]},"input":{"op":"scan"}}}}"#;
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(32 << 10),
+            spill_bytes: Some(1),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I32(3)).unwrap();
+    args.set(1, Value::I32(4)).unwrap();
+    let considered = statement.considered(&read, &args).unwrap();
+    let at = (considered.iter())
+        .position(|c| c.description == "union of index ix_a, index ix_b")
+        .unwrap();
+    let mut cursor = statement
+        .execute_alternative(&read, &args, &options, at)
+        .unwrap();
+    let mut given = 0;
+    let error = loop {
+        match cursor.next() {
+            Ok(Some(_)) => given += 1,
+            Ok(None) => panic!("a clean end after {given} rows"),
+            Err(error) => break error,
+        }
+    };
+    assert!(given > 0, "the union gave rows in memory first");
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    let q = error.query().unwrap();
+    assert_eq!(q.found, Some(krummi::Detail::text("spill_bytes")));
+    assert_eq!(q.path.as_deref(), Some("/root/input/input"));
+    for _ in 0..2 {
+        let Err(later) = cursor.next() else {
+            panic!("misuse after the failure")
+        };
+        assert_eq!(later.kind(), ErrorKind::Misuse);
+    }
+    drop(cursor);
+    assert_eq!(sort_files(tmp.path()), None);
+}

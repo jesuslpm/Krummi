@@ -20,8 +20,9 @@ use super::bind_plan::{
 };
 use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Control, cancelled, normalize_list};
-use super::limits::{ExecuteOptions, ExecutionBudgets, exceeded, names};
+use super::limits::{CancelToken, ExecuteOptions, ExecutionBudgets, exceeded, names};
 use super::lower::{Lowered, LoweredRows, Slot, inputs, lower};
+use super::metrics::Meter;
 use super::model::NodePaths;
 use super::operators::{Op, Operator, Plan};
 use super::plan::{counts_rows, max_points};
@@ -49,6 +50,48 @@ pub(crate) enum Route {
         template: Template,
         bound: Arc<BoundQuery>,
     },
+}
+
+/// How the stages of a cursor read the rows of a route's tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TreeStages {
+    /// Whether the stages read the values of the execution: they filter, sort or cut the rows.
+    pub values: bool,
+    /// Whether the stages filter the rows with their query's predicate.
+    pub filter: bool,
+    /// Whether the rows come in the order of the stages' sort keys, so that they do not sort them.
+    pub ordered: bool,
+}
+
+impl Route {
+    /// The tree of a route over the general executor, the query whose stages read its root, and how they read it;
+    /// `None` for a lowered plan.
+    pub(crate) fn tree(&self) -> Option<(&Template, &Arc<BoundQuery>, TreeStages)> {
+        match self {
+            Route::Lowered { .. } => None,
+            // The key set gives its rows in the order of their keys, never in the order of a sort of the chain above
+            // its lookup, and the stages filter, sort and cut them as the plan says.
+            Route::KeySet {
+                template, bound, ..
+            } => {
+                let stages = TreeStages {
+                    values: true,
+                    filter: bound.predicate.is_some(),
+                    ordered: false,
+                };
+                Some((template, bound, stages))
+            }
+            // The root gives the plan's rows in the plan's order: the stages only project them, and never sort them.
+            Route::General { template, bound } => {
+                let stages = TreeStages {
+                    values: false,
+                    filter: false,
+                    ordered: true,
+                };
+                Some((template, bound, stages))
+            }
+        }
+    }
 }
 
 /// What admitting an execution checks against `in_list` (PE8), in the order of the document.
@@ -127,7 +170,7 @@ fn checks(op: &BoundOp, next: &mut usize, out: &mut Vec<Check>) {
 
 impl CompiledPlan {
     /// `plan` bound to `schema` and compiled; `prefix` goes before every path of its errors. Nothing is estimated.
-    fn new(plan: &Plan, schema: &TableSchema, prefix: &str) -> Result<CompiledPlan> {
+    pub(crate) fn new(plan: &Plan, schema: &TableSchema, prefix: &str) -> Result<CompiledPlan> {
         let bound = bind_plan(plan, schema, prefix)?;
         let mut checks_found = Vec::new();
         checks(&bound.root, &mut bound.lists.clone(), &mut checks_found);
@@ -219,6 +262,184 @@ impl CompiledPlan {
     }
 }
 
+/// What opening an execution of a compiled plan takes besides its values: the deadline from the call, the budgets, the
+/// cancellation, the planning budget of a lowered plan's path, and the meter of an explained execution.
+pub(crate) struct Opening {
+    pub deadline: Option<std::time::Instant>,
+    pub budgets: ExecutionBudgets,
+    pub cancel: Option<CancelToken>,
+    pub planning: u64,
+    pub meter: Option<Box<Meter>>,
+}
+
+impl CompiledPlan {
+    /// The values of an execution as its route reads them, once their lists and points pass `in_list` (PE8): the
+    /// scalars, with each list in its slot, normalized for its column (CU7).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn admit(
+        &self,
+        values: &[Option<Arg>],
+        budgets: ExecutionBudgets,
+    ) -> Result<(Vec<Arg>, Vec<Option<Vec<Value<'static>>>>)> {
+        let value = |p: usize| values[p].as_ref().expect("set");
+        let slots = &self.slots;
+        let mut lists: Vec<Option<Vec<Value<'static>>>> = vec![None; slots.len()];
+        let normalized = |slot: usize, lists: &mut Vec<Option<Vec<Value<'static>>>>| {
+            if let Arg::List(Some(list)) = value(slots[slot].param) {
+                lists[slot] = Some(normalize_list(&slots[slot].kind, list.clone()));
+            }
+        };
+        for check in &self.checks {
+            match check {
+                Check::List { param, slot, path } => {
+                    if let Arg::List(Some(list)) = value(*param)
+                        && list.len() as u64 > budgets.in_list
+                    {
+                        return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
+                    }
+                    normalized(*slot, &mut lists);
+                }
+                Check::Points { path, intervals } => {
+                    let mut points = 0u64;
+                    for interval in intervals {
+                        let mut product = 1u64;
+                        for &slot in interval {
+                            normalized(slot, &mut lists);
+                            let n = lists[slot].as_ref().map_or(0, Vec::len);
+                            product = product.saturating_mul(n as u64);
+                        }
+                        points = points.saturating_add(product);
+                    }
+                    if points > budgets.in_list {
+                        return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
+                    }
+                }
+            }
+        }
+        let kept: Vec<Arg> = (0..values.len())
+            .map(|p| match value(p) {
+                Arg::Scalar(value) => Arg::Scalar(value.clone()),
+                Arg::List(_) => Arg::List(None),
+            })
+            .collect();
+        Ok((kept, lists))
+    }
+
+    /// Opens the cursor of an execution over `table` with the values `admit` gave, by its route.
+    pub(crate) fn open<'t>(
+        &self,
+        tx: &'t dyn QueryTx,
+        table: Rc<dyn TableAccess<'t> + 't>,
+        kept: Vec<Arg>,
+        lists: Vec<Option<Vec<Value<'static>>>>,
+        opening: Opening,
+    ) -> Result<Cursor<'t>> {
+        let Opening {
+            deadline,
+            budgets,
+            cancel,
+            planning,
+            meter,
+        } = opening;
+        let control = |scan_path: &Arc<str>| {
+            let mut control =
+                Control::new(deadline, budgets, cancel.clone(), Arc::clone(scan_path));
+            control.meter = meter;
+            control
+        };
+        if let Route::Lowered {
+            compiled: lowered,
+            count_rows,
+        } = &self.route
+        {
+            let bound = &lowered.bound;
+            let control = control(&bound.scan_path);
+            let row_count = if *count_rows && counts_rows(bound) {
+                Some(table.row_count().map_err(|e| control.store_error(e))?)
+            } else {
+                None
+            };
+            let lookup = (row_count.is_none())
+                .then(|| lowered.candidates.plan_lookup(&lists))
+                .flatten();
+            let stages = Stages {
+                compiled: lowered,
+                args: kept,
+                lists,
+                control,
+                row_count,
+                lookup,
+                planning,
+                forced: None,
+                explain: false,
+            };
+            return stages.run(tx, table).map(|(cursor, ..)| cursor);
+        }
+        let (template, bound, stages) = self.route.tree().expect("a route over a tree");
+        let mut control = control(&bound.scan_path);
+        let folder = tx.folder().map(|f| f.to_path_buf());
+        let spill = folder.clone().map(|folder| SpillPlace { folder });
+        let (args, stage_lists) = match stages.values {
+            true => (kept.clone(), lists.clone()),
+            false => (Vec::new(), Vec::new()),
+        };
+        let context = Context {
+            table: Rc::clone(&table),
+            rows: Arc::clone(&self.rows),
+            kinds: Arc::clone(&bound.kinds),
+            values: Rc::new(Values { args: kept, lists }),
+            budgets,
+            spill: spill.clone(),
+            folder,
+            max_points: max_points(budgets.in_list),
+        };
+        let (root, columns) = template.open(&context, &mut control)?;
+        // Only a sort of the stages spills.
+        let sorts = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
+        let exec = Execution {
+            bound: Arc::clone(bound),
+            args,
+            lists: stage_lists,
+            rows: RowsFrom::Source(root),
+            columns,
+            ordered: stages.ordered,
+            filter: stages.filter,
+            row_count: None,
+            control,
+            spill: spill.filter(|_| sorts),
+        };
+        Ok(Cursor::new(exec, table))
+    }
+
+    /// How the rows of an execution with the lists `lists` come, for its explanation: from the table's row count,
+    /// from lookups by the primary key, or from a source.
+    pub(crate) fn rows_from(&self, lists: &[Option<Vec<Value<'static>>>]) -> PlanRows {
+        match &self.route {
+            Route::Lowered {
+                compiled: lowered,
+                count_rows,
+            } => {
+                if *count_rows && counts_rows(&lowered.bound) {
+                    PlanRows::RowCount
+                } else if lowered.candidates.plan_lookup(lists).is_some() {
+                    PlanRows::Lookup
+                } else {
+                    PlanRows::Source
+                }
+            }
+            _ => PlanRows::Source,
+        }
+    }
+}
+
+/// How the rows of an execution of a plan come ([`CompiledPlan::rows_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanRows {
+    RowCount,
+    Lookup,
+    Source,
+}
+
 /// A `count`, `offset` or `k` of the plan, which an execution cannot give as null (PE8).
 #[derive(Debug)]
 struct NullCheck {
@@ -297,7 +518,7 @@ impl PlanStatement {
     /// The table and the compiled plan for the catalog that `tx` sees: the one it has for the same state, else the plan
     /// bound again, which fails with different schema when its `refs` no longer match (PE7).
     #[allow(clippy::type_complexity)]
-    fn compiled_for<'t>(
+    pub(crate) fn compiled_for<'t>(
         &self,
         tx: &'t dyn QueryTx,
     ) -> Result<(Rc<dyn TableAccess<'t> + 't>, Arc<CompiledPlan>)> {
@@ -319,6 +540,19 @@ impl PlanStatement {
         Ok((table, compiled))
     }
 
+    /// Fails an execution whose `count`, `offset` or `k` is null (PE8).
+    pub(crate) fn check_nulls(&self, values: &[Option<Arg>]) -> Result<()> {
+        for check in &self.nulls {
+            if matches!(values[check.param], Some(Arg::Scalar(Value::Null))) {
+                return Err(QueryError::new(ErrorKind::InvalidValue, check.message)
+                    .at(check.path.to_string())
+                    .found(Detail::Null)
+                    .into());
+            }
+        }
+        Ok(())
+    }
+
     /// Executes the plan in `tx` with `values`, every one set, and `budgets` (CU14, PE8): binds it again for another
     /// catalog, checks its `count`, `offset` and `k` and its lists and points, then the cancellation, and opens its
     /// cursor.
@@ -332,166 +566,43 @@ impl PlanStatement {
     ) -> Result<Cursor<'t>> {
         let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx)?;
-        let value = |p: usize| values[p].as_ref().expect("set");
-        for check in &self.nulls {
-            if matches!(value(check.param), Arg::Scalar(Value::Null)) {
-                return Err(QueryError::new(ErrorKind::InvalidValue, check.message)
-                    .at(check.path.to_string())
-                    .found(Detail::Null)
-                    .into());
-            }
-        }
-        // The lists, normalized for their columns (CU7), and the points of each scan counted with them.
-        let slots = &compiled.slots;
-        let mut lists: Vec<Option<Vec<Value<'static>>>> = vec![None; slots.len()];
-        let normalized = |slot: usize, lists: &mut Vec<Option<Vec<Value<'static>>>>| {
-            if let Arg::List(Some(list)) = value(slots[slot].param) {
-                lists[slot] = Some(normalize_list(&slots[slot].kind, list.clone()));
-            }
-        };
-        for check in &compiled.checks {
-            match check {
-                Check::List { param, slot, path } => {
-                    if let Arg::List(Some(list)) = value(*param)
-                        && list.len() as u64 > budgets.in_list
-                    {
-                        return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
-                    }
-                    normalized(*slot, &mut lists);
-                }
-                Check::Points { path, intervals } => {
-                    let mut points = 0u64;
-                    for interval in intervals {
-                        let mut product = 1u64;
-                        for &slot in interval {
-                            normalized(slot, &mut lists);
-                            let n = lists[slot].as_ref().map_or(0, Vec::len);
-                            product = product.saturating_mul(n as u64);
-                        }
-                        points = points.saturating_add(product);
-                    }
-                    if points > budgets.in_list {
-                        return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
-                    }
-                }
-            }
-        }
+        self.check_nulls(values)?;
+        let (kept, lists) = compiled.admit(values, budgets)?;
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }
-        let kept: Vec<Arg> = (0..values.len())
-            .map(|p| match value(p) {
-                Arg::Scalar(value) => Arg::Scalar(value.clone()),
-                Arg::List(_) => Arg::List(None),
-            })
-            .collect();
-        match &compiled.route {
-            Route::Lowered {
-                compiled: lowered,
-                count_rows,
-            } => {
-                let bound = &lowered.bound;
-                let control = Control::new(
-                    deadline,
-                    budgets,
-                    options.cancel.clone(),
-                    Arc::clone(&bound.scan_path),
-                );
-                let row_count = if *count_rows && counts_rows(bound) {
-                    Some(table.row_count().map_err(|e| control.store_error(e))?)
-                } else {
-                    None
-                };
-                let lookup = (row_count.is_none())
-                    .then(|| lowered.candidates.plan_lookup(&lists))
-                    .flatten();
-                let stages = Stages {
-                    compiled: lowered,
-                    args: kept,
-                    lists,
-                    control,
-                    row_count,
-                    lookup,
-                    planning,
-                    forced: None,
-                    explain: false,
-                };
-                stages.run(tx, table).map(|(cursor, ..)| cursor)
-            }
-            Route::KeySet {
-                template, bound, ..
-            }
-            | Route::General { template, bound } => {
-                let control = Control::new(
-                    deadline,
-                    budgets,
-                    options.cancel.clone(),
-                    Arc::clone(&bound.scan_path),
-                );
-                let folder = tx.folder().map(|f| f.to_path_buf());
-                let spill = folder.clone().map(|folder| SpillPlace { folder });
-                // The stages of a key set's lookup read the values too; the general executor's root only projects.
-                let (args, stage_lists, filter) = match &compiled.route {
-                    Route::KeySet { .. } => {
-                        (kept.clone(), lists.clone(), bound.predicate.is_some())
-                    }
-                    _ => (Vec::new(), Vec::new(), false),
-                };
-                let context = Context {
-                    table: Rc::clone(&table),
-                    rows: Arc::clone(&compiled.rows),
-                    kinds: Arc::clone(&bound.kinds),
-                    values: Rc::new(Values { args: kept, lists }),
-                    budgets,
-                    spill: spill.clone(),
-                    folder,
-                    max_points: max_points(budgets.in_list),
-                };
-                let (root, columns) = template.open(&context);
-                // Only a sort of the stages spills.
-                let sorts =
-                    matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
-                let exec = Execution {
-                    bound: Arc::clone(bound),
-                    args,
-                    lists: stage_lists,
-                    rows: RowsFrom::Source(root),
-                    columns,
-                    ordered: false,
-                    filter,
-                    row_count: None,
-                    control,
-                    spill: spill.filter(|_| sorts),
-                };
-                Ok(Cursor::new(exec, table))
-            }
-        }
+        let opened = Opening {
+            deadline,
+            budgets,
+            cancel: options.cancel.clone(),
+            planning,
+            meter: None,
+        };
+        compiled.open(tx, table, kept, lists, opened)
     }
 
     /// The route an execution with `values` takes, for the test hook: `general`, `lookup`, or the stages of a query
     /// over the path the planner describes.
     pub(crate) fn route(&self, values: &[Option<Arg>]) -> String {
         let compiled = self.compiled();
-        match &compiled.route {
-            Route::General { .. } => "general".to_owned(),
-            Route::KeySet { description, .. } => format!("stages over {description}"),
-            Route::Lowered {
-                compiled: lowered,
-                count_rows,
-            } => {
-                if *count_rows && counts_rows(&lowered.bound) {
-                    return "row count".to_owned();
-                }
-                let lists: Vec<Option<Vec<Value<'static>>>> = (compiled.slots.iter())
-                    .map(|slot| match values[slot.param].as_ref() {
-                        Some(Arg::List(Some(list))) => Some(list.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                match lowered.candidates.plan_lookup(&lists) {
-                    Some(_) => "lookup".to_owned(),
-                    None => format!("stages over {}", lowered.candidates.description(0)),
-                }
+        let lists: Vec<Option<Vec<Value<'static>>>> = (compiled.slots.iter())
+            .map(|slot| match values[slot.param].as_ref() {
+                Some(Arg::List(Some(list))) => Some(list.clone()),
+                _ => None,
+            })
+            .collect();
+        match (&compiled.route, compiled.rows_from(&lists)) {
+            (Route::General { .. }, _) => "general".to_owned(),
+            (Route::KeySet { description, .. }, _) => format!("stages over {description}"),
+            (_, PlanRows::RowCount) => "row count".to_owned(),
+            (_, PlanRows::Lookup) => "lookup".to_owned(),
+            (
+                Route::Lowered {
+                    compiled: lowered, ..
+                },
+                PlanRows::Source,
+            ) => {
+                format!("stages over {}", lowered.candidates.description(0))
             }
         }
     }

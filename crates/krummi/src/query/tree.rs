@@ -28,9 +28,10 @@ use super::bind_plan::{BoundNode, BoundOp, BoundPlan, OutColumn};
 use super::compare::ColumnKind;
 use super::cursor::SortedRows;
 use super::exec::{Accumulator, Arg, Columns, Control, Held, Predicate, RawRow};
-use super::keyset::{Combine, KeptColumns, KeyRows, KeySet};
+use super::keyset::{Combine, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::limits::ExecutionBudgets;
 use super::lower::{Interval, Slot, filter_slots, intervals, remap, remap_keys};
+use super::metrics::measured;
 use super::model::AggregateFn;
 use super::plan::{Source, key_columns, keyed_source, ranges};
 use super::sort::{Sorter, SpillPlace};
@@ -66,11 +67,13 @@ enum Node {
         input: Box<Node>,
     },
     Filter {
+        path: Arc<str>,
         pred: Pred,
         kinds: Arc<[ColumnKind]>,
         input: Box<Node>,
     },
     Limit {
+        path: Arc<str>,
         count: Option<usize>,
         offset: Option<usize>,
         input: Box<Node>,
@@ -86,6 +89,7 @@ enum Node {
         input: Box<Node>,
     },
     Aggregate {
+        path: Arc<str>,
         aggregates: Vec<BoundAggregate>,
         kinds: Arc<[ColumnKind]>,
         result: Vec<ResultColumn>,
@@ -93,12 +97,14 @@ enum Node {
         count_rows: Option<Arc<str>>,
         input: Box<Node>,
     },
-    /// A `key_union` or `key_intersect`: its inputs give the primary key at the table's positions.
+    /// A `key_union` or `key_intersect`: its inputs give the primary key at the table's positions, which `laid_out`
+    /// says held when the tree was built.
     Keys {
         path: Arc<str>,
         intersect: bool,
         kept: KeptColumns,
         inputs: Vec<Node>,
+        laid_out: bool,
     },
 }
 
@@ -167,14 +173,21 @@ impl Template {
         }
     }
 
-    /// The root's source and how its rows hold their columns.
-    pub(crate) fn open<'t>(&self, context: &Context<'t>) -> (Box<dyn Source<'t> + 't>, Columns) {
-        let (source, columns) = self.root.open(context);
+    /// The root's source and how its rows hold their columns; with a meter in `control`, each operator measured
+    /// ([`measured`]). Fails with misuse only on a broken invariant of the engine: a `count`, `offset` or `k` that
+    /// admission let through as other than a `u64`, or a key set whose inputs do not give the primary key at the table's
+    /// positions.
+    pub(crate) fn open<'t>(
+        &self,
+        context: &Context<'t>,
+        control: &mut Control,
+    ) -> Result<(Box<dyn Source<'t> + 't>, Columns)> {
+        let (source, columns) = self.root.open(context, control)?;
         let guarded = Guarded {
             source,
             failed: false,
         };
-        (Box::new(guarded), columns)
+        Ok((Box::new(guarded), columns))
     }
 }
 
@@ -263,6 +276,7 @@ impl Builder<'_> {
             BoundNode::Filter { predicate, input } => {
                 let built = self.build(input);
                 let node = Node::Filter {
+                    path,
                     pred: remap(predicate, &built.layout),
                     kinds: Arc::clone(&built.kinds),
                     input: Box::new(built.node),
@@ -304,6 +318,7 @@ impl Builder<'_> {
                     *window = Some((*count, *offset));
                 }
                 let node = Node::Limit {
+                    path,
                     count: *count,
                     offset: *offset,
                     input: Box::new(built.node),
@@ -332,6 +347,7 @@ impl Builder<'_> {
                 };
                 let kinds: Arc<[ColumnKind]> = op.output.iter().map(|c| c.kind).collect();
                 let node = Node::Aggregate {
+                    path,
                     aggregates,
                     kinds: built.kinds,
                     result: op.output.iter().map(result_column).collect(),
@@ -376,15 +392,15 @@ impl Builder<'_> {
                 }
             }
             BoundNode::KeyUnion { keys, inputs } | BoundNode::KeyIntersect { keys, inputs } => {
+                // The key comes from the table through operators that let it pass (PE5): its columns are at the
+                // table's positions, where the key set reads them. Opening the tree fails if they are not.
+                let mut laid_out = true;
                 let inputs = (keys.iter().zip(inputs))
                     .map(|(key, input)| {
                         let built = self.build(input);
-                        // The key comes from the table through operators that let it pass (PE5): its columns are at
-                        // the table's positions.
-                        debug_assert!(
-                            (key.iter().zip(&self.primary))
-                                .all(|(&k, (at, _))| built.layout[k] == *at)
-                        );
+                        laid_out &= key.len() == self.primary.len()
+                            && (key.iter().zip(&self.primary))
+                                .all(|(&k, (at, _))| built.layout.get(k) == Some(at));
                         built.node
                     })
                     .collect();
@@ -393,6 +409,7 @@ impl Builder<'_> {
                     intersect: matches!(op.node, BoundNode::KeyIntersect { .. }),
                     kept: KeptColumns::keys(self.primary.clone(), self.columns.len()),
                     inputs,
+                    laid_out,
                 };
                 let layout = self.primary.iter().map(|(at, _)| *at).collect();
                 table(&self.kinds, node, layout)
@@ -427,16 +444,24 @@ pub(crate) struct Context<'t> {
     pub max_points: usize,
 }
 
-impl Context<'_> {
-    /// The value of the `count` or `offset` of a `limit`, or the `k` or `offset` of a `top_k`, at `param`; `None` when
-    /// the operator has none. Binding gives those members `u64` parameters, and admission fails a null one before the
-    /// tree opens (PE8): any other value is a broken invariant, never "no limit".
-    fn u64_arg(&self, param: Option<usize>) -> Option<u64> {
-        let param = param?;
-        match &self.values.args[param] {
-            Arg::Scalar(Value::U64(v)) => Some(*v),
-            other => unreachable!("a u64 admitted for a count, an offset or a k: {other:?}"),
-        }
+/// The value of the `count` or `offset` of a `limit`, or the `k` or `offset` of a `top_k`, at `param` of `values`;
+/// `None` when the operator has none. Binding gives those members `u64` parameters, and admission fails a null one
+/// before the tree opens (PE8): any other value is a broken invariant, never "no limit", and fails with misuse.
+fn u64_arg(values: &Values, param: Option<usize>) -> Result<Option<u64>> {
+    let Some(param) = param else { return Ok(None) };
+    match values.args.get(param) {
+        Some(Arg::Scalar(Value::U64(v))) => Ok(Some(*v)),
+        _ => Err(broken(
+            "a count, an offset or a k admitted as other than a u64",
+        )),
+    }
+}
+
+/// The misuse error of a broken invariant of the engine, which no document or value can cause.
+fn broken(reason: &'static str) -> Error {
+    Error::Misuse {
+        folder: None,
+        reason,
     }
 }
 
@@ -457,7 +482,34 @@ fn at_path(control: &mut Control, path: &Arc<str>) {
 }
 
 impl Node {
-    fn open<'t>(&self, context: &Context<'t>) -> (Box<dyn Source<'t> + 't>, Columns) {
+    /// The path of its operator.
+    fn path(&self) -> &str {
+        match self {
+            Node::Scan { path, .. }
+            | Node::KeyLookup { path, .. }
+            | Node::Filter { path, .. }
+            | Node::Limit { path, .. }
+            | Node::Sort { path, .. }
+            | Node::Aggregate { path, .. }
+            | Node::Keys { path, .. } => path,
+        }
+    }
+
+    /// Its source, measured when `control` has a meter, and how its rows hold their columns.
+    fn open<'t>(
+        &self,
+        context: &Context<'t>,
+        control: &mut Control,
+    ) -> Result<(Box<dyn Source<'t> + 't>, Columns)> {
+        let (source, columns) = self.open_source(context, control)?;
+        Ok((measured(source, control, self.path()), columns))
+    }
+
+    fn open_source<'t>(
+        &self,
+        context: &Context<'t>,
+        control: &mut Control,
+    ) -> Result<(Box<dyn Source<'t> + 't>, Columns)> {
         let table_columns = || Columns::Table(Arc::clone(&context.rows));
         match self {
             Node::Scan {
@@ -507,10 +559,10 @@ impl Node {
                     values: Rc::clone(values),
                     kinds: Arc::clone(&context.kinds),
                 });
-                (source, columns)
+                Ok((source, columns))
             }
             Node::KeyLookup { path, key, input } => {
-                let (input, input_columns) = input.open(context);
+                let (input, input_columns) = input.open(context, control)?;
                 let source = Lookup {
                     input,
                     input_columns,
@@ -519,10 +571,12 @@ impl Node {
                     path: Arc::clone(path),
                     folder: context.folder.clone(),
                 };
-                (Box::new(source), table_columns())
+                Ok((Box::new(source), table_columns()))
             }
-            Node::Filter { pred, kinds, input } => {
-                let (input, columns) = input.open(context);
+            Node::Filter {
+                pred, kinds, input, ..
+            } => {
+                let (input, columns) = input.open(context, control)?;
                 let source = Filter {
                     input,
                     columns: columns.clone(),
@@ -530,20 +584,23 @@ impl Node {
                     kinds: Arc::clone(kinds),
                     values: Rc::clone(&context.values),
                 };
-                (Box::new(source), columns)
+                Ok((Box::new(source), columns))
             }
             Node::Limit {
                 count,
                 offset,
                 input,
+                ..
             } => {
-                let (input, columns) = input.open(context);
+                let skip = u64_arg(&context.values, *offset)?.unwrap_or(0);
+                let remaining = u64_arg(&context.values, *count)?.unwrap_or(u64::MAX);
+                let (input, columns) = input.open(context, control)?;
                 let source = Limit {
                     input,
-                    skip: context.u64_arg(*offset).unwrap_or(0),
-                    remaining: context.u64_arg(*count).unwrap_or(u64::MAX),
+                    skip,
+                    remaining,
                 };
-                (Box::new(source), columns)
+                Ok((Box::new(source), columns))
             }
             Node::Sort {
                 path,
@@ -554,16 +611,19 @@ impl Node {
                 input,
             } => {
                 let (count, offset) = match window {
-                    Some((count, offset)) => (context.u64_arg(*count), context.u64_arg(*offset)),
+                    Some((count, offset)) => (
+                        u64_arg(&context.values, *count)?,
+                        u64_arg(&context.values, *offset)?,
+                    ),
                     None => (None, None),
                 };
                 let skip = offset.unwrap_or(0);
                 let remaining = count.unwrap_or(u64::MAX);
                 // A `top_k` with `k` 0 reads nothing (PE3).
                 if *top_k && remaining == 0 {
-                    return (Box::new(Empty), table_columns());
+                    return Ok((Box::new(Empty), table_columns()));
                 }
-                let (input, columns) = input.open(context);
+                let (input, columns) = input.open(context, control)?;
                 let sorter = Sorter::new(
                     keys.clone(),
                     Arc::clone(project),
@@ -587,7 +647,7 @@ impl Node {
                 } else {
                     Box::new(sort)
                 };
-                (source, columns)
+                Ok((source, columns))
             }
             Node::Aggregate {
                 aggregates,
@@ -595,8 +655,9 @@ impl Node {
                 result,
                 count_rows,
                 input,
+                ..
             } => {
-                let (input, columns) = input.open(context);
+                let (input, columns) = input.open(context, control)?;
                 let source = Aggregate {
                     input,
                     columns,
@@ -608,15 +669,23 @@ impl Node {
                         .map(|path| (Rc::clone(&context.table), Arc::clone(path))),
                     done: false,
                 };
-                (Box::new(source), table_columns())
+                Ok((Box::new(source), table_columns()))
             }
             Node::Keys {
                 path,
                 intersect,
                 kept,
                 inputs,
+                laid_out,
             } => {
-                let inputs: Vec<_> = inputs.iter().map(|node| node.open(context)).collect();
+                if !laid_out {
+                    return Err(broken(
+                        "a key set whose inputs do not give the primary key at the table's positions",
+                    ));
+                }
+                let inputs = (inputs.iter())
+                    .map(|node| node.open(context, control))
+                    .collect::<Result<Vec<_>>>()?;
                 let combine = if *intersect {
                     Combine::Intersect {
                         inputs: inputs.len(),
@@ -626,7 +695,7 @@ impl Node {
                 };
                 let set = KeySet::new(
                     combine,
-                    false,
+                    KeyOrder::Keys,
                     kept.clone(),
                     context.budgets,
                     context.spill.clone(),
@@ -634,10 +703,11 @@ impl Node {
                 );
                 let source = Keys {
                     inputs,
+                    intersect: *intersect,
                     set: Some(set),
                     rows: None,
                 };
-                (Box::new(source), table_columns())
+                Ok((Box::new(source), table_columns()))
             }
         }
     }
@@ -775,10 +845,10 @@ impl<'t> Merge<'t> {
         Ok(())
     }
 
-    /// Gives back the memory of `head`, read.
-    fn release(&mut self, head: &Head, control: &mut Control) {
+    /// Gives back the memory of `head`, read, which the scan at `path` kept.
+    fn release(&mut self, head: &Head, control: &mut Control, path: &str) {
         if let Some(held) = &mut self.held {
-            held.release(control, head.key.len() as u64 + HEAD_OVERHEAD);
+            held.release(control, head.key.len() as u64 + HEAD_OVERHEAD, path);
         }
     }
 
@@ -801,12 +871,12 @@ impl<'t> Merge<'t> {
         let Some(top) = self.heap.pop() else {
             return Ok(None);
         };
-        self.release(&top, control);
+        self.release(&top, control, path);
         let row = self.heads[top.stream].take();
         // The same entry from other intervals is given once.
         while self.heap.peek().is_some_and(|h| h.key == top.key) {
             let same = self.heap.pop().expect("peeked");
-            self.release(&same, control);
+            self.release(&same, control, path);
             self.heads[same.stream] = None;
             self.advance(same.stream, streams, columns, path, control)?;
         }
@@ -971,6 +1041,8 @@ impl<'t> Source<'t> for Aggregate<'t> {
 /// order: grouped by the [`KeySet`], which spills past the memory budget (PE3).
 struct Keys<'t> {
     inputs: Vec<(Box<dyn Source<'t> + 't>, Columns)>,
+    /// Whether the keys are an intersection's: past an input without rows, it reads no other (PE13).
+    intersect: bool,
     set: Option<KeySet<'t>>,
     rows: Option<KeyRows<'t>>,
 }
@@ -980,8 +1052,14 @@ impl<'t> Source<'t> for Keys<'t> {
         if let Some(mut set) = self.set.take() {
             let inputs = std::mem::take(&mut self.inputs);
             for (input, (mut source, columns)) in inputs.into_iter().enumerate() {
+                let mut any = false;
                 while let Some(row) = source.next(control)? {
+                    any = true;
                     set.push(input, &columns, &row, control)?;
+                }
+                // No key is in every input once one gives none: the others are not needed.
+                if self.intersect && !any {
+                    break;
                 }
             }
             self.rows = Some(set.finish(control)?);
@@ -1029,6 +1107,29 @@ mod tests {
                 return Ok(None);
             }
             Ok(Some(RawRow::Owned(vec![Value::I64(self.values.remove(0))])))
+        }
+    }
+
+    /// R4/R3-u64-arg-panic and R1-001 of T2b's review: a `count`, `offset` or `k` that is not a `u64` fails with misuse
+    /// instead of a panic; an absent one is none, and a `u64` its value.
+    #[test]
+    fn a_count_that_is_not_a_u64_fails_with_misuse() {
+        let values = Values {
+            args: vec![
+                Arg::Scalar(Value::U64(7)),
+                Arg::Scalar(Value::I64(7)),
+                Arg::List(None),
+            ],
+            lists: Vec::new(),
+        };
+        assert_eq!(u64_arg(&values, None).unwrap(), None);
+        assert_eq!(u64_arg(&values, Some(0)).unwrap(), Some(7));
+        for param in [1, 2, 3] {
+            let error = u64_arg(&values, Some(param)).unwrap_err();
+            assert!(
+                matches!(error, Error::Misuse { reason, .. } if reason.contains("other than a u64")),
+                "{error:?}"
+            );
         }
     }
 

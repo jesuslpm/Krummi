@@ -1225,6 +1225,70 @@ fn compositions() -> Vec<Op> {
                 &["created"],
             )),
         ),
+        // R3-keyset-filter-slots of T2b's review: a filter with `in` lists, sorted and cut, above the `key_lookup` of
+        // a key union and of a key intersection, which run on a query's stages (PE4).
+        Op::Limit(
+            Some(u(6)),
+            Some(u(1)),
+            Box::new(Op::Sort(
+                vec![key("name", true, false), key("id", false, false)],
+                Box::new(Op::Filter(
+                    Pr::Or(vec![
+                        Pr::In("country", Ss(Some(vec!["DE", "FR"]))),
+                        Pr::In("id", Is(Some(vec![2, 6, 41]))),
+                    ]),
+                    Box::new(Op::Lookup(
+                        vec!["id", "country", "name"],
+                        Box::new(Op::Union(vec![
+                            scan(
+                                Some("ix_created"),
+                                vec![Rg {
+                                    lower: vec![(i(30), true)],
+                                    ..Rg::default()
+                                }],
+                                false,
+                                &["id"],
+                            ),
+                            scan(
+                                None,
+                                vec![Rg {
+                                    eq: vec![Fixed::V(Is(Some(vec![2, 4, 6, 8, 41])))],
+                                    ..Rg::default()
+                                }],
+                                false,
+                                &["id"],
+                            ),
+                        ])),
+                    )),
+                )),
+            )),
+        ),
+        Op::Filter(
+            Pr::Not(Box::new(Pr::In("status", Ss(Some(vec!["B"]))))),
+            Box::new(Op::Lookup(
+                vec!["id", "status", "name"],
+                Box::new(Op::Intersect(vec![
+                    scan(
+                        Some("ix_country"),
+                        vec![Rg {
+                            eq: vec![Fixed::V(Ss(Some(vec!["ES", "DE"])))],
+                            ..Rg::default()
+                        }],
+                        false,
+                        &["id"],
+                    ),
+                    scan(
+                        None,
+                        vec![Rg {
+                            upper: vec![(i(40), false)],
+                            ..Rg::default()
+                        }],
+                        true,
+                        &["id"],
+                    ),
+                ])),
+            )),
+        ),
     ]
 }
 
@@ -1232,9 +1296,21 @@ fn compositions() -> Vec<Op> {
 fn ac_pe3_each_composition_gives_what_the_reference_interpreter_gives() {
     let store = table(60, None);
     let rows: Vec<Vec<Value<'static>>> = (1..=60).map(row).collect();
-    for op in compositions() {
-        check(&store, &rows, &op);
+    let compositions = compositions();
+    for op in &compositions {
+        check(&store, &rows, op);
     }
+    // The last two are a key set's lookup on a query's stages, whose filter reads its `in` lists (PE4).
+    let routes: Vec<String> = (compositions[compositions.len() - 2..].iter())
+        .map(|op| route(&store, op))
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            "stages over key union of index ix_created, primary key",
+            "stages over key intersection of index ix_country and primary key backward",
+        ]
+    );
 }
 
 // --- Specialized paths, the count shortcut and the admission ---

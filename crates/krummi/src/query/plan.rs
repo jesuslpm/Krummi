@@ -31,7 +31,7 @@ use super::access::{Entries, Rows, TableAccess};
 use super::bind::{Bound as BoundQuery, BoundColumn, BoundOutput, Pred};
 use super::compare::{ColumnKind, compare, integer};
 use super::exec::{Arg, Columns, Control, RawRow};
-use super::keyset::{Combine, GIVEN, KeptColumns, KeyRows, KeySet};
+use super::keyset::{Combine, GIVEN, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::model::{AggregateFn, CmpOp, ParamType, ScalarType};
 use super::sort::SpillPlace;
 
@@ -98,22 +98,22 @@ pub(crate) enum Point {
 /// A path through the primary key (`index` is `None`) or an index.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Keyed {
-    index: Option<usize>,
+    pub(crate) index: Option<usize>,
     /// The index's name, for its scans.
-    index_name: Option<Arc<str>>,
+    pub(crate) index_name: Option<Arc<str>>,
     /// The key columns of the path, as their elements are encoded, with their schema positions.
-    key: Vec<(usize, KeyColumn)>,
-    prefix: Vec<Point>,
+    pub(crate) key: Vec<(usize, KeyColumn)>,
+    pub(crate) prefix: Vec<Point>,
     /// The bounds on the key column after the prefix: each a parameter and whether it is included.
-    lower: Vec<(usize, bool)>,
-    upper: Vec<(usize, bool)>,
-    reverse: bool,
+    pub(crate) lower: Vec<(usize, bool)>,
+    pub(crate) upper: Vec<(usize, bool)>,
+    pub(crate) reverse: bool,
     /// For an index whose entries hold every column the query needs: the entry's position of each schema position.
-    covering: Option<Vec<usize>>,
+    pub(crate) covering: Option<Vec<usize>>,
     /// Whether the path is a unique index's: two of its entries without nulls never have the same key (N7).
     unique: bool,
     /// The leaves of the top-level conjunction that the path's prefix and bounds express.
-    consumed: Vec<usize>,
+    pub(crate) consumed: Vec<usize>,
 }
 
 impl Keyed {
@@ -430,7 +430,7 @@ fn row_limit(bound: &BoundQuery, args: &[Arg]) -> Option<u64> {
 /// The cost of a candidate that costs `read` to read whole: less when a limit stops it, and more when its rows have to be
 /// `sorted` and it does not give them `ordered`. The rows of the limit cost what those of an index that does not cover the
 /// query, so that a path with fewer rows than the limit still wins over reading the table until it is reached.
-fn total_cost(read: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
+pub(crate) fn total_cost(read: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
     let read = match limit {
         Some(l) if ordered || !sorted => read.min(l as f64 * (ENTRY + FETCH) + LOOKUP),
         _ => read,
@@ -1014,6 +1014,22 @@ impl Ranges {
         self.exact
     }
 
+    /// The columns of the path's prefix that these values fix: fewer than the prefix has when a list builds more
+    /// tuples than an execution takes or a key would not fit (see [`ranges`]); `None` when no row can be in them.
+    pub(crate) fn used(&self) -> Option<usize> {
+        self.prefixes.first().map(Vec::len)
+    }
+
+    /// How many prefix tuples the values build: each a lookup or the start of a scan.
+    pub(crate) fn tuples(&self) -> usize {
+        self.prefixes.len()
+    }
+
+    /// Whether the prefixes cover the primary key: lookups of at most one row each.
+    pub(crate) fn points(&self) -> bool {
+        self.points
+    }
+
     /// The ranges of a path that no row can be in.
     fn empty() -> Ranges {
         Ranges {
@@ -1226,14 +1242,14 @@ fn key_order(column: &KeyColumn, a: &Value<'_>, b: &Value<'_>) -> Ordering {
 }
 
 /// Costs of the planner, in units of a row decoded in sequence (document 4, *Cost model*).
-const ROW: f64 = 1.0;
-const ENTRY: f64 = 0.5;
-const LOOKUP: f64 = 4.0;
+pub(crate) const ROW: f64 = 1.0;
+pub(crate) const ENTRY: f64 = 0.5;
+pub(crate) const LOOKUP: f64 = 4.0;
 /// The row of each entry of an index that does not cover the query, when the planner does not know whether the index
 /// follows the order of the table. Measured with the example `planner_crossover` of the benchmark, with the pages in
 /// memory: an entry and its row cost about 3 rows read in sequence when the index follows that order, since the scan keeps
 /// the last leaf of the table, and about 25 when it does not.
-const FETCH: f64 = 13.5;
+pub(crate) const FETCH: f64 = 13.5;
 /// As [`FETCH`], of an index whose entries at both ends follow the order of the table ([`Order::Together`]), of one whose
 /// rows go one way through the table, each far from the one before ([`Order::Forward`], S1 of queries-planner-io), and of
 /// one whose rows jump through it, for rows of about 100 bytes. Measured in memory, the second pays up to about 8 % of the
@@ -1270,7 +1286,7 @@ fn far_scale(rows: f64) -> f64 {
 /// The cost from which a query is worth a [`Look`] at each end of its index, to tell [`NEAR_FETCH`] from [`FAR_FETCH`]:
 /// 20 times that of their rows in memory.
 const LOOK_FROM: f64 = 20.0 * 2.0 * Look::STEPS as f64 * (ENTRY + FAR_FETCH);
-const SORT: f64 = 0.05;
+pub(crate) const SORT: f64 = 0.05;
 
 /// What the planner chose and what it considered, for the test hook (AC-CS1, AC-CU15).
 #[derive(Debug, Clone, PartialEq)]
@@ -1290,13 +1306,27 @@ pub(crate) struct Planning<'c> {
     pub work: u64,
     pub budget: u64,
     pub control: &'c Control,
+    /// Whether the budget left an estimate unmade, so that the planning kept the best plan it had found (CS8): an
+    /// explanation's `search_truncated` (PE11 of the plans and explain PRD).
+    pub truncated: bool,
 }
 
-impl Planning<'_> {
+impl<'c> Planning<'c> {
+    /// A planning with a budget of `budget` estimates and the execution's `control`, which has made none yet.
+    pub(crate) fn new(budget: u64, control: &'c Control) -> Planning<'c> {
+        Planning {
+            work: 0,
+            budget,
+            control,
+            truncated: false,
+        }
+    }
+
     /// Counts one estimate: whether the budget allows it, after checking the cancellation.
     fn allow(&mut self) -> Result<bool> {
         self.control.check_cancel()?;
         if self.work >= self.budget {
+            self.truncated = true;
             return Ok(false);
         }
         self.work += 1;
@@ -1306,7 +1336,7 @@ impl Planning<'_> {
 
 /// The rows a keyed path reads, from the estimates of 7.3. Past the planning budget, the prefixes not estimated count
 /// as the average of those that were.
-fn estimate_rows(
+pub(crate) fn estimate_rows(
     k: &Keyed,
     ranges: &Ranges,
     table: &dyn TableAccess<'_>,
@@ -1489,7 +1519,10 @@ pub(crate) fn choose(
                 for (i, c) in candidates.list.iter().enumerate() {
                     let cost = match options[i].0 {
                         Some(cost) => cost,
-                        None if planning.work >= planning.budget && i > 0 => continue,
+                        None if planning.work >= planning.budget && i > 0 => {
+                            planning.truncated = true;
+                            continue;
+                        }
                         None => {
                             let total = |read| total_cost(read, limit, sorted, c.ordered);
                             let columns = &bound.columns;
@@ -1794,9 +1827,10 @@ impl Overflow {
             && control.memory().saturating_add(bytes) > control.budgets.memory_bytes
     }
 
-    /// The memory reserved for `keys`, which a key set takes over: given back before the key set reserves its own for
-    /// them, so that the two never count at once and the key set can spill as soon as it passes the budget.
-    fn kept(keys: &HashSet<Vec<u8>>) -> u64 {
+    /// The memory reserved for the keys a union or an intersection keeps in memory: given back when a key set takes
+    /// them over, before it reserves its own for them, so that the two never count at once and the key set can spill
+    /// as soon as it passes the budget.
+    fn reserved_for(keys: &HashSet<Vec<u8>>) -> u64 {
         keys.iter().map(|key| key.len() as u64 + KEY_OVERHEAD).sum()
     }
 
@@ -1804,7 +1838,7 @@ impl Overflow {
     fn key_set<'t>(&self, combine: Combine, control: &Control) -> KeySet<'t> {
         KeySet::new(
             combine,
-            true,
+            KeyOrder::Arrival,
             self.kept.clone(),
             control.budgets,
             self.spill.clone(),
@@ -1826,11 +1860,12 @@ struct Union<'t> {
 
 impl<'t> Union<'t> {
     /// Hands the keys given so far, `row` of the current path, whose key is new, and the rows of the paths left to a key
-    /// set, and reads its first row.
+    /// set, and reads its first row. A failure leaves the union half handed over: its cursor fails every later read
+    /// with misuse, so that nothing reads it again.
     fn spill(&mut self, row: RawRow<'t>, control: &mut Control) -> Result<Option<RawRow<'t>>> {
         let mut set = self.overflow.key_set(Combine::Union, control);
         let seen = std::mem::take(&mut self.seen);
-        control.release(Overflow::kept(&seen));
+        control.release(Overflow::reserved_for(&seen));
         for key in seen {
             set.push_key(GIVEN, &key, control)?;
         }
@@ -1910,7 +1945,9 @@ struct Intersect<'t> {
 }
 
 impl<'t> Intersect<'t> {
-    /// Hands the first path's keys so far, `row` and the rest of the first path, and the second path to a key set.
+    /// Hands the first path's keys so far, `row` and the rest of the first path, and the second path to a key set. A
+    /// failure leaves the intersection half handed over: its cursor fails every later read with misuse, so that nothing
+    /// reads it again.
     fn spill(
         &mut self,
         first: &mut (Box<dyn Source<'t> + 't>, Columns),
@@ -1921,7 +1958,7 @@ impl<'t> Intersect<'t> {
             .overflow
             .key_set(Combine::Intersect { inputs: 2 }, control);
         let keys = std::mem::take(&mut self.keys);
-        control.release(Overflow::kept(&keys));
+        control.release(Overflow::reserved_for(&keys));
         for key in keys {
             set.push_key(0, &key, control)?;
         }
