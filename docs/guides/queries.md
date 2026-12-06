@@ -382,7 +382,9 @@ and `offset` (a null is an invalid value) and the size of the `in` lists (limit 
 way, with the `count` and `offset` of its `limit` and the `k` and `offset` of its `top_k` in the order they appear in
 the document, and with the **points** of each scan: the values its `eq` lists fix, one per combination of their values
 after removing repeated ones, summed over its intervals, may not pass the `in_list` budget (limit exceeded, at the
-scan). The planner never chooses a path with more points than `in_list` for a query. A statement in a write
+scan). An interval without lists is one point, so with an `in_list` of 0 every scan of a plan fails, also the plan an
+explanation of a query wrote; the query itself does not, nor its explanation with execution. The planner never chooses
+a path with more points than `in_list` for a query. A statement in a write
 transaction sees the changes the write made before it.
 
 ## The cursor

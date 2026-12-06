@@ -130,3 +130,20 @@ Fix commits: `976c43b9` (R1), `43714a59` (R2, R5). Each reproduced first by a pu
 Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` pass; `cargo test --workspace
 --no-fail-fast` 1,687 passed, 0 failed; focused `explain` 20 and `allocations` 1 rerun by the parent. RDD of
 `cad1047e..43714a59`: approved, lineage `review-cfa8612f10b97fd9`.
+
+## 2026-12-06 (verification, round 3)
+
+Follow-up report: [2026-12-06-code-03.md](2026-12-06-code-03.md), fix range `e1344568..281c496c`, wrapper status
+`approved`, threadId `01a24c29-ae2d-7783-8d04-1ebc252d171c`. Telemetry: coordinator `gpt-6.1-sol` with `high` effort,
+reviewer `krummi-review-critical` on `gpt-6-astra` with `xhigh` effort. Verdict quoted: "Approved within the requested
+follow-up scope." Outcome quoted: "None. R1, R2 and R5 are verified resolved at the reviewed head. No demonstrated
+regression caused by these corrections was found." R3, R4 and R6 were verified in round 2. The loop ends.
+
+### Q1 — product question: zero `in_list` and replaying an explained full scan
+
+- Disposition: pending, for the user. The user asked at the start of the run for no more questions and for the agent
+  to decide; the agent kept the PRD's literal rule and did not change the product: PE6 counts one point for an interval
+  without lists and PE8 checks a plan's points against `in_list`, so with `in_list` 0 every scan of a plan fails,
+  including the plan an explanation of a query wrote, while the query and its executed explanation succeed (R3). This
+  contradicts, at that edge only, PE8's "así que el plan de su explicación cabe en sus presupuestos". Documented in
+  `docs/guides/queries.md` (*Executing*); listed in the closing report as an open product point for the user.
