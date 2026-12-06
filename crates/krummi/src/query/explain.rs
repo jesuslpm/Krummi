@@ -5,7 +5,8 @@
 //! The plan of an explanation is prepared again with the prefix `/plan`, so that its operators' paths are their JSON
 //! Pointers in the explanation (`/plan/root/input`), which `node` gives; an explained execution runs that plan with the
 //! statement's values, which takes the route its statement takes (PE4), and a failure after it started names the
-//! operator by the same pointer.
+//! operator in the submitted statement, as its execution would (PE8, CU19): a plan statement's own operator, or the
+//! node of the query that the plan's operator stands for ([`QueryPaths`]).
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ use super::model::Query;
 use super::operators::Plan;
 use super::plan::{LOOKUP, Planning, choose, counts_rows, total_cost};
 use super::plan_exec::{CompiledPlan, Opening, PlanRows};
-use super::plan_of::{Way, plan_of};
+use super::plan_of::{QueryPaths, Way, plan_and_paths, plan_of};
 use super::record::{ExplainRecording, deliver_explained};
 use super::statement::{Args, Compiled};
 
@@ -141,6 +142,8 @@ pub(crate) struct Call<'a> {
     pub deadline: Option<Instant>,
     pub cancel: Option<CancelToken>,
     pub planning: u64,
+    /// What goes before every path of the statement's errors (`/statement` for the statement of an execution document).
+    pub prefix: &'a str,
     /// What the record of an explanation with execution keeps, when the store has a sink (PE20).
     pub record: Option<ExplainRecording>,
 }
@@ -215,14 +218,14 @@ pub(crate) fn explain_query<'t>(
             None => blind_choice(compiled, &query, &schema, &*table, &control)?,
         }
     };
-    let plan = plan_of(&query, bound, &schema, &compiled.candidates, &way);
+    let (plan, paths) = plan_and_paths(&query, bound, &schema, &compiled.candidates, &way);
     let chosen = Chosen { truncated, planned };
     explain_plan(
         tx,
         table,
         &schema,
         plan,
-        Some(query),
+        Some((query, paths)),
         chosen,
         call,
         samples,
@@ -298,21 +301,23 @@ pub(crate) fn access_path(mut op: &BoundOp) -> &BoundOp {
 }
 
 /// Explains `plan` over `table`, whose schema is `schema`: the explanation of a query when `query` is its normalized
-/// query, else of a plan statement, `chosen` as its planning chose it. With the values of `call`, the estimates read
-/// them, and explained with execution, it runs the plan with them and gives its record to the store's sink, if it has
-/// one. `samples` is the store's count of samples when the call started planning, and `control` its control.
+/// query, with where the plan's places are in it, else of a plan statement, `chosen` as its planning chose it. With the
+/// values of `call`, the estimates read them, and explained with execution, it runs the plan with them and gives its
+/// record to the store's sink, if it has one. `samples` is the store's count of samples when the call started
+/// planning, and `control` its control.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn explain_plan<'t>(
     tx: &'t dyn QueryTx,
     table: Rc<dyn TableAccess<'t> + 't>,
     schema: &TableSchema,
     plan: Plan,
-    query: Option<Query>,
+    query: Option<(Query, QueryPaths)>,
     chosen: Chosen,
     call: &Call<'_>,
     samples: u64,
     control: Control,
 ) -> Result<Explanation> {
+    let (query, paths) = query.unzip();
     let compiled = CompiledPlan::new(&plan, schema, "/plan")?;
     let estimates = estimate_plan(&compiled.bound, schema, &*table, call.values(), &control)
         .map_err(|e| control.store_error(e))?;
@@ -326,7 +331,9 @@ pub(crate) fn explain_plan<'t>(
         Explain::Executed(args, _) => {
             // Its number among the transaction's executions, taken as it starts, when it keeps a record.
             let sequence = call.record.as_ref().map(|_| tx.next_execution());
-            let (execution, measures) = execute(tx, table, &compiled, &args.values, call);
+            let (mut execution, measures) =
+                execute(tx, table, &compiled, &args.values, paths.is_none(), call);
+            execution.error = (execution.error).map(|e| submitted(e, call.prefix, paths.as_ref()));
             (Some(execution), Some(measures), sequence)
         }
         // Only an explanation with execution keeps a record, and only an execution takes a number (PE21).
@@ -381,6 +388,28 @@ pub(crate) fn explain_plan<'t>(
     })
 }
 
+/// `error` of an explained execution with the path it has in the submitted statement, under `prefix` (PE8, CU19): a
+/// path of the explanation's plan, under `/plan`, is a plan statement's own path, or the path in its query that
+/// `paths` gives. Any other path, and an error without one, stay as they are.
+fn submitted(error: Error, prefix: &str, paths: Option<&QueryPaths>) -> Error {
+    let Error::Query(mut q) = error else {
+        return error;
+    };
+    let relative = (q.path.as_deref())
+        .and_then(|p| p.strip_prefix("/plan"))
+        .filter(|p| p.starts_with('/'));
+    if let Some(relative) = relative {
+        let path = match paths {
+            None => Some(relative),
+            Some(paths) => paths.of(relative),
+        };
+        if let Some(path) = path {
+            q.path = Some(format!("{prefix}{path}").into());
+        }
+    }
+    Error::Query(q)
+}
+
 /// The failure of measures that do not pair with the estimates of the same operators.
 fn unpaired(tx: &dyn QueryTx) -> Error {
     Error::Misuse {
@@ -403,12 +432,15 @@ pub(crate) fn preorder_paths(op: &BoundOp) -> Vec<Box<str>> {
 }
 
 /// Executes `compiled` with `values`, reading every row and dropping it, and measures it: what the execution did, and
-/// what each operator did, in preorder. A failure after it started is in what it gives (PE10).
+/// what each operator did, in preorder. A failure after it started is in what it gives (PE10). The values of a plan
+/// statement are admitted against its points (`plan`, PE8); those of a query were admitted by the query, which never
+/// fails by the points of its path, so its plan's points are not checked again.
 fn execute<'t>(
     tx: &'t dyn QueryTx,
     table: Rc<dyn TableAccess<'t> + 't>,
     compiled: &CompiledPlan,
     values: &[Option<Arg>],
+    plan: bool,
     call: &Call<'_>,
 ) -> (ExecutionDiagnostics, Vec<(Box<str>, NodeMeasures)>) {
     let order = preorder_paths(&compiled.bound.root);
@@ -421,7 +453,8 @@ fn execute<'t>(
     let mut tally = Tally::default();
     let mut from = PlanRows::Source;
     let error = (|| -> Result<()> {
-        let (kept, lists) = compiled.admit(values, call.budgets)?;
+        let in_list = plan.then_some(call.budgets.in_list);
+        let (kept, lists) = compiled.admit(values, in_list)?;
         from = compiled.rows_from(&lists);
         let opening = Opening {
             deadline: call.deadline,
@@ -518,8 +551,18 @@ pub(crate) fn node_measures(
         let staged = |rows: u64, completed: bool| (rows, completed, total);
         let child = children.first().map(|&c| out[c]);
         let child_done = child.is_some_and(|c| c.completed);
+        // A limit or a top_k that gave its count or k rows gave all it had to give, though the operator above it
+        // stopped asking before it read its input's end (PE13).
+        let filled = |rows: u64| {
+            let bound = match &op.node {
+                BoundNode::Limit { count: c, .. } => *c,
+                BoundNode::TopK { k, .. } => Some(*k),
+                _ => None,
+            };
+            count(bound).is_some_and(|c| rows == c)
+        };
         let (rows, completed, time) = if node.measured {
-            (node.rows, node.ended, node.time)
+            (node.rows, node.ended || filled(node.rows), node.time)
         } else {
             match &op.node {
                 BoundNode::Project { .. } => {
@@ -531,9 +574,8 @@ pub(crate) fn node_measures(
                     Some(sorted) => staged(sorted, child_done && sorted == tally.passed),
                     None => staged(tally.passed, child_done),
                 },
-                BoundNode::Limit { count: c, .. } => {
-                    let done = count(*c).is_some_and(|c| tally.returned == c);
-                    staged(tally.returned, done || child_done)
+                BoundNode::Limit { .. } => {
+                    staged(tally.returned, filled(tally.returned) || child_done)
                 }
                 // Its one row comes only after its input ended, or from the row count without reading it (PE8): it
                 // gave every row it had to give exactly when it gave that one (PE13).

@@ -14,7 +14,9 @@ use std::collections::{BTreeSet, HashMap};
 use crate::table::TableSchema;
 
 use super::bind::{Bound as BoundQuery, Pred};
-use super::model::{Aggregate, ColumnRef, Expr, Limit, Output, ParamRef, Place, Query, SortKey};
+use super::model::{
+    Aggregate, ColumnRef, Expr, Limit, NodePaths, Output, ParamRef, Place, Query, SortKey,
+};
 use super::operators::{
     EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
 };
@@ -69,8 +71,31 @@ enum ReadPath<'c> {
     Intersect([(&'c Keyed, Option<usize>); 2]),
 }
 
+/// Where the operators and expressions of a query's plan are in the query (CU19): for each operator, the path of the
+/// query's node it stands for, the access path's for every operator of the access path, and for each aggregate and each
+/// expression of a filter, its own path in the query. The plan's paths are relative to its document, the query's to
+/// its statement.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct QueryPaths(Vec<(String, String)>);
+
+impl QueryPaths {
+    /// The query's path of the plan's `path`, or of its nearest ancestor that has one; `None` outside the plan's root.
+    pub(crate) fn of(&self, path: &str) -> Option<&str> {
+        let mut at = path;
+        loop {
+            if let Some((_, query)) = self.0.iter().find(|(plan, _)| plan == at) {
+                return Some(query);
+            }
+            at = &at[..at.rfind('/')?];
+        }
+    }
+}
+
 struct Writer<'a> {
     query: &'a Query,
+    /// The paths of the query's nodes, and where the plan's places are in the query.
+    nodes: NodePaths,
+    paths: QueryPaths,
     schema: &'a TableSchema,
     /// The table's columns, in schema order.
     names: Vec<&'a str>,
@@ -90,12 +115,25 @@ pub(crate) fn plan_of(
     candidates: &Candidates,
     way: &Way,
 ) -> Plan {
+    plan_and_paths(query, bound, schema, candidates, way).0
+}
+
+/// [`plan_of`], with where its operators and expressions are in `query` ([`QueryPaths`]).
+pub(crate) fn plan_and_paths(
+    query: &Query,
+    bound: &BoundQuery,
+    schema: &TableSchema,
+    candidates: &Candidates,
+    way: &Way,
+) -> (Plan, QueryPaths) {
     let mut lists = HashMap::new();
     if let Some(pred) = &bound.predicate {
         in_params(pred, &mut lists);
     }
     let mut writer = Writer {
         query,
+        nodes: query.chain.paths(),
+        paths: QueryPaths::default(),
         schema,
         names: bound.columns.iter().map(|c| c.name.as_str()).collect(),
         lists,
@@ -140,7 +178,7 @@ pub(crate) fn plan_of(
         })
         .collect();
     indexes.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-    Plan {
+    let plan = Plan {
         refs: vec![TableRef {
             table: query.table.clone(),
             id: schema.table_id(),
@@ -152,7 +190,8 @@ pub(crate) fn plan_of(
         }],
         params: query.params.clone(),
         root,
-    }
+    };
+    (plan, writer.paths)
 }
 
 /// The parameter of each `in`'s list slot in `pred`.
@@ -184,6 +223,13 @@ impl<'a> Writer<'a> {
     fn place(&mut self, path: String) -> Place {
         self.order += 1;
         Place::new(path, self.order)
+    }
+
+    /// Notes that the plan's `path` stands for the query's `query`, unless the query has no place for it.
+    fn stands_for(&mut self, path: &str, query: Option<&str>) {
+        if let Some(query) = query.filter(|q| !q.is_empty()) {
+            (self.paths.0).push((path.to_owned(), query.to_owned()));
+        }
     }
 
     fn column(&mut self, name: &str, path: String) -> ColumnRef {
@@ -295,8 +341,18 @@ impl<'a> Writer<'a> {
     ) -> Operator {
         let at = self.place(path.clone());
         let Some((layer, rest)) = layers.split_first() else {
+            let scan = self.nodes.scan.clone();
+            self.stands_for(&path, Some(&scan));
             return self.access(access, needed, path, at);
         };
+        let node = match layer {
+            Layer::Project(_) => self.nodes.project.clone(),
+            Layer::Limit(_) => self.nodes.limit.clone(),
+            Layer::Sort(_) => self.nodes.sort.clone(),
+            Layer::Aggregate(_) => self.nodes.aggregate.clone(),
+            Layer::Filter(_) => self.nodes.filter.clone(),
+        };
+        self.stands_for(&path, node.as_deref());
         let op = match layer {
             Layer::Project(columns) => {
                 let columns = (columns.iter().enumerate())
@@ -335,6 +391,7 @@ impl<'a> Writer<'a> {
                 let aggregates = (aggregates.iter().enumerate())
                     .map(|(i, a)| {
                         let base = format!("{path}/aggregates/{i}");
+                        self.stands_for(&base, Some(&a.at.path));
                         Aggregate {
                             func: a.func,
                             at: self.place(base.clone()),
@@ -364,6 +421,7 @@ impl<'a> Writer<'a> {
     /// `e` with the places of the plan's document.
     fn placed(&mut self, e: &Expr, path: String) -> Expr {
         let at = self.place(path.clone());
+        self.stands_for(&path, Some(&e.at().path));
         match e {
             Expr::Cmp { op, col, value, .. } => Expr::Cmp {
                 op: *op,

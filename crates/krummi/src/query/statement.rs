@@ -489,6 +489,7 @@ impl Statement {
             deadline: options.and_then(|_| budgets.deadline()),
             cancel: options.and_then(|o| o.cancel.clone()),
             planning: self.planning,
+            prefix: &self.prefix,
             record,
         };
         let values = call.values();
@@ -518,7 +519,7 @@ impl Statement {
                 let (table, compiled) = statement.compiled_for(tx)?;
                 if let Some(values) = values {
                     statement.check_nulls(values)?;
-                    compiled.admit(values, budgets)?;
+                    compiled.admit(values, Some(budgets.in_list))?;
                 }
                 if cancelled_now() {
                     return Err(cancelled());

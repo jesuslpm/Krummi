@@ -522,7 +522,8 @@ fn ac_pe7_an_execution_past_its_memory_is_in_the_document_and_the_write_still_co
     let ex = &json(&doc)["diagnostics"]["execution"];
     assert_eq!(ex["outcome"], "failed", "{doc}");
     assert_eq!(ex["error"]["class"], "limit_exceeded", "{doc}");
-    assert_eq!(ex["error"]["path"], "/plan/root", "{doc}");
+    // The query's sort, as its execution names it (PE8, CU19), not the operator of the explanation's plan.
+    assert_eq!(ex["error"]["path"], "/root", "{doc}");
     assert_eq!(ex["error"]["found"], "memory_bytes", "{doc}");
     assert_eq!(u64_of(&ex["rows"]), 0);
     assert!(
@@ -614,6 +615,181 @@ fn ac_pe8_operators_under_a_limit_that_stopped_and_the_count_shortcut_scan_are_n
         u64_of(&json(&doc)["diagnostics"]["execution"]["rows_examined"]),
         0
     );
+}
+
+/// Code review R5 (PE13): a `limit` or a `top_k` that gave its `count` or `k` rows is completed though the operator
+/// above it stopped asking before it read its input's end, in the explanation and in the record alike; the scan under
+/// them, stopped, is not.
+#[test]
+fn pe13_an_inner_limit_or_top_k_that_gave_its_rows_is_completed_when_the_one_above_stops() {
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = Arc::clone(&records);
+    let sink = krummi_query::ExecutionSink::new(move |record| {
+        let nodes: Vec<(String, u64, bool)> = (record.nodes.iter())
+            .map(|n| (n.node.clone(), n.rows, n.completed))
+            .collect();
+        kept.lock().unwrap().push(nodes);
+    });
+    let store = support::documents::plans_fixture_with(&StoreOptions {
+        execution_sink: Some(sink),
+        ..StoreOptions::default()
+    });
+    let read = store.read().unwrap();
+    let scan = r#"{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":["id"]}"#;
+    let limits = format!(
+        r#"{{"op":"limit","count":{{"param":0}},"input":{{"op":"limit","count":{{"param":0}},"input":{scan}}}}}"#
+    );
+    let top_k = format!(
+        r#"{{"op":"limit","count":{{"param":0}},"input":{{"op":"top_k","keys":[{{"col":"id","desc":true}}],"k":{{"param":0}},"input":{scan}}}}}"#
+    );
+    for (root, inner) in [(limits, "limit"), (top_k, "top_k")] {
+        let plan = plan_doc(&store, &["id"], &[], r#"[{"type":"u64"}]"#, &root);
+        let statement = krummi_query::prepare(&read, &plan).unwrap();
+        let mut args = statement.args();
+        args.set(0, Value::U64(1)).unwrap();
+        let options = ExecuteOptions::default();
+        let doc =
+            krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+        let got = measured(&doc);
+        assert_eq!(got[0], ("limit".to_owned(), 1, true), "{doc}");
+        assert_eq!(got[1], (inner.to_owned(), 1, true), "{doc}");
+        let mut cursor = statement.execute(&read, &args, &options).unwrap();
+        assert_eq!(rows(&mut cursor).len(), 1);
+        drop(cursor);
+        let recorded = records.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            recorded[..2],
+            [
+                ("/root".to_owned(), 1, true),
+                ("/root/input".to_owned(), 1, true)
+            ],
+            "{inner}: {recorded:?}"
+        );
+        if inner == "limit" {
+            // The scan under two limits of one row stopped after its first row.
+            assert_eq!(got[2], ("table_scan".to_owned(), 1, false), "{doc}");
+            assert_eq!(recorded[2], ("/root/input/input".to_owned(), 1, false));
+        } else {
+            // A top_k reads its whole input.
+            assert_eq!(got[2], ("table_scan".to_owned(), 5, true), "{doc}");
+        }
+    }
+}
+
+/// Code review R3 (PE8): a query never fails by the points of its path, also when it is explained with execution: a
+/// query without an `in` list runs with `in_list` 0, executed and explained alike, and one whose list fits the budget
+/// runs its explanation too.
+#[test]
+fn pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan() {
+    let store = support::numbers(10);
+    let read = store.read().unwrap();
+    let in_list = |n: u64| ExecuteOptions {
+        limits: ExecutionLimits {
+            in_list: Some(n),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let scan = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
+    let statement = krummi_query::prepare(&read, scan).unwrap();
+    let args = statement.args();
+    let options = in_list(0);
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    assert_eq!(rows(&mut cursor).len(), 10);
+    drop(cursor);
+    let doc = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+    let ex = &json(&doc)["diagnostics"]["execution"];
+    assert_eq!(ex["outcome"], "finished", "{doc}");
+    assert!(ex.get("error").is_none(), "{doc}");
+    assert_eq!(u64_of(&ex["rows"]), 10, "{doc}");
+    // An `in` list of the primary key within the budget: its points are the list's values, and they fit.
+    let by_ids = r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}}],"root":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, by_ids).unwrap();
+    let mut args = statement.args();
+    args.set_list(0, Some(vec![Value::I64(1), Value::I64(4)]))
+        .unwrap();
+    let options = in_list(2);
+    let doc = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+    let ex = &json(&doc)["diagnostics"]["execution"];
+    assert_eq!(ex["outcome"], "finished", "{doc}");
+    assert_eq!(u64_of(&ex["rows"]), 2, "{doc}");
+}
+
+/// The path of the error of an explained execution, and the operator of its plan under the root.
+fn explained_error(
+    read: &krummi::ReadTransaction,
+    statement: &Statement,
+    args: &Args,
+) -> (Json, Json) {
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            rows_examined: Some(2),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let doc = krummi_query::explain(read, statement, Explain::Executed(args, &options)).unwrap();
+    let doc = json(&doc);
+    let ex = &doc["diagnostics"]["execution"];
+    assert_eq!(ex["error"]["found"], "rows_examined", "{doc}");
+    let error = ex["error"]["path"].clone();
+    // The ordinary execution names the same path.
+    let mut cursor = statement.execute(read, args, &options).unwrap();
+    let failed = loop {
+        match cursor.next() {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the execution did not fail"),
+            Err(e) => break e,
+        }
+    };
+    let object = json(&krummi_query::error_object(&failed));
+    assert_eq!(object["path"], error, "{doc}");
+    (error, doc["plan"]["root"]["input"]["op"].clone())
+}
+
+/// Code review R4 (PE8, CU19): the error of an explained execution carries the path of the submitted statement, as its
+/// execution's does: a query's node, also when the plan of its explanation has fewer operators than the query has
+/// nodes, under `/statement` for the statement of an execution document; and a plan statement's own operator.
+#[test]
+fn pe8_an_explained_execution_fails_at_the_path_of_its_submitted_statement() {
+    let store = support::numbers(100);
+    let read = store.read().unwrap();
+    // The filter on the primary key becomes the interval of the plan's scan: the scan is the query's third node and
+    // the plan's second operator.
+    let q = r#"{"krummi":"query/1","table":"t","params":[{"type":"i64"}],"root":{"op":"sort","keys":[{"col":"name"}],"input":{"op":"filter","predicate":{"op":"ge","col":"id","value":{"param":0}},"input":{"op":"scan"}}}}"#;
+    let statement = krummi_query::prepare(&read, q).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I64(95)).unwrap();
+    let (path, under_root) = explained_error(&read, &statement, &args);
+    assert_eq!(
+        (path.as_str(), under_root.as_str()),
+        (Some("/root/input/input"), Some("table_scan"))
+    );
+    // The same query as the statement of an execution document.
+    let query = statement.query().unwrap().clone();
+    let limits = PrepareLimits::default();
+    let in_document = Statement::prepare(&read, query, "/statement", &limits).unwrap();
+    let mut args = in_document.args();
+    args.set(0, Value::I64(95)).unwrap();
+    let (path, _) = explained_error(&read, &in_document, &args);
+    assert_eq!(path, "/statement/root/input/input");
+    // A plan statement: its own filter's scan, also under `/statement`.
+    let store = plans_fixture();
+    let read = store.read().unwrap();
+    let plan = plan_doc(
+        &store,
+        &["id"],
+        &[],
+        "[]",
+        r#"{"op":"filter","predicate":{"op":"is_null","col":"id"},"input":{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":["id"]}}"#,
+    );
+    let statement = krummi_query::prepare(&read, &plan).unwrap();
+    let (path, _) = explained_error(&read, &statement, &statement.args());
+    assert_eq!(path, "/root/input");
+    let plan = statement.plan().unwrap().clone();
+    let in_document = Statement::prepare_plan(&read, plan, "/statement", &limits).unwrap();
+    let (path, _) = explained_error(&read, &in_document, &in_document.args());
+    assert_eq!(path, "/statement/root/input");
 }
 
 #[test]

@@ -267,7 +267,11 @@ does; with execution, the wait counts in its deadline and its token cancels it, 
 first what executing checks that does not depend on executing (the statement, the catalog and, with values, the values
 and the budgets of the `in` lists and the points), and a failure there fails it without a document; a failure of the
 execution once it started (a budget, the deadline, a cancellation, a damage) is in the document, with what was
-measured up to it. An execution of an explanation runs with the instrumentation an ordinary one does not have.
+measured up to it. Its error has the path the statement's own execution would give: the node of the query (under
+`/statement` for the statement of an execution document), or the plan statement's own operator, not the operator's
+pointer in the explanation that `node` gives. An explained query is not checked again against the points of the plan
+it explains: a query never fails by the points of its path. An execution of an explanation runs with the
+instrumentation an ordinary one does not have.
 
 `krummi_query::explain_text(document)` gives an explanation as text for people: a header with the kind, the table,
 `search truncated` when it was, and, executed, the outcome and the totals; then one line per operator in preorder,
@@ -612,7 +616,8 @@ A store can give each execution's record to a sink, a function the application p
 of executing, when the execution ends, on the thread that ends it, and from several threads at once:
 
 - a cursor that gives its end (`finished`), fails (`failed`, with its error), is cancelled (`cancelled`) or is dropped
-  before its end (`dropped`); a cursor gives one record, so dropping it after its end gives none;
+  before its end (`dropped`), also while its thread unwinds from a panic; a cursor gives one record, so dropping it
+  after its end gives none;
 - the execution of an explanation with execution, whose record has the explanation's rows, rows examined and rows of
   each operator;
 - a bounded execution (`bounded`), also when it stopped at its maximum (`finished`), and each of the three executions
@@ -760,8 +765,9 @@ its row is still among R's untaken rows, and `row` when R does not have it, or h
 
 R and Q run with the reference's limits and C with its own; their results, and what comparing them holds, count
 together in the reference's `memory_bytes`, apart from each execution's memory, and passing it fails the call with
-limit exceeded, without a path (`expected` the budget, `found` `memory_bytes`, as an execution's budget).
-A failure of the store (damaged, I/O, disk full, out of memory) or a cancellation fails the call, as does a failure of
+limit exceeded, without a path (`expected` the budget, `found` `memory_bytes`, as an execution's budget). Each row
+is admitted by the lengths of its values before the comparison copies or writes it, so a large value fails the budget
+without being copied. A failure of the store (damaged, I/O, disk full, out of memory) or a cancellation fails the call, as does a failure of
 the reference, with its path under `/reference`; a reference whose statement is a plan fails with
 `unsupported_version` at `/reference/statement/krummi`. Each of the three executions gives the sink a record with the
 origin `compare` and its role, `r`, `q` and `c` in that order. Krummi does not read `result/1` or `comparison/1`:
