@@ -983,11 +983,16 @@ impl Binder<'_> {
                 // Its keys, then the primary key's columns that are not keys, in key order (PE5).
                 let mut taken: Vec<usize> = keys.iter().map(|k| k.col).collect();
                 taken.extend(key.iter().filter(|at| !keys.iter().any(|k| k.col == **at)));
+                // A key that did not resolve has position 0 and its error noted; over an input with no
+                // columns that position does not exist, so it is skipped instead of indexed.
                 let output = taken
                     .iter()
-                    .map(|&at| bound.op.output[at].clone())
+                    .filter_map(|&at| bound.op.output.get(at).cloned())
                     .collect();
-                let known = taken.iter().map(|&at| bound.known[at]).collect();
+                let known = taken
+                    .iter()
+                    .filter_map(|&at| bound.known.get(at).copied())
+                    .collect();
                 let node = BoundNode::TopK {
                     keys,
                     k: k.index,
