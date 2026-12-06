@@ -615,7 +615,8 @@ of executing, when the execution ends, on the thread that ends it, and from seve
   each operator.
 
 A call that fails before it returns a cursor, as a parameter without a value or a token already cancelled, gives no
-record. Without a sink, Krummi builds nothing: executing costs one check of the store.
+record. Without a sink, Krummi builds nothing: an execution checks whether the store has one when it starts, and its
+cursor whether it keeps a record when it ends.
 
 A record, `ExecutionRecord`, has:
 
@@ -635,8 +636,10 @@ A record, `ExecutionRecord`, has:
 | `nodes` | For each operator of `plan`, in preorder: its pointer (`/root/input`), its estimated rows with the execution's values, the rows it gave and whether it gave all it had to (`completed`). |
 
 The sink returns nothing and the execution waits for it, so it should be quick: copy what it needs and send it
-elsewhere. It may read the usage counters. A panic in it loses that record and does not change the execution's
-result.
+elsewhere. It may read the usage counters. A panic in it, or while Krummi builds the record, loses that record and
+does not change the execution's result. The estimates of `nodes` use the statistics the store already has: an
+execution never samples the table to build its record, so an operator whose estimate needs a sample has `est_rows`
+`None`.
 
 ```rust
 use std::sync::{Arc, Mutex};
@@ -713,6 +716,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Bounded execution and comparison
+
+`krummi_query::execute_bounded` executes an execution document as `execute` does, with at most `max_rows` rows, and
+writes its `result/1` document: `columns`, each `{"name", "type", "nullable"}` with the type descriptor of `store/1`;
+`rows`, each the list of its values in the order of `columns`; and `truncated`, true when the statement, with its own
+`limit`, had more rows than `max_rows`. It reads one row more than `max_rows` to know (one with 0), and a failure of the
+execution, also on that row, fails the call without the rows read. A `max_rows` above
+`krummi_query::MAX_BOUNDED_ROWS` (10,000) fails with invalid options, as the other options of the execution do. Its
+record, with a sink, has the origin `bounded` and says `finished` also when it stopped at its maximum.
+
+The values have the forms of the value table, and two more that Krummi only writes: a vector is the list of its
+elements (`f32` as a float, `f16` as the shortest number that reads back as the same `f16`, `i8` as an integer without
+the vector's scale, `bit` as 0 or 1), and a JSON document is itself, copied as stored, without escapes. A null of the
+column and a stored JSON `null` are both written `null`.
+
+`krummi_query::compare` compares a candidate execution document, of a query or a plan, with a reference execution
+document of a query, in the snapshot of the transaction. It executes three times, in this order: the reference query
+with the reference plan (a whole `table_scan`, its `filter`, its `sort` without a limit and its `project` or
+`aggregate`), which gives R; the reference query with the plan Krummi chooses, Q; and the candidate, C. Its
+`comparison/1` document has:
+
+| Member | Holds |
+|---|---|
+| `verdict` | `engine_defect` when Q differs from R; else `not_admissible` when C does, and `admissible` when it does not. |
+| `difference` | The first difference of Q (in a defect) or of C, missing when admissible: `{"kind": "columns"}` (other names, types or nulls), `{"kind": "count", "expected", "found"}`, `{"kind": "order", "position"}`, `{"kind": "row", "row"}`, or for a candidate that failed `{"kind": "error", "error"}` with the error object and its path under `/candidate`. |
+| `candidate`, `reference` | The work of C and of Q: `rows_examined`, `pages` and `duration_us`, as in an explanation's `execution`; a candidate that failed, until it failed (zeros if it never ran). |
+
+The rows compare by their written forms, a null of the column apart from a stored JSON `null`, and `min` and `max` of
+`ci` or `ci_ai` text by their folded form. Rows with the same sort keys, compared as `sort` compares them, may come in
+any order, also across the edge of a `limit`: position by position, each row of the result takes an equal one, not yet
+taken, among R's rows with the sort keys of R's row at that position. The first position that cannot gives `order` when
+its row is still among R's untaken rows, and `row` when R does not have it, or has it fewer times.
+
+R and Q run with the reference's limits and C with its own; their results count together in the reference's
+`memory_bytes`, apart from each execution's memory, and passing it fails the call with limit exceeded, without a path.
+A failure of the store (damaged, I/O, disk full, out of memory) or a cancellation fails the call, as does a failure of
+the reference, with its path under `/reference`; a reference whose statement is a plan fails with
+`unsupported_version` at `/reference/statement/krummi`. Each of the three executions gives the sink a record with the
+origin `compare` and its role, `r`, `q` and `c` in that order. Krummi does not read `result/1` or `comparison/1`:
+every call that takes a document fails with `unsupported_version` on them.
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::ExecuteOptions;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![Column::new("id", ColumnType::I64).not_null(), Column::new("n", ColumnType::I32)],
+        &["id"],
+    );
+    let table = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    for id in 0..5 {
+        write.insert_row(&table, &[("id", Value::I64(id)), ("n", Value::I32(id as i32 % 2))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let all = r#"{"krummi":"execution/1","statement":{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}},"args":[]}"#;
+    let result = krummi_query::execute_bounded(&read, all, 2, &ExecuteOptions::default())?;
+    assert_eq!(
+        result,
+        r#"{"krummi":"result/1","columns":[{"name":"id","type":{"type":"i64"},"nullable":false},{"name":"n","type":{"type":"i32"},"nullable":true}],"rows":[["0",0],["1",1]],"truncated":true}"#
+    );
+    let comparison = krummi_query::compare(&read, all, all, &ExecuteOptions::default())?;
+    assert!(comparison.starts_with(r#"{"krummi":"comparison/1","verdict":"admissible","candidate":"#));
+    Ok(())
+}
+```
+
 ## Functions for tools and agents
 
 | Function | Gives |
@@ -720,10 +794,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `krummi_query::describe_store(&tx)` | The `store/1` description: each table with its identity, schema version and state, columns, primary key, indexes and vector indexes. |
 | `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or a plan in Krummi's form, or its error, without executing it. |
 | `krummi_query::rewrite(document)` | A `query/1`, `plan/1`, `execution/1`, `execution/1.1` or `explain/1` document in Krummi's form, not normalized. |
-| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of `query/1`, `plan/1`, `execution/1.1` (which also describes `execution/1`), `explain/1` or `store/1`. |
+| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of `query/1`, `plan/1`, `execution/1.1` (which also describes `execution/1`), `explain/1`, `store/1`, `result/1` or `comparison/1`. |
 | `krummi_query::explain(&tx, &statement, how)` | The `explain/1` document of a statement, without values, with values or executed ([Explaining](#explaining)). |
 | `krummi_query::explain_text(document)` | An `explain/1` document as text for people. |
 | `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, or of an `execution/1.1` one, whose statement may be a plan. |
+| `krummi_query::execute_bounded(&tx, document, max_rows, &options)` | The `result/1` document of an execution document, with at most `max_rows` rows, from 0 to 10,000 ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
+| `krummi_query::compare(&tx, candidate, reference, &options)` | The `comparison/1` document of a candidate execution document against a reference query ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 
 A document with a `bind` pins the identities of its table and columns: if one no longer matches, also after the
 table was dropped, it fails with different schema instead of binding to other columns. `validate` writes the `bind`.

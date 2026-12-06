@@ -45,7 +45,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T3 | S4, S5, T2b review findings | delegated (writer, context backstop) | done | see L10 |
 | T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | done | see L12 |
 | T5 | S9 | delegated (writer, context backstop) | done | see L14 |
-| T6 | S6, S7 | delegated (writer, context backstop) | pending | |
+| T6 | S6, S7 | delegated (writer, context backstop) | done | see L16 |
 | T7 | S10, S12 | delegated (writer, context backstop) | pending | |
 | T8 | S11 | inline (runner) | pending | |
 | T9 | closing: RDD of the last slice, Codex review, report | inline | pending | |
@@ -199,4 +199,30 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - T5a 09acd62f (cb1e7b9d..), four lenses: approved, lineage review-957720f6c4663a65, acknowledged. Kept: resilience WARNING R4-001 (retired identities grow until the store closes, 8 bytes each: accepted, the cost of not resurrecting counters without a lock; noted in L14). Pending for T6: readability WARNING R2-001 (`Pending::rows` doc says no entry is written); SUGGESTIONS R2-002 / reliability R3-001 (`NODE_ESTIMATED` must stay a prefix of `NODE_EXECUTED`: assert it), R2-003 (`joined_state` name).
   - T5b 6007a334 (09acd62f..), four lenses: approved, lineage review-10453ff121f9e708, acknowledged. Pending for T6: reliability WARNING R3-panic-outside-catch-unwind (building the record in `Recorder::finish`, also from `Drop`, is outside `catch_unwind`); resilience WARNING R4-001 and reliability WARNING R3-estimates-on-drop (re-estimating at the end, also on drop or cancellation, runs without deadline or cancel and may wait for a sample: never block there); reliability WARNING R3-meter-only-scan-path (a recorded query's meter knows only the scan path: memory and spill of sorts and aggregates unproved); WARNING R3-explain-union-extra-wrappers (union and intersection inputs now get measured wrappers in explanations too: show the explain output unchanged); readability WARNING R2-duplicated-way-derivation (`Stages::run` and `explain_query` build the chosen `Way` twice); SUGGESTIONS R2-anonymous-bool-tuple (`TakenPath`), R2-redundant-sequence-filter, R2-split-plan-invariant. WARNING R3-no-tests-for-sink: tests in be375e60.
   - T5c be375e60 (6007a334..), lenses reliability, readability: approved, lineage review-96ee75f72555e22c, acknowledged. Pending for T6: readability WARNING R2-cancel-loop-can-hang / reliability WARNING R3-cancel-loop-can-hang (the cancel loop ignores `Ok(None)`); SUGGESTIONS R2-dead-cpu-us-statement, R2-duplicated-node-projection-closure, R2-doc-one-check-vs-two (the guide says one check, the design has two), R3-started-at-wall-clock, R3-planned-false-pk-lookup-unpinned (also the cursor dropped while panicking).
+- L16 (T6, worker): bounded execution and comparison, plus the T5 review findings (Part 0). Bounded execution
+  (`crates/krummi-query/src/bounded.rs`, `values.rs` for the PE17 forms): `execute_bounded`, `MAX_BOUNDED_ROWS`; the
+  maximum is checked after preparing the document and before executing, so an invalid one leaves no record
+  (`invalid_options`, expected "from 0 to 10000", found the number, no path). Comparison
+  (`crates/krummi-query/src/comparison.rs`): `compare`, the PE23 hook `with_altered_reference`; the R plan is built from
+  the query (every column pinned, sorted by name bytes, no indexes; a `project` appends the sort keys it does not
+  project), R's error paths map from its operator pointer to the query's node path under `/reference/statement`;
+  equality keys tag each value (a column null differs from a stored JSON `null`), values compare by written form except
+  `min`/`max` text, compared folded; R rows are grouped by consecutive equal sort keys, folded by collation; the memory
+  budget counts the kept row, key, group and written bytes; `candidate`/`reference` pages count from the execution's
+  opening (reset after a query's planning), `duration_us` from the call to the end of reading; errors without a path take
+  the bare `/candidate` or `/reference` prefix. Schemas `result/1` and `comparison/1` (`schema.rs`). Part 0 decisions:
+  estimating at the end of a recorded execution never samples statistics (a thread-local guard; `est_rows` `None`
+  instead; RED observed: `ac_pe21_a_record_never_samples_statistics_when_its_execution_ends`); the whole record build
+  runs inside `catch_unwind`, also from `Drop`; R3-meter-only-scan-path verified correct and pinned
+  (`ac_pe21_a_spilling_sort_records_the_memory_and_spill_of_its_explanation`); R3-explain-union-extra-wrappers dismissed
+  (key-set plans explain through the tree template; `a_union_explains_one_entry_per_operator_...`); the readability and
+  test findings fixed. Tests: `tests/bounded.rs` (AC-PE12), `tests/comparison.rs` (AC-PE13), AC-PE17 for both schemas,
+  PE22, the bounded and compare parts of AC-PE15/AC-PE19 in `tests/records.rs`. RED not observed for Part 1 (code
+  first). Worker checks: fmt, clippy, `cargo test --workspace` and `--features test-hooks` pass, `--doc` 12 passed;
+  parent spot check: `bounded` 6, `comparison` 10, `records` 11 passed.
+  Defect found by the worker, not fixed: `krummi_query::execute` (and so `compare`) reports an execution document's
+  binding errors at `/statement/statement/root/...`: the reader already prefixes the places with `/statement` and
+  `prepare_execution` passes `/statement` again. It is on `main` too (17.1: `reader.query(s, "/statement")` and
+  `Statement::prepare(.., "/statement", ..)` in `crates/krummi-query/src/lib.rs`). Decision: a bug fix with no product
+  change, done in T7 Part 0 with a test on `execute` and `compare` paths (keeping the record's prefix handling of plans).
 
