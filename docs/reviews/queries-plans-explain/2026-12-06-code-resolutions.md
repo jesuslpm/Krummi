@@ -147,3 +147,19 @@ regression caused by these corrections was found." R3, R4 and R6 were verified i
   including the plan an explanation of a query wrote, while the query and its executed explanation succeed (R3). This
   contradicts, at that edge only, PE8's "así que el plan de su explicación cabe en sus presupuestos". Documented in
   `docs/guides/queries.md` (*Executing*); listed in the closing report as an open product point for the user.
+
+## 2026-12-06 (verification, round 4)
+
+Artifact versions: after the approval of round 3, T8 measured W33 at 0.904 of `main` on Linux and changed the
+per-execution path without changing behavior: `8a4c7366` (the memory count of an execution is shared only when an
+operator holds memory, the R1 accounting unchanged; the cursor is returned alone; a `const` usage shard thread local),
+`63e598d2` (a unit test of the count carried over when it is shared) and `ea93b6fe` (the execution log). Checks before
+the follow-up: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+--workspace` 1,687 passed and `cargo test -p krummi --features test-hooks` 905 passed (writer); `allocations` 1 passed
+(parent). RDD of `8a4c7366`: approved, lineage `review-d33340f2333b3a04`.
+
+Follow-up report: [2026-12-06-code-04.md](2026-12-06-code-04.md), fix range `281c496c..ea93b6fe`, wrapper status
+`approved`, threadId `01a24d64-d26d-7ce2-9f62-671b3887a84b`. Telemetry: coordinator `gpt-6.1-sol` with `high` effort,
+reviewer `krummi-review-critical` on `gpt-6-astra` with `xhigh` effort. Outcome quoted: "None. No demonstrated
+regression caused by the corrections was found. R1–R6 retain their previously verified resolved status." Q1 stays
+pending for the user.
