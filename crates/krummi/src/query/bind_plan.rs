@@ -1,0 +1,1063 @@
+//! The binding, type and invariant phases of a plan (PE5, PE7 and the table of the plans' codes of the plans and
+//! explain PRD): the identities of its `refs` checked against the catalog a transaction sees, its intervals against the
+//! keys they read, the types of its parameters, keys and aggregates, and the columns each operator uses against those
+//! its input gives, with the primary key that a lookup by key needs coming from the table.
+//!
+//! The phases follow CU19: an earlier phase wins and, within one, the value read first. The identities of `refs` are
+//! checked before anything else, as a query's `bind` is: a plan whose catalog changed fails with different schema
+//! (the [invalidation table](../../../../docs/prd/krummi/queries/queries.prd.md)), not with what the other catalog
+//! would make of it. A plan that passes is bound into a [`BoundPlan`], the tree its executions and its explanations read.
+
+// The executor and the explanation of plans read the bound tree; until they do, validating a plan only builds it.
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use krummi_pager::{Detail, DocumentCode, ErrorKind, QueryError};
+
+use crate::table::value::ColumnType;
+use crate::table::{Direction, Nulls, TableSchema};
+use crate::{Error, Result};
+
+use super::access::{QueryTx, TableAccess};
+use super::bind::{
+    BoundAggregate, BoundColumn, BoundKey, First, Pred, ResultColumn, admits, aggregate_type,
+    bound_columns, compile, identity, invalid, leaf_mismatch, leaves,
+};
+use super::compare::{ColumnKind, matches};
+use super::model::{AggregateFn, ColumnRef, Expr, Param, ParamRef, ParamType, Place, SortKey};
+use super::normalize::normalize;
+use super::operators::{EqValue, Op, Operator, Plan, Range, RangeBound, Scan, ScanDir, TableRef};
+
+/// A plan bound to the catalog a transaction sees: what its executions and its explanations read.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundPlan {
+    pub table: String,
+    pub table_id: u64,
+    pub schema_state: u64,
+    /// The table's index state when it was bound: a later index does not change the plan, but a plan bound again
+    /// for a new state checks its `refs` again.
+    pub index_state: u64,
+    /// The table's columns, in schema order.
+    pub columns: Vec<BoundColumn>,
+    /// The positions in `columns` of the primary key's columns, in key order.
+    pub key: Vec<usize>,
+    pub params: Vec<ParamType>,
+    /// How many `in` expressions its filters have: each has its slot of lists, numbered across the whole plan.
+    pub lists: usize,
+    pub root: BoundOp,
+    /// The columns of its result: those of its root.
+    pub result: Arc<[ResultColumn]>,
+}
+
+/// A bound operator: what it does, the columns it gives, and its JSON Pointer in the document as sent (with the prefix
+/// of an execution document), which its execution's errors and its explanation name.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundOp {
+    pub path: Box<str>,
+    pub node: BoundNode,
+    pub output: Vec<OutColumn>,
+}
+
+/// A column an operator gives (PE5).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OutColumn {
+    pub name: String,
+    pub kind: ColumnKind,
+    pub nullable: bool,
+    /// The table column it is, by its position in the table's schema, when it comes from the table through operators
+    /// that pass their input's columns; `None` for an aggregate's.
+    pub table: Option<usize>,
+}
+
+/// A column of the key a scan reads, in the order of its entries (N5): its position in the table's schema, its
+/// direction and the place of its nulls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyColumn {
+    pub column: usize,
+    pub desc: bool,
+    pub nulls: Nulls,
+}
+
+/// A bound `table_scan` or `index_scan`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundScan {
+    pub ranges: Vec<BoundRange>,
+    pub backward: bool,
+    /// The key of its entries: the primary key, or the index's key followed by the primary key.
+    pub key: Vec<KeyColumn>,
+    /// The positions in the table's schema of the columns it gives, in the order of `cols`.
+    pub cols: Vec<usize>,
+}
+
+/// A bound interval (PE6): `eq` fixes the first columns of the scan's key, and the bounds the next one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoundRange {
+    pub path: Box<str>,
+    pub eq: Vec<BoundEq>,
+    pub lower: Vec<BoundBound>,
+    pub upper: Vec<BoundBound>,
+}
+
+/// An element of a bound `eq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundEq {
+    /// The parameter `param`, a list when `list`.
+    Param { param: usize, list: bool },
+    /// The nulls of the column.
+    IsNull,
+}
+
+/// A bound of a bound interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoundBound {
+    pub param: usize,
+    pub inclusive: bool,
+}
+
+/// What a bound operator does. The positions of columns are in its input's output (or, for `table` and the scans, in
+/// the table's schema); parameters are by their number.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BoundNode {
+    TableScan(BoundScan),
+    IndexScan {
+        index: String,
+        index_id: u64,
+        scan: BoundScan,
+    },
+    /// `key` holds the positions in its input's output of the primary key's columns, in key order.
+    KeyLookup {
+        key: Vec<usize>,
+        input: Box<BoundOp>,
+    },
+    /// Its predicate normalized (CU7) and compiled with the positions in its input's output.
+    Filter {
+        predicate: Pred,
+        input: Box<BoundOp>,
+    },
+    Project {
+        columns: Vec<usize>,
+        input: Box<BoundOp>,
+    },
+    Sort {
+        keys: Vec<BoundKey>,
+        input: Box<BoundOp>,
+    },
+    Limit {
+        count: Option<usize>,
+        offset: Option<usize>,
+        input: Box<BoundOp>,
+    },
+    Aggregate {
+        aggregates: Vec<BoundAggregate>,
+        input: Box<BoundOp>,
+    },
+    /// Its output is its keys, then the primary key's columns that are not keys; `key` holds the positions in its
+    /// input's output of the primary key's columns, in key order.
+    TopK {
+        keys: Vec<BoundKey>,
+        k: usize,
+        offset: Option<usize>,
+        key: Vec<usize>,
+        input: Box<BoundOp>,
+    },
+    /// `keys[i]` holds the positions in the output of `inputs[i]` of the primary key's columns, in key order.
+    KeyUnion {
+        keys: Vec<Vec<usize>>,
+        inputs: Vec<BoundOp>,
+    },
+    KeyIntersect {
+        keys: Vec<Vec<usize>>,
+        inputs: Vec<BoundOp>,
+    },
+}
+
+/// A different schema error at `path`.
+fn different(path: String, message: String, expected: Detail, found: Detail) -> Error {
+    QueryError::new(ErrorKind::DifferentSchema, message)
+        .at(path)
+        .expected(expected)
+        .found(found)
+        .into()
+}
+
+/// The one table of `refs`: a hand-built plan with another number fails as a document would (17.2 has one table).
+fn single_ref<'p>(plan: &'p Plan, prefix: &str) -> Result<&'p TableRef> {
+    match plan.refs.as_slice() {
+        [refs] => Ok(refs),
+        other => Err(QueryError::document(
+            DocumentCode::InvalidRefs,
+            format!("{prefix}/refs"),
+            Some(Detail::text("exactly one table")),
+            Some(Detail::text(format!("{} tables", other.len()))),
+            "refs does not have exactly one table",
+        )
+        .into()),
+    }
+}
+
+/// Checks that every reference to a parameter names a declared one: the structure phase of the documents does, so this
+/// only keeps a hand-built plan from reaching the binding.
+fn check_param_refs(plan: &Plan, prefix: &str) -> Result<()> {
+    let n = plan.params.len();
+    match plan.param_refs().into_iter().find(|r| r.index >= n) {
+        Some(r) => Err(QueryError::document(
+            DocumentCode::InvalidParamRef,
+            format!("{prefix}{}", r.at.path),
+            Some(Detail::text(format!("a parameter below {n}"))),
+            Some(Detail::text(r.index.to_string())),
+            "a reference to a parameter that does not exist",
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// The table of `refs` opened in `tx`: a name that no longer resolves fails with different schema, with the table's
+/// identity in `expected` and null in `found`; a name of a tree or a sequence fails with different type (CU13).
+pub(crate) fn open_plan_table<'t>(
+    tx: &'t dyn QueryTx,
+    refs: &TableRef,
+    prefix: &str,
+) -> Result<Rc<dyn TableAccess<'t> + 't>> {
+    match tx.table(&refs.table) {
+        Err(error) if error.kind() == ErrorKind::TreeNotFound => Err(different(
+            format!("{prefix}{}/id", refs.at.path),
+            format!(
+                "table {:?} no longer exists, instead of identity {}",
+                refs.table,
+                identity(refs.id)
+            ),
+            Detail::text(identity(refs.id)),
+            Detail::Null,
+        )),
+        other => other,
+    }
+}
+
+/// Checks the identities of `refs` against `schema` (PE7): the table's identity, its schema state and version, then
+/// each column's and each index's in the order of their names; the first that does not match fails with different
+/// schema, at its path, with the pinned value in `expected` and the current one in `found` (null for a name that no
+/// longer resolves). An index the table has and the plan does not name changes nothing.
+fn check_refs(refs: &TableRef, schema: &TableSchema, prefix: &str) -> Result<()> {
+    let at = |member: &str| format!("{prefix}{}/{member}", refs.at.path);
+    let id = |v: u64| Detail::text(identity(v));
+    let table = &refs.table;
+    if schema.table_id() != refs.id {
+        return Err(different(
+            at("id"),
+            format!(
+                "table {table:?} has identity {} instead of {}",
+                identity(schema.table_id()),
+                identity(refs.id)
+            ),
+            id(refs.id),
+            id(schema.table_id()),
+        ));
+    }
+    if schema.schema_state() != refs.schema_state {
+        return Err(different(
+            at("schema_state"),
+            format!(
+                "the schema of table {table:?} is at version {} with state {}, not at version {} with state {}",
+                schema.version(),
+                identity(schema.schema_state()),
+                refs.schema_version,
+                identity(refs.schema_state)
+            ),
+            id(refs.schema_state),
+            id(schema.schema_state()),
+        ));
+    }
+    if u64::from(schema.version()) != refs.schema_version {
+        return Err(different(
+            at("schema_version"),
+            format!(
+                "the schema of table {table:?} is at version {}, not {}",
+                schema.version(),
+                refs.schema_version
+            ),
+            Detail::text(refs.schema_version.to_string()),
+            Detail::text(schema.version().to_string()),
+        ));
+    }
+    let pinned = |what: &str, p: &super::operators::Pinned, found: Option<u64>| {
+        different(
+            format!("{prefix}{}", p.at.path),
+            format!(
+                "{what} {:?} of table {table:?} has identity {} instead of {}",
+                p.name,
+                found.map_or_else(|| "none".to_owned(), identity),
+                identity(p.id)
+            ),
+            id(p.id),
+            found.map_or(Detail::Null, id),
+        )
+    };
+    for p in &refs.columns {
+        let found = schema.column(&p.name).map(|c| c.id);
+        if found != Some(p.id) {
+            return Err(pinned("column", p, found));
+        }
+    }
+    for p in &refs.indexes {
+        let found = schema.index(&p.name).map(|i| i.id);
+        if found != Some(p.id) {
+            return Err(pinned("index", p, found));
+        }
+    }
+    Ok(())
+}
+
+/// Validates `plan` against the catalog `tx` sees, without executing it (PE7, PE22): its identities, its binding, its
+/// types and its invariants. `prefix` goes before every path of its errors (`/statement` for the plan of an
+/// execution document). Fails with different schema when its `refs` do not match the catalog, with different type for
+/// a name of a tree or a sequence, and with invalid document for a plan that breaks PE5–PE7.
+pub fn validate_plan(tx: &dyn QueryTx, plan: &Plan, prefix: &str) -> Result<()> {
+    let refs = single_ref(plan, prefix)?;
+    let table = open_plan_table(tx, refs, prefix)?;
+    let schema = table.schema()?;
+    bind_plan(plan, &schema, prefix).map(|_| ())
+}
+
+/// Binds `plan` to `schema`, the schema of its table as the transaction sees it; `prefix` goes before every path.
+pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Result<BoundPlan> {
+    let refs = single_ref(plan, prefix)?;
+    check_param_refs(plan, prefix)?;
+    check_refs(refs, schema, prefix)?;
+    let columns = bound_columns(schema);
+    let key = schema
+        .primary_key()
+        .iter()
+        .map(|name| {
+            columns
+                .iter()
+                .position(|c| c.name == *name)
+                .expect("a key column")
+        })
+        .collect();
+    let mut binder = Binder {
+        schema,
+        params: &plan.params,
+        prefix,
+        columns,
+        key,
+        lists: 0,
+        read: BTreeSet::new(),
+        binding: First::default(),
+        types: First::default(),
+        invariants: First::default(),
+    };
+    let root = binder.op(&plan.root).op;
+    binder.check_columns(refs);
+    let Binder {
+        columns,
+        key,
+        lists,
+        binding,
+        types,
+        invariants,
+        ..
+    } = binder;
+    binding.result()?;
+    types.result()?;
+    invariants.result()?;
+    let result = root
+        .output
+        .iter()
+        .map(|c| ResultColumn {
+            name: c.name.clone(),
+            ty: c.kind.ty,
+            nullable: c.nullable,
+            collation: matches!(c.kind.ty, ColumnType::String).then_some(c.kind.collation),
+        })
+        .collect();
+    Ok(BoundPlan {
+        table: refs.table.clone(),
+        table_id: schema.table_id(),
+        schema_state: schema.schema_state(),
+        index_state: schema.index_state(),
+        columns,
+        key,
+        params: plan.params.iter().map(|p| p.ty).collect(),
+        lists,
+        root,
+        result,
+    })
+}
+
+/// What binding a plan collects: the faults of its three phases, the `in` slots so far, and the names of the table's
+/// columns its `refs` must have.
+struct Binder<'a> {
+    schema: &'a TableSchema,
+    params: &'a [Param],
+    prefix: &'a str,
+    columns: Vec<BoundColumn>,
+    key: Vec<usize>,
+    lists: usize,
+    /// The columns `refs` must have (PE2): those its scans and lookups read, the primary key's and those of the keys of
+    /// the indexes it uses.
+    read: BTreeSet<String>,
+    binding: First,
+    types: First,
+    invariants: First,
+}
+
+/// An operator bound so far, with which of its columns are known: a column whose name did not resolve has no type, and
+/// what uses it is neither checked for its type nor reported again.
+struct Bound {
+    op: BoundOp,
+    known: Vec<bool>,
+}
+
+/// A name looked up among the columns an input gives.
+enum Resolved {
+    Known(usize),
+    Unknown(usize),
+    Missing,
+}
+
+/// A column whose name did not resolve: its type is never read, since the plan fails.
+fn placeholder(name: &str) -> OutColumn {
+    OutColumn {
+        name: name.to_owned(),
+        kind: ColumnKind {
+            ty: ColumnType::Bool,
+            collation: Default::default(),
+        },
+        nullable: true,
+        table: None,
+    }
+}
+
+fn resolve(input: &Bound, name: &str) -> Resolved {
+    match input.op.output.iter().position(|c| c.name == name) {
+        Some(at) if input.known[at] => Resolved::Known(at),
+        Some(at) => Resolved::Unknown(at),
+        None => Resolved::Missing,
+    }
+}
+
+impl Binder<'_> {
+    fn table_column(&self, at: usize) -> OutColumn {
+        let c = &self.columns[at];
+        OutColumn {
+            name: c.name.clone(),
+            kind: c.kind,
+            nullable: c.nullable,
+            table: Some(at),
+        }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+
+    /// An `unavailable_column` at `col`, which `gives` does not have.
+    fn unavailable(&mut self, col: &ColumnRef, gives: String) {
+        let prefix = self.prefix;
+        self.invariants.note(col.at.order, || {
+            invalid(
+                DocumentCode::UnavailableColumn,
+                &col.at,
+                prefix,
+                gives,
+                col.name.as_str(),
+                format!("the column {} is not available there", col.name),
+            )
+        });
+    }
+
+    /// An `unavailable_column` at `col`, which `input` does not give.
+    fn not_given(&mut self, col: &ColumnRef, input: &Bound) {
+        let names: Vec<&str> = input.op.output.iter().map(|c| c.name.as_str()).collect();
+        let gives = if names.is_empty() {
+            "a column its input gives: none".to_owned()
+        } else {
+            format!("a column its input gives: {}", names.join(", "))
+        };
+        self.unavailable(col, gives);
+    }
+
+    /// A type mismatch at `at`.
+    fn mismatch(&mut self, at: &Place, expected: String, found: String, message: String) {
+        let prefix = self.prefix;
+        self.types.note(at.order, || {
+            invalid(
+                DocumentCode::TypeMismatch,
+                at,
+                prefix,
+                expected,
+                found,
+                message,
+            )
+        });
+    }
+
+    fn param(&self, r: &ParamRef) -> ParamType {
+        self.params[r.index].ty
+    }
+
+    /// A `u64` parameter of `count`, `offset` or `k`, at the path of its operator `at` (CU11).
+    fn check_u64(&mut self, r: &ParamRef, at: &Place, member: &str) {
+        let ty = self.param(r);
+        if ty != ParamType::Scalar(super::model::ScalarType::U64) {
+            self.mismatch(
+                &Place::new(at.path.clone(), r.at.order),
+                "a u64 parameter".to_owned(),
+                format!("a {ty} parameter"),
+                format!("{member} takes a u64 parameter, not {ty}"),
+            );
+        }
+    }
+
+    /// The sort keys of `sort` or `top_k` at `at`, resolved in `input`; each must have an order (CU8).
+    fn keys(&mut self, keys: &[SortKey], input: &Bound, at: &Place) -> Vec<BoundKey> {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let col = match resolve(input, &key.col.name) {
+                Resolved::Known(c) => {
+                    let ty = input.op.output[c].kind.ty;
+                    if !ty.is_orderable() {
+                        self.mismatch(
+                            &Place::new(at.path.clone(), key.col.at.order),
+                            "a column with an order".to_owned(),
+                            format!("a {ty} column"),
+                            format!("column {} of type {ty} has no order", key.col.name),
+                        );
+                    }
+                    c
+                }
+                Resolved::Unknown(c) => c,
+                Resolved::Missing => {
+                    self.not_given(&key.col, input);
+                    0
+                }
+            };
+            out.push(BoundKey {
+                col,
+                desc: key.desc,
+                nulls: key.nulls,
+            });
+        }
+        out
+    }
+
+    /// The positions in `input`'s output of the primary key's columns, which must come from the table (PE5): else
+    /// `missing_key` at the input `of`.
+    fn key_of(&mut self, input: &Bound, of: &Operator) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.key.len());
+        for &k in &self.key.clone() {
+            let name = &self.columns[k].name;
+            let found = input.op.output.iter().position(|c| &c.name == name);
+            match found {
+                Some(at) if !input.known[at] || input.op.output[at].table == Some(k) => {
+                    out.push(at)
+                }
+                _ => {
+                    let prefix = self.prefix;
+                    let name = name.clone();
+                    self.invariants.note(of.at.order, || {
+                        invalid(
+                            DocumentCode::MissingKey,
+                            &of.at,
+                            prefix,
+                            format!("the primary key column {name}"),
+                            of.op.name(),
+                            format!(
+                                "the {} at {} does not give the primary key column {name} of the table",
+                                of.op.name(),
+                                of.at.path
+                            ),
+                        )
+                    });
+                    out.push(0);
+                }
+            }
+        }
+        out
+    }
+
+    /// The parameter `r` of an interval on the key column `column`: a value of its type or, in `eq` when `list`
+    /// allows it, a list of them (PE6, CU5).
+    fn range_param(&mut self, r: &ParamRef, column: usize, list: bool) {
+        let ty = self.param(r);
+        let c = &self.columns[column];
+        let (name, cty) = (c.name.clone(), c.kind.ty);
+        let ok = match ty {
+            ParamType::Scalar(s) => matches(s, &cty),
+            ParamType::List(s) => list && matches(s, &cty),
+        };
+        if !ok {
+            let expected = if list {
+                format!("a parameter or a list that matches a {cty} column")
+            } else {
+                format!("a parameter that matches a {cty} column")
+            };
+            self.mismatch(
+                &r.at,
+                expected,
+                format!("a {ty} parameter"),
+                format!("the interval on column {name} of type {cty} has a parameter of type {ty}"),
+            );
+        }
+    }
+
+    fn bounds(&mut self, bounds: &[RangeBound], column: Option<usize>) -> Vec<BoundBound> {
+        bounds
+            .iter()
+            .map(|b| {
+                if let Some(column) = column {
+                    self.range_param(&b.value, column, false);
+                }
+                BoundBound {
+                    param: b.value.index,
+                    inclusive: b.inclusive,
+                }
+            })
+            .collect()
+    }
+
+    /// An interval of a scan over `key` (PE6): `invalid_range` when `eq` has more elements than `key` columns, or
+    /// bounds when it covers them all.
+    fn range(&mut self, r: &Range, key: &[KeyColumn]) -> BoundRange {
+        let prefix = self.prefix;
+        if r.eq.len() > key.len() {
+            self.binding.note(r.at.order, || {
+                invalid(
+                    DocumentCode::InvalidRange,
+                    &r.at,
+                    prefix,
+                    format!(
+                        "at most {} elements in eq, one per column of the key",
+                        key.len()
+                    ),
+                    format!("{} elements in eq", r.eq.len()),
+                    format!(
+                        "the interval fixes {} columns of a key of {}",
+                        r.eq.len(),
+                        key.len()
+                    ),
+                )
+            });
+        } else if r.eq.len() == key.len() && !(r.lower.is_empty() && r.upper.is_empty()) {
+            let bound = if r.lower.is_empty() { "upper" } else { "lower" };
+            self.binding.note(r.at.order, || {
+                invalid(
+                    DocumentCode::InvalidRange,
+                    &r.at,
+                    prefix,
+                    format!(
+                        "no bounds, since eq fixes the {} columns of the key",
+                        key.len()
+                    ),
+                    bound,
+                    format!("the interval has a bound ({bound}) and eq fixes the whole key"),
+                )
+            });
+        }
+        let eq =
+            r.eq.iter()
+                .enumerate()
+                .map(|(i, e)| match e {
+                    EqValue::IsNull(_) => BoundEq::IsNull,
+                    EqValue::Param(p) => {
+                        if let Some(k) = key.get(i) {
+                            self.range_param(p, k.column, true);
+                        }
+                        BoundEq::Param {
+                            param: p.index,
+                            list: matches!(self.param(p), ParamType::List(_)),
+                        }
+                    }
+                })
+                .collect();
+        let next = key.get(r.eq.len()).map(|k| k.column);
+        BoundRange {
+            path: format!("{prefix}{}", r.at.path).into(),
+            eq,
+            lower: self.bounds(&r.lower, next),
+            upper: self.bounds(&r.upper, next),
+        }
+    }
+
+    /// A scan over `key`; with `gives`, the name of an index and the columns it can give (PE5).
+    fn scan(
+        &mut self,
+        scan: &Scan,
+        key: Vec<KeyColumn>,
+        gives: Option<(&str, &[usize])>,
+    ) -> (BoundScan, Vec<OutColumn>) {
+        let ranges = scan.ranges.iter().map(|r| self.range(r, &key)).collect();
+        let mut cols = Vec::with_capacity(scan.cols.len());
+        let mut output = Vec::with_capacity(scan.cols.len());
+        for c in &scan.cols {
+            self.read.insert(c.name.clone());
+            let Some(at) = self.position(&c.name) else {
+                // Only a hand-built plan reaches here: a document reads columns of its `refs`, whose identities matched.
+                self.unavailable(c, "a column of the table".to_owned());
+                continue;
+            };
+            if let Some((index, gives)) = gives
+                && !gives.contains(&at)
+            {
+                let names: Vec<&str> = gives
+                    .iter()
+                    .map(|&g| self.columns[g].name.as_str())
+                    .collect();
+                let expected = format!("a column index {index} gives: {}", names.join(", "));
+                self.unavailable(c, expected);
+            }
+            cols.push(at);
+            output.push(self.table_column(at));
+        }
+        let scan = BoundScan {
+            ranges,
+            backward: scan.dir == ScanDir::Backward,
+            key,
+            cols,
+        };
+        (scan, output)
+    }
+
+    fn index_scan(&mut self, scan: &Scan) -> (BoundNode, Vec<OutColumn>) {
+        let name = &scan.source.name;
+        let Some(index) = self.schema.index(name) else {
+            // Only a hand-built plan reaches here: a document names an index of its `refs`, whose identity matched.
+            let prefix = self.prefix;
+            self.binding.note(scan.source.at.order, || {
+                invalid(
+                    DocumentCode::InvalidRefs,
+                    &scan.source.at,
+                    prefix,
+                    "an index of the table",
+                    name.as_str(),
+                    format!("the table has no index {name}"),
+                )
+            });
+            let (scan, output) = self.scan(scan, Vec::new(), None);
+            let node = BoundNode::IndexScan {
+                index: name.clone(),
+                index_id: 0,
+                scan,
+            };
+            return (node, output);
+        };
+        let by_id = |id: u64| {
+            self.columns
+                .iter()
+                .position(|c| c.id == id)
+                .expect("a column of the index")
+        };
+        let mut key: Vec<KeyColumn> = index
+            .key
+            .iter()
+            .map(|k| KeyColumn {
+                column: by_id(k.id),
+                desc: k.direction == Direction::Descending,
+                nulls: k.nulls,
+            })
+            .collect();
+        let mut gives: Vec<usize> = key.iter().map(|k| k.column).collect();
+        gives.extend(index.included.iter().map(|c| by_id(c.id)));
+        for k in &key {
+            self.read.insert(self.columns[k.column].name.clone());
+        }
+        key.extend(self.key.iter().map(|&column| KeyColumn {
+            column,
+            desc: false,
+            nulls: Nulls::First,
+        }));
+        gives.extend(&self.key);
+        let (index_name, index_id) = (index.name.clone(), index.id);
+        let (scan, output) = self.scan(scan, key, Some((&index_name, &gives)));
+        let node = BoundNode::IndexScan {
+            index: index_name,
+            index_id,
+            scan,
+        };
+        (node, output)
+    }
+
+    /// Binds `o` and its inputs.
+    fn op(&mut self, o: &Operator) -> Bound {
+        let path: Box<str> = format!("{}{}", self.prefix, o.at.path).into();
+        let (node, output, known) = match &o.op {
+            Op::TableScan(scan) => {
+                let key = self
+                    .key
+                    .iter()
+                    .map(|&column| KeyColumn {
+                        column,
+                        desc: false,
+                        nulls: Nulls::First,
+                    })
+                    .collect();
+                let (scan, output) = self.scan(scan, key, None);
+                let known = vec![true; output.len()];
+                (BoundNode::TableScan(scan), output, known)
+            }
+            Op::IndexScan(scan) => {
+                let (node, output) = self.index_scan(scan);
+                let known = vec![true; output.len()];
+                (node, output, known)
+            }
+            Op::KeyLookup { cols, input, .. } => {
+                let bound = self.op(input);
+                let key = self.key_of(&bound, input);
+                let mut output = Vec::with_capacity(cols.len());
+                for c in cols {
+                    self.read.insert(c.name.clone());
+                    match self.position(&c.name) {
+                        Some(at) => output.push(self.table_column(at)),
+                        None => self.unavailable(c, "a column of the table".to_owned()),
+                    }
+                }
+                let known = vec![true; output.len()];
+                let node = BoundNode::KeyLookup {
+                    key,
+                    input: Box::new(bound.op),
+                };
+                (node, output, known)
+            }
+            Op::Filter { predicate, input } => {
+                let bound = self.op(input);
+                for leaf in leaves(predicate) {
+                    let (Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. }) =
+                        leaf
+                    else {
+                        unreachable!("a leaf")
+                    };
+                    match resolve(&bound, &col.name) {
+                        Resolved::Known(at) => {
+                            let c = &bound.op.output[at];
+                            if let Some(error) =
+                                leaf_mismatch(leaf, &c.name, &c.kind, self.params, self.prefix)
+                            {
+                                self.types.note(leaf.at().order, || error);
+                            }
+                        }
+                        Resolved::Unknown(_) => {}
+                        Resolved::Missing => self.not_given(col, &bound),
+                    }
+                }
+                let output = &bound.op.output;
+                let position =
+                    |c: &ColumnRef| output.iter().position(|o| o.name == c.name).unwrap_or(0);
+                let predicate = compile(
+                    &normalize(predicate),
+                    &position,
+                    self.prefix,
+                    &mut self.lists,
+                );
+                let (output, known) = (bound.op.output.clone(), bound.known);
+                let node = BoundNode::Filter {
+                    predicate,
+                    input: Box::new(bound.op),
+                };
+                (node, output, known)
+            }
+            Op::Project { columns, input } => {
+                let bound = self.op(input);
+                let mut positions = Vec::with_capacity(columns.len());
+                let mut output = Vec::with_capacity(columns.len());
+                let mut known = Vec::with_capacity(columns.len());
+                for c in columns {
+                    match resolve(&bound, &c.name) {
+                        Resolved::Known(at) | Resolved::Unknown(at) => {
+                            positions.push(at);
+                            output.push(bound.op.output[at].clone());
+                            known.push(bound.known[at]);
+                        }
+                        Resolved::Missing => {
+                            self.not_given(c, &bound);
+                            positions.push(0);
+                            output.push(placeholder(&c.name));
+                            known.push(false);
+                        }
+                    }
+                }
+                let node = BoundNode::Project {
+                    columns: positions,
+                    input: Box::new(bound.op),
+                };
+                (node, output, known)
+            }
+            Op::Sort { keys, input } => {
+                let bound = self.op(input);
+                let keys = self.keys(keys, &bound, &o.at);
+                let (output, known) = (bound.op.output.clone(), bound.known);
+                let node = BoundNode::Sort {
+                    keys,
+                    input: Box::new(bound.op),
+                };
+                (node, output, known)
+            }
+            Op::Limit { limit, input } => {
+                let bound = self.op(input);
+                for (r, member) in [(&limit.count, "count"), (&limit.offset, "offset")] {
+                    if let Some(r) = r {
+                        self.check_u64(r, &o.at, member);
+                    }
+                }
+                let (output, known) = (bound.op.output.clone(), bound.known);
+                let node = BoundNode::Limit {
+                    count: limit.count.as_ref().map(|r| r.index),
+                    offset: limit.offset.as_ref().map(|r| r.index),
+                    input: Box::new(bound.op),
+                };
+                (node, output, known)
+            }
+            Op::Aggregate { aggregates, input } => {
+                let bound = self.op(input);
+                let mut out = Vec::with_capacity(aggregates.len());
+                let mut output = Vec::with_capacity(aggregates.len());
+                let mut known = Vec::with_capacity(aggregates.len());
+                for a in aggregates {
+                    let (col, input_kind, is_known) = match &a.col {
+                        None => (None, None, true),
+                        Some(col) => match resolve(&bound, &col.name) {
+                            Resolved::Known(at) => {
+                                let kind = bound.op.output[at].kind;
+                                if !admits(a.func, &kind.ty) {
+                                    self.mismatch(
+                                        &Place::new(o.at.path.clone(), col.at.order),
+                                        format!("a column that {} admits", a.func.name()),
+                                        format!("a {} column", kind.ty),
+                                        format!(
+                                            "{} does not admit column {} of type {}",
+                                            a.func.name(),
+                                            col.name,
+                                            kind.ty
+                                        ),
+                                    );
+                                }
+                                (Some(at), Some(kind), true)
+                            }
+                            Resolved::Unknown(at) => (Some(at), None, false),
+                            Resolved::Missing => {
+                                self.not_given(col, &bound);
+                                (Some(0), None, false)
+                            }
+                        },
+                    };
+                    let ty = aggregate_type(a.func, input_kind.map(|k| k.ty));
+                    output.push(OutColumn {
+                        name: a.name.clone(),
+                        kind: ColumnKind {
+                            ty,
+                            collation: input_kind.map(|k| k.collation).unwrap_or_default(),
+                        },
+                        nullable: a.func != AggregateFn::Count,
+                        table: None,
+                    });
+                    known.push(is_known || a.func == AggregateFn::Count);
+                    out.push(BoundAggregate {
+                        func: a.func,
+                        col,
+                        path: format!("{}{}", self.prefix, a.at.path).into(),
+                        name: a.name.clone(),
+                    });
+                }
+                let node = BoundNode::Aggregate {
+                    aggregates: out,
+                    input: Box::new(bound.op),
+                };
+                (node, output, known)
+            }
+            Op::TopK {
+                keys,
+                k,
+                offset,
+                input,
+            } => {
+                let bound = self.op(input);
+                let keys = self.keys(keys, &bound, &o.at);
+                self.check_u64(k, &o.at, "k");
+                if let Some(offset) = offset {
+                    self.check_u64(offset, &o.at, "offset");
+                }
+                let key = self.key_of(&bound, input);
+                // Its keys, then the primary key's columns that are not keys, in key order (PE5).
+                let mut taken: Vec<usize> = keys.iter().map(|k| k.col).collect();
+                taken.extend(key.iter().filter(|at| !keys.iter().any(|k| k.col == **at)));
+                let output = taken
+                    .iter()
+                    .map(|&at| bound.op.output[at].clone())
+                    .collect();
+                let known = taken.iter().map(|&at| bound.known[at]).collect();
+                let node = BoundNode::TopK {
+                    keys,
+                    k: k.index,
+                    offset: offset.as_ref().map(|r| r.index),
+                    key,
+                    input: Box::new(bound.op),
+                };
+                (node, output, known)
+            }
+            Op::KeyUnion { inputs } | Op::KeyIntersect { inputs } => {
+                let mut bound_inputs = Vec::with_capacity(inputs.len());
+                let mut keys = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    let bound = self.op(input);
+                    keys.push(self.key_of(&bound, input));
+                    bound_inputs.push(bound.op);
+                }
+                let output: Vec<OutColumn> =
+                    self.key.iter().map(|&at| self.table_column(at)).collect();
+                let known = vec![true; output.len()];
+                let node = if matches!(o.op, Op::KeyUnion { .. }) {
+                    BoundNode::KeyUnion {
+                        keys,
+                        inputs: bound_inputs,
+                    }
+                } else {
+                    BoundNode::KeyIntersect {
+                        keys,
+                        inputs: bound_inputs,
+                    }
+                };
+                (node, output, known)
+            }
+        };
+        Bound {
+            op: BoundOp { path, node, output },
+            known,
+        }
+    }
+
+    /// `refs` has exactly the columns of PE2: an `invalid_refs` of the binding phase, since only the catalog says which
+    /// are the primary key's and those of the keys of the indexes.
+    fn check_columns(&mut self, refs: &TableRef) {
+        for &k in &self.key {
+            self.read.insert(self.columns[k].name.clone());
+        }
+        let pinned: BTreeSet<&str> = refs.columns.iter().map(|p| p.name.as_str()).collect();
+        let needed: BTreeSet<&str> = self.read.iter().map(String::as_str).collect();
+        if pinned == needed {
+            return;
+        }
+        let list = |set: &BTreeSet<&str>| {
+            let mut names: Vec<&str> = set.iter().copied().collect();
+            names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            names.join(", ")
+        };
+        let (expected, found) = (list(&needed), list(&pinned));
+        let prefix = self.prefix;
+        let at = Place::new(format!("{}/columns", refs.at.path), refs.at.order);
+        self.binding.note(at.order, || {
+            invalid(
+                DocumentCode::InvalidRefs,
+                &at,
+                prefix,
+                format!(
+                    "exactly the columns the plan reads, those of the primary key and those of the keys of its indexes: {expected}"
+                ),
+                found,
+                "refs does not have exactly the columns of the plan".to_owned(),
+            )
+        });
+    }
+}

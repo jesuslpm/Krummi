@@ -7,6 +7,7 @@
 
 mod access;
 mod bind;
+mod bind_plan;
 mod compare;
 mod cursor;
 mod exact;
@@ -14,6 +15,7 @@ mod exec;
 mod limits;
 pub mod model;
 mod normalize;
+mod operators;
 mod plan;
 mod sort;
 mod spill;
@@ -21,6 +23,7 @@ mod statement;
 
 pub use access::{QueryTx, TableAccess};
 pub use bind::{ResultColumn, normalized};
+pub use bind_plan::validate_plan;
 pub use cursor::{Cursor, Row};
 #[cfg(feature = "test-hooks")]
 pub use exec::testing;
@@ -29,5 +32,6 @@ pub use limits::{
     ExecutionLimits, JSON_NESTING, PrepareLimits, QueryLimits,
 };
 pub use model::*;
+pub use operators::*;
 pub use plan::Considered;
 pub use statement::{Args, PreparedColumn, QueryShared, Statement, check_value};
