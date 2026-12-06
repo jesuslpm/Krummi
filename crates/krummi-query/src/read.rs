@@ -3,6 +3,7 @@
 //! parameters, names, `bind` and the budgets of nodes, depth and parameters. The first failure in reading order wins.
 //! Plans (`plan/1`) have theirs in [`plan`].
 
+mod explain;
 mod plan;
 
 pub(crate) use plan::StatementDoc;

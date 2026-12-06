@@ -1,5 +1,5 @@
 //! The JSON Schemas of the kinds of documents of 17.1 (CU20 of the single-table queries PRD; U6 of design document
-//! 11) and of `plan/1` and `execution/1.1` (17.2), draft 2020-12, for generators and documentation. They describe the grammar and the members; Krummi's validator
+//! 11) and of `plan/1`, `execution/1.1` and `explain/1` (17.2), draft 2020-12, for generators and documentation. They describe the grammar and the members; Krummi's validator
 //! stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
 //! not in them. They are not distributed as files.
 
@@ -11,6 +11,7 @@ pub enum DocumentKind {
     Execution,
     Store,
     Plan,
+    Explain,
 }
 
 /// The names of the scalar types of parameters, in both the declarations and the elements of lists.
@@ -183,6 +184,37 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
       "additionalProperties": false
     }"##;
 
+/// The definitions of an explanation's `diagnostics` (PE11): the members of an execution in each entry of `nodes` only
+/// when `execution` is there, and its `error` only when it failed.
+const EXPLAIN_DEFS: &str = r##""u64": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+    "f64": {"oneOf": [{"type": "number"}, {"enum": ["NaN", "Infinity", "-Infinity"]}]},
+    "node": {"type": "object", "properties": {"node": {"type": "string"}, "est_rows": {"$ref": "#/$defs/f64"},
+      "confidence": {"enum": ["exact", "estimated", "average", "upper_bound"]}, "cost": {"$ref": "#/$defs/f64"}},
+      "required": ["node", "est_rows", "confidence", "cost"], "additionalProperties": false},
+    "measured_node": {"type": "object", "properties": {"node": {"type": "string"}, "est_rows": {"$ref": "#/$defs/f64"},
+      "confidence": {"enum": ["exact", "estimated", "average", "upper_bound"]}, "cost": {"$ref": "#/$defs/f64"},
+      "rows": {"$ref": "#/$defs/u64"}, "completed": {"type": "boolean"}, "time_us": {"$ref": "#/$defs/u64"},
+      "memory_bytes": {"$ref": "#/$defs/u64"}, "spill_bytes": {"$ref": "#/$defs/u64"}},
+      "required": ["node", "est_rows", "confidence", "cost", "rows", "completed", "time_us", "memory_bytes",
+        "spill_bytes"], "additionalProperties": false},
+    "execution": {"type": "object", "properties": {"outcome": {"enum": ["finished", "failed"]},
+      "error": {"type": "object"}, "rows": {"$ref": "#/$defs/u64"}, "rows_examined": {"$ref": "#/$defs/u64"},
+      "pages": {"$ref": "#/$defs/u64"}, "cpu_us": {"$ref": "#/$defs/u64"}, "duration_us": {"$ref": "#/$defs/u64"},
+      "memory_bytes": {"$ref": "#/$defs/u64"}, "spill_bytes": {"$ref": "#/$defs/u64"}},
+      "required": ["outcome", "rows", "rows_examined", "pages", "cpu_us", "duration_us", "memory_bytes",
+        "spill_bytes"], "additionalProperties": false,
+      "oneOf": [{"properties": {"outcome": {"const": "finished"}, "error": false}},
+        {"properties": {"outcome": {"const": "failed"}}, "required": ["error"]}]},
+    "diagnostics": {"oneOf": [
+      {"type": "object", "properties": {"search_truncated": {"type": "boolean"},
+        "nodes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/node"}}},
+        "required": ["search_truncated", "nodes"], "additionalProperties": false},
+      {"type": "object", "properties": {"search_truncated": {"type": "boolean"},
+        "nodes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/measured_node"}},
+        "execution": {"$ref": "#/$defs/execution"}},
+        "required": ["search_truncated", "nodes", "execution"], "additionalProperties": false}
+    ]}"##;
+
 /// The JSON Schema of `kind`, as a JSON text.
 pub fn json_schema(kind: DocumentKind) -> String {
     let defs = QUERY_DEFS.replace("@SCALARS@", SCALARS);
@@ -190,6 +222,19 @@ pub fn json_schema(kind: DocumentKind) -> String {
         DocumentKind::Plan => format!(
             r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/plan/1",
   "title": "plan/1", "$ref": "#/$defs/plan", "$defs": {{{defs}, {PLAN_DEFS}}}}}"##
+        ),
+        DocumentKind::Explain => format!(
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/explain/1",
+  "title": "explain/1", "type": "object",
+  "properties": {{
+    "krummi": {{"type": "string", "pattern": "^explain/1(\\.(0|[1-9][0-9]*))?$"}},
+    "plan": {{"$ref": "#/$defs/plan"}},
+    "query": {{"$ref": "#/$defs/query"}},
+    "args": {{"type": "array"}},
+    "diagnostics": {{"$ref": "#/$defs/diagnostics"}}
+  }},
+  "required": ["krummi", "plan", "diagnostics"], "additionalProperties": false,
+  "$defs": {{{EXPLAIN_DEFS}, {defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Query => format!(
             r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/query/1",

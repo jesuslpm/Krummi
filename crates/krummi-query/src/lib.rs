@@ -6,6 +6,7 @@
 //! Only this crate depends on `serde` and `serde_json` (CS11 of the queries PRD); the engine's side of the queries is
 //! `krummi::query`.
 
+mod explain;
 pub mod fluent;
 mod json;
 
@@ -33,8 +34,8 @@ use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
 pub use krummi::query::{
-    Args, CancelToken, Cursor, ExecuteOptions, ExecutionLimits, PrepareLimits, PreparedColumn,
-    Query, QueryLimits, ResultColumn, Row, Statement,
+    Args, CancelToken, Confidence, Cursor, ExecuteOptions, ExecutionLimits, Explain, PrepareLimits,
+    PreparedColumn, Query, QueryLimits, ResultColumn, Row, Statement,
 };
 /// The types a column of a row is read as (LT2 of the typed reads PRD), and what a typed read asks for.
 pub use krummi::table::projection::{
@@ -360,16 +361,59 @@ pub fn set_args(args: &mut Args, values: impl AsRef<[u8]>) -> Result<()> {
     Ok(())
 }
 
-/// Rewrites a `query/1`, `plan/1` or `execution/1` document in Krummi's form, without normalizing it (CU20, PE22). An
-/// execution's values are written in the forms Krummi writes, and its limits as given; it is written as
-/// `execution/1.1` when its statement is a plan, the lowest version that has one, and as `execution/1` otherwise.
+/// Explains `statement` in `tx` (PE9–PE13) and writes its `explain/1` document in Krummi's form: the plan Krummi
+/// chooses, without values or with them, the normalized query of a query statement, the values in `args` when it was
+/// explained with them, and the diagnostics, with what the execution did when it was explained with execution. A
+/// failure of the checks before explaining, or of the wait for a sample of an execution (PE10), fails the call; a
+/// failure of the execution once it started is in the document.
+pub fn explain(tx: &dyn QueryTx, statement: &Statement, how: Explain<'_>) -> Result<String> {
+    let explanation = statement.explain(tx, how)?;
+    Ok(explain::document(&explain::ExplainDoc::of(
+        explanation,
+        how.args(),
+    )))
+}
+
+/// The text form of the `explain/1` document `document` for people (PE14): a header, then one line per operator in
+/// preorder, indented by its depth. It takes the explanations that [`rewrite`] takes; another kind of document fails
+/// with `unsupported_version`. Krummi does not read this text, and its layout is not a contract.
+pub fn explain_text(document: impl AsRef<[u8]>) -> Result<String> {
+    let budgets = QueryLimits::default().document(&PrepareLimits::default())?;
+    let node = read::parse(document.as_ref(), &budgets)?;
+    only_kinds(&node, &[Kind::Explain])?;
+    Ok(explain::text(&read_explanation(&node, &budgets)?))
+}
+
+/// Reads the `explain/1` document `node`: its structure, then the values of its `args` for its plan's parameters.
+fn read_explanation(node: &Node, budgets: &DocumentBudgets) -> Result<explain::ExplainDoc> {
+    let mut reader = Reader::new(budgets);
+    let read = reader.explanation(node);
+    let (mut doc, args) = reader.result(read)?;
+    if let Some(args) = args {
+        let texts = (args.iter().zip(&doc.plan.params).enumerate())
+            .map(|(at, (node, param))| canonical_arg(at, param.ty, node))
+            .collect::<Result<Vec<_>>>()?;
+        doc.args = Some(texts);
+    }
+    Ok(doc)
+}
+
+/// Rewrites a `query/1`, `plan/1`, `execution/1` or `explain/1` document in Krummi's form, without normalizing it (CU20,
+/// PE22). An execution's values are written in the forms Krummi writes, and its limits as given; it is written as
+/// `execution/1.1` when its statement is a plan, the lowest version that has one, and as `execution/1` otherwise. An
+/// explanation's `nodes` must have one entry per operator of its plan, in preorder and with its pointer, with the
+/// members of the execution only when it has `execution` (`invalid_diagnostics` and the codes of the structure).
 pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
     let budgets = QueryLimits::default().document(&PrepareLimits::default())?;
     let text = document.as_ref();
     let node = read::parse(text, &budgets)?;
-    only_kinds(&node, &[Kind::Query, Kind::Plan, Kind::Execution])?;
+    only_kinds(
+        &node,
+        &[Kind::Query, Kind::Plan, Kind::Execution, Kind::Explain],
+    )?;
     match kind_named(&node) {
         Some("execution") => {}
+        Some("explain") => return Ok(explain::document(&read_explanation(&node, &budgets)?)),
         Some("plan") => return Ok(write::plan(&read_plan(&node, &budgets)?)),
         _ => return Ok(write::query(&read_query(&node, &budgets)?)),
     }
@@ -417,11 +461,7 @@ pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
 fn canonical_arg(at: usize, ty: ParamType, node: &Node) -> Result<String> {
     Ok(match read_arg(at, ty, node)? {
         ArgValue::Scalar(v) => values::write(&v),
-        ArgValue::List(None) => "null".to_owned(),
-        ArgValue::List(Some(list)) => {
-            let parts: Vec<String> = list.iter().map(values::write).collect();
-            format!("[{}]", parts.join(","))
-        }
+        ArgValue::List(list) => explain::list_text(list.as_deref()),
     })
 }
 

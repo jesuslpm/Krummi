@@ -212,6 +212,109 @@ An `execution/1.1` document can carry a plan as its `statement`; an `"execution/
 `unsupported_version` at `/statement/krummi`. Krummi writes each document with the lowest version that has what it
 holds: an execution with a query stays `"execution/1"`.
 
+## Explaining
+
+`krummi_query::explain(&tx, &statement, how)` writes the `explain/1` document of a statement, a query's or a plan's:
+the plan Krummi chooses, written as a `plan/1` that takes the same route when it is prepared, with the estimates of
+each operator and, if asked, what each one did. `how` is one of three:
+
+| `Explain` | Explains |
+|---|---|
+| `WithoutValues` | The plan Krummi would choose without knowing the values. |
+| `WithValues(&args)` | The plan it would choose with these values. |
+| `Executed(&args, &options)` | That plan, also executed within `options`: its rows are read and dropped. |
+
+```json
+{ "krummi": "explain/1", "plan": { "krummi": "plan/1", "…": "…" },
+  "query": { "krummi": "query/1", "bind": { "…": "…" }, "…": "the normalized query" },
+  "args": [ "ES", "2" ],
+  "diagnostics": { "search_truncated": false,
+    "nodes": [ { "node": "/plan/root", "est_rows": 2.0, "confidence": "upper_bound", "cost": 5.58,
+                 "rows": "2", "completed": true, "time_us": "118", "memory_bytes": "0", "spill_bytes": "0" } ],
+    "execution": { "outcome": "finished", "rows": "2", "rows_examined": "5", "pages": "1", "cpu_us": "0",
+                   "duration_us": "210", "memory_bytes": "1463", "spill_bytes": "0" } } }
+```
+
+`query` is the normalized query with its `bind`, as `validate` gives it, and is missing for a plan statement, whose
+`plan` is its own plan in Krummi's form. `args` holds the values, in the forms of an execution's `args`, and is missing
+without values; the plan with its `args` is an execution. A query's sort with a limit is written as a `limit` over a
+`sort`. The plan of an explanation validates unchanged in every transaction that sees its identities, and gives an
+admissible result with its values; the plan of an explanation without values, with any values.
+
+`nodes` has one entry per operator, in preorder: `node` is the operator's JSON Pointer in the explanation, `est_rows`
+the rows it is estimated to give and `cost` its cost with its inputs', in the units of the cost model.
+`confidence` says how far to trust the estimate, from the strongest: `exact` (the rows of the table, an empty table or
+interval, the one row of an `aggregate`), `estimated` (from the statistics with the values; with or without them, an
+`is_null` by its fraction of nulls and an equality on the whole primary key or a one-column unique index),
+`average` (without values, from the average frequency of the equality's columns) and `upper_bound` (not estimated:
+the rows of the input, or the whole table). An operator's is the weakest of its own and its inputs'. Without values,
+an equality that is not exact takes the average frequency, and a range or an `in` list is an upper bound.
+
+With execution, each entry also has the `rows` the operator gave, `completed`, its `time_us` with its inputs,
+`memory_bytes`, the most its own structures kept, and `spill_bytes`, what it wrote to disk; `execution` has its
+`outcome` (`finished` or `failed`, with its `error` object), the `rows` it gave, `rows_examined`, the logical `pages`
+it read, cached or not, `cpu_us`, the CPU time of its thread (zero where the platform does not give it),
+`duration_us` and the most memory and spill of the whole execution. An operator is completed when it gave every row it
+had to give: under a `limit` that stopped it, the `table_scan` of a `count(*)` the row count answers, or an input of
+`key_intersect` no longer needed, it is not; an operator that was never read has its rows at zero. Counts, times and
+bytes are `u64` in their text form; `est_rows` and `cost` are numbers.
+
+`search_truncated` says whether the planning used up its budget and kept the best plan it had found; it is false for
+a plan statement. Without execution, explaining waits for a sample of the statistics without a limit, as preparing
+does; with execution, the wait counts in its deadline and its token cancels it, failing the call. The call checks
+first what executing checks that does not depend on executing (the statement, the catalog and, with values, the values
+and the budgets of the `in` lists and the points), and a failure there fails it without a document; a failure of the
+execution once it started (a budget, the deadline, a cancellation, a damage) is in the document, with what was
+measured up to it. An execution of an explanation runs with the instrumentation an ordinary one does not have.
+
+`krummi_query::explain_text(document)` gives an explanation as text for people: a header with the kind, the table,
+`search truncated` when it was, and, executed, the outcome and the totals; then one line per operator in preorder,
+indented by its depth, with its arguments (each parameter as its value, else its name or `$i`), `est` with its
+confidence and, executed, `act` with the rows, `*` when not completed, its time, and its memory and spill when not
+zero. Its layout is not a contract, and Krummi does not read it:
+
+```text
+explain query c, with values, executed: finished, 2 rows, 5 examined, 1 pages, cpu 0.00 ms, 0.21 ms, mem 1.4 KiB
+limit count="2"  est 2 upper_bound  act 2 0.12 ms
+  sort by created desc nulls first  est 5 upper_bound  act 2* 0.12 ms mem 1.4 KiB
+    filter country = "ES"  est 5 upper_bound  act 3 0.12 ms
+      table_scan c forward (id, country, status, created, name, doc)  est 5 exact  act 5 0.05 ms
+```
+
+`rewrite` takes explanations too: their `nodes` must have one entry per operator of the plan, in preorder and with its
+pointer, else `invalid_diagnostics`, and the members of an execution only when `execution` is there. `prepare` and
+`validate` do not take them (`unsupported_version`).
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::Explain;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    for id in 0..5i64 {
+        write.insert_row(&t, &[("id", Value::I64(id))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let statement = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"i64"}],"root":{"op":"filter","predicate":{"op":"ge","col":"id","value":{"param":0}},"input":{"op":"scan"}}}"#,
+    )?;
+    let mut args = statement.args();
+    args.set(0, Value::I64(2))?;
+    let options = Default::default();
+    let explanation = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options))?;
+    assert!(explanation.contains(r#""outcome":"finished","rows":"3""#));
+    assert_eq!(krummi_query::rewrite(&explanation)?, explanation);
+    println!("{}", krummi_query::explain_text(&explanation)?);
+    Ok(())
+}
+```
+
 ## Preparing and executing
 
 `krummi_query::prepare(&tx, document)` reads a document, validates it against the catalog the transaction sees,
@@ -456,7 +559,8 @@ for plans, invariants) and, within one, by the order in which the document is re
 `invalid_refs` (a `refs` not in the form or with other columns or indexes than the plan uses, or a name not in it),
 `too_many_ranges`, `invalid_range` (an interval with more `eq` values than its key has columns, or with bounds when
 `eq` fixes the whole key), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an
-input that does not give the primary key from the table). A call given a kind of document it does not take fails with
+input that does not give the primary key from the table); rewriting an explanation, `invalid_diagnostics` (a `node`
+that is not the pointer of the operator at its place, at that `node`, or not one entry per operator, at `nodes`). A call given a kind of document it does not take fails with
 `unsupported_version` at `/krummi`. An execution's failure has the path of the node whose work
 failed: the `scan` for the rows examined and a failure reading the store, the `sort` for its memory and its spill, the
 `in` expression for its list. In a plan, the scan or the `key_lookup` for the rows examined, a damage or a failure
@@ -493,8 +597,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 |---|---|
 | `krummi_query::describe_store(&tx)` | The `store/1` description: each table with its identity, schema version and state, columns, primary key, indexes and vector indexes. |
 | `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or a plan in Krummi's form, or its error, without executing it. |
-| `krummi_query::rewrite(document)` | A `query/1`, `plan/1`, `execution/1` or `execution/1.1` document in Krummi's form, not normalized. |
-| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of `query/1`, `plan/1`, `execution/1.1` (which also describes `execution/1`) or `store/1`. |
+| `krummi_query::rewrite(document)` | A `query/1`, `plan/1`, `execution/1`, `execution/1.1` or `explain/1` document in Krummi's form, not normalized. |
+| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of `query/1`, `plan/1`, `execution/1.1` (which also describes `execution/1`), `explain/1` or `store/1`. |
+| `krummi_query::explain(&tx, &statement, how)` | The `explain/1` document of a statement, without values, with values or executed ([Explaining](#explaining)). |
+| `krummi_query::explain_text(document)` | An `explain/1` document as text for people. |
 | `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, or of an `execution/1.1` one, whose statement may be a plan. |
 
 A document with a `bind` pins the identities of its table and columns: if one no longer matches, also after the

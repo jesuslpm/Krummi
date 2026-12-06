@@ -17,6 +17,7 @@ pub(crate) enum Kind {
     Query,
     Execution,
     Plan,
+    Explain,
 }
 
 impl Kind {
@@ -25,13 +26,14 @@ impl Kind {
             Kind::Query => "query",
             Kind::Execution => "execution",
             Kind::Plan => "plan",
+            Kind::Explain => "explain",
         }
     }
 
     /// The current version of the kind.
     fn current(self) -> Version {
         match self {
-            Kind::Query | Kind::Plan => (1, 0),
+            Kind::Query | Kind::Plan | Kind::Explain => (1, 0),
             Kind::Execution => (1, 1),
         }
     }
