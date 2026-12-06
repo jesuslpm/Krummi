@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use krummi::Result;
 use krummi::query::QueryTx;
 use krummi::table::value::{ColumnType, UuidOrder, VectorElement};
-use krummi::table::{Collation, Direction, Nulls, SchemaColumn, TableSchema};
+use krummi::table::{Collation, Direction, Nulls, TableSchema};
 
 use crate::values::string;
 
@@ -15,9 +15,10 @@ fn id(v: u64) -> String {
     string(&format!("{v:016x}"))
 }
 
-/// The descriptor of a column's type in `store/1`.
-fn column_type(column: &SchemaColumn) -> String {
-    match column.ty {
+/// The descriptor of a column's type in `store/1`, also of a result's column in `result/1` (CU20, PE15): `ty`, with
+/// `collation` for text.
+pub(crate) fn column_type(ty: &ColumnType, collation: Option<Collation>) -> String {
+    match *ty {
         ColumnType::Decimal { precision, scale } => {
             format!(r#"{{"type":"decimal","precision":{precision},"scale":{scale}}}"#)
         }
@@ -30,7 +31,7 @@ fn column_type(column: &SchemaColumn) -> String {
         ),
         ColumnType::String => format!(
             r#"{{"type":"string","collation":"{}"}}"#,
-            match column.collation.unwrap_or_default() {
+            match collation.unwrap_or_default() {
                 Collation::Binary => "binary",
                 Collation::Ci => "ci",
                 Collation::CiAi => "ci_ai",
@@ -71,7 +72,7 @@ fn table(out: &mut String, name: &str, schema: &TableSchema) {
             r#"{{"name":{},"id":{},"type":{},"nullable":{}}}"#,
             string(&c.name),
             id(c.id),
-            column_type(c),
+            column_type(&c.ty, c.collation),
             c.nullable
         );
     }

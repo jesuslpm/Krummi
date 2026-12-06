@@ -1,5 +1,5 @@
 //! The JSON Schemas of the kinds of documents of 17.1 (CU20 of the single-table queries PRD; U6 of design document
-//! 11) and of `plan/1`, `execution/1.1` and `explain/1` (17.2), draft 2020-12, for generators and documentation. They describe the grammar and the members; Krummi's validator
+//! 11) and of `plan/1`, `execution/1.1`, `explain/1`, `result/1` and `comparison/1` (17.2), draft 2020-12, for generators and documentation. They describe the grammar and the members; Krummi's validator
 //! stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
 //! not in them. They are not distributed as files.
 
@@ -12,6 +12,10 @@ pub enum DocumentKind {
     Store,
     Plan,
     Explain,
+    /// `result/1`, which only Krummi writes (PE15, PE22).
+    Result,
+    /// `comparison/1`, which only Krummi writes (PE16, PE22).
+    Comparison,
 }
 
 /// The names of the scalar types of parameters, in both the declarations and the elements of lists.
@@ -215,6 +219,51 @@ const EXPLAIN_DEFS: &str = r##""u64": {"type": "string", "pattern": "^(0|[1-9][0
         "required": ["search_truncated", "nodes", "execution"], "additionalProperties": false}
     ]}"##;
 
+/// The descriptor of a column's type, in `store/1` and in the columns of `result/1` (CU20, PE15).
+const COLUMN_TYPE: &str = r##""column_type": {
+      "oneOf": [
+        {"type": "object", "properties": {"type": {"enum": ["bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32",
+          "u64", "f32", "f64", "bytes", "date", "time", "timestamp", "duration", "ulid", "json"]}},
+          "required": ["type"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"const": "decimal"}, "precision": {"type": "integer"},
+          "scale": {"type": "integer"}}, "required": ["type", "precision", "scale"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"const": "uuid"}, "order": {"enum": ["rfc9562", "sql_server"]}},
+          "required": ["type", "order"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"const": "string"}, "collation": {"enum": ["binary", "ci",
+          "ci_ai"]}}, "required": ["type", "collation"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"const": "vector"}, "element": {"enum": ["f32", "f16", "i8",
+          "bit"]}, "dim": {"type": "integer"}, "cosine": {"type": "boolean"}},
+          "required": ["type", "element", "dim", "cosine"], "additionalProperties": false}
+      ]
+    },"##;
+
+/// The definitions of `result/1` besides the column type (PE15): its columns, as the cursor describes them.
+const RESULT_DEFS: &str = r##""columns": {"type": "array", "items": {"type": "object", "properties": {
+      "name": {"type": "string"}, "type": {"$ref": "#/$defs/column_type"}, "nullable": {"type": "boolean"}},
+      "required": ["name", "type", "nullable"], "additionalProperties": false}}"##;
+
+/// The definitions of `comparison/1` (PE16): the work of an execution, the kinds of difference and the error object of
+/// CU19.
+const COMPARISON_DEFS: &str = r##""u64": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+    "work": {"type": "object", "properties": {"rows_examined": {"$ref": "#/$defs/u64"}, "pages": {"$ref": "#/$defs/u64"},
+      "duration_us": {"$ref": "#/$defs/u64"}}, "required": ["rows_examined", "pages", "duration_us"],
+      "additionalProperties": false},
+    "error": {"type": "object", "properties": {"class": {"type": "string"}, "code": {"type": "string"},
+      "path": {"type": "string"}, "line": {"type": "integer"}, "column": {"type": "integer"}, "expected": true,
+      "found": true, "message": {"type": "string"}}, "required": ["class", "message"], "additionalProperties": false},
+    "difference": {"oneOf": [
+      {"type": "object", "properties": {"kind": {"const": "columns"}}, "required": ["kind"],
+        "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "count"}, "expected": {"$ref": "#/$defs/u64"},
+        "found": {"$ref": "#/$defs/u64"}}, "required": ["kind", "expected", "found"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "order"}, "position": {"$ref": "#/$defs/u64"}},
+        "required": ["kind", "position"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "row"}, "row": {"type": "array"}},
+        "required": ["kind", "row"], "additionalProperties": false},
+      {"type": "object", "properties": {"kind": {"const": "error"}, "error": {"$ref": "#/$defs/error"}},
+        "required": ["kind", "error"], "additionalProperties": false}
+    ]}"##;
+
 /// The JSON Schema of `kind`, as a JSON text.
 pub fn json_schema(kind: DocumentKind) -> String {
     let defs = QUERY_DEFS.replace("@SCALARS@", SCALARS);
@@ -264,22 +313,7 @@ pub fn json_schema(kind: DocumentKind) -> String {
   "required": ["krummi", "tables"], "additionalProperties": false,
   "$defs": {
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
-    "column_type": {
-      "oneOf": [
-        {"type": "object", "properties": {"type": {"enum": ["bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32",
-          "u64", "f32", "f64", "bytes", "date", "time", "timestamp", "duration", "ulid", "json"]}},
-          "required": ["type"], "additionalProperties": false},
-        {"type": "object", "properties": {"type": {"const": "decimal"}, "precision": {"type": "integer"},
-          "scale": {"type": "integer"}}, "required": ["type", "precision", "scale"], "additionalProperties": false},
-        {"type": "object", "properties": {"type": {"const": "uuid"}, "order": {"enum": ["rfc9562", "sql_server"]}},
-          "required": ["type", "order"], "additionalProperties": false},
-        {"type": "object", "properties": {"type": {"const": "string"}, "collation": {"enum": ["binary", "ci",
-          "ci_ai"]}}, "required": ["type", "collation"], "additionalProperties": false},
-        {"type": "object", "properties": {"type": {"const": "vector"}, "element": {"enum": ["f32", "f16", "i8",
-          "bit"]}, "dim": {"type": "integer"}, "cosine": {"type": "boolean"}},
-          "required": ["type", "element", "dim", "cosine"], "additionalProperties": false}
-      ]
-    },
+    @COLUMN_TYPE@
     "table": {
       "type": "object",
       "properties": {
@@ -305,6 +339,34 @@ pub fn json_schema(kind: DocumentKind) -> String {
     }
   }
 }"##
-        .to_owned(),
+        .replace("@COLUMN_TYPE@", COLUMN_TYPE),
+        DocumentKind::Result => format!(
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/result/1",
+  "title": "result/1", "type": "object",
+  "properties": {{
+    "krummi": {{"const": "result/1"}},
+    "columns": {{"$ref": "#/$defs/columns"}},
+    "rows": {{"type": "array", "items": {{"type": "array"}}}},
+    "truncated": {{"type": "boolean"}}
+  }},
+  "required": ["krummi", "columns", "rows", "truncated"], "additionalProperties": false,
+  "$defs": {{{COLUMN_TYPE}
+    {RESULT_DEFS}}}}}"##
+        ),
+        DocumentKind::Comparison => format!(
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/comparison/1",
+  "title": "comparison/1", "type": "object",
+  "properties": {{
+    "krummi": {{"const": "comparison/1"}},
+    "verdict": {{"enum": ["admissible", "not_admissible", "engine_defect"]}},
+    "difference": {{"$ref": "#/$defs/difference"}},
+    "candidate": {{"$ref": "#/$defs/work"}},
+    "reference": {{"$ref": "#/$defs/work"}}
+  }},
+  "required": ["krummi", "verdict", "candidate", "reference"], "additionalProperties": false,
+  "oneOf": [{{"properties": {{"verdict": {{"const": "admissible"}}, "difference": false}}}},
+    {{"properties": {{"verdict": {{"enum": ["not_admissible", "engine_defect"]}}}}, "required": ["difference"]}}],
+  "$defs": {{{COMPARISON_DEFS}}}}}"##
+        ),
     }
 }

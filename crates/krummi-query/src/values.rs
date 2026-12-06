@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use krummi::ids::{Ulid, Uuid};
 use krummi::query::ScalarType;
 use krummi::table::value::{
-    DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
+    ColumnType, DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
+    VectorElement, VectorType, f16_to_f64,
 };
 
 use crate::json::{Json, Node};
@@ -342,6 +343,101 @@ pub(crate) fn write(value: &Value<'_>) -> String {
     }
 }
 
+/// The text of `value`, of a column of type `ty`, as Krummi writes it in the rows of `result/1` and `comparison/1` (CU6
+/// and PE17 of the plans and explain PRD): every type as [`write`] writes it, a vector as the list of its elements and a
+/// JSON document as itself, its bytes as stored, without escaping. A null of the column and a stored JSON `null` are
+/// both `null`.
+pub(crate) fn write_typed(value: &Value<'_>, ty: &ColumnType) -> String {
+    match (value, ty) {
+        (Value::Vector(bytes), ColumnType::Vector(vector)) => vector_text(bytes, vector),
+        (Value::Json(document), _) => String::from_utf8_lossy(document.as_bytes()).into_owned(),
+        _ => write(value),
+    }
+}
+
+/// A vector as the list of its elements in order (PE17): `f32` in the form of `f32` of CU6, `f16` as the shortest
+/// number that reads back as the same `f16`, `i8` as an integer (without the vector's scale) and `bit` as 0 or 1.
+fn vector_text(bytes: &[u8], vector: &VectorType) -> String {
+    let dim = usize::from(vector.dimension);
+    let elements: Vec<String> = match vector.element {
+        VectorElement::F32 => (bytes.as_chunks::<4>().0.iter().take(dim))
+            .map(|c| float_text(f64::from(f32::from_le_bytes(*c)), true))
+            .collect(),
+        VectorElement::F16 => (bytes.as_chunks::<2>().0.iter().take(dim))
+            .map(|c| f16_text(u16::from_le_bytes(*c)))
+            .collect(),
+        VectorElement::I8 => (bytes.iter().take(dim))
+            .map(|b| (*b as i8).to_string())
+            .collect(),
+        VectorElement::Bit => (0..dim)
+            .map(|i| ((bytes[i / 8] >> (i % 8)) & 1).to_string())
+            .collect(),
+    };
+    format!("[{}]", elements.join(","))
+}
+
+/// An `f16` as the shortest decimal number that reads back as the same `f16`, in the form of a float of CU6. A vector
+/// holds only finite elements, and `+0` for `-0`.
+fn f16_text(bits: u16) -> String {
+    let value = f16_to_f64(bits);
+    if !value.is_finite() {
+        return float_text(value, false);
+    }
+    // The shortest digits: a decimal of so many significant digits that rounds to the same `f16`; five always do.
+    let shortest = (1..=5)
+        .map(|digits| format!("{value:.*e}", digits - 1))
+        .find(|text| text.parse::<f64>().is_ok_and(|v| f64_to_f16(v) == bits))
+        .and_then(|text| text.parse::<f64>().ok())
+        .unwrap_or(value);
+    // The shortest form of that decimal as a `f64` is those same digits, written as Krummi writes a float.
+    float_text(shortest, false)
+}
+
+/// `v` rounded to the nearest `f16`, ties to even: its bits.
+fn f64_to_f16(v: f64) -> u16 {
+    let sign: u16 = if v.is_sign_negative() { 0x8000 } else { 0 };
+    let a = v.abs();
+    if a.is_nan() {
+        return sign | 0x7E00;
+    }
+    // The largest finite f16 is 65504; from halfway to the next power, 65520, it rounds to infinity.
+    if a >= 65_520.0 {
+        return sign | 0x7C00;
+    }
+    // Below the smallest normal, 2^-14, the step is 2^-24; else it is 2^(e - 10) for the exponent e of `a`.
+    let exponent = if a < 2f64.powi(-14) {
+        -14
+    } else {
+        a.log2().floor() as i32
+    };
+    // `log2` may be off by one at a power of two.
+    let exponent = if a >= 2f64.powi(-14) && a < 2f64.powi(exponent) {
+        exponent - 1
+    } else if a >= 2f64.powi(exponent + 1) {
+        exponent + 1
+    } else {
+        exponent
+    };
+    let step = 2f64.powi(exponent - 10);
+    let units = a / step;
+    let mut whole = units.floor();
+    let rest = units - whole;
+    if rest > 0.5 || (rest == 0.5 && whole % 2.0 == 1.0) {
+        whole += 1.0;
+    }
+    // `whole` counts steps of the binade: 1024 to 2047 for a normal, below 1024 for a subnormal; 2048 carries.
+    let whole = whole as u32;
+    let bits = if a < 2f64.powi(-14) {
+        // A subnormal, or the smallest normal when it rounds up to 1024 steps.
+        whole
+    } else {
+        let biased = (exponent + 15) as u32;
+        // `whole` is 1024..=2048: 2048 is the next binade's 1024.
+        (biased << 10) + (whole - 1024)
+    };
+    sign | bits as u16
+}
+
 fn decimal_text(d: Decimal) -> String {
     let negative = d.mantissa < 0;
     let digits = d.mantissa.unsigned_abs().to_string();
@@ -383,6 +479,24 @@ mod tests {
         for bad in ["Zm9", "Zm9v YmFy", "Zm9-", "Zh==", "Zm9vYg", "Zg=a", "Z==="] {
             assert_eq!(base64_decode(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn f16_elements_round_trip_with_their_shortest_text() {
+        for bits in (0u16..0x7C00)
+            .step_by(7)
+            .chain([0x3C00, 0x3555, 0x7BFF, 0x0001, 0x03FF, 0x0400])
+        {
+            let text = f16_text(bits);
+            let back: f64 = text.parse().unwrap();
+            assert_eq!(f64_to_f16(back), bits, "{bits:#06x} {text}");
+            assert_eq!(f64_to_f16(f16_to_f64(bits)), bits, "{bits:#06x}");
+        }
+        assert_eq!(f16_text(0x3C00), "1.0");
+        assert_eq!(f16_text(0x3800), "0.5");
+        // 0.1 is the f16 0x2E66, 0.0999755859375, whose shortest text is 0.1.
+        assert_eq!(f16_text(0x2E66), "0.1");
+        assert_eq!(f16_text(0x7BFF), "65500.0");
     }
 
     #[test]

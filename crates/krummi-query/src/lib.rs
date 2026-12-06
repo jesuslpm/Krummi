@@ -6,6 +6,8 @@
 //! Only this crate depends on `serde` and `serde_json` (CS11 of the queries PRD); the engine's side of the queries is
 //! `krummi::query`.
 
+mod bounded;
+mod comparison;
 mod explain;
 pub mod fluent;
 mod json;
@@ -33,6 +35,8 @@ use krummi::query::{DocumentBudgets, EXECUTION_BUDGETS, ParamType, Plan, QueryTx
 use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
+pub use bounded::{MAX_BOUNDED_ROWS, execute_bounded};
+pub use comparison::{compare, with_altered_reference};
 pub use krummi::query::{
     Args, CancelToken, Confidence, Cursor, ExecuteOptions, ExecutionLimits, ExecutionRecord,
     ExecutionSink, Explain, Origin, Outcome, PrepareLimits, PreparedColumn, Query, QueryLimits,
@@ -289,17 +293,24 @@ fn execution_limits(limits: Option<&Node>) -> Result<ExecutionLimits> {
     Ok(out)
 }
 
-/// Executes the `execution/1` or `execution/1.1` document `document` in `tx` (CU4, PE22): its statement, a query or a
-/// plan, is prepared with the paths of its errors under `/statement`, its `args` are read after the statement is valid
-/// (a value in another form fails with invalid value at `/args/i`), and each budget of its `limits` takes the place of
-/// the one `options` gives; a budget that neither gives takes the store's. `options` also gives the batch size and the cancellation token.
-pub fn execute<'t>(
-    tx: &'t dyn QueryTx,
-    document: impl AsRef<[u8]>,
+/// An execution document prepared: its statement, its values and the options it runs with.
+pub(crate) struct Prepared {
+    pub statement: Statement,
+    pub args: Args,
+    pub options: ExecuteOptions,
+}
+
+/// Reads the `execution/1` or `execution/1.1` document `document` and prepares it in `tx` (CU4, PE22): its statement,
+/// a query or a plan, with the paths of its errors under `/statement`, its `args`, read after the statement is valid (a
+/// value in another form fails with invalid value at `/args/i`), and `options` with each budget of its `limits` in
+/// place of the one `options` gives.
+pub(crate) fn prepare_execution(
+    tx: &dyn QueryTx,
+    document: &[u8],
     options: &ExecuteOptions,
-) -> Result<Cursor<'t>> {
+) -> Result<Prepared> {
     let budgets = budgets(tx, &PrepareLimits::default())?;
-    let doc = read_execution(&read::parse(document.as_ref(), &budgets)?, &budgets)?;
+    let doc = read_execution(&read::parse(document, &budgets)?, &budgets)?;
     let limits = PrepareLimits::default();
     let statement = match doc.statement {
         StatementDoc::Query(query) => Statement::prepare(tx, query, "/statement", &limits)?,
@@ -318,7 +329,24 @@ pub fn execute<'t>(
             *slot(&mut options.limits) = Some(v);
         }
     }
-    statement.execute(tx, &args, &options)
+    Ok(Prepared {
+        statement,
+        args,
+        options,
+    })
+}
+
+/// Executes the `execution/1` or `execution/1.1` document `document` in `tx` (CU4, PE22): its statement, a query or a
+/// plan, is prepared with the paths of its errors under `/statement`, its `args` are read after the statement is valid
+/// (a value in another form fails with invalid value at `/args/i`), and each budget of its `limits` takes the place of
+/// the one `options` gives; a budget that neither gives takes the store's. `options` also gives the batch size and the cancellation token.
+pub fn execute<'t>(
+    tx: &'t dyn QueryTx,
+    document: impl AsRef<[u8]>,
+    options: &ExecuteOptions,
+) -> Result<Cursor<'t>> {
+    let prepared = prepare_execution(tx, document.as_ref(), options)?;
+    (prepared.statement).execute(tx, &prepared.args, &prepared.options)
 }
 
 /// Sets `args` from a JSON array of values (the form of `args` in `execution/1`), each at `/args/i` in its errors.
