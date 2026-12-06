@@ -42,7 +42,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T1 | S1, S2 | delegated (writer, context backstop) | done | see L4 |
 | T2 | S3 | delegated (writer, context backstop) | done | see L6 |
 | T2b | S3 (PE4 for key sets), T2 review findings | delegated (writer, context backstop) | done | see L8 |
-| T3 | S4, S5 | delegated (writer, context backstop) | pending | |
+| T3 | S4, S5, T2b review findings | delegated (writer, context backstop) | in progress | |
 | T4 | S8, S9 (transaction identity only) | delegated (writer, context backstop) | pending | |
 | T5 | S9 | delegated (writer, context backstop) | pending | |
 | T6 | S6, S7 | delegated (writer, context backstop) | pending | |
@@ -114,3 +114,6 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   rows examined), `plan_execution.rs` (routes, plan key sets spilling), unit tests in `tree.rs`. The worker wrote the
   tests after the code (no RED observed). Worker checks: fmt, clippy, `cargo test --workspace` pass; parent spot check:
   `spill` 10 and `plan_execution` 8 passed.
+- L9 (RDD of T2b): two slices, each reviewed alone. Records:
+  - T2b-1 c7588f97 (a2191bed..), four lenses: approved, lineage review-9b5c671b82ddba10, acknowledged. Non-blocking, pending for T3: resilience WARNING R4-u64-arg-panic, reliability WARNING R3-u64-arg-panic, risk SUGGESTION R1-001 (u64_arg panics instead of an error if admission ever lets a non-u64 through: return an internal error); reliability WARNING R3-keys-layout-debug-only (key-set inputs read the key at the table positions, checked only by debug_assert: make it hold in release); resilience WARNING R4-union-spill-error-state and reliability WARNING R3-union-spill-error-state (Union::spill leaves a half-dismantled state on error: check the cursor turns later reads into misuse, CF, else fix); readability WARNING R2-overflow-kept-name-and-doc; SUGGESTION R2-keyset-in-order-bool. Kept: resilience WARNING R4-inorder-double-spill-footprint (a spilled in-order key set sorts twice; only past the memory budget, accepted).
+  - T2b-2 c1c7f39d (c7588f97..), lenses reliability, readability, risk: approved, lineage review-9e43c5cb668ed75a, acknowledged. Non-blocking, pending for T3: reliability WARNING R3-keyset-filter-slots and R3-keyset-filter-untested (a filter with an `in` list above a key-set `key_lookup`: its list slots may be missing; test it against the reference); WARNING R2-/R3-general-ordered-flip (the shared arm set `ordered: false` for the General route too: make it explicit and pinned); WARNING R2-key-set-eligibility (routing rule hidden in a description function; `key_union` length unchecked); SUGGESTION R2-route-rematch.
