@@ -1166,6 +1166,69 @@ mod tests {
         }
     }
 
+    /// A source that counts its reads in `reads`, giving the rows of `stream`.
+    struct Counted {
+        stream: Stream,
+        reads: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl<'t> Source<'t> for Counted {
+        fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+            self.reads.set(self.reads.get() + 1);
+            self.stream.next(control)
+        }
+    }
+
+    /// R3-intersect-short-circuit-untested of T3's review (PE13): a `key_intersect` whose first input gives no row
+    /// reads none of the others and gives no row; with rows in every input it reads them all and gives the common
+    /// keys in ascending order.
+    #[test]
+    fn a_key_intersect_reads_no_input_after_one_without_rows() {
+        let run = |values: [Vec<i64>; 3]| {
+            let mut control = control();
+            let reads: Vec<Rc<std::cell::Cell<usize>>> = (0..3).map(|_| Rc::default()).collect();
+            let inputs = (values.into_iter().zip(&reads))
+                .map(|(values, reads)| {
+                    let source: Box<dyn Source<'static>> = Box::new(Counted {
+                        stream: Stream {
+                            values,
+                            fails: false,
+                        },
+                        reads: Rc::clone(reads),
+                    });
+                    (source, OWNED)
+                })
+                .collect();
+            let kept = KeptColumns::keys(vec![(0, KeyColumn::primary(ColumnType::I64))], 1);
+            let set = KeySet::new(
+                Combine::Intersect { inputs: 3 },
+                KeyOrder::Keys,
+                kept,
+                control.budgets,
+                None,
+                "/root".into(),
+            );
+            let mut keys = Keys {
+                inputs,
+                intersect: true,
+                set: Some(set),
+                rows: None,
+            };
+            let mut rows = Vec::new();
+            while let Some(row) = keys.next(&mut control).unwrap() {
+                rows.push(OWNED.value(&row, 0).into_owned());
+            }
+            let reads: Vec<usize> = reads.iter().map(|r| r.get()).collect();
+            (rows, reads)
+        };
+        let (rows, reads) = run([vec![], vec![1, 2], vec![2]]);
+        assert!(rows.is_empty());
+        assert_eq!(reads, [1, 0, 0], "only the empty first input is read");
+        let (rows, reads) = run([vec![3, 1, 2], vec![2, 3], vec![3, 2, 5]]);
+        assert_eq!(rows, [Value::I64(2), Value::I64(3)]);
+        assert_eq!(reads, [4, 3, 4], "each input to its end");
+    }
+
     /// R3-error-then-empty of T2's review: after a failure, a read of the tree fails with misuse, though the operator
     /// that failed would then give a clean end.
     #[test]

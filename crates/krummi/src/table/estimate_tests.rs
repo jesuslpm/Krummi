@@ -506,3 +506,59 @@ fn ac_ec6_a_write_without_room_to_keep_a_sample_fails() {
     let committed = write.commit().unwrap_err();
     assert_eq!(committed.kind(), crate::ErrorKind::OutOfMemory);
 }
+
+/// RDD T3 R3-average-rows-expect-panic (PE12 of the plans and explain PRD): the average frequency of an equality on a
+/// column without statistics, a vector or a JSON column, fails with an invalid schema in a read and in a write,
+/// without panicking; on a column with them it is its rows over its distinct values.
+#[test]
+fn average_rows_of_a_column_without_statistics_fails_without_panicking() {
+    use crate::table::value::{ColumnType, Value, VectorElement, VectorType};
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    let vector = ColumnType::Vector(VectorType {
+        element: VectorElement::F32,
+        dimension: 2,
+        cosine: false,
+    });
+    let schema = crate::Schema::new(
+        vec![
+            crate::Column::new("id", ColumnType::I64).not_null(),
+            crate::Column::new("n", ColumnType::I64),
+            crate::Column::new("v", vector),
+            crate::Column::new("j", ColumnType::Json),
+        ],
+        &["id"],
+    );
+    let mut write = store.write().unwrap();
+    let table = write
+        .open_table_with("t", crate::TableMode::OpenOrCreate(&schema))
+        .unwrap();
+    for id in 0..40 {
+        let row = [("id", Value::I64(id)), ("n", Value::I64(id % 4))];
+        write.insert_row(&table, &row).unwrap();
+    }
+    let rule = |error: crate::Error| match error {
+        crate::Error::InvalidSchema { rule, .. } => rule,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        rule(write.average_rows(&table, "v").unwrap_err()),
+        crate::SchemaRule::VectorColumn
+    );
+    assert_eq!(
+        rule(write.average_rows(&table, "j").unwrap_err()),
+        crate::SchemaRule::JsonColumn
+    );
+    assert_eq!(write.average_rows(&table, "n").unwrap(), 10.0);
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let table = read.open_table("t").unwrap();
+    assert_eq!(
+        rule(read.average_rows(&table, "v").unwrap_err()),
+        crate::SchemaRule::VectorColumn
+    );
+    assert_eq!(
+        rule(read.average_rows(&table, "j").unwrap_err()),
+        crate::SchemaRule::JsonColumn
+    );
+    assert_eq!(read.average_rows(&table, "n").unwrap(), 10.0);
+}

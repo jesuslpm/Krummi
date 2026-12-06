@@ -548,6 +548,8 @@ fn ac_pe2_the_plans_of_explanations_validate_unchanged_and_give_admissible_resul
     let options = ExecuteOptions::default();
     let mut generated = 0;
     let mut keyed = 0;
+    // The executions with other values that the reference path admits, which are compared.
+    let mut others = 0;
     while generated < QUERIES {
         let table = &specs[rng.below(specs.len())];
         let g = generate(&mut rng, table);
@@ -595,6 +597,7 @@ fn ac_pe2_the_plans_of_explanations_validate_unchanged_and_give_admissible_resul
                 set(&mut query_args, &other);
                 set(&mut plan_args, &other);
                 if let Ok(expected) = reference(&query_args) {
+                    others += 1;
                     let got = canonical_rows(prepared.execute(tx, &plan_args, &options), g.ordered)
                         .unwrap_or_else(|e| panic!("{e}: {doc}"));
                     assert_eq!(got, expected, "other values of {doc}");
@@ -604,4 +607,7 @@ fn ac_pe2_the_plans_of_explanations_validate_unchanged_and_give_admissible_resul
     }
     // The explanations reach the indexes.
     assert!(keyed > QUERIES / 20, "{keyed}");
+    // Nearly every query admits its other values (all of them with this seed): a failure that skipped them all would
+    // show here.
+    assert!(others > QUERIES * 9 / 10, "{others}");
 }

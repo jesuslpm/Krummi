@@ -111,7 +111,21 @@ fn three_ways(
                 .keys()
                 .map(String::as_str)
                 .collect();
-            assert_eq!(keys.len(), if i == 2 { 9 } else { 4 }, "{entry}");
+            let estimates = ["node", "est_rows", "confidence", "cost"];
+            let measures = [
+                "rows",
+                "completed",
+                "time_us",
+                "memory_bytes",
+                "spill_bytes",
+            ];
+            let mut expected: Vec<&str> = match i {
+                2 => estimates.iter().chain(&measures).copied().collect(),
+                _ => estimates.to_vec(),
+            };
+            // `serde_json` gives an object's members sorted by name: the order is checked by rewriting.
+            expected.sort_unstable();
+            assert_eq!(keys, expected, "{entry}");
             assert!(
                 entry["est_rows"].is_number() && entry["cost"].is_number(),
                 "{entry}"
@@ -161,24 +175,19 @@ fn ac_pe7_a_query_and_a_plan_are_explained_three_ways_with_their_members_and_for
     let validated = krummi_query::validate(&read, RECENT).unwrap();
     assert_eq!(member(&with_values, "query"), Some(validated.as_str()));
     assert_eq!(member(&with_values, "args"), Some(r#"["ES","0","2"]"#));
-    // The rows of each operator are those it gave: 2 of the limit, the sort, 3 of the filter (Spain from 0, with
-    // created) out of the 5 the scan reads.
-    let rows_of: Vec<u64> = nodes(&executed)
-        .iter()
-        .map(|n| u64_of(&n["rows"]))
-        .collect();
-    let ops: Vec<String> = (nodes(&executed).iter())
-        .map(|n| {
-            json(&executed)
-                .pointer(n["node"].as_str().unwrap())
-                .unwrap()["op"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
-    let limit = ops.iter().position(|o| o == "limit").expect("a limit");
-    assert_eq!(rows_of[limit], 2, "{executed}");
+    // The rows each operator gave, every one completed: the 5 rows the scan reads, the 2 of Spain from 0 with
+    // `created` (ids 1 and 3) that the filter keeps, which the sort orders and the limit of 2 gives.
+    let op = |name: &str, rows: u64| (name.to_owned(), rows, true);
+    assert_eq!(
+        measured(&executed),
+        [
+            op("limit", 2),
+            op("sort", 2),
+            op("filter", 2),
+            op("table_scan", 5)
+        ],
+        "{executed}"
+    );
     let ex = json(&executed)["diagnostics"]["execution"].clone();
     assert_eq!(ex["outcome"], "finished");
     assert_eq!(u64_of(&ex["rows"]), 2);
@@ -333,10 +342,15 @@ fn ac_pe7_a_sort_that_spills_has_spill_bytes_and_a_long_execution_has_pages_and_
     .unwrap();
     let ex = &json(&doc)["diagnostics"]["execution"];
     assert!(u64_of(&ex["rows_examined"]) >= 100_000, "{doc}");
-    assert!(
-        u64_of(&ex["pages"]) > 0 && u64_of(&ex["cpu_us"]) > 0,
-        "{doc}"
-    );
+    assert!(u64_of(&ex["pages"]) > 0, "{doc}");
+    // Windows counts a thread's CPU time in ticks of about 15.6 ms, so a short execution may read 0; one that ran for
+    // 100 ms on its thread spans several ticks. Elsewhere the clock of the thread is exact.
+    let cpu_us = u64_of(&ex["cpu_us"]);
+    if cfg!(windows) {
+        assert!(cpu_us > 0 || u64_of(&ex["duration_us"]) < 100_000, "{doc}");
+    } else {
+        assert!(cpu_us > 0, "{doc}");
+    }
     assert_eq!(u64_of(&ex["rows"]), 10_000);
 }
 
@@ -414,6 +428,21 @@ fn ac_pe8_operators_under_a_limit_that_stopped_and_the_count_shortcut_scan_are_n
     let doc = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
     assert!(
         measured(&doc).iter().all(|(_, _, completed)| *completed),
+        "{doc}"
+    );
+    // R3-aggregate-completed of T3's review (PE13): an aggregate on a query's stages gives its one row once its input
+    // ended, and is completed with it, as are its inputs; here no row passes the filter.
+    let q = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"count","as":"n"}],"input":{"op":"filter","predicate":{"op":"is_null","col":"id"},"input":{"op":"scan"}}}}"#;
+    let statement = krummi_query::prepare(&read, q).unwrap();
+    let args = statement.args();
+    let doc = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+    assert_eq!(
+        measured(&doc),
+        [
+            ("aggregate".to_owned(), 1, true),
+            ("filter".to_owned(), 0, true),
+            ("table_scan".to_owned(), 100, true)
+        ],
         "{doc}"
     );
     // count(*) by the row count: the table_scan unread, rows 0 and not completed; the aggregate completed.
@@ -532,6 +561,9 @@ fn ac_pe10_an_explanation_waits_for_a_sample_without_a_limit_unless_it_executes(
     let store = Arc::new(unsampled());
     let statement = krummi_query::prepare(&store.read().unwrap(), BOTH).unwrap();
     store.hold_statistics(EstimateSampled, true);
+    let read = store.read().unwrap();
+    // Before the releaser starts, so that its 300 ms are all within the measured time.
+    let started = std::time::Instant::now();
     let releaser = {
         let store = Arc::clone(&store);
         std::thread::spawn(move || {
@@ -539,8 +571,6 @@ fn ac_pe10_an_explanation_waits_for_a_sample_without_a_limit_unless_it_executes(
             store.hold_statistics(EstimateSampled, false);
         })
     };
-    let read = store.read().unwrap();
-    let started = std::time::Instant::now();
     let doc = krummi_query::explain(&read, &statement, Explain::WithoutValues).unwrap();
     assert!(
         started.elapsed() >= Duration::from_millis(300),
@@ -548,7 +578,8 @@ fn ac_pe10_an_explanation_waits_for_a_sample_without_a_limit_unless_it_executes(
     );
     assert!(doc.starts_with(r#"{"krummi":"explain/1""#));
     releaser.join().unwrap();
-    // With execution: a deadline that passes or a token cancelled in the wait fails the call.
+    // With execution: a deadline that passes or a token cancelled in the wait fails the call when the wait ends, as an
+    // execution does (PE10, CU14, AC-CU17).
     for cancelled in [false, true] {
         let store = Arc::new(unsampled());
         let statement = krummi_query::prepare(&store.read().unwrap(), BOTH).unwrap();
@@ -557,6 +588,8 @@ fn ac_pe10_an_explanation_waits_for_a_sample_without_a_limit_unless_it_executes(
         args.set(1, Value::I32(4)).unwrap();
         store.hold_statistics(EstimateSampled, true);
         let cancel = CancelToken::new();
+        let read = store.read().unwrap();
+        let started = std::time::Instant::now();
         let releaser = {
             let store = Arc::clone(&store);
             let cancel = cancel.clone();
@@ -569,7 +602,6 @@ fn ac_pe10_an_explanation_waits_for_a_sample_without_a_limit_unless_it_executes(
                 store.hold_statistics(EstimateSampled, false);
             })
         };
-        let read = store.read().unwrap();
         let options = ExecuteOptions {
             limits: ExecutionLimits {
                 deadline_ms: (!cancelled).then_some(100),
@@ -586,6 +618,10 @@ fn ac_pe10_an_explanation_waits_for_a_sample_without_a_limit_unless_it_executes(
             ErrorKind::Timeout
         };
         assert_eq!(error.kind(), expected);
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "it failed once the sample was released (cancelled: {cancelled})"
+        );
         releaser.join().unwrap();
     }
 }
@@ -606,13 +642,7 @@ fn ac_pe11_the_text_form_has_a_header_and_a_line_per_operator() {
     assert!(!lines[0].contains("search truncated"));
     let ops = measured(&executed);
     assert_eq!(lines.len(), 1 + ops.len(), "{text}");
-    for (depth, ((line, (op, rows, completed)), n)) in lines[1..]
-        .iter()
-        .zip(&ops)
-        .zip(nodes(&executed))
-        .enumerate()
-    {
-        let _ = depth;
+    for ((line, (op, rows, completed)), n) in lines[1..].iter().zip(&ops).zip(nodes(&executed)) {
         let est = format!("est {}", n["est_rows"].as_f64().unwrap().round());
         assert!(line.trim_start().starts_with(op.as_str()), "{line}");
         assert!(
@@ -690,15 +720,12 @@ fn ac_pe18_explanations_fail_before_explaining_are_not_prepared_and_check_their_
     }
     // Its nodes out of order, one missing or with the members of an execution it does not have.
     let entries = nodes(&doc);
-    let first = serde_json::to_string(&entries[0]).unwrap();
-    let second = serde_json::to_string(&entries[1]).unwrap();
     let raw = |n: &Json| {
         let pointer = n["node"].as_str().unwrap();
         let start = doc.find(&format!(r#"{{"node":"{pointer}""#)).unwrap();
         let end = start + doc[start..].find('}').unwrap() + 1;
         doc[start..end].to_owned()
     };
-    let _ = (first, second);
     let (a, b) = (raw(&entries[0]), raw(&entries[1]));
     let swapped = doc.replacen(&format!("{a},{b}"), &format!("{b},{a}"), 1);
     let error = krummi_query::rewrite(&swapped).err().unwrap();

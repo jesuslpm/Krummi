@@ -1225,71 +1225,86 @@ fn compositions() -> Vec<Op> {
                 &["created"],
             )),
         ),
-        // R3-keyset-filter-slots of T2b's review: a filter with `in` lists, sorted and cut, above the `key_lookup` of
-        // a key union and of a key intersection, which run on a query's stages (PE4).
-        Op::Limit(
-            Some(u(6)),
-            Some(u(1)),
-            Box::new(Op::Sort(
-                vec![key("name", true, false), key("id", false, false)],
-                Box::new(Op::Filter(
-                    Pr::Or(vec![
-                        Pr::In("country", Ss(Some(vec!["DE", "FR"]))),
-                        Pr::In("id", Is(Some(vec![2, 6, 41]))),
-                    ]),
-                    Box::new(Op::Lookup(
-                        vec!["id", "country", "name"],
-                        Box::new(Op::Union(vec![
-                            scan(
-                                Some("ix_created"),
-                                vec![Rg {
-                                    lower: vec![(i(30), true)],
-                                    ..Rg::default()
-                                }],
-                                false,
-                                &["id"],
-                            ),
-                            scan(
-                                None,
-                                vec![Rg {
-                                    eq: vec![Fixed::V(Is(Some(vec![2, 4, 6, 8, 41])))],
-                                    ..Rg::default()
-                                }],
-                                false,
-                                &["id"],
-                            ),
-                        ])),
-                    )),
+        key_union_lookup(),
+        key_intersect_lookup(),
+    ]
+}
+
+/// R3-keyset-filter-slots of T2b's review: a filter with `in` lists, sorted and cut, above the `key_lookup` of a key
+/// union, which runs on a query's stages (PE4).
+fn key_union_lookup() -> Op {
+    use L::*;
+    let i = |v: i64| I(Some(v));
+    let u = |v: u64| U(Some(v));
+    Op::Limit(
+        Some(u(6)),
+        Some(u(1)),
+        Box::new(Op::Sort(
+            vec![key("name", true, false), key("id", false, false)],
+            Box::new(Op::Filter(
+                Pr::Or(vec![
+                    Pr::In("country", Ss(Some(vec!["DE", "FR"]))),
+                    Pr::In("id", Is(Some(vec![2, 6, 41]))),
+                ]),
+                Box::new(Op::Lookup(
+                    vec!["id", "country", "name"],
+                    Box::new(Op::Union(vec![
+                        scan(
+                            Some("ix_created"),
+                            vec![Rg {
+                                lower: vec![(i(30), true)],
+                                ..Rg::default()
+                            }],
+                            false,
+                            &["id"],
+                        ),
+                        scan(
+                            None,
+                            vec![Rg {
+                                eq: vec![Fixed::V(Is(Some(vec![2, 4, 6, 8, 41])))],
+                                ..Rg::default()
+                            }],
+                            false,
+                            &["id"],
+                        ),
+                    ])),
                 )),
             )),
-        ),
-        Op::Filter(
-            Pr::Not(Box::new(Pr::In("status", Ss(Some(vec!["B"]))))),
-            Box::new(Op::Lookup(
-                vec!["id", "status", "name"],
-                Box::new(Op::Intersect(vec![
-                    scan(
-                        Some("ix_country"),
-                        vec![Rg {
-                            eq: vec![Fixed::V(Ss(Some(vec!["ES", "DE"])))],
-                            ..Rg::default()
-                        }],
-                        false,
-                        &["id"],
-                    ),
-                    scan(
-                        None,
-                        vec![Rg {
-                            upper: vec![(i(40), false)],
-                            ..Rg::default()
-                        }],
-                        true,
-                        &["id"],
-                    ),
-                ])),
-            )),
-        ),
-    ]
+        )),
+    )
+}
+
+/// R3-keyset-filter-slots of T2b's review: a filter with an `in` list above the `key_lookup` of a key intersection,
+/// which runs on a query's stages (PE4).
+fn key_intersect_lookup() -> Op {
+    use L::*;
+    let i = |v: i64| I(Some(v));
+    Op::Filter(
+        Pr::Not(Box::new(Pr::In("status", Ss(Some(vec!["B"]))))),
+        Box::new(Op::Lookup(
+            vec!["id", "status", "name"],
+            Box::new(Op::Intersect(vec![
+                scan(
+                    Some("ix_country"),
+                    vec![Rg {
+                        eq: vec![Fixed::V(Ss(Some(vec!["ES", "DE"])))],
+                        ..Rg::default()
+                    }],
+                    false,
+                    &["id"],
+                ),
+                scan(
+                    None,
+                    vec![Rg {
+                        upper: vec![(i(40), false)],
+                        ..Rg::default()
+                    }],
+                    true,
+                    &["id"],
+                ),
+            ])),
+        )),
+    )
 }
 
 #[test]
@@ -1300,16 +1315,14 @@ fn ac_pe3_each_composition_gives_what_the_reference_interpreter_gives() {
     for op in &compositions {
         check(&store, &rows, op);
     }
-    // The last two are a key set's lookup on a query's stages, whose filter reads its `in` lists (PE4).
-    let routes: Vec<String> = (compositions[compositions.len() - 2..].iter())
-        .map(|op| route(&store, op))
-        .collect();
+    // A key set's lookup on a query's stages, whose filter reads its `in` lists (PE4).
     assert_eq!(
-        routes,
-        [
-            "stages over key union of index ix_created, primary key",
-            "stages over key intersection of index ix_country and primary key backward",
-        ]
+        route(&store, &key_union_lookup()),
+        "stages over key union of index ix_created, primary key"
+    );
+    assert_eq!(
+        route(&store, &key_intersect_lookup()),
+        "stages over key intersection of index ix_country and primary key backward"
     );
 }
 
@@ -1487,6 +1500,89 @@ fn pe4_a_plan_of_a_querys_shape_takes_that_querys_path() {
     ];
     for (op, expected) in cases {
         assert_eq!(route(&store, &op), expected, "{}", plan(&store, &op).0);
+    }
+}
+
+/// R3-single-input-key-union-reroute of T3's review (PE4): a `key_union` of one scan, which the general executor would
+/// run since only those of two or more lower, is not a plan: preparing it fails with `invalid_arity` at its inputs.
+#[test]
+fn pe4_a_key_union_of_one_scan_is_not_a_plan() {
+    let store = table(10, None);
+    let es = scan(
+        Some("ix_country"),
+        vec![Rg {
+            eq: vec![Fixed::V(L::S(Some("ES")))],
+            ..Rg::default()
+        }],
+        false,
+        &["id"],
+    );
+    let union = Op::Lookup(vec!["id", "name"], Box::new(Op::Union(vec![es])));
+    let (doc, _) = plan(&store, &union);
+    let read = store.read().unwrap();
+    let error = krummi_query::prepare(&read, &doc).unwrap_err();
+    let krummi::Error::Query(error) = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(error.class, ErrorKind::InvalidDocument);
+    assert_eq!(error.code, Some(C::InvalidArity));
+    assert_eq!(error.path.as_deref(), Some("/root/input/inputs"));
+    assert_eq!(
+        error.expected,
+        Some(Detail::Text("at least two operators".into()))
+    );
+    assert_eq!(error.found, Some(Detail::Text("one operator".into())));
+}
+
+/// R3-general-route-ordered-flip of T3's review (PE4): a plan whose sort is under an operator a query does not have
+/// runs in the general executor, whose stages never sort (the cursor checks that their query has no sort), and gives
+/// the rows in the plan's order.
+#[test]
+fn pe4_a_general_route_keeps_the_plans_order_without_a_sort_of_its_own() {
+    use L::*;
+    let store = table(30, None);
+    let rows: Vec<Vec<Value<'static>>> = (1..=30).map(row).collect();
+    let cases = [
+        Op::Sort(
+            vec![key("created", true, false), key("id", false, false)],
+            Box::new(Op::TopK(
+                vec![key("created", false, true), key("id", true, false)],
+                U(Some(12)),
+                Some(U(Some(2))),
+                Box::new(scan(None, all(), false, &["id", "created", "name"])),
+            )),
+        ),
+        Op::Project(
+            vec!["name", "id"],
+            Box::new(Op::Sort(
+                vec![key("status", false, false), key("id", true, false)],
+                Box::new(Op::Lookup(
+                    vec!["id", "status", "name"],
+                    Box::new(Op::Union(vec![
+                        scan(Some("ix_created"), all(), false, &["id"]),
+                        scan(
+                            None,
+                            vec![
+                                Rg {
+                                    upper: vec![(I(Some(8)), false)],
+                                    ..Rg::default()
+                                },
+                                Rg {
+                                    lower: vec![(I(Some(25)), true)],
+                                    ..Rg::default()
+                                },
+                            ],
+                            true,
+                            &["id"],
+                        ),
+                    ])),
+                )),
+            )),
+        ),
+    ];
+    for op in &cases {
+        assert_eq!(route(&store, op), "general", "{}", plan(&store, op).0);
+        check(&store, &rows, op);
     }
 }
 
