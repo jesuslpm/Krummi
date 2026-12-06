@@ -456,6 +456,31 @@ impl Keys {
         }
     }
 
+    /// The bytes of the values of `row`, of a result with `columns`, that [`keep`](Self::keep) reads, by their lengths
+    /// alone: what a run admits before it builds anything from them (CS8).
+    fn admitted(&self, row: &Row<'_, '_>, columns: &[ResultColumn], role: Role) -> u64 {
+        let length = |at: usize| match row.value(at).expect("a value per column") {
+            Value::String(s) => s.len(),
+            Value::Bytes(b) | Value::Vector(b) => b.len(),
+            Value::Json(j) => j.as_bytes().len(),
+            _ => 0,
+        } as u64;
+        let all = || (0..columns.len()).map(length).sum::<u64>();
+        let reads = match role {
+            // Its equality key over its first `width` columns, and its sort keys.
+            Role::Reference => {
+                let width = self.width.min(columns.len());
+                (0..width)
+                    .chain(self.sort.iter().copied())
+                    .map(length)
+                    .sum()
+            }
+            // Its equality key and its written form, each over every column.
+            _ => all().saturating_mul(2),
+        };
+        (size_of::<Kept>() as u64).saturating_add(reads)
+    }
+
     /// What a run keeps of `row`, of a result with `columns`: its equality key over the result's columns and, for R,
     /// its sort keys, or for Q and C, its written form.
     fn keep(&self, row: &Row<'_, '_>, columns: &[ResultColumn], role: Role) -> Kept {
@@ -608,7 +633,12 @@ fn run(
     let read = loop {
         match cursor.next() {
             Ok(Some(row)) => {
+                // The row's values are admitted by their lengths before they are copied or written (CS8); then what
+                // was kept counts in their place.
+                let admitted = keys.admitted(&row, &columns, role);
+                budget.take(admitted)?;
                 let kept = keys.keep(&row, &columns, role);
+                budget.give(admitted);
                 budget.take(kept.bytes())?;
                 rows.push(kept);
             }

@@ -4,9 +4,9 @@
 //! its nodes and parameters are counted on the JSON tree that the checked size bounds; an `in` list is checked before
 //! it is copied; an execution's memory, spill and rows examined fail at their budget, not at the table's size; and a
 //! sort admits a row, from a table or a covering index, before it copies any of its values.
-//! The points of a plan's scan are counted before anything is reserved for them, and a `top_k` reserves nothing in
-//! proportion to its `k` (PE8 of the plans and explain PRD). One test, in a binary of its own, so that no other test
-//! allocates meanwhile.
+//! The points of a plan's scan are counted before anything is reserved for them, a `top_k` reserves nothing in
+//! proportion to its `k` (PE8 of the plans and explain PRD), and a comparison admits a row before it copies it (PE16).
+//! One test, in a binary of its own, so that no other test allocates meanwhile.
 
 mod support;
 
@@ -369,4 +369,44 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
     });
     assert_eq!(rows, 5);
     assert!(counted.peak < 256 << 10, "top_k: {counted:?}");
+    drop(read);
+
+    // Code review R2 (PE16): a comparison admits a row's size, from its values' lengths, before it copies or writes the
+    // row; with a 4 MiB value and a budget of 64 KiB it fails without allocating in proportion to the value.
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("pad", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    let pad = "x".repeat(4 * MIB);
+    write
+        .insert_row(&table, &[("id", Value::I64(1)), ("pad", s(&pad))])
+        .unwrap();
+    write.commit().unwrap();
+    drop(pad);
+    let read = store.read().unwrap();
+    let all = r#"{"krummi":"execution/1","statement":{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}},"args":[]}"#;
+    let limited = all.replace(
+        r#""args":[]"#,
+        r#""args":[],"limits":{"memory_bytes":"65536"}"#,
+    );
+    let (result, counted) =
+        ALLOCATOR.count(|| krummi_query::compare(&read, all, &limited, &ExecuteOptions::default()));
+    let error = result.expect_err("the budget fails");
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        error.query().unwrap().found,
+        Some(krummi::Detail::text("memory_bytes"))
+    );
+    assert!(
+        counted.peak < MIB && counted.largest < MIB,
+        "comparison: {counted:?}"
+    );
 }
