@@ -2095,7 +2095,7 @@ fn ac_pe5_a_prepared_plan_against_the_invalidation_table() {
 
 /// Code review R1 (PE4, CU16): the memory of a sort's rows belongs to them, so an input of a `key_union` that ends and
 /// is dropped gives its sort's memory back before the next input is read: the union fits the budget its widest input
-/// needs, not the sum of them all.
+/// needs, not the sum of them all. Also for a `top_k`, whose last cut gives back the rows past its `k` (review round 2).
 #[test]
 fn pe4_a_dropped_input_gives_back_the_memory_of_its_sort() {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
@@ -2113,12 +2113,12 @@ fn pe4_a_dropped_input_gives_back_the_memory_of_its_sort() {
         r#"{{"op":"filter","predicate":{{"op":"lt","col":"id","value":{{"param":0}}}},"input":{{"op":"sort","keys":[{{"col":"id"}}],"input":{scan}}}}}"#
     );
     let union = format!(r#"{{"op":"key_union","inputs":[{sorted_empty},{scan}]}}"#);
-    let run = |root: &str, memory: u64| {
-        let doc = plan_doc(&store, &["id"], &[], r#"[{"type":"i64"}]"#, root);
+    let run_with = |root: &str, params: &str, values: &str, memory: u64| {
+        let doc = plan_doc(&store, &["id"], &[], params, root);
         let read = store.read().unwrap();
         let statement = krummi_query::prepare(&read, &doc).unwrap();
         let mut args = statement.args();
-        args.set(0, Value::I64(0)).unwrap();
+        krummi_query::set_args(&mut args, values).unwrap();
         let options = ExecuteOptions {
             limits: ExecutionLimits {
                 memory_bytes: Some(memory),
@@ -2136,7 +2136,19 @@ fn pe4_a_dropped_input_gives_back_the_memory_of_its_sort() {
             }
         }
     };
+    let run = |root: &str, memory: u64| run_with(root, r#"[{"type":"i64"}]"#, r#"["0"]"#, memory);
     // Each input alone fits; so does the union, whose first input ends before the second is read.
     assert_eq!(run(&sorted_empty, 40_000), Ok(0));
+    assert_eq!(run(&union, 40_000), Ok(100));
+    // A top_k of 60 of the 100 rows: its last cut drops 40 of them, whose memory goes back with the cut.
+    let top_k_empty = format!(
+        r#"{{"op":"filter","predicate":{{"op":"lt","col":"id","value":{{"param":1}}}},"input":{{"op":"top_k","keys":[{{"col":"id"}}],"k":{{"param":0}},"input":{scan}}}}}"#
+    );
+    let union = format!(r#"{{"op":"key_union","inputs":[{top_k_empty},{scan}]}}"#);
+    let run = |root: &str, memory: u64| {
+        let params = r#"[{"type":"u64"},{"type":"i64"}]"#;
+        run_with(root, params, r#"["60","0"]"#, memory)
+    };
+    assert_eq!(run(&top_k_empty, 32_000), Ok(0));
     assert_eq!(run(&union, 40_000), Ok(100));
 }

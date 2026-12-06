@@ -173,9 +173,7 @@ impl<'t> Sorter<'t> {
         if let Ok(keep) = usize::try_from(self.keep)
             && keep <= self.rows.len() / 2
         {
-            let before = self.memory;
             self.cut(keep, control)?;
-            control.release_at((before - self.memory) as u64, &self.path);
         }
         Ok(())
     }
@@ -214,11 +212,14 @@ impl<'t> Sorter<'t> {
         Ok((key_len, ROW_OVERHEAD + SCRATCH_SLOT + key_len + values))
     }
 
-    /// Sorts the rows and keeps the first `keep`.
+    /// Sorts the rows and keeps the first `keep`, giving back the memory of those it drops: every cut, also the last
+    /// one before the rows are given, so that no dropped row stays counted.
     fn cut(&mut self, keep: usize, control: &mut Control) -> Result<()> {
         sort_kept(&mut self.rows, control)?;
         self.rows.truncate(keep);
+        let before = self.memory;
         self.memory = self.rows.iter().map(|kept| kept.cost).sum();
+        control.release_at((before - self.memory) as u64, &self.path);
         Ok(())
     }
 
@@ -245,9 +246,7 @@ impl<'t> Sorter<'t> {
 
     fn write_run(&mut self, columns: &Columns, control: &mut Control) -> Result<()> {
         let keep = usize::try_from(self.keep).unwrap_or(usize::MAX);
-        let before = self.memory;
         self.cut(keep.min(self.rows.len()), control)?;
-        control.release_at((before - self.memory) as u64, &self.path);
         let folder = self
             .spill
             .as_ref()
