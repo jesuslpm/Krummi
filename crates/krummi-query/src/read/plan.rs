@@ -33,8 +33,16 @@ impl StatementDoc {
     /// with `base` as the prefix of its errors gives them the paths of the document sent (CU19), while its record and
     /// its explanation name its operators by their pointers in the statement (PE11, PE21).
     pub(crate) fn relative_to(&mut self, base: &str) {
+        // The reader gave every place of the statement a path under `base`: one that is not, or one the visitor missed,
+        // would keep its prefix and double it in an error.
         let mut rebase = |at: &mut Place| {
-            if let Some(rest) = at.path.strip_prefix(base) {
+            let rest = at.path.strip_prefix(base);
+            debug_assert!(
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
+                "a place outside {base}: {}",
+                at.path
+            );
+            if let Some(rest) = rest.filter(|rest| rest.is_empty() || rest.starts_with('/')) {
                 at.path = rest.into();
             }
         };

@@ -256,6 +256,8 @@ fn mutate_text(rng: &mut Rng, text: &mut String, words: &Vocabulary) {
         }
         _ => {
             if let Some(i) = bytes.windows(4).position(|w| w == b"\"op\"") {
+                // The first operation of a vocabulary is the one written twice: `scan` for queries, which keeps the
+                // query fuzz's sequence as it was before plans.
                 let repeated = format!("\"op\":\"{}\",", words.ops[0]);
                 bytes.splice(i..i, repeated.into_bytes());
             }
@@ -342,8 +344,8 @@ fn fuzz(seeds: &[(&Store, String)], words: &Vocabulary) -> usize {
         ..ExecuteOptions::default()
     };
     for case in 0..CASES {
-        let at = rng.below(seeds.len());
-        let mut doc: Json = serde_json::from_str(&seeds[at].1).unwrap();
+        let seed = rng.below(seeds.len());
+        let mut doc: Json = serde_json::from_str(&seeds[seed].1).unwrap();
         for _ in 0..1 + rng.below(3) {
             mutate(&mut rng, &mut doc, words);
         }
@@ -351,7 +353,7 @@ fn fuzz(seeds: &[(&Store, String)], words: &Vocabulary) -> usize {
         if rng.below(4) == 0 {
             mutate_text(&mut rng, &mut text, words);
         }
-        let read = &reads[at];
+        let read = &reads[seed];
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute(read, &text, &options)
         }));

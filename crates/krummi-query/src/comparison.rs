@@ -696,7 +696,7 @@ impl Reference<'_> {
         Ok(difference)
     }
 
-    /// The walk of [`difference`](Self::difference) over rows as many as the window's.
+    /// The walk of [`difference`](Self::difference) over every row of R, not only those of its window.
     fn walk(&self, found: &Ran) -> Option<Difference> {
         let rows = self.ran.rows.len();
         let mut groups = Vec::with_capacity(rows);

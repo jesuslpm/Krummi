@@ -339,6 +339,7 @@ fn ac_pe17_the_json_schemas_of_plans_and_executions_validate_the_reference_docum
     let single = r#"{"krummi":"plan/1","refs":[],"params":[],"root":{"op":"key_union","inputs":[{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":[]}]}}"#;
     assert!(!valid(&plan, &serde_json::from_str(single).unwrap()));
     // More plans the grammar rejects: two tables in `refs` (one in 17.2), and operators without a member they need.
+    // PLANS[5] is a key_lookup over an index_scan, PLANS[12] a top_k.
     let lookup = &support::documents::PLANS[5];
     let lookup_plan = lookup.plan(&store);
     let top_k = support::documents::PLANS[12].plan(&store);

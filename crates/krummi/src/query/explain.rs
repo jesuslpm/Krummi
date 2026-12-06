@@ -266,9 +266,10 @@ fn blind_choice(
         let read = (estimates.iter())
             .find(|e| e.path == access.path)
             .map_or(f64::INFINITY, |e| e.cost);
-        // Without values an interval is estimated at its upper bound (PE12), the rows it bounds, and its start costs one
-        // seek: a candidate that bounds its read never reads more than that bound, so it wins the tie with the full
-        // scan, which reads all of it.
+        // Without values an interval is estimated at its upper bound (PE12), the rows it bounds, plus the seek that starts
+        // it (`LOOKUP`). Its rows are at most that bound and the full scan reads all of them, so the rank leaves one seek
+        // out of every candidate but the full scan: a bounded candidate within one seek of the full scan, or tied with
+        // it, takes its place. A candidate that also fetches rows or reads more intervals still pays for them.
         let cost = total_cost(read, None, sorted, candidate.ordered);
         let rank = if at == full_scan { cost } else { cost - LOOKUP };
         let better =

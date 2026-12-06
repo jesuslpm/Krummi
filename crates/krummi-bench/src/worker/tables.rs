@@ -20,9 +20,10 @@
 //! prepared once when the store opens, outside the measured time, and each measured operation sets its values,
 //! executes it and reads every row of its cursor by batches, in one read transaction for the whole repetition as its
 //! reference, with the same checksums. Queries use no projection (CU13), so the projection hook does not apply to them.
-//! `KRUMMI_BENCH_STATEMENT=plan` prepares instead the plan statement that explaining each query with values of its load
-//! writes ([`EXPLAINED_COUNT`]), a measuring hook outside the benchmark's interface for AC-PE16 of
-//! queries-plans-explain.prd.md: the explained plan, executed in the query's place, against its query.
+//! `KRUMMI_BENCH_STATEMENT=plan` is a measuring hook outside the benchmark's interface, for AC-PE16 of
+//! queries-plans-explain.prd.md. Each query is explained once with values like those of its load
+//! ([`EXPLAINED_COUNT`]), and the plan of that explanation is prepared and executed in the query's place, so it can be
+//! measured against its query.
 //!
 //! `KRUMMI_BENCH_ESTIMATES` adds statistics estimates to W23 and W28 for the measurements of ST15 of
 //! tables-statistics.prd.md, a measuring hook outside the benchmark's interface that writes only to stderr:
@@ -537,8 +538,9 @@ pub fn prepare(store: &krummi::Store, document: &str) -> Result<QueryStatement> 
 /// it reads (without values a range is an upper bound and the limit unknown, PE12).
 pub const EXPLAINED_COUNT: u64 = 100;
 
-/// `document` prepared in a read of its own, with its columns; with `plan`, the plan statement that explaining it with
-/// values of its load writes: the smallest `ulid`, the first `ts` and [`EXPLAINED_COUNT`].
+/// `document` prepared in a read of its own, with its columns. With `plan`, the query is explained with values like
+/// those of its load (the smallest `ulid`, the first `ts` and [`EXPLAINED_COUNT`]), and the plan of the explanation is
+/// prepared instead.
 pub fn prepare_as(store: &krummi::Store, document: &str, plan: bool) -> Result<QueryStatement> {
     let tx = store.read().map_err(cause)?;
     let mut statement = krummi_query::prepare(&tx, document).map_err(cause)?;
