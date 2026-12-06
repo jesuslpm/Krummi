@@ -314,6 +314,11 @@ fn ac_pe14_writes_count_when_they_commit() {
         delta(&middle.primary_key, &after.primary_key),
         tree(0, 0, 0, 3)
     );
+    // R3-bulk-load-index-entries-unasserted of T4's review: each loaded row writes its entry in the index too.
+    assert_eq!(
+        delta(middle.index("ix_k").unwrap(), after.index("ix_k").unwrap()),
+        tree(0, 0, 0, 3)
+    );
 
     // Four threads read 25 keys each, at once.
     let middle = usage(&store);
@@ -392,8 +397,8 @@ fn ac_pe14_krummis_own_reads_do_not_count_and_a_deleted_index_is_gone() {
     assert_eq!(renamed.primary_key, c.primary_key);
 }
 
-/// AC-PE14 (PE19, PE23): a counter set near its maximum by the test hook stays at `u64::MAX`; reopening the store
-/// starts every counter at zero, in a store on disk and, by construction, in a temporary one.
+/// AC-PE14 (PE19, PE23): counters the test hook sets at or one below `u64::MAX` stay at `u64::MAX` after more reads and
+/// writes; reopening a store on disk starts every counter at zero.
 #[test]
 fn ac_pe14_a_counter_saturates_and_reopening_starts_at_zero() {
     let folder = tempfile::tempdir().unwrap();
@@ -417,6 +422,8 @@ fn ac_pe14_a_counter_saturates_and_reopening_starts_at_zero() {
     assert_eq!(after.primary_key.seeks, u64::MAX);
     assert_eq!(after.index("ix_k").unwrap().entries_written, u64::MAX);
     assert_eq!(after.rows.deleted, u64::MAX);
+    // Absolute, not a difference: the store's earlier operations were all writes, which read nothing that counts, and
+    // the deletes' reads of their rows to remove their index entries are Krummi's own; only the three keys count.
     assert_eq!(after.primary_key.entries_read, 3);
     drop(store);
     let store = Store::open(folder.path(), &StoreOptions::default()).unwrap();
@@ -465,4 +472,108 @@ fn pe21_each_transaction_has_an_identity_of_its_own() {
     let write = store.write().unwrap();
     assert!(![a.id(), b.id()].contains(&write.id()));
     assert_eq!(QueryTx::transaction_id(&write), write.id());
+    // R3-sequential-identity-unasserted of T4's review: transactions one after another, none open at once, have
+    // identities of their own too.
+    let mut ids = vec![a.id(), b.id(), write.id()];
+    drop((a, b, write));
+    for _ in 0..3 {
+        ids.push(store.read().unwrap().id());
+        ids.push(store.write().unwrap().id());
+    }
+    let distinct: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+}
+
+/// R3-upsert-update-path-untested of T4's review (PE18): an insert or update that finds its row counts it as updated,
+/// with the entries it changes, once it commits; one that leaves the row as it was writes no entry.
+#[test]
+fn ac_pe14_an_upsert_that_finds_its_row_counts_an_update() {
+    let store = store(None);
+    let before = usage(&store);
+    let mut write = store.write().unwrap();
+    let table = write.open_table("c").unwrap();
+    // Row 4's k changes from 1 to 2: its row changes and its index entry moves.
+    let changed = [("id", Value::I64(4)), ("k", Value::I32(2)), ("s", s("s0"))];
+    assert_eq!(
+        write.upsert_row(&table, &changed).unwrap(),
+        krummi::Upserted::Updated
+    );
+    assert_eq!(
+        write.upsert_row(&table, &row(5)).unwrap(),
+        krummi::Upserted::Updated
+    );
+    write.commit().unwrap();
+    let after = usage(&store);
+    assert_eq!(
+        rows_delta(&before.rows, &after.rows),
+        RowUsage {
+            updated: 2,
+            ..RowUsage::default()
+        }
+    );
+    assert_eq!(
+        delta(&before.primary_key, &after.primary_key),
+        tree(0, 0, 0, 1)
+    );
+    assert_eq!(
+        delta(before.index("ix_k").unwrap(), after.index("ix_k").unwrap()),
+        tree(0, 0, 0, 2)
+    );
+}
+
+/// R3-doc-claims-unpinned of T4's review (PE18): a vector index has no counters, and a search of the nearest
+/// neighbours, through the index or exact, counts nothing.
+#[test]
+fn ac_pe14_vector_indexes_and_their_searches_count_nothing() {
+    use krummi::table::value::{VectorElement, VectorType};
+    use krummi::{Nearest, VectorIndexDefinition, VectorMetric};
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let ty = VectorType {
+        element: VectorElement::F32,
+        dimension: 2,
+        cosine: false,
+    };
+    let vector = |x: f32| {
+        Value::Vector(
+            [x, 0.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into(),
+        )
+    };
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::Vector(ty)),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("v", TableMode::CreateNew(&schema))
+        .unwrap();
+    let definition = VectorIndexDefinition::new("near", "v", VectorMetric::L2);
+    write
+        .create_vector_index(&table, &definition, IndexMode::CreateNew)
+        .unwrap();
+    for id in 0..20 {
+        let row = [("id", Value::I64(id)), ("v", vector(id as f32))];
+        write.insert_row(&table, &row).unwrap();
+    }
+    write.commit().unwrap();
+    let before = store.usage().unwrap().table("v").unwrap().clone();
+    assert!(before.indexes.is_empty(), "{before:?}");
+    let read = store.read().unwrap();
+    let table = read.open_table("v").unwrap();
+    let query = Nearest::new(vector(3.2), 3);
+    assert_eq!(read.nearest(&table, "near", &query).unwrap().rows.len(), 3);
+    assert_eq!(
+        read.nearest_exact(&table, "v", VectorMetric::L2, &query)
+            .unwrap()
+            .rows
+            .len(),
+        3
+    );
+    assert_eq!(store.usage().unwrap().table("v").unwrap(), &before);
 }

@@ -29,7 +29,7 @@ use super::schema::{
     Change, Column, Different, Invalid, MAX_COLUMN_NAME, Schema, TableSchema, TableStats,
     check_new, identity_key, schema_names, stored_identities, version_key,
 };
-use super::usage::{Counters, DELETED, Pending, TableCounters};
+use super::usage::{Counters, Pending, Rows, TableCounters, Tree};
 use super::value::ColumnType;
 use super::vector_index::VectorRoots;
 use crate::{Folder, ReadTransaction, Store, WriteTransaction};
@@ -60,7 +60,7 @@ pub struct ReadTable<'s> {
     /// Its usage counters, and those of its indexes in the order of [`TableSchema::indexes`] (PE18 of the plans and
     /// explain PRD).
     pub(super) counters: Arc<TableCounters>,
-    pub(super) index_counters: Vec<Arc<Counters>>,
+    pub(super) index_counters: Vec<Arc<Counters<Tree>>>,
     _store: PhantomData<&'s Store>,
 }
 
@@ -532,6 +532,11 @@ impl<'s> WriteTransaction<'s> {
         Ok(self.live_table(table)?.schema.clone())
     }
 
+    /// The state of the table of `table`, a live handle of this transaction.
+    pub(super) fn joined_state(&mut self, table: &WriteTable<'_>) -> &mut TableState {
+        (self.tables.get_mut().get_mut(table.id)).expect("a live handle")
+    }
+
     /// Makes `root` the root of the statistics tree of `table`, which the commit then writes.
     pub(super) fn set_stats_root(&mut self, table: &WriteTable<'_>, root: u64) {
         let state = self
@@ -895,7 +900,7 @@ impl<'s> WriteTransaction<'s> {
         // Its rows count as deleted, with their entries in its primary key and in each index (PE18 of the plans and
         // explain PRD).
         let rows = state.count;
-        state.pending.rows[DELETED] += rows;
+        state.pending.rows(Rows::Deleted, rows);
         state.pending.primary += rows;
         for index in state.schema.indexes() {
             state.pending.index(index.id, rows);

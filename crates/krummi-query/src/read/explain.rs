@@ -13,8 +13,12 @@ use crate::json::{Json, Node};
 use crate::values;
 use crate::version::Kind;
 
-/// The members of an entry of `nodes`, those of an execution last.
-const NODE: &[&str] = &[
+/// The members of an entry of `nodes` of an explanation without execution: its operator and its estimate.
+const NODE_ESTIMATED: &[&str] = &["node", "est_rows", "confidence", "cost"];
+
+/// The members of an entry of `nodes` of an explanation with execution: those of [`NODE_ESTIMATED`], then what the
+/// operator did.
+const NODE_EXECUTED: &[&str] = &[
     "node",
     "est_rows",
     "confidence",
@@ -178,7 +182,11 @@ impl Reader<'_> {
 
     /// An entry of `nodes` with exactly its members: with those of an execution when the explanation was `executed`.
     fn entry(&mut self, node: &Node, path: &str, executed: bool) -> Option<NodeDiagnostics> {
-        let members = if executed { NODE } else { &NODE[..4] };
+        let members = if executed {
+            NODE_EXECUTED
+        } else {
+            NODE_ESTIMATED
+        };
         let m = self.object(node, path, members, members)?;
         let pointer = m.get("node").and_then(|n| self.string(n, &m.at("node")));
         let est_rows = m

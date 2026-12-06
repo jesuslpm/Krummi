@@ -7,24 +7,56 @@
 //! threads that read the same table at once do not contend for one cache line: a read adds to the shard of its thread,
 //! and reading a counter sums the shards.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// How many shards a counter has.
 const SHARDS: usize = 16;
 
-/// The counters of a tree: its seeks, its scans, the entries it read and those it wrote.
-pub(crate) const SEEKS: usize = 0;
-pub(crate) const SCANS: usize = 1;
-pub(crate) const READ: usize = 2;
-pub(crate) const WRITTEN: usize = 3;
+/// One of the four counters of a tree: its seeks, its scans, the entries it read and those it wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tree {
+    Seeks,
+    Scans,
+    Read,
+    Written,
+}
 
-/// The counters of a table's rows: inserted, updated, deleted and loaded in bulk.
-pub(crate) const INSERTED: usize = 0;
-pub(crate) const UPDATED: usize = 1;
-pub(crate) const DELETED: usize = 2;
-pub(crate) const BULK_LOADED: usize = 3;
+/// One of the four counters of a table's rows: inserted, updated, deleted and loaded in bulk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rows {
+    Inserted,
+    Updated,
+    Deleted,
+    BulkLoaded,
+}
+
+/// The four counters of a kind, [`Tree`] or [`Rows`], each at its position in a group of four.
+pub(crate) trait Counter: Copy {
+    const ALL: [Self; 4];
+    fn at(self) -> usize;
+}
+
+impl Counter for Tree {
+    const ALL: [Tree; 4] = [Tree::Seeks, Tree::Scans, Tree::Read, Tree::Written];
+    fn at(self) -> usize {
+        self as usize
+    }
+}
+
+impl Counter for Rows {
+    const ALL: [Rows; 4] = [
+        Rows::Inserted,
+        Rows::Updated,
+        Rows::Deleted,
+        Rows::BulkLoaded,
+    ];
+    fn at(self) -> usize {
+        self as usize
+    }
+}
 
 /// The shard of this thread's reads and writes.
 fn shard() -> usize {
@@ -40,88 +72,151 @@ fn shard() -> usize {
 #[derive(Default)]
 struct Shard([AtomicU64; 4]);
 
-/// Four counters, each a sum of its shards over a base that the test hook sets (PE23).
-#[derive(Default)]
-pub(crate) struct Counters {
+/// The four counters of the kind `K`, each a sum of its shards over a base that the test hook sets (PE23).
+pub(crate) struct Counters<K> {
     base: [AtomicU64; 4],
     shards: [Shard; SHARDS],
+    kind: PhantomData<K>,
 }
 
-impl Counters {
-    /// Adds `n` to the counter `which`. A shard grows by one per entry read at most, so it never wraps: the sum does
-    /// the saturation.
+impl<K> Default for Counters<K> {
+    fn default() -> Self {
+        Counters {
+            base: Default::default(),
+            shards: Default::default(),
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<K: Counter> Counters<K> {
+    /// Adds `n` to the counter `which`. A shard would wrap only past `u64::MAX` events of one process, which it cannot
+    /// reach; the base the test hook sets can be near the maximum, so the sum over the base and the shards saturates.
     #[inline]
-    pub(crate) fn add(&self, which: usize, n: u64) {
-        self.shards[shard()].0[which].fetch_add(n, Ordering::Relaxed);
+    pub(crate) fn add(&self, which: K, n: u64) {
+        self.shards[shard()].0[which.at()].fetch_add(n, Ordering::Relaxed);
     }
 
-    /// The four counters, each saturating at `u64::MAX`.
+    /// The four counters, in the order of [`Counter::ALL`], each saturating at `u64::MAX`.
     pub(crate) fn get(&self) -> [u64; 4] {
-        std::array::from_fn(|which| {
+        K::ALL.map(|which| {
             (self.shards.iter())
-                .map(|s| s.0[which].load(Ordering::Relaxed))
+                .map(|s| s.0[which.at()].load(Ordering::Relaxed))
                 .fold(
-                    self.base[which].load(Ordering::Relaxed),
+                    self.base[which.at()].load(Ordering::Relaxed),
                     u64::saturating_add,
                 )
         })
     }
 
     /// The test hook of PE23: the counter `which` becomes `value`.
-    fn set(&self, which: usize, value: u64) {
+    fn set(&self, which: K, value: u64) {
         for shard in &self.shards {
-            shard.0[which].store(0, Ordering::Relaxed);
+            shard.0[which.at()].store(0, Ordering::Relaxed);
         }
-        self.base[which].store(value, Ordering::Relaxed);
+        self.base[which.at()].store(value, Ordering::Relaxed);
     }
 }
 
 /// The counters of a table: of its rows, of its primary key and of each of its indexes by its identity.
 #[derive(Default)]
 pub(crate) struct TableCounters {
-    pub rows: Counters,
-    pub primary: Arc<Counters>,
-    indexes: Mutex<HashMap<u64, Arc<Counters>>>,
+    pub rows: Counters<Rows>,
+    pub primary: Arc<Counters<Tree>>,
+    indexes: Mutex<Kept<Counters<Tree>>>,
 }
 
 impl TableCounters {
-    /// The counters of the index `id`, created at zero on its first use.
-    pub(crate) fn index(&self, id: u64) -> Arc<Counters> {
-        let mut indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(indexes.entry(id).or_default())
+    /// The counters of the index `id`, created at zero on its first use; detached from the table's, and so never read,
+    /// for an index a commit removed, which a read whose snapshot is older than that commit still sees.
+    pub(crate) fn index(&self, id: u64) -> Arc<Counters<Tree>> {
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+    }
+
+    /// The counters of the index `id`, if the table keeps some.
+    fn existing_index(&self, id: u64) -> Option<Arc<Counters<Tree>>> {
+        let indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        indexes.live.get(&id).cloned()
+    }
+
+    #[cfg(test)]
+    fn has_index(&self, id: u64) -> bool {
+        self.existing_index(id).is_some()
+    }
+}
+
+/// Counters by identity: those of the tables or indexes alive, and the identities a commit retired. Identities are
+/// random and never come back (P12), so a retired one is gone for good.
+struct Kept<T> {
+    live: HashMap<u64, Arc<T>>,
+    retired: HashSet<u64>,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Kept {
+            live: HashMap::new(),
+            retired: HashSet::new(),
+        }
+    }
+}
+
+impl<T: Default> Kept<T> {
+    /// The counters of `id`, created at zero on its first use; for a retired `id`, counters of its own that nothing
+    /// keeps, so that a read whose snapshot still sees it does not bring its counters back.
+    fn get(&mut self, id: u64) -> Arc<T> {
+        if self.retired.contains(&id) {
+            return Arc::default();
+        }
+        Arc::clone(self.live.entry(id).or_default())
+    }
+
+    /// Forgets the counters of `id` for good.
+    fn retire(&mut self, id: u64) {
+        self.live.remove(&id);
+        self.retired.insert(id);
     }
 }
 
 /// The counters of a store's tables, by their identities.
 #[derive(Default)]
 pub(crate) struct Usage {
-    tables: Mutex<HashMap<u64, Arc<TableCounters>>>,
+    tables: Mutex<Kept<TableCounters>>,
 }
 
 impl Usage {
     /// The counters of the table `id`, created at zero on its first use.
     pub(crate) fn table(&self, id: u64) -> Arc<TableCounters> {
-        let mut tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(tables.entry(id).or_default())
+        self.tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
     }
 
     /// The counters of the table `id`, if it has any.
     fn existing(&self, id: u64) -> Option<Arc<TableCounters>> {
         let tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
-        tables.get(&id).cloned()
+        tables.live.get(&id).cloned()
     }
 
-    /// Forgets the counters of the tables and indexes a commit deleted: `tables` with `u64::MAX` for a deletion (as
-    /// [`Retired`](super::Retired) has them), `indexes` by their table.
+    /// Forgets the counters of the tables and indexes a commit deleted, for good: `tables` with `u64::MAX` for a
+    /// deletion (as [`Retired`](super::Retired) has them), `indexes` by their table. Each keeps its identity, 8 bytes,
+    /// until the store closes, so that a read whose snapshot is older than the commit, which still sees it, counts
+    /// apart and never brings its counters back.
     pub(crate) fn retire(&self, tables: &[(u64, u64)], indexes: &[(u64, u64)]) {
         let mut all = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
         for (table, _) in tables.iter().filter(|(_, floor)| *floor == u64::MAX) {
-            all.remove(table);
+            all.retire(*table);
         }
         for (table, index) in indexes {
-            if let Some(counters) = all.get(table) {
+            // The index of a table that lives on, which may have no counters yet: they keep the index retired.
+            if !all.retired.contains(table) {
+                let counters = all.get(*table);
                 let mut indexes = (counters.indexes.lock()).unwrap_or_else(PoisonError::into_inner);
-                indexes.remove(index);
+                indexes.retire(*index);
             }
         }
     }
@@ -130,8 +225,8 @@ impl Usage {
 /// What a write transaction wrote to a table, which counts once it commits.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Pending {
-    /// Inserted, updated, deleted and loaded in bulk, as [`INSERTED`] and the others.
-    pub rows: [u64; 4],
+    /// Inserted, updated, deleted and loaded in bulk, at the positions of [`Rows`].
+    rows: [u64; 4],
     /// The entries written in its primary key.
     pub primary: u64,
     /// The entries written in each of its indexes, by its identity.
@@ -139,6 +234,11 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    /// Counts `n` rows of the counter `which`, which wrote no entry.
+    pub(crate) fn rows(&mut self, which: Rows, n: u64) {
+        self.rows[which.at()] += n;
+    }
+
     /// Counts `n` entries written in the index `id`.
     pub(crate) fn index(&mut self, id: u64, n: u64) {
         match self.indexes.iter_mut().find(|(i, _)| *i == id) {
@@ -149,22 +249,22 @@ impl Pending {
 
     /// Adds it to `counters`, as its transaction commits.
     pub(crate) fn apply(&self, counters: &TableCounters) {
-        for (which, n) in self.rows.iter().enumerate().filter(|(_, n)| **n > 0) {
-            counters.rows.add(which, *n);
+        for (which, n) in Rows::ALL.into_iter().zip(self.rows).filter(|(_, n)| *n > 0) {
+            counters.rows.add(which, n);
         }
         if self.primary > 0 {
-            counters.primary.add(WRITTEN, self.primary);
+            counters.primary.add(Tree::Written, self.primary);
         }
         for (id, n) in &self.indexes {
-            counters.index(*id).add(WRITTEN, *n);
+            counters.index(*id).add(Tree::Written, *n);
         }
     }
 }
 
 /// What a read counts in a tree: a seek, when it starts at a key, or a scan, when it starts at an end of the tree.
 #[inline]
-pub(crate) fn start(counters: &Counters, at_key: bool) {
-    counters.add(if at_key { SEEKS } else { SCANS }, 1);
+pub(crate) fn start(counters: &Counters<Tree>, at_key: bool) {
+    counters.add(if at_key { Tree::Seeks } else { Tree::Scans }, 1);
 }
 
 /// The usage counters of a store (PE19 of the plans and explain PRD): a copy of them all, taken by
@@ -239,7 +339,7 @@ pub struct TreeUsage {
 }
 
 impl TreeUsage {
-    fn of(counters: &Counters) -> TreeUsage {
+    fn of(counters: &Counters<Tree>) -> TreeUsage {
         let [seeks, scans, entries_read, entries_written] = counters.get();
         TreeUsage {
             seeks,
@@ -254,22 +354,15 @@ impl Usage {
     /// The counters of the table `id` named `name`, whose indexes of 7.2 are `indexes` by name and identity.
     pub(crate) fn of(&self, name: &str, id: u64, indexes: &[(&str, u64)]) -> TableUsage {
         let counters = self.existing(id);
-        let zero = Counters::default();
         let [inserted, updated, deleted, bulk_loaded] =
-            counters.as_ref().map_or(zero.get(), |c| c.rows.get());
+            counters.as_ref().map_or([0; 4], |c| c.rows.get());
         let mut indexes: Vec<IndexUsage> = (indexes.iter())
             .map(|(name, index)| IndexUsage {
                 name: (*name).to_owned(),
                 id: *index,
-                usage: match &counters {
-                    Some(c) => {
-                        let found = (c.indexes.lock().unwrap_or_else(PoisonError::into_inner))
-                            .get(index)
-                            .cloned();
-                        found.map_or_else(TreeUsage::default, |c| TreeUsage::of(&c))
-                    }
-                    None => TreeUsage::default(),
-                },
+                usage: (counters.as_ref())
+                    .and_then(|c| c.existing_index(*index))
+                    .map_or_else(TreeUsage::default, |c| TreeUsage::of(&c)),
             })
             .collect();
         indexes.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
@@ -294,21 +387,16 @@ impl Usage {
     /// `entries_written`), becomes `value`. Returns whether `counter` names one.
     pub(crate) fn set(&self, id: u64, index: Option<u64>, counter: &str, value: u64) -> bool {
         let table = self.table(id);
-        let rows = [
-            (INSERTED, "inserted"),
-            (UPDATED, "updated"),
-            (DELETED, "deleted"),
-            (BULK_LOADED, "bulk_loaded"),
-        ];
-        let tree = [
-            (SEEKS, "seeks"),
-            (SCANS, "scans"),
-            (READ, "entries_read"),
-            (WRITTEN, "entries_written"),
-        ];
-        let find =
-            |names: &[(usize, &str)]| names.iter().find(|(_, n)| *n == counter).map(|(w, _)| *w);
-        match (index, find(&rows), find(&tree)) {
+        fn find<K: Counter>(names: [&str; 4], counter: &str) -> Option<K> {
+            (K::ALL.into_iter().zip(names))
+                .find_map(|(which, name)| (name == counter).then_some(which))
+        }
+        let rows = find::<Rows>(["inserted", "updated", "deleted", "bulk_loaded"], counter);
+        let tree = find::<Tree>(
+            ["seeks", "scans", "entries_read", "entries_written"],
+            counter,
+        );
+        match (index, rows, tree) {
             (None, Some(which), _) => table.rows.set(which, value),
             (None, _, Some(which)) => table.primary.set(which, value),
             (Some(index), _, Some(which)) => table.index(index).set(which, value),
@@ -321,8 +409,8 @@ impl Usage {
 /// What a scan of a tree counts as it reads (PE18): the start of each of its ends, a seek or a scan, and each entry it
 /// decodes; through an index, also the seek and the entry of the primary key that each row is read with.
 pub(crate) struct Counted {
-    tree: Arc<Counters>,
-    rows: Option<Arc<Counters>>,
+    tree: Arc<Counters<Tree>>,
+    rows: Option<Arc<Counters<Tree>>>,
     /// Whether each end, the start and the end of the interval, is a key: a bound or an equality on that side.
     at_key: [bool; 2],
     started: [bool; 2],
@@ -332,8 +420,8 @@ impl Counted {
     /// The counting of a scan of the tree of `tree` over the interval of `bounds`, reading its rows through the primary
     /// key of `rows` when it is an index.
     pub(crate) fn new(
-        tree: Arc<Counters>,
-        rows: Option<Arc<Counters>>,
+        tree: Arc<Counters<Tree>>,
+        rows: Option<Arc<Counters<Tree>>>,
         bounds: (std::ops::Bound<&[u8]>, std::ops::Bound<&[u8]>),
     ) -> Counted {
         let bounded = |b: std::ops::Bound<&[u8]>| !matches!(b, std::ops::Bound::Unbounded);
@@ -358,10 +446,10 @@ impl Counted {
     /// An entry decoded, with its row.
     #[inline]
     pub(crate) fn entry(&self) {
-        self.tree.add(READ, 1);
+        self.tree.add(Tree::Read, 1);
         if let Some(rows) = &self.rows {
-            rows.add(SEEKS, 1);
-            rows.add(READ, 1);
+            rows.add(Tree::Seeks, 1);
+            rows.add(Tree::Read, 1);
         }
     }
 }
@@ -409,5 +497,53 @@ impl crate::Store {
             self.shared().usage.set(table.id, index, counter, value),
             "a usage counter"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether `usage` keeps counters for the table `id`.
+    fn kept(usage: &Usage, id: u64) -> bool {
+        usage.existing(id).is_some()
+    }
+
+    /// Whether the counters of the table `table` keep some for its index `index`.
+    fn kept_index(usage: &Usage, table: u64, index: u64) -> bool {
+        (usage.existing(table)).is_some_and(|t| t.has_index(index))
+    }
+
+    #[test]
+    fn a_deleted_table_stays_retired_for_a_reader_that_still_sees_it() {
+        let usage = Usage::default();
+        usage.table(1).index(10);
+        usage.retire(&[(1, u64::MAX)], &[]);
+        assert!(!kept(&usage, 1));
+        // A read whose snapshot is older than the deletion opens the table again.
+        let stale = usage.table(1);
+        stale.index(10).add(Tree::Read, 1);
+        assert!(!kept(&usage, 1));
+        // An emptied table keeps its counters.
+        usage.table(2);
+        usage.retire(&[(2, 7)], &[]);
+        assert!(kept(&usage, 2));
+    }
+
+    #[test]
+    fn a_removed_index_stays_retired_for_a_reader_that_still_sees_it() {
+        let usage = Usage::default();
+        usage.table(1).index(10);
+        usage.retire(&[], &[(1, 10)]);
+        assert!(!kept_index(&usage, 1, 10));
+        usage.table(1).index(10).add(Tree::Read, 1);
+        assert!(!kept_index(&usage, 1, 10));
+        // Also when its table had no counters yet when the index was removed.
+        usage.retire(&[], &[(2, 20)]);
+        usage.table(2).index(20);
+        assert!(!kept_index(&usage, 2, 20));
+        // The other indexes of the table keep theirs.
+        usage.table(2).index(21);
+        assert!(kept_index(&usage, 2, 21));
     }
 }

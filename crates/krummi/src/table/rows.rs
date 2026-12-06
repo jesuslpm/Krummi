@@ -150,7 +150,7 @@ use super::projection::{
 };
 use super::row::{MAX_ROW, Row, RowDamaged, RowLayout, Slot, row_version};
 use super::schema::{Different, TableSchema, decode_defaults, decode_version, version_key};
-use super::usage::{BULK_LOADED, DELETED, INSERTED, READ, SEEKS, UPDATED};
+use super::usage::{Rows, Tree};
 use super::value::{ColumnType, Value, key_text, normalize};
 use crate::ids::{Ulid, Uuid};
 use crate::{Folder, ReadTransaction, WriteTransaction};
@@ -1382,7 +1382,7 @@ impl ReadTransaction<'_> {
             .readers
             .keep(table.history, || Arc::clone(&table.reader))
             .reader;
-        table.counters.primary.add(SEEKS, 1);
+        table.counters.primary.add(Tree::Seeks, 1);
         match krummi_tree::get(&self.inner, table.rows_root, &key)? {
             Some(bytes) => {
                 let row = reader.decode(
@@ -1393,7 +1393,7 @@ impl ReadTransaction<'_> {
                     bytes,
                     false,
                 )?;
-                table.counters.primary.add(READ, 1);
+                table.counters.primary.add(Tree::Read, 1);
                 Ok(Some(row))
             }
             None => Ok(None),
@@ -1415,7 +1415,11 @@ impl WriteTransaction<'_> {
     /// primary key exists, even when the row is identical.
     pub fn insert_row(&mut self, table: &WriteTable<'_>, row: &[(&str, Value<'_>)]) -> Result<()> {
         self.write_row(table, row, Op::Insert)?;
-        let which = if self.bulk { BULK_LOADED } else { INSERTED };
+        let which = if self.bulk {
+            Rows::BulkLoaded
+        } else {
+            Rows::Inserted
+        };
         self.count_rows(table, which, 1);
         Ok(())
     }
@@ -1452,9 +1456,9 @@ impl WriteTransaction<'_> {
     /// Counts the row `written` in the usage counters of `table` (PE18 of the plans and explain PRD).
     fn count_written(&mut self, table: &WriteTable<'_>, written: Written) {
         match written {
-            Written::Inserted => self.count_rows(table, INSERTED, 1),
-            Written::Updated => self.count_rows(table, UPDATED, 1),
-            Written::Unchanged => self.count_rows_unwritten(table, UPDATED, 1),
+            Written::Inserted => self.count_rows(table, Rows::Inserted, 1),
+            Written::Updated => self.count_rows(table, Rows::Updated, 1),
+            Written::Unchanged => self.count_rows_unwritten(table, Rows::Updated, 1),
             Written::NotFound => {}
         }
     }
@@ -1462,24 +1466,15 @@ impl WriteTransaction<'_> {
     /// Counts `rows` rows of the counter `which` (inserted, updated, deleted or loaded in bulk) in the usage counters
     /// of `table`, each with its entry written in the primary key, once the transaction commits (PE18 of the plans and
     /// explain PRD).
-    pub(super) fn count_rows(&mut self, table: &WriteTable<'_>, which: usize, rows: u64) {
-        let state = self
-            .tables
-            .get_mut()
-            .get_mut(table.id)
-            .expect("a live handle");
-        state.pending.rows[which] += rows;
-        state.pending.primary += rows;
+    pub(super) fn count_rows(&mut self, table: &WriteTable<'_>, which: Rows, rows: u64) {
+        let pending = &mut self.joined_state(table).pending;
+        pending.rows(which, rows);
+        pending.primary += rows;
     }
 
     /// Counts `rows` rows of the counter `which` that wrote nothing.
-    fn count_rows_unwritten(&mut self, table: &WriteTable<'_>, which: usize, rows: u64) {
-        let state = self
-            .tables
-            .get_mut()
-            .get_mut(table.id)
-            .expect("a live handle");
-        state.pending.rows[which] += rows;
+    fn count_rows_unwritten(&mut self, table: &WriteTable<'_>, which: Rows, rows: u64) {
+        self.joined_state(table).pending.rows(which, rows);
     }
 
     /// The row of `table` whose primary key is `key`, with this transaction's changes, or `None`, with the failures
@@ -1500,7 +1495,7 @@ impl WriteTransaction<'_> {
             .readers
             .keep(write_key(&state.reader), || Arc::clone(&state.reader))
             .reader;
-        state.counters.primary.add(SEEKS, 1);
+        state.counters.primary.add(Tree::Seeks, 1);
         match krummi_tree::get(&self.inner, state.rows_root, &key)? {
             Some(bytes) => {
                 let row = reader.decode(
@@ -1511,7 +1506,7 @@ impl WriteTransaction<'_> {
                     bytes,
                     false,
                 )?;
-                state.counters.primary.add(READ, 1);
+                state.counters.primary.add(Tree::Read, 1);
                 Ok(Some(row))
             }
             None => Ok(None),
@@ -1546,7 +1541,7 @@ impl WriteTransaction<'_> {
             self.mark_pending(table, indexes, &key, |_| update.count_changed)?;
         }
         if update.count_changed {
-            self.count_rows(table, DELETED, 1);
+            self.count_rows(table, Rows::Deleted, 1);
         }
         Ok(update.count_changed)
     }

@@ -54,13 +54,31 @@ pub(crate) struct NodeEstimate {
     pub cost: f64,
 }
 
-/// The estimate of an operator with its inputs, or of a scan's interval: its rows, how much to trust them, and its
-/// cost.
+/// The estimate of an operator with its inputs: its rows, how much to trust them, and its cost with its inputs'.
 #[derive(Debug, Clone, Copy)]
 struct Estimate {
     rows: f64,
     confidence: Confidence,
     cost: f64,
+}
+
+/// The estimate of one interval of a scan: its rows, how much to trust them, and what starting it costs, before its
+/// rows, which the scan adds at its cost per row.
+#[derive(Debug, Clone, Copy)]
+struct IntervalEstimate {
+    rows: f64,
+    confidence: Confidence,
+    start_cost: f64,
+}
+
+impl IntervalEstimate {
+    fn new(rows: f64, confidence: Confidence, start_cost: f64) -> Self {
+        IntervalEstimate {
+            rows,
+            confidence,
+            start_cost,
+        }
+    }
 }
 
 impl Estimate {
@@ -249,11 +267,10 @@ impl Estimator<'_, '_> {
         let mut total = Estimate::new(0.0, Confidence::Exact, 0.0);
         for (interval, range) in found.iter().zip(&scan.ranges) {
             let unbounded = range.eq.is_empty() && range.lower.is_empty() && range.upper.is_empty();
-            // Each interval's `cost` is what starting it costs, before its rows.
             let one = if self.rows == 0.0 || interval.keyed.is_none() {
-                Estimate::new(0.0, Confidence::Exact, LOOKUP)
+                IntervalEstimate::new(0.0, Confidence::Exact, LOOKUP)
             } else if unbounded {
-                Estimate::new(self.rows, Confidence::Exact, 0.0)
+                IntervalEstimate::new(self.rows, Confidence::Exact, 0.0)
             } else if self.values.is_some() {
                 self.with_values(interval)?
             } else {
@@ -261,7 +278,7 @@ impl Estimator<'_, '_> {
             };
             total.rows += one.rows;
             total.confidence = total.confidence.max(one.confidence);
-            total.cost += one.cost + one.rows * per_row;
+            total.cost += one.start_cost + one.rows * per_row;
         }
         total.rows = total.rows.min(self.rows);
         Ok(total)
@@ -269,14 +286,14 @@ impl Estimator<'_, '_> {
 
     /// The rows of an interval with the values, as the planner estimates a keyed path; and what starting its prefixes
     /// costs.
-    fn with_values(&mut self, interval: &Interval) -> Result<Estimate> {
+    fn with_values(&mut self, interval: &Interval) -> Result<IntervalEstimate> {
         let k = interval.keyed.as_ref().expect("a keyed interval");
         let Some(r) = ranges(k, &self.kinds, &self.scalars, &self.lists, self.max_points) else {
-            return Ok(Estimate::new(0.0, Confidence::Exact, LOOKUP));
+            return Ok(IntervalEstimate::new(0.0, Confidence::Exact, LOOKUP));
         };
         let starts = r.tuples() as f64 * LOOKUP;
         if r.points() {
-            return Ok(Estimate::new(
+            return Ok(IntervalEstimate::new(
                 r.tuples() as f64,
                 Confidence::Estimated,
                 starts,
@@ -291,7 +308,7 @@ impl Estimator<'_, '_> {
             self.rows,
             &mut planning,
         )?;
-        Ok(Estimate::new(n, Confidence::Estimated, starts))
+        Ok(IntervalEstimate::new(n, Confidence::Estimated, starts))
     }
 
     /// The rows of an interval without values (PE12), with what starting it costs.
@@ -300,14 +317,18 @@ impl Estimator<'_, '_> {
         interval: &Interval,
         range: &BoundRange,
         index: Option<usize>,
-    ) -> Result<Estimate> {
+    ) -> Result<IntervalEstimate> {
         let lists = range
             .eq
             .iter()
             .any(|e| matches!(e, BoundEq::Param { list: true, .. }));
         let bounded = !range.lower.is_empty() || !range.upper.is_empty();
         if lists || bounded {
-            return Ok(Estimate::new(self.rows, Confidence::UpperBound, LOOKUP));
+            return Ok(IntervalEstimate::new(
+                self.rows,
+                Confidence::UpperBound,
+                LOOKUP,
+            ));
         }
         let k = interval.keyed.as_ref().expect("a keyed interval");
         let columns = &self.plan.columns;
@@ -321,7 +342,7 @@ impl Estimator<'_, '_> {
             definition.unique && definition.key.len() == 1
         }) && !range.eq.is_empty();
         if params_only && (whole_primary || unique_one) {
-            return Ok(Estimate::new(
+            return Ok(IntervalEstimate::new(
                 1.0_f64.min(self.rows),
                 Confidence::Estimated,
                 LOOKUP,
@@ -346,6 +367,6 @@ impl Estimator<'_, '_> {
             };
             rows = rows.min(n);
         }
-        Ok(Estimate::new(rows, confidence, LOOKUP))
+        Ok(IntervalEstimate::new(rows, confidence, LOOKUP))
     }
 }

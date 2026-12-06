@@ -295,11 +295,7 @@ impl WriteTransaction<'_> {
                 Step::Move { .. } => 2,
             };
             if written > 0 {
-                let state = self
-                    .tables
-                    .get_mut()
-                    .get_mut(table.id)
-                    .expect("a live handle");
+                let state = self.joined_state(table);
                 let id = state.schema.indexes()[at].id;
                 state.pending.index(id, written);
             }

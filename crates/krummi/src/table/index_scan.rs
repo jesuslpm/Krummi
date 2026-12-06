@@ -117,7 +117,7 @@ use super::ranges::{Ahead, ReadIndexRows, Scan, Through, WriteIndexRows, interva
 use super::row::Row;
 use super::rows::write_key;
 use super::schema::TableSchema;
-use super::usage::{Counted, Counters};
+use super::usage::{Counted, Counters, Tree};
 use super::value::Value;
 use crate::{Folder, ReadTransaction, WriteTransaction};
 
@@ -321,7 +321,7 @@ impl<'t, S: PageSource + ?Sized> EntryScan<'t, S> {
         root: u64,
         range: &KeyRange,
         columns: EntryColumns,
-        counters: Arc<Counters>,
+        counters: Arc<Counters<Tree>>,
     ) -> Result<Self> {
         Ok(EntryScan {
             entries: krummi_tree::Range::new(tx, root, interval(range))?,

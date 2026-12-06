@@ -69,7 +69,7 @@ use super::catalog::{ReadTable, WriteTable};
 use super::index_key::split_entry;
 use super::key::{KeyColumn, KeyRange};
 use super::rows::{At, Reader, RowCount, TableRow, Versions, write_key};
-use super::usage::{Counted, DELETED};
+use super::usage::{Counted, Rows};
 use super::value::Value;
 use crate::{ReadTransaction, WriteTransaction};
 
@@ -775,7 +775,7 @@ impl WriteTransaction<'_> {
                 update.removed
             }
         };
-        self.count_rows(table, DELETED, removed);
+        self.count_rows(table, Rows::Deleted, removed);
         Ok(removed)
     }
 }

@@ -266,6 +266,130 @@ fn ac_pe7_confidences_follow_the_estimates_and_an_operator_takes_the_weakest() {
     assert!(confidences(&doc).iter().all(|c| c == "exact"), "{doc}");
 }
 
+/// R3-without-values-unique-row-estimate-untested of T4's review (PE12): without values, an equality with a parameter on
+/// the one column of a unique index gives at most one row, estimated; `is_null` on it does not, since a unique index
+/// admits many nulls: it gives the fraction of nulls, estimated too.
+#[test]
+fn pe12_the_one_row_estimate_takes_only_equalities_with_values() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("u", ColumnType::I64),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("c", TableMode::CreateNew(&schema))
+        .unwrap();
+    let ix = IndexDefinition::new("ix_u", vec![IndexKey::new("u")]).unique();
+    write
+        .create_index(&table, &ix, IndexMode::CreateNew)
+        .unwrap();
+    // Six nulls in ten rows.
+    for id in 0..10 {
+        let u = if id < 6 { Value::Null } else { Value::I64(id) };
+        write
+            .insert_row(&table, &[("id", Value::I64(id)), ("u", u)])
+            .unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let estimate = |eq: &str, params: &str| {
+        let root = format!(
+            r#"{{"op":"index_scan","index":"ix_u","ranges":[{{"eq":[{eq}]}}],"dir":"forward","cols":["id","u"]}}"#
+        );
+        let plan = plan_doc(&store, &["id", "u"], &["ix_u"], params, &root);
+        let statement = krummi_query::prepare(&read, &plan).unwrap();
+        let doc = krummi_query::explain(&read, &statement, Explain::WithoutValues).unwrap();
+        let node = nodes(&doc)[0].clone();
+        (
+            node["est_rows"].as_f64().unwrap(),
+            node["confidence"].as_str().unwrap().to_owned(),
+        )
+    };
+    assert_eq!(
+        estimate(r#"{"param":0}"#, r#"[{"type":"i64"}]"#),
+        (1.0, "estimated".to_owned())
+    );
+    let (rows, confidence) = estimate(r#"{"is_null":true}"#, "[]");
+    assert_eq!(confidence, "estimated");
+    assert!((rows - 6.0).abs() < 0.5, "{rows}");
+}
+
+/// R3-scan-covering-flip-untested of T4's review (PE12): an index scan's estimate does not depend on whether it holds
+/// every column the plan reads or a `key_lookup` reads the rows through it.
+#[test]
+fn pe12_an_index_scan_is_estimated_alike_whether_it_covers_or_not() {
+    let store = plans_fixture();
+    let read = store.read().unwrap();
+    let scan = |cols: &str| {
+        format!(
+            r#"{{"op":"index_scan","index":"ix_country","ranges":[{{"eq":[{{"param":0}}]}}],"dir":"forward","cols":{cols}}}"#
+        )
+    };
+    let covering = plan_doc(
+        &store,
+        &["country", "id", "status"],
+        &["ix_country"],
+        r#"[{"type":"string"}]"#,
+        &scan(r#"["id","country"]"#),
+    );
+    let looked_up = plan_doc(
+        &store,
+        &["country", "id", "name", "status"],
+        &["ix_country"],
+        r#"[{"type":"string"}]"#,
+        &format!(
+            r#"{{"op":"key_lookup","table":"c","cols":["id","name"],"input":{}}}"#,
+            scan(r#"["id"]"#)
+        ),
+    );
+    let scan_estimate = |plan: &str, at: usize| {
+        let statement = krummi_query::prepare(&read, plan).unwrap();
+        let mut args = statement.args();
+        args.set(0, s("ES")).unwrap();
+        [Explain::WithoutValues, Explain::WithValues(&args)].map(|how| {
+            let doc = krummi_query::explain(&read, &statement, how).unwrap();
+            let node = nodes(&doc)[at].clone();
+            (
+                node["est_rows"].as_f64().unwrap(),
+                node["confidence"].as_str().unwrap().to_owned(),
+                node["cost"].as_f64().unwrap(),
+            )
+        })
+    };
+    assert_eq!(scan_estimate(&covering, 0), scan_estimate(&looked_up, 1));
+}
+
+/// R3-window-non-u64-confidence of T4's review (PE12, PE13): a `limit` whose offset is past its input estimates no row,
+/// exactly, with values; executed, it gives none and its input is read to its end.
+#[test]
+fn pe12_a_limit_whose_offset_is_past_its_input_estimates_no_row() {
+    let store = support::numbers(100);
+    let read = store.read().unwrap();
+    let q = r#"{"krummi":"query/1","table":"t","params":[{"type":"u64"},{"type":"u64"}],"root":{"op":"limit","count":{"param":0},"offset":{"param":1},"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, q).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::U64(5)).unwrap();
+    args.set(1, Value::U64(1_000)).unwrap();
+    let doc = krummi_query::explain(&read, &statement, Explain::WithValues(&args)).unwrap();
+    let limit = nodes(&doc)[0].clone();
+    assert_eq!(limit["est_rows"].as_f64(), Some(0.0), "{doc}");
+    assert_eq!(limit["confidence"], "exact", "{doc}");
+    let options = ExecuteOptions::default();
+    let doc = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+    assert_eq!(
+        measured(&doc),
+        [
+            ("limit".to_owned(), 0, true),
+            ("table_scan".to_owned(), 100, true)
+        ],
+        "{doc}"
+    );
+}
+
 /// A temporary store with `t (id i64 key, pad string)` and `rows` rows of 200 bytes of padding.
 fn padded(rows: i64) -> Store {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
