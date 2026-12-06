@@ -20,6 +20,9 @@
 //! prepared once when the store opens, outside the measured time, and each measured operation sets its values,
 //! executes it and reads every row of its cursor by batches, in one read transaction for the whole repetition as its
 //! reference, with the same checksums. Queries use no projection (CU13), so the projection hook does not apply to them.
+//! `KRUMMI_BENCH_STATEMENT=plan` prepares instead the plan statement that explaining each query with values of its load
+//! writes ([`EXPLAINED_COUNT`]), a measuring hook outside the benchmark's interface for AC-PE16 of
+//! queries-plans-explain.prd.md: the explained plan, executed in the query's place, against its query.
 //!
 //! `KRUMMI_BENCH_ESTIMATES` adds statistics estimates to W23 and W28 for the measurements of ST15 of
 //! tables-statistics.prd.md, a measuring hook outside the benchmark's interface that writes only to stderr:
@@ -32,6 +35,7 @@ use std::convert::Infallible;
 use std::sync::mpsc;
 
 use krummi::ids::{Ulid, Uuid};
+use krummi::query::{ParamType, ScalarType};
 use krummi::table::projection::{TextBytes, Timestamp};
 use krummi::table::value::{ColumnType, UuidOrder, Value};
 use krummi::{
@@ -502,11 +506,65 @@ pub struct QueryStatement {
     name: PreparedColumn<TextBytes>,
 }
 
-/// `document` prepared in a read of its own, with its columns. Its result must have the columns of [`schema`] in their
-/// order.
+/// The variable whose value `plan` makes the query loads prepare the plan their query explains to (AC-PE16).
+pub const STATEMENT_VARIABLE: &str = "KRUMMI_BENCH_STATEMENT";
+
+/// Whether the query loads prepare the explained plan of their query: [`STATEMENT_VARIABLE`] is `plan`; unset, the
+/// query; any other value fails.
+fn explained_plan() -> Result<bool> {
+    explained_plan_of(std::env::var_os(STATEMENT_VARIABLE).as_deref())
+}
+
+/// Whether the value `value` of [`STATEMENT_VARIABLE`] asks for the explained plan.
+fn explained_plan_of(value: Option<&std::ffi::OsStr>) -> Result<bool> {
+    match value.map(|value| value.to_string_lossy()) {
+        None => Ok(false),
+        Some(value) if value == "plan" => Ok(true),
+        Some(value) => Err(format!(
+            "{STATEMENT_VARIABLE} vale «{value}»: se espera plan"
+        )),
+    }
+}
+
+/// `document` prepared in a read of its own, with its columns, or the plan its explanation writes when
+/// [`STATEMENT_VARIABLE`] asks for it. Its result must have the columns of [`schema`] in their order.
 pub fn prepare(store: &krummi::Store, document: &str) -> Result<QueryStatement> {
+    prepare_as(store, document, explained_plan()?)
+}
+
+/// The count a query load's statement is explained with, as its loads read (`range_len` is 50 to 100): the explained
+/// plan is the path its query takes with the values of its load, which a limit of that size orders by the interval
+/// it reads (without values a range is an upper bound and the limit unknown, PE12).
+pub const EXPLAINED_COUNT: u64 = 100;
+
+/// `document` prepared in a read of its own, with its columns; with `plan`, the plan statement that explaining it with
+/// values of its load writes: the smallest `ulid`, the first `ts` and [`EXPLAINED_COUNT`].
+pub fn prepare_as(store: &krummi::Store, document: &str, plan: bool) -> Result<QueryStatement> {
     let tx = store.read().map_err(cause)?;
-    let statement = krummi_query::prepare(&tx, document).map_err(cause)?;
+    let mut statement = krummi_query::prepare(&tx, document).map_err(cause)?;
+    if plan {
+        let mut values = statement.args();
+        for at in 0..values.len() {
+            let value = match values.param_type(at) {
+                Some(ParamType::Scalar(ScalarType::Ulid)) => Value::Ulid(Ulid([0; ID_LEN])),
+                Some(ParamType::Scalar(ScalarType::U64)) => Value::U64(EXPLAINED_COUNT),
+                Some(ParamType::Scalar(ScalarType::Timestamp)) => {
+                    Value::Timestamp(table_data::TS_MIN)
+                }
+                other => {
+                    return Err(format!(
+                        "no hay un valor con que explicar un parámetro {other:?}"
+                    ));
+                }
+            };
+            values.set(at, value).map_err(cause)?;
+        }
+        let explained = statement
+            .explain(&tx, krummi_query::Explain::WithValues(&values))
+            .map_err(cause)?;
+        statement =
+            krummi_query::prepare(&tx, krummi_query::write_plan(&explained.plan)).map_err(cause)?;
+    }
     let names: Vec<String> = statement.columns().into_iter().map(|c| c.name).collect();
     if names != COLUMN_NAMES {
         return Err(format!(
@@ -1168,6 +1226,66 @@ mod tests {
         assert_eq!(
             prepare(&store, &other).unwrap_err(),
             r#"la consulta da las columnas ["n", "id"] y se esperaban ["id", "n", "x", "ts", "flag", "name"]"#
+        );
+    }
+
+    /// The values of `KRUMMI_BENCH_STATEMENT`: unset, the query; `plan`, the explained plan; any other fails.
+    #[test]
+    fn the_statement_variable_takes_plan_or_nothing() {
+        use std::ffi::OsStr;
+        assert_eq!(explained_plan_of(None), Ok(false));
+        assert_eq!(explained_plan_of(Some(OsStr::new("plan"))), Ok(true));
+        assert_eq!(
+            explained_plan_of(Some(OsStr::new("Plan"))),
+            Err("KRUMMI_BENCH_STATEMENT vale «Plan»: se espera plan".to_owned())
+        );
+    }
+
+    /// AC-PE16: the plans that explaining W33, W34 and W35 with values of their loads writes, prepared in their place, give the
+    /// checksums of their queries and examine the same rows.
+    #[test]
+    fn the_explained_plans_of_the_query_loads_give_the_checksums_of_their_queries() {
+        let n = 2_000;
+        let keys = ulid_keys(table_data::order(Load::W26.number(), n));
+        let starts = ulid_keys(table_data::range_starts(n, 20));
+        let ts_starts: Vec<i64> = table_data::index_range_starts(n, 20)
+            .into_iter()
+            .map(|r| table_data::ts(u64::from(r)))
+            .collect();
+        let store = loaded(n);
+        let by_key = prepare_as(&store, READ_BY_KEY, true).unwrap();
+        let ranges = prepare_as(&store, RANGES, true).unwrap();
+        assert_eq!(
+            query_by_key(&store, &by_key, &keys).unwrap(),
+            table_data::expected_read_sum(n)
+        );
+        assert_eq!(
+            query_ranges(&store, &ranges, &starts, 50).unwrap(),
+            table_data::expected_ranges(n, 20, 50)
+        );
+        let query = prepare_as(&store, READ_BY_KEY, false).unwrap();
+        let key = [ulid(&keys[0])];
+        assert_eq!(
+            examined(&store, &by_key, &key),
+            examined(&store, &query, &key)
+        );
+        let query = prepare_as(&store, RANGES, false).unwrap();
+        let range = [ulid(&starts[0]), Value::U64(50)];
+        assert_eq!(
+            examined(&store, &ranges, &range),
+            examined(&store, &query, &range)
+        );
+        let store = indexed(n);
+        let index_ranges = prepare_as(&store, INDEX_RANGES, true).unwrap();
+        assert_eq!(
+            query_index_ranges(&store, &index_ranges, &ts_starts, 50).unwrap(),
+            table_data::expected_index_ranges(n, 20, 50)
+        );
+        let query = prepare_as(&store, INDEX_RANGES, false).unwrap();
+        let range = [Value::Timestamp(ts_starts[0]), Value::U64(50)];
+        assert_eq!(
+            examined(&store, &index_ranges, &range),
+            examined(&store, &query, &range)
         );
     }
 
