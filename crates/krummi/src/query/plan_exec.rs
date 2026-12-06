@@ -29,7 +29,7 @@ use super::operators::{Op, Operator, Plan};
 use super::plan::{counts_rows, max_points};
 use super::record::Taken;
 use super::sort::SpillPlace;
-use super::statement::{Compiled, Stages};
+use super::statement::{Compiled, Opened, Stages};
 use super::tree::{Context, Template, Values};
 
 /// How a compiled plan runs.
@@ -382,7 +382,7 @@ impl CompiledPlan {
                 explain: false,
                 record: false,
             };
-            return stages.run(tx, table).map(|(cursor, ..)| cursor);
+            return stages.run(tx, table, &mut Opened::default());
         }
         let (template, bound, stages) = self.route.tree().expect("a route over a tree");
         let mut control = control(&bound.scan_path);
@@ -564,8 +564,8 @@ impl PlanStatement {
 
     /// Executes the plan in `tx` with `values`, every one set, and `budgets` (CU14, PE8): binds it again for another
     /// catalog, checks its `count`, `offset` and `k` and its lists and points, then the cancellation, and opens its
-    /// cursor. A `record`ed execution measures its operators and gives, for its record (PE21), how it ran and the
-    /// table's schema.
+    /// cursor. A recorded execution, given `taken`, measures its operators and puts there, for its record (PE21), how
+    /// it ran and the table's schema.
     pub(crate) fn run<'t>(
         &self,
         tx: &'t dyn QueryTx,
@@ -573,8 +573,8 @@ impl PlanStatement {
         options: &ExecuteOptions,
         budgets: ExecutionBudgets,
         planning: u64,
-        record: bool,
-    ) -> Result<(Cursor<'t>, Option<(Taken, TableSchema)>)> {
+        taken: Option<&mut Option<(Taken, TableSchema)>>,
+    ) -> Result<Cursor<'t>> {
         let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx)?;
         self.check_nulls(values)?;
@@ -582,18 +582,16 @@ impl PlanStatement {
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }
-        let taken = match record {
-            true => {
-                let taken = Taken::Plan {
-                    plan: Arc::clone(&self.plan),
-                    compiled: Arc::clone(&compiled),
-                    prefix: self.prefix.clone(),
-                    from: compiled.rows_from(&lists),
-                };
-                Some((taken, table.schema()?.into_owned()))
-            }
-            false => None,
-        };
+        let record = taken.is_some();
+        if let Some(taken) = taken {
+            let plan = Taken::Plan {
+                plan: Arc::clone(&self.plan),
+                compiled: Arc::clone(&compiled),
+                prefix: self.prefix.clone(),
+                from: compiled.rows_from(&lists),
+            };
+            *taken = Some((plan, table.schema()?.into_owned()));
+        }
         let opened = Opening {
             deadline,
             budgets,
@@ -601,8 +599,7 @@ impl PlanStatement {
             planning,
             meter: (record).then(|| Box::new(Meter::new(preorder_paths(&compiled.bound.root)))),
         };
-        let cursor = compiled.open(tx, table, kept, lists, opened)?;
-        Ok((cursor, taken))
+        compiled.open(tx, table, kept, lists, opened)
     }
 
     /// The route an execution with `values` takes, for the test hook: `general`, `lookup`, or the stages of a query

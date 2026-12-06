@@ -33,6 +33,7 @@ thread_local! {
 /// How many logical pages, value runs and meta slots the transactions of this thread have read since it started, in
 /// the cache or from the disk: what a query's explanation counts as its `pages` (PE11 of the plans and explain PRD), the
 /// difference across an execution that runs on one thread. It only grows, and wraps past `u64::MAX`.
+#[inline]
 pub fn thread_pages_read() -> u64 {
     THREAD_PAGES_READ.with(std::cell::Cell::get)
 }

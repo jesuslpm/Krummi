@@ -6,6 +6,8 @@
 //! sort admits a row, from a table or a covering index, before it copies any of its values.
 //! The points of a plan's scan are counted before anything is reserved for them, a `top_k` reserves nothing in
 //! proportion to its `k` (PE8 of the plans and explain PRD), and a comparison admits a row before it copies it (PE16).
+//! An ordinary execution of a point query by its primary key, or of its explained plan, allocates nothing for the
+//! account of its memory (PE25).
 //! One test, in a binary of its own, so that no other test allocates meanwhile.
 
 mod support;
@@ -451,4 +453,43 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         counted.peak < MIB && counted.largest < MIB,
         "comparison through an index: {counted:?}"
     );
+    drop(read);
+
+    // T8 (PE25): an ordinary execution of a point query by its primary key, and of the plan its explanation gives,
+    // allocates nothing for the account of its memory, which only the operators that hold memory share: measured, 274
+    // bytes live at its peak, the statement's lookup and the row it reads; with an account allocated for every
+    // execution, 298.
+    let store = numbers(1_000);
+    let read = store.read().unwrap();
+    let query = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"t","params":[{"type":"i64"}],"root":{"op":"filter","predicate":{"op":"eq","col":"id","value":{"param":0}},"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let mut args = query.args();
+    args.set(0, Value::I64(7)).unwrap();
+    let explained = query
+        .explain(&read, krummi_query::Explain::WithValues(&args))
+        .unwrap();
+    let plan = krummi_query::prepare(&read, krummi_query::write_plan(&explained.plan)).unwrap();
+    assert_eq!(plan.plan_route(&plan.args()).as_deref(), Some("lookup"));
+    for (what, statement) in [("query", &query), ("plan", &plan)] {
+        let mut args = statement.args();
+        args.set(0, Value::I64(7)).unwrap();
+        let execute = || {
+            let mut cursor = statement
+                .execute(&read, &args, &ExecuteOptions::default())
+                .unwrap();
+            let mut rows = 0;
+            while cursor.next().unwrap().is_some() {
+                rows += 1;
+            }
+            (rows, cursor.rows_examined())
+        };
+        // The first execution may keep what later ones share, such as the transaction's table.
+        assert_eq!(execute(), (1, 1), "{what}");
+        let (done, counted) = ALLOCATOR.count(execute);
+        assert_eq!(done, (1, 1), "{what}");
+        assert!(counted.peak <= 274, "{what}: {counted:?}");
+    }
 }

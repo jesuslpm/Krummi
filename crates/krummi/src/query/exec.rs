@@ -5,7 +5,7 @@
 //! disk), skips its offset, keeps its count and projects them. The cursor lends them one at a time; values read from
 //! rows borrow the transaction's pages, the rest are copies.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -49,7 +49,7 @@ pub(crate) struct Control {
     pub(crate) budgets: ExecutionBudgets,
     /// The memory the execution keeps for its sort, union or intersection (CU16), shared with the operators that give
     /// theirs back when they are dropped ([`Held`]).
-    memory: Rc<Cell<u64>>,
+    memory: Memory,
     /// The measures of an explained execution, by operator (PE11 of the plans and explain PRD); `None` in an ordinary
     /// one, which measures nothing.
     pub(crate) meter: Option<Box<Meter>>,
@@ -79,7 +79,7 @@ impl Control {
             since_check: 0,
             scan_path,
             budgets,
-            memory: Rc::default(),
+            memory: Memory::default(),
             meter: None,
             pages_from: krummi_tx::thread_pages_read(),
             #[cfg(feature = "test-hooks")]
@@ -95,8 +95,8 @@ impl Control {
 
     /// Keeps `bytes` more memory for the work of the node at `path`: past the budget fails with limit exceeded.
     pub(crate) fn reserve_at(&mut self, bytes: u64, path: &str) -> Result<()> {
-        let memory = self.memory.get().saturating_add(bytes);
-        self.memory.set(memory);
+        let memory = self.memory.cell().get().saturating_add(bytes);
+        self.memory.cell().set(memory);
         if let Some(meter) = &mut self.meter {
             meter.reserved(bytes, path, memory);
         }
@@ -113,7 +113,7 @@ impl Control {
 
     /// The memory the execution keeps now, of every operator.
     pub(crate) fn memory(&self) -> u64 {
-        self.memory.get()
+        self.memory.cell().get()
     }
 
     /// Gives back `bytes` of the memory kept at the scan's path, as [`reserve`](Self::reserve) kept it.
@@ -124,7 +124,8 @@ impl Control {
 
     /// Gives back `bytes` of the memory kept for the work of the node at `path`.
     pub(crate) fn release_at(&mut self, bytes: u64, path: &str) {
-        self.memory.set(self.memory.get().saturating_sub(bytes));
+        let memory = self.memory.cell();
+        memory.set(memory.get().saturating_sub(bytes));
         if let Some(meter) = &mut self.meter {
             meter.released(bytes, path);
         }
@@ -141,7 +142,7 @@ impl Control {
     /// An empty account of memory for an operator, which gives back what it holds when it is dropped.
     pub(crate) fn held(&self) -> Held {
         Held {
-            memory: Rc::clone(&self.memory),
+            memory: self.memory.share(),
             bytes: 0,
         }
     }
@@ -149,7 +150,7 @@ impl Control {
     /// An account of `bytes` already kept for an operator, which gives them back when it is dropped.
     pub(crate) fn holding(&self, bytes: u64) -> Held {
         Held {
-            memory: Rc::clone(&self.memory),
+            memory: self.memory.share(),
             bytes,
         }
     }
@@ -250,6 +251,32 @@ impl Control {
             Error::Query(_) => error,
             error => QueryError::engine(error, Some(self.scan_path.as_ref().into())).into(),
         }
+    }
+}
+
+/// The count of the memory an execution keeps: in the execution alone until an operator holds some of it ([`Held`]),
+/// then in a cell it shares with those operators, so that an execution without such operators allocates nothing for it.
+#[derive(Default)]
+struct Memory {
+    /// The count while nothing shares it.
+    own: Cell<u64>,
+    /// The count once an operator shares it, which starts at [`own`](Self::own) then.
+    shared: OnceCell<Rc<Cell<u64>>>,
+}
+
+impl Memory {
+    /// The cell that holds the count now.
+    #[inline]
+    fn cell(&self) -> &Cell<u64> {
+        self.shared.get().map_or(&self.own, |shared| shared)
+    }
+
+    /// The count shared, for an operator that gives back what it holds when it is dropped.
+    fn share(&self) -> Rc<Cell<u64>> {
+        Rc::clone(
+            self.shared
+                .get_or_init(|| Rc::new(Cell::new(self.own.get()))),
+        )
     }
 }
 

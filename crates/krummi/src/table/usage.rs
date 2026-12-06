@@ -7,6 +7,7 @@
 //! threads that read the same table at once do not contend for one cache line: a read adds to the shard of its thread,
 //! and reading a counter sums the shards.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -58,13 +59,26 @@ impl Counter for Rows {
     }
 }
 
-/// The shard of this thread's reads and writes.
+/// The shard of this thread's reads and writes, picked at its first use. The thread's value starts at a constant, so
+/// reading it needs no lazy initialization of the thread local.
+#[inline]
 fn shard() -> usize {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
-        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+        static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
     }
-    SHARD.with(|s| *s)
+    SHARD.with(|shard| match shard.get() {
+        usize::MAX => pick_shard(shard),
+        at => at,
+    })
+}
+
+/// The shard of a thread that had none: the next one, round robin.
+#[cold]
+fn pick_shard(shard: &Cell<usize>) -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let at = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+    shard.set(at);
+    at
 }
 
 /// Four counters in a cache line of their own.

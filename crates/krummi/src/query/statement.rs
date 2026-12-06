@@ -403,16 +403,25 @@ impl Statement {
         origin: Origin,
     ) -> Result<Cursor<'t>> {
         let recording = Recording::start(tx, origin);
-        self.run(tx, args, options, None, false, recording)
-            .map(|(cursor, ..)| cursor)
+        self.run(
+            tx,
+            args,
+            options,
+            None,
+            false,
+            recording,
+            &mut Opened::default(),
+        )
     }
 
     /// A test hook, not part of the interface (AC-CS1, AC-CU15): the paths the planner considers for `args` in `tx`,
     /// with their costs, whether each gives the order asked for, and which it chooses.
     #[doc(hidden)]
     pub fn considered(&self, tx: &dyn QueryTx, args: &Args) -> Result<Vec<Considered>> {
-        self.run(tx, args, &ExecuteOptions::default(), None, true, None)
-            .map(|(_, considered, _)| considered)
+        let mut opened = Opened::default();
+        let options = ExecuteOptions::default();
+        self.run(tx, args, &options, None, true, None, &mut opened)?;
+        Ok(opened.considered)
     }
 
     /// A test hook, not part of the interface: the position, in the order of [`considered`](Self::considered), of
@@ -420,8 +429,10 @@ impl Statement {
     /// execution that the table's row count answers.
     #[doc(hidden)]
     pub fn chosen_position(&self, tx: &dyn QueryTx, args: &Args) -> Result<Option<usize>> {
-        self.run(tx, args, &ExecuteOptions::default(), None, false, None)
-            .map(|(_, _, at)| at)
+        let mut opened = Opened::default();
+        let options = ExecuteOptions::default();
+        self.run(tx, args, &options, None, false, None, &mut opened)?;
+        Ok(opened.at)
     }
 
     /// A test hook, not part of the interface (PE4): the route an execution of a plan with `args` takes: `general` for
@@ -446,8 +457,16 @@ impl Statement {
         options: &ExecuteOptions,
         alternative: usize,
     ) -> Result<Cursor<'t>> {
-        self.run(tx, args, options, Some(alternative), false, None)
-            .map(|(cursor, ..)| cursor)
+        let mut opened = Opened::default();
+        self.run(
+            tx,
+            args,
+            options,
+            Some(alternative),
+            false,
+            None,
+            &mut opened,
+        )
     }
 
     /// Explains the statement in `tx` (PE9–PE13): the plan Krummi chooses for it, without values or with `args`, with
@@ -558,8 +577,11 @@ impl Statement {
         Ok(())
     }
 
-    /// Executes the statement (CU14): with the path at `forced` or the paths considered, for the test hooks; with a
-    /// `recording`, the cursor gives the execution's record to the store's sink when it ends (PE20).
+    /// Executes the statement (CU14): with the path at `forced` or the paths considered, for the test hooks, which
+    /// [`Opened`] gives with the position of the path read; with a `recording`, the cursor gives the execution's record
+    /// to the store's sink when it ends (PE20). An ordinary execution gives its cursor straight from where it is built,
+    /// without moving it through the layers that only a recorded one needs.
+    #[allow(clippy::too_many_arguments)]
     fn run<'t>(
         &self,
         tx: &'t dyn QueryTx,
@@ -568,7 +590,8 @@ impl Statement {
         forced: Option<usize>,
         explain: bool,
         recording: Option<Recording>,
-    ) -> Result<(Cursor<'t>, Vec<Considered>, Option<usize>)> {
+        opened: &mut Opened,
+    ) -> Result<Cursor<'t>> {
         self.check_args(tx, args)?;
         let budgets = tx.queries().budgets(&options.limits)?;
         let (query, pinned, slot) = match &self.kind {
@@ -578,13 +601,23 @@ impl Statement {
                 compiled,
             } => (query, pinned, compiled),
             Kind::Plan(statement) => {
-                let record = recording.is_some();
-                let (mut cursor, taken) =
-                    statement.run(tx, &args.values, options, budgets, self.planning, record)?;
-                if let (Some(recording), Some((taken, schema))) = (recording, taken) {
+                let values = &args.values;
+                let Some(recording) = recording else {
+                    return statement.run(tx, values, options, budgets, self.planning, None);
+                };
+                let mut taken = None;
+                let mut cursor = statement.run(
+                    tx,
+                    values,
+                    options,
+                    budgets,
+                    self.planning,
+                    Some(&mut taken),
+                )?;
+                if let Some((taken, schema)) = taken {
                     cursor.attach(self.recorder(tx, recording, args, schema, budgets, taken));
                 }
-                return Ok((cursor, Vec::new(), None));
+                return Ok(cursor);
             }
         };
         // The deadline counts from here, before the statement is bound to the catalog: only checks of the call in
@@ -635,8 +668,11 @@ impl Statement {
             explain,
             record: recording.is_some(),
         };
-        let (mut cursor, considered, at, taken) = stages.run(tx, table)?;
-        if let (Some(recording), Some(schema), Some(path)) = (recording, schema, taken) {
+        let Some(recording) = recording else {
+            return stages.run(tx, table, opened);
+        };
+        let mut cursor = stages.run(tx, table, opened)?;
+        if let (Some(schema), Some(path)) = (schema, opened.taken.take()) {
             let taken = Taken::Query {
                 query: Box::new(normalized_bound(query, pinned)),
                 compiled: Arc::clone(&compiled),
@@ -644,7 +680,7 @@ impl Statement {
             };
             cursor.attach(self.recorder(tx, recording, args, schema, budgets, taken));
         }
-        Ok((cursor, considered, at))
+        Ok(cursor)
     }
 
     /// What a recorded execution in `tx` with `args`, which passed the checks of CU14 now, keeps for its record: its
@@ -785,22 +821,25 @@ pub(crate) struct TakenPath {
     pub from: PlanRows,
 }
 
-/// What [`Stages::run`] gives: the cursor, the paths considered, the position of the one read, and the path taken.
-pub(crate) type StagesRun<'t> = (
-    Cursor<'t>,
-    Vec<Considered>,
-    Option<usize>,
-    Option<TakenPath>,
-);
+/// What [`Stages::run`] tells besides its cursor, which it gives alone so that the cursor is not moved through a tuple:
+/// the paths the planner considered for the test hook, the position of the one read, and, for a record, the path taken.
+#[derive(Default)]
+pub(crate) struct Opened {
+    pub considered: Vec<Considered>,
+    pub at: Option<usize>,
+    pub taken: Option<TakenPath>,
+}
 
 impl Stages<'_> {
-    /// Chooses the path, unless a lookup or the row count answers, and opens the cursor over `table`: with the paths the
-    /// planner considered for the test hook, the position of the one it reads, and, for a record, the path it took.
+    /// Chooses the path, unless a lookup or the row count answers, and opens the cursor over `table`; `opened` gets the
+    /// paths the planner considered for the test hook, the position of the one it reads, and, for a record, the path it
+    /// took.
     pub(crate) fn run<'t>(
         self,
         tx: &'t dyn QueryTx,
         table: Rc<dyn TableAccess<'t> + 't>,
-    ) -> Result<StagesRun<'t>> {
+        opened: &mut Opened,
+    ) -> Result<Cursor<'t>> {
         let Stages {
             compiled,
             args,
@@ -840,12 +879,11 @@ impl Stages<'_> {
             control.pages_from = krummi_tx::thread_pages_read();
             Some(chosen)
         };
-        let considered = chosen
-            .as_mut()
-            .map(|c| std::mem::take(&mut c.considered))
-            .unwrap_or_default();
-        let at = lookup.map(|l| l.at).or(chosen.as_ref().map(|c| c.at));
-        let taken = record.then(|| match row_count {
+        if let Some(chosen) = chosen.as_mut() {
+            opened.considered = std::mem::take(&mut chosen.considered);
+        }
+        opened.at = lookup.map(|l| l.at).or(chosen.as_ref().map(|c| c.at));
+        opened.taken = record.then(|| match row_count {
             Some(_) => TakenPath {
                 way: Way::RowCount,
                 planned: false,
@@ -905,7 +943,7 @@ impl Stages<'_> {
                 folder: folder.to_path_buf(),
             }),
         };
-        Ok((Cursor::new(exec, table), considered, at, taken))
+        Ok(Cursor::new(exec, table))
     }
 }
 
