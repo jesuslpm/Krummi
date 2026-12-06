@@ -120,6 +120,7 @@ impl Store {
             Some(limit) => self.write_with_timeout(limit)?,
             None => self.write()?,
         };
+        write.bulk = true;
         let handle = write.open_table(table)?;
         let mut loaded = 0;
         for row in rows {

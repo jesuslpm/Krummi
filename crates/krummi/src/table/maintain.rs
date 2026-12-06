@@ -288,6 +288,21 @@ impl WriteTransaction<'_> {
     /// entry should, or should not, be (IX12, T11).
     pub(super) fn apply_steps(&mut self, table: &WriteTable<'_>, steps: Vec<Step>) -> Result<()> {
         for (at, step) in steps.into_iter().enumerate() {
+            // Its entries written, which count once the transaction commits (PE18 of the plans and explain PRD).
+            let written = match &step {
+                Step::Keep => 0,
+                Step::Add(_) | Step::Rewrite(_) | Step::Remove(_) => 1,
+                Step::Move { .. } => 2,
+            };
+            if written > 0 {
+                let state = self
+                    .tables
+                    .get_mut()
+                    .get_mut(table.id)
+                    .expect("a live handle");
+                let id = state.schema.indexes()[at].id;
+                state.pending.index(id, written);
+            }
             match step {
                 Step::Keep => {}
                 Step::Add(entry) => self.add_entry(table, at, &entry)?,

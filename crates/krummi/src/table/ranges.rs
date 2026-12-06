@@ -69,6 +69,7 @@ use super::catalog::{ReadTable, WriteTable};
 use super::index_key::split_entry;
 use super::key::{KeyColumn, KeyRange};
 use super::rows::{At, Reader, RowCount, TableRow, Versions, write_key};
+use super::usage::{Counted, DELETED};
 use super::value::Value;
 use crate::{ReadTransaction, WriteTransaction};
 
@@ -89,6 +90,8 @@ pub(super) struct Scan<'t, S: PageSource + ?Sized, L: Locate<'t>> {
     failed: bool,
     /// How the scan reaches the row of each entry.
     locator: L,
+    /// What it counts in the usage counters (PE18 of the plans and explain PRD).
+    counted: Counted,
 }
 
 /// How a scan of rows reaches the row of each entry of the tree it scans.
@@ -415,8 +418,10 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
         table: At<'_>,
         range: &KeyRange,
         locator: L,
+        counted: Counted,
     ) -> Result<Self> {
         Ok(Scan {
+            counted,
             tx,
             entries: krummi_tree::Range::new(tx, locator.root(table.rows_root), interval(range))?,
             reader,
@@ -441,6 +446,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
         if self.failed {
             return Ok(false);
         }
+        self.counted.step(back);
         // Each step matched on its own, without a `Result` that joins them: moving one through memory costs a scan of
         // the primary key a measurable part of each row.
         let entry = match step(&mut self.entries) {
@@ -467,6 +473,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
             self.failed = true;
             return Err(error);
         }
+        self.counted.entry();
         Ok(true)
     }
 
@@ -481,6 +488,7 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
         if self.failed {
             return None;
         }
+        self.counted.step(back);
         // As in `lend`, the step's entry is matched before it is located, so no joined `Result` holds it.
         let row = match step(&mut self.entries)? {
             Ok(entry) => self.locator.locate(self.tx, self.rows_root, entry, back),
@@ -502,6 +510,9 @@ impl<'t, S: PageSource + ?Sized, L: Locate<'t>> Scan<'t, S, L> {
             )
         });
         self.failed = row.is_err();
+        if !self.failed {
+            self.counted.entry();
+        }
         Some(row)
     }
 }
@@ -693,6 +704,7 @@ impl ReadTransaction<'_> {
                 table.at(),
                 &range,
                 PrimaryKey,
+                Counted::new(Arc::clone(&table.counters.primary), None, range.bounds()),
             )?,
             None,
         ))
@@ -728,6 +740,7 @@ impl WriteTransaction<'_> {
                 state.at(),
                 &range,
                 PrimaryKey,
+                Counted::new(Arc::clone(&state.counters.primary), None, range.bounds()),
             )?,
             None,
         ))
@@ -753,12 +766,17 @@ impl WriteTransaction<'_> {
             bounds.start_bound(),
             bounds.end_bound(),
         )?;
-        if let Some(indexes) = self.maintained(table) {
-            return self.delete_indexed_range(table, &reader, &indexes, &range);
-        }
-        let update = krummi_tree::remove_range(&mut self.inner, rows_root, interval(&range))?;
-        self.apply_rows(table, update.root, RowCount::Removed(update.removed))?;
-        Ok(update.removed)
+        let removed = match self.maintained(table) {
+            Some(indexes) => self.delete_indexed_range(table, &reader, &indexes, &range)?,
+            None => {
+                let update =
+                    krummi_tree::remove_range(&mut self.inner, rows_root, interval(&range))?;
+                self.apply_rows(table, update.root, RowCount::Removed(update.removed))?;
+                update.removed
+            }
+        };
+        self.count_rows(table, DELETED, removed);
+        Ok(removed)
     }
 }
 

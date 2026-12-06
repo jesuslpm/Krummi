@@ -68,6 +68,9 @@ pub trait QueryTx {
     fn table_names(&self) -> Result<Vec<String>>;
     /// The schema of the table `name`, with the failures of opening it.
     fn table_schema(&self, name: &str) -> Result<TableSchema>;
+    /// The transaction's identity (PE21 of the plans and explain PRD): [`ReadTransaction::id`] or
+    /// [`WriteTransaction::id`].
+    fn transaction_id(&self) -> u64;
 }
 
 /// A table opened for a query. Not part of the interface.
@@ -221,6 +224,9 @@ impl QueryTx for ReadTransaction<'_> {
     fn store_id(&self) -> u64 {
         self.store.queries.id
     }
+    fn transaction_id(&self) -> u64 {
+        self.id()
+    }
     fn queries(&self) -> &super::QueryShared {
         &self.store.queries
     }
@@ -329,6 +335,9 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
 impl QueryTx for WriteTransaction<'_> {
     fn store_id(&self) -> u64 {
         self.store.queries.id
+    }
+    fn transaction_id(&self) -> u64 {
+        self.id()
     }
     fn queries(&self) -> &super::QueryShared {
         &self.store.queries

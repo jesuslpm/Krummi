@@ -43,6 +43,7 @@ mod stats;
 mod stats_fault_tests;
 #[cfg(test)]
 mod update_tests;
+mod usage;
 pub mod value;
 #[cfg(test)]
 mod vector_fault_tests;
@@ -78,6 +79,8 @@ pub use schema::{Column, Schema, SchemaColumn, TableSchema};
 pub(crate) use sequence::Sequences;
 pub use sequence::{ReadSequence, SequenceMode, WriteSequence};
 pub use statistics::{ColumnStatistics, HistogramBucket, PrefixStatistics};
+pub use usage::{IndexUsage, RowUsage, TableUsage, TreeUsage, UsageCounters};
+pub(crate) use usage::{Pending, TableCounters, Usage};
 #[doc(hidden)]
 pub use vector_index::VectorRoots;
 pub use vector_index::{

@@ -29,6 +29,7 @@ use super::schema::{
     Change, Column, Different, Invalid, MAX_COLUMN_NAME, Schema, TableSchema, TableStats,
     check_new, identity_key, schema_names, stored_identities, version_key,
 };
+use super::usage::{Counters, DELETED, Pending, TableCounters};
 use super::value::ColumnType;
 use super::vector_index::VectorRoots;
 use crate::{Folder, ReadTransaction, Store, WriteTransaction};
@@ -56,6 +57,10 @@ pub struct ReadTable<'s> {
     pub(super) vector_roots: Vec<VectorRoots>,
     /// How its rows are read.
     pub(super) reader: Arc<Reader>,
+    /// Its usage counters, and those of its indexes in the order of [`TableSchema::indexes`] (PE18 of the plans and
+    /// explain PRD).
+    pub(super) counters: Arc<TableCounters>,
+    pub(super) index_counters: Vec<Arc<Counters>>,
     _store: PhantomData<&'s Store>,
 }
 
@@ -168,6 +173,9 @@ pub(crate) struct TableState {
     pub(super) vector_changed: bool,
     /// How the rows of its current schema are read and written.
     pub(super) reader: Arc<Reader>,
+    /// Its usage counters, and what this write wrote, which counts once it commits (PE18 of the plans and explain PRD).
+    pub(super) counters: Arc<TableCounters>,
+    pub(super) pending: Pending,
     /// How its row writes keep its indexes, built when a row write first needs it after a change of its schema or
     /// of its indexes, each of which clears it.
     pub(super) maintained: Option<Arc<Maintained>>,
@@ -371,7 +379,13 @@ impl<'s> ReadTransaction<'s> {
         self.folder.check_name(name)?;
         let found = find_table(self.folder, &self.inner, name)?;
         let found = found.ok_or_else(|| self.folder.not_found(name))?;
+        let counters = self.store.usage.table(found.entry.id);
+        let index_counters = (found.schema.indexes().iter())
+            .map(|index| counters.index(index.id))
+            .collect();
         Ok(ReadTable {
+            counters,
+            index_counters,
             serial: self.serial,
             name: name.to_owned(),
             rows_root: found.entry.root,
@@ -670,6 +684,20 @@ impl<'s> WriteTransaction<'s> {
         )
     }
 
+    /// What this write wrote to each table it did not delete, with the table's usage counters, which it adds to them
+    /// once it commits (PE18 of the plans and explain PRD).
+    pub(crate) fn take_usage(&mut self) -> Vec<(Arc<TableCounters>, Pending)> {
+        (self.tables.get_mut().0.iter_mut())
+            .filter(|state| !state.deleted)
+            .map(|state| {
+                (
+                    Arc::clone(&state.counters),
+                    std::mem::take(&mut state.pending),
+                )
+            })
+            .collect()
+    }
+
     /// A handle of the table of `found`, now named `name`; the table's state joins the transaction on its first
     /// opening.
     fn join(&self, name: &str, found: Found) -> Result<WriteTable<'s>> {
@@ -686,6 +714,8 @@ impl<'s> WriteTransaction<'s> {
                     count: found.entry.count,
                     history: found.history,
                     reader: Arc::new(Reader::new(&found.schema, self.projections.serial())),
+                    counters: self.store.usage.table(found.entry.id),
+                    pending: Pending::default(),
                     base: Some(Base::of(&found.schema)),
                     saved: Vec::new(),
                     schema: found.schema,
@@ -862,6 +892,14 @@ impl<'s> WriteTransaction<'s> {
             krummi_tree::free_all(&mut self.inner, stats_root)?;
         }
         let state = self.tables.get_mut().get_mut(handle.id).expect("joined");
+        // Its rows count as deleted, with their entries in its primary key and in each index (PE18 of the plans and
+        // explain PRD).
+        let rows = state.count;
+        state.pending.rows[DELETED] += rows;
+        state.pending.primary += rows;
+        for index in state.schema.indexes() {
+            state.pending.index(index.id, rows);
+        }
         state.stats.add(state.count);
         state.stats.emptied = state.stats.counter;
         state.emptied = true;

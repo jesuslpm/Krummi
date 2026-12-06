@@ -117,6 +117,7 @@ use super::ranges::{Ahead, ReadIndexRows, Scan, Through, WriteIndexRows, interva
 use super::row::Row;
 use super::rows::write_key;
 use super::schema::TableSchema;
+use super::usage::{Counted, Counters};
 use super::value::Value;
 use crate::{Folder, ReadTransaction, WriteTransaction};
 
@@ -310,14 +311,23 @@ struct EntryScan<'t, S: PageSource + ?Sized> {
     entries: krummi_tree::Range<'t, S>,
     columns: Arc<EntryColumns>,
     failed: bool,
+    /// What it counts in the index's usage counters (PE18 of the plans and explain PRD).
+    counted: Counted,
 }
 
 impl<'t, S: PageSource + ?Sized> EntryScan<'t, S> {
-    fn new(tx: &'t S, root: u64, range: &KeyRange, columns: EntryColumns) -> Result<Self> {
+    fn new(
+        tx: &'t S,
+        root: u64,
+        range: &KeyRange,
+        columns: EntryColumns,
+        counters: Arc<Counters>,
+    ) -> Result<Self> {
         Ok(EntryScan {
             entries: krummi_tree::Range::new(tx, root, interval(range))?,
             columns: Arc::new(columns),
             failed: false,
+            counted: Counted::new(counters, None, range.bounds()),
         })
     }
 
@@ -326,17 +336,22 @@ impl<'t, S: PageSource + ?Sized> EntryScan<'t, S> {
     #[inline]
     fn entry(
         &mut self,
+        back: bool,
         step: impl FnOnce(&mut krummi_tree::Range<'t, S>) -> Option<Result<(&'t [u8], &'t [u8])>>,
     ) -> Option<Result<IndexEntry<'t>>> {
         if self.failed {
             return None;
         }
+        self.counted.step(back);
         let entry = step(&mut self.entries)?.map(|(key, included)| IndexEntry {
             columns: Arc::clone(&self.columns),
             key,
             included,
         });
         self.failed = entry.is_err();
+        if !self.failed {
+            self.counted.entry();
+        }
         Some(entry)
     }
 }
@@ -358,14 +373,14 @@ macro_rules! entries_iterator {
 
             #[inline]
             fn next(&mut self) -> Option<Self::Item> {
-                self.0.entry(|entries| entries.next())
+                self.0.entry(false, |entries| entries.next())
             }
         }
 
         impl DoubleEndedIterator for $scan<'_> {
             #[inline]
             fn next_back(&mut self) -> Option<Self::Item> {
-                self.0.entry(|entries| entries.next_back())
+                self.0.entry(true, |entries| entries.next_back())
             }
         }
 
@@ -623,8 +638,20 @@ impl ReadTransaction<'_> {
             range: found.range.clone(),
             ahead: Ahead::default(),
         };
+        let counted = Counted::new(
+            Arc::clone(&table.index_counters[found.at]),
+            Some(Arc::clone(&table.counters.primary)),
+            found.range.bounds(),
+        );
         Ok(ReadIndexRows(
-            Scan::new(&self.inner, reader, table.at(), &found.range, through)?,
+            Scan::new(
+                &self.inner,
+                reader,
+                table.at(),
+                &found.range,
+                through,
+                counted,
+            )?,
             None,
         ))
     }
@@ -680,6 +707,7 @@ impl ReadTransaction<'_> {
             table.index_roots[found.at],
             &found.range,
             columns,
+            Arc::clone(&table.index_counters[found.at]),
         )?))
     }
 }
@@ -719,8 +747,20 @@ impl WriteTransaction<'_> {
             range: found.range.clone(),
             ahead: Ahead::default(),
         };
+        let counted = Counted::new(
+            state.counters.index(state.schema.indexes()[found.at].id),
+            Some(Arc::clone(&state.counters.primary)),
+            found.range.bounds(),
+        );
         Ok(WriteIndexRows(
-            Scan::new(&self.inner, reader, state.at(), &found.range, through)?,
+            Scan::new(
+                &self.inner,
+                reader,
+                state.at(),
+                &found.range,
+                through,
+                counted,
+            )?,
             None,
         ))
     }
@@ -768,11 +808,13 @@ impl WriteTransaction<'_> {
             bounds.end_bound(),
         )?;
         let columns = EntryColumns::new(&state.schema, &state.schema.indexes()[found.at]);
+        let counters = state.counters.index(state.schema.indexes()[found.at].id);
         Ok(WriteIndexEntries(EntryScan::new(
             &self.inner,
             state.index_roots[found.at],
             &found.range,
             columns,
+            counters,
         )?))
     }
 }

@@ -150,6 +150,7 @@ use super::projection::{
 };
 use super::row::{MAX_ROW, Row, RowDamaged, RowLayout, Slot, row_version};
 use super::schema::{Different, TableSchema, decode_defaults, decode_version, version_key};
+use super::usage::{BULK_LOADED, DELETED, INSERTED, READ, SEEKS, UPDATED};
 use super::value::{ColumnType, Value, key_text, normalize};
 use crate::ids::{Ulid, Uuid};
 use crate::{Folder, ReadTransaction, WriteTransaction};
@@ -1351,10 +1352,12 @@ pub(crate) enum StoredLen {
 }
 
 /// What a write of a row did.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Written {
     Inserted,
     Updated,
+    /// Updated with what it already had: nothing written.
+    Unchanged,
     NotFound,
 }
 
@@ -1379,17 +1382,20 @@ impl ReadTransaction<'_> {
             .readers
             .keep(table.history, || Arc::clone(&table.reader))
             .reader;
+        table.counters.primary.add(SEEKS, 1);
         match krummi_tree::get(&self.inner, table.rows_root, &key)? {
-            Some(bytes) => reader
-                .decode(
+            Some(bytes) => {
+                let row = reader.decode(
                     &self.inner,
                     table.at(),
                     &mut Versions::default(),
                     Cow::Owned(key),
                     bytes,
                     false,
-                )
-                .map(Some),
+                )?;
+                table.counters.primary.add(READ, 1);
+                Ok(Some(row))
+            }
             None => Ok(None),
         }
     }
@@ -1408,7 +1414,10 @@ impl WriteTransaction<'_> {
     /// [`ErrorKind::DuplicateKey`](crate::ErrorKind::DuplicateKey), naming the table and the key's values, if the
     /// primary key exists, even when the row is identical.
     pub fn insert_row(&mut self, table: &WriteTable<'_>, row: &[(&str, Value<'_>)]) -> Result<()> {
-        self.write_row(table, row, Op::Insert).map(|_| ())
+        self.write_row(table, row, Op::Insert)?;
+        let which = if self.bulk { BULK_LOADED } else { INSERTED };
+        self.count_rows(table, which, 1);
+        Ok(())
     }
 
     /// Updates the row of `table` with the primary key of `row`, changing only the columns `row` gives (E10), and
@@ -1420,7 +1429,9 @@ impl WriteTransaction<'_> {
         table: &WriteTable<'_>,
         row: &[(&str, Value<'_>)],
     ) -> Result<bool> {
-        Ok(self.write_row(table, row, Op::Update)? != Written::NotFound)
+        let written = self.write_row(table, row, Op::Update)?;
+        self.count_written(table, written);
+        Ok(written != Written::NotFound)
     }
 
     /// Updates the row of `table` with the primary key of `row` as [`update_row`](Self::update_row) does if it is
@@ -1430,10 +1441,45 @@ impl WriteTransaction<'_> {
         table: &WriteTable<'_>,
         row: &[(&str, Value<'_>)],
     ) -> Result<Upserted> {
-        Ok(match self.write_row(table, row, Op::Upsert)? {
+        let written = self.write_row(table, row, Op::Upsert)?;
+        self.count_written(table, written);
+        Ok(match written {
             Written::Inserted => Upserted::Inserted,
             _ => Upserted::Updated,
         })
+    }
+
+    /// Counts the row `written` in the usage counters of `table` (PE18 of the plans and explain PRD).
+    fn count_written(&mut self, table: &WriteTable<'_>, written: Written) {
+        match written {
+            Written::Inserted => self.count_rows(table, INSERTED, 1),
+            Written::Updated => self.count_rows(table, UPDATED, 1),
+            Written::Unchanged => self.count_rows_unwritten(table, UPDATED, 1),
+            Written::NotFound => {}
+        }
+    }
+
+    /// Counts `rows` rows of the counter `which` (inserted, updated, deleted or loaded in bulk) in the usage counters
+    /// of `table`, each with its entry written in the primary key, once the transaction commits (PE18 of the plans and
+    /// explain PRD).
+    pub(super) fn count_rows(&mut self, table: &WriteTable<'_>, which: usize, rows: u64) {
+        let state = self
+            .tables
+            .get_mut()
+            .get_mut(table.id)
+            .expect("a live handle");
+        state.pending.rows[which] += rows;
+        state.pending.primary += rows;
+    }
+
+    /// Counts `rows` rows of the counter `which` that wrote nothing.
+    fn count_rows_unwritten(&mut self, table: &WriteTable<'_>, which: usize, rows: u64) {
+        let state = self
+            .tables
+            .get_mut()
+            .get_mut(table.id)
+            .expect("a live handle");
+        state.pending.rows[which] += rows;
     }
 
     /// The row of `table` whose primary key is `key`, with this transaction's changes, or `None`, with the failures
@@ -1454,17 +1500,20 @@ impl WriteTransaction<'_> {
             .readers
             .keep(write_key(&state.reader), || Arc::clone(&state.reader))
             .reader;
+        state.counters.primary.add(SEEKS, 1);
         match krummi_tree::get(&self.inner, state.rows_root, &key)? {
-            Some(bytes) => reader
-                .decode(
+            Some(bytes) => {
+                let row = reader.decode(
                     &self.inner,
                     state.at(),
                     &mut Versions::default(),
                     Cow::Owned(key),
                     bytes,
                     false,
-                )
-                .map(Some),
+                )?;
+                state.counters.primary.add(READ, 1);
+                Ok(Some(row))
+            }
             None => Ok(None),
         }
     }
@@ -1495,6 +1544,9 @@ impl WriteTransaction<'_> {
         self.apply_steps(table, steps)?;
         if let Some(indexes) = &indexes_of_delete {
             self.mark_pending(table, indexes, &key, |_| update.count_changed)?;
+        }
+        if update.count_changed {
+            self.count_rows(table, DELETED, 1);
         }
         Ok(update.count_changed)
     }
@@ -1599,7 +1651,7 @@ impl WriteTransaction<'_> {
         }
         let old_value = |i: usize| old.value(i).expect("a live column");
         let (encoded, steps, vectors) = match reader.patch(&old, &values) {
-            Some(Patch::Identical) => return Ok(Written::Updated),
+            Some(Patch::Identical) => return Ok(Written::Unchanged),
             Some(Patch::Row(row)) => {
                 let (steps, vectors) = match &indexes {
                     None => (Vec::new(), Vec::new()),
@@ -1628,7 +1680,7 @@ impl WriteTransaction<'_> {
                     .map(|(new, old)| new.unwrap_or_else(|| old.reborrow()))
                     .collect();
                 if merged.iter().zip(&old).all(|(new, old)| new.same(old)) {
-                    return Ok(Written::Updated);
+                    return Ok(Written::Unchanged);
                 }
                 let encoded = reader.encode(&merged).map_err(|fault| fail(self, fault))?;
                 let (steps, vectors) = match &indexes {

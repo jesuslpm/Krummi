@@ -89,13 +89,14 @@ pub mod table;
 
 pub use table::{
     BulkLoadError, Collation, Column, ColumnStatistics, Condition, Direction, Estimate,
-    FilterCondition, HistogramBucket, IndexDefinition, IndexEntry, IndexKey, IndexMode, Nearest,
-    Neighbour, Neighbours, Nulls, PrefixStatistics, ProjectedColumn, ProjectedRow, Projection,
-    ReadIndexEntries, ReadIndexRows, ReadRows, ReadSequence, ReadTable, RebuildThresholds, Schema,
-    SchemaColumn, SchemaIndex, SchemaIndexColumn, SchemaIndexKey, SchemaVectorIndex, SequenceMode,
-    TableMode, TableRow, TableSchema, Upserted, VectorIndexDefinition, VectorIndexInfo,
-    VectorIndexState, VectorMetric, VectorPoint, WriteIndexEntries, WriteIndexRows, WriteRows,
-    WriteSequence, WriteTable,
+    FilterCondition, HistogramBucket, IndexDefinition, IndexEntry, IndexKey, IndexMode, IndexUsage,
+    Nearest, Neighbour, Neighbours, Nulls, PrefixStatistics, ProjectedColumn, ProjectedRow,
+    Projection, ReadIndexEntries, ReadIndexRows, ReadRows, ReadSequence, ReadTable,
+    RebuildThresholds, RowUsage, Schema, SchemaColumn, SchemaIndex, SchemaIndexColumn,
+    SchemaIndexKey, SchemaVectorIndex, SequenceMode, TableMode, TableRow, TableSchema, TableUsage,
+    TreeUsage, Upserted, UsageCounters, VectorIndexDefinition, VectorIndexInfo, VectorIndexState,
+    VectorMetric, VectorPoint, WriteIndexEntries, WriteIndexRows, WriteRows, WriteSequence,
+    WriteTable,
 };
 
 /// Maximum bytes of a tree name in UTF-8 (B4).
@@ -183,6 +184,8 @@ pub(crate) struct Shared {
     work: table::Work,
     /// Its vector indexes' worker (VI3 of the vector indexes PRD).
     vectors: table::VectorWork,
+    /// The usage counters of its tables (PE18 of the plans and explain PRD).
+    pub(crate) usage: table::Usage,
     /// What its queries share: their identity of the store, the count of live statements, their budgets.
     pub(crate) queries: query::QueryShared,
     /// Itself, for the statistics thread it starts.
@@ -221,6 +224,7 @@ impl Store {
                 statistics: table::StatsMemory::default(),
                 work: table::Work::default(),
                 vectors: table::VectorWork::default(),
+                usage: table::Usage::default(),
                 queries: query::QueryShared::new(next_serial(), options.queries),
                 this: this.clone(),
             })),
@@ -435,6 +439,7 @@ impl Shared {
             store: self,
             private_statistics: RefCell::default(),
             own_statistics: RefCell::default(),
+            bulk: false,
         })
     }
 }
@@ -482,6 +487,8 @@ pub struct WriteTransaction<'s> {
     /// The statistics its estimates sampled and could not share, which serve only it (EC3 of the shared statistics
     /// PRD).
     own_statistics: RefCell<table::OwnStatistics>,
+    /// Whether it is a bulk load, whose inserted rows count as loaded in bulk (PE18 of the plans and explain PRD).
+    pub(crate) bulk: bool,
 }
 
 /// How [`WriteTransaction::open_tree_with`], [`WriteTransaction::open_multi_tree_with`] and
@@ -732,6 +739,12 @@ struct TreeState {
 }
 
 impl<'s> ReadTransaction<'s> {
+    /// The transaction's identity (PE21 of the plans and explain PRD): a number unique among the transactions of
+    /// this opening of the store, read or write, with no order promised.
+    pub fn id(&self) -> u64 {
+        self.serial
+    }
+
     /// Opens the normal tree `name`. Fails with [`ErrorKind::InvalidSize`] if the name is empty or longer than 1,024
     /// bytes, with [`ErrorKind::DifferentTreeType`] if it is a tree of another kind, and with
     /// [`ErrorKind::TreeNotFound`] if the snapshot does not have it. It reads only the catalog.
@@ -973,6 +986,11 @@ impl<'s> ReadTransaction<'s> {
 /// [`ErrorKind::TreeNotFound`], [`ErrorKind::TreeAlreadyExists`] and [`ErrorKind::Misuse`] for a handle of another
 /// transaction, have no effect and do not prevent the commit; any other failure does (T11).
 impl<'s> WriteTransaction<'s> {
+    /// The transaction's identity, as [`ReadTransaction::id`] gives it.
+    pub fn id(&self) -> u64 {
+        self.serial
+    }
+
     /// Opens the normal tree `name`. Fails with [`ErrorKind::InvalidSize`] if the name is empty or longer than 1,024
     /// bytes, with [`ErrorKind::DifferentTreeType`] if it is a tree of another kind, and with
     /// [`ErrorKind::TreeNotFound`] if it does not exist. It reads only the catalog.
@@ -1695,8 +1713,9 @@ impl<'s> WriteTransaction<'s> {
     /// Writes into the catalog the root and the count of every tree whose key operations changed them, and
     /// returns the transaction to commit. A transaction that already failed writes nothing: its commit reports
     /// that failure (T11). A failure here aborts the transaction.
-    fn finish(mut self) -> Result<(krummi_tx::WriteTransaction<'s>, table::Retired, &'s Shared)> {
+    fn finish(mut self) -> Result<Finished<'s>> {
         let mut retired = table::Retired::default();
+        let usage = self.take_usage();
         if !self.inner.has_failed() {
             let trees = self.trees.get_mut();
             for state in trees.0.iter().filter(|s| s.dirty && !s.deleted) {
@@ -1710,7 +1729,31 @@ impl<'s> WriteTransaction<'s> {
             }
             retired = self.finish_tables()?;
         }
-        Ok((self.inner, retired, self.store))
+        Ok((self.inner, retired, self.store, usage))
+    }
+}
+
+/// A write transaction ready to commit: its engine transaction, what it retired, its store and what it wrote to each
+/// table, which counts in the usage counters once it commits.
+type Finished<'s> = (
+    krummi_tx::WriteTransaction<'s>,
+    table::Retired,
+    &'s Shared,
+    Vec<(Arc<table::TableCounters>, table::Pending)>,
+);
+
+impl Shared {
+    /// What a commit that applied does to the usage counters (PE18, PE19 of the plans and explain PRD): adds what it
+    /// wrote, and forgets the counters of the tables and indexes it deleted.
+    fn count_commit(
+        &self,
+        retired: &table::Retired,
+        usage: &[(Arc<table::TableCounters>, table::Pending)],
+    ) {
+        for (counters, pending) in usage {
+            pending.apply(counters);
+        }
+        self.usage.retire(&retired.tables, &retired.indexes);
     }
 }
 
@@ -1724,7 +1767,7 @@ impl WriteTransaction<'_> {
     /// opening: its outcome is unknown, never partial.
     /// A transaction without changes writes nothing, and waits until the commits it saw are durable.
     pub fn commit(self) -> Result<()> {
-        let (inner, retired, store) = self.finish()?;
+        let (inner, retired, store, usage) = self.finish()?;
         let vectors = retired.vectors;
         // Once the commit passed its point of no return and before it lets go of the turn: only when it applies (R18),
         // and before any later writer or save (R11). What it saved is shared once it is durable, so that a commit that
@@ -1732,6 +1775,7 @@ impl WriteTransaction<'_> {
         let mut applied = None;
         inner.commit_applying(true, &mut |txid| {
             store.statistics.commit(&retired, txid, false);
+            store.count_commit(&retired, &usage);
             applied = Some(txid);
         })?;
         if let Some(txid) = applied {
@@ -1750,10 +1794,11 @@ impl WriteTransaction<'_> {
     /// always together with every later commit and never in part. It may wait, keeping the write turn, while the
     /// journal's queue is full.
     pub fn commit_deferred(self) -> Result<()> {
-        let (inner, retired, store) = self.finish()?;
+        let (inner, retired, store, usage) = self.finish()?;
         let vectors = retired.vectors;
         inner.commit_applying(false, &mut |txid| {
             store.statistics.commit(&retired, txid, true);
+            store.count_commit(&retired, &usage);
         })?;
         if vectors {
             store.vectors.kick(store);
