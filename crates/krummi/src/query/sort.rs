@@ -265,16 +265,30 @@ impl<'t> Sorter<'t> {
     /// The rows in order: those kept in memory as the source gave them, or, after a spill, each with its projected
     /// values at their columns' positions.
     pub(crate) fn finish(self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
+        self.finish_held(columns, control).map(|(rows, _)| rows)
+    }
+
+    /// The rows as [`finish`](Self::finish) gives them, and the memory still reserved for them: that of the rows kept
+    /// in memory, none after a spill.
+    pub(crate) fn finish_held(
+        self,
+        columns: &Columns,
+        control: &mut Control,
+    ) -> Result<(SortedRows<'t>, u64)> {
         let path = self.path.clone();
         self.merge(columns, control).map_err(|e| at(&path, e))
     }
 
-    fn merge(mut self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
+    fn merge(mut self, columns: &Columns, control: &mut Control) -> Result<(SortedRows<'t>, u64)> {
         control.check()?;
         let keep = usize::try_from(self.keep).unwrap_or(usize::MAX);
         if self.runs.is_empty() {
             self.cut(keep.min(self.rows.len()), control)?;
-            return Ok(Box::new(self.rows.into_iter().map(|kept| Ok(kept.row))));
+            let held = self.memory as u64;
+            return Ok((
+                Box::new(self.rows.into_iter().map(|kept| Ok(kept.row))),
+                held,
+            ));
         }
         if !self.rows.is_empty() {
             self.spill_run(columns, control)?;
@@ -315,7 +329,7 @@ impl<'t> Sorter<'t> {
             project: Arc::clone(&self.project),
             width,
         };
-        Ok(Box::new(rows.map(|row| row.map(RawRow::Owned))))
+        Ok((Box::new(rows.map(|row| row.map(RawRow::Owned))), 0))
     }
 }
 

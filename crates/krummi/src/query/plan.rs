@@ -17,6 +17,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::Bound;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -30,7 +31,9 @@ use super::access::{Entries, Rows, TableAccess};
 use super::bind::{Bound as BoundQuery, BoundColumn, BoundOutput, Pred};
 use super::compare::{ColumnKind, compare, integer};
 use super::exec::{Arg, Columns, Control, RawRow};
+use super::keyset::{Combine, GIVEN, KeptColumns, KeyRows, KeySet};
 use super::model::{AggregateFn, CmpOp, ParamType, ScalarType};
+use super::sort::SpillPlace;
 
 /// The most bytes of a key or of a prefix with its bound (E18, IX9).
 const MAX_KEY: usize = 2048;
@@ -204,8 +207,8 @@ pub(crate) struct Candidates {
     pub list: Vec<Candidate>,
     /// The description of each candidate, for the test hook of the planner.
     descriptions: Vec<String>,
-    /// The primary key's columns, for unions and intersections.
-    primary: Vec<(usize, KeyColumn)>,
+    /// What unions and intersections keep of a row when they spill: the primary key and the columns the query reads.
+    kept: KeptColumns,
     /// The leaves of the predicate's top-level conjunction.
     leaves: usize,
     /// The position of the first keyed candidate, the first one [`choose`] may find certainly the best.
@@ -375,7 +378,7 @@ impl Candidates {
         Candidates {
             descriptions: list.iter().map(|c| c.access.describe(schema)).collect(),
             list,
-            primary: key_columns(&bound.columns, schema, None),
+            kept: kept_columns(bound, schema),
             leaves: leaves.len(),
             first_keyed,
             lookup,
@@ -550,6 +553,20 @@ fn entry_positions(order: &[usize], columns: usize) -> Vec<usize> {
 /// for a column the entry does not hold: how a scan of its entries reads them ([`Columns::Entry`]).
 pub(crate) fn entry_map(columns: &[BoundColumn], schema: &TableSchema, index: usize) -> Vec<usize> {
     entry_positions(&entry_order(columns, schema, index), columns.len())
+}
+
+/// What a union or an intersection keeps of a row when it spills: the primary key and the columns the query reads.
+fn kept_columns(bound: &BoundQuery, schema: &TableSchema) -> KeptColumns {
+    let primary = key_columns(&bound.columns, schema, None);
+    let mut positions: Vec<usize> = needed(bound).into_iter().collect();
+    positions.extend(primary.iter().map(|(at, _)| *at));
+    positions.sort_unstable();
+    positions.dedup();
+    KeptColumns {
+        primary,
+        positions: positions.into(),
+        width: bound.columns.len(),
+    }
 }
 
 /// The entry position of each schema position for an index whose entries hold every needed column.
@@ -800,7 +817,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
     Candidates {
         list,
         descriptions,
-        primary: key_columns(&bound.columns, schema, None),
+        kept: kept_columns(bound, schema),
         leaves: leaves.len(),
         first_keyed,
         lookup,
@@ -1759,32 +1776,95 @@ impl<'t> Source<'t> for KeyedScan<'t> {
     }
 }
 
-/// The encoded primary key of a raw row, for unions and intersections.
-fn primary_key(row: &RawRow<'_>, columns: &Columns, key: &[(usize, KeyColumn)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (col, column) in key {
-        let _ = column.encode(&columns.value(row, *col), &mut out);
-    }
-    out
+/// The bytes a union or an intersection keeps in memory for each key beyond its encoded bytes.
+const KEY_OVERHEAD: u64 = 32;
+
+/// Where a union or an intersection goes past the memory budget: with a place to spill, a key set ([`KeySet`]) takes
+/// over its rows; without one, it fails with limit exceeded (CU17).
+struct Overflow {
+    kept: KeptColumns,
+    spill: Option<SpillPlace>,
 }
 
-/// The rows of several paths, each row once.
+impl Overflow {
+    /// Whether keeping `bytes` more would pass the budget of `control` with a place to spill: then the key set takes
+    /// over, else the bytes are reserved, which fails past the budget.
+    fn spills(&self, bytes: u64, control: &Control) -> bool {
+        self.spill.is_some()
+            && control.memory().saturating_add(bytes) > control.budgets.memory_bytes
+    }
+
+    /// The memory reserved for `keys`, which a key set takes over: given back before the key set reserves its own for
+    /// them, so that the two never count at once and the key set can spill as soon as it passes the budget.
+    fn kept(keys: &HashSet<Vec<u8>>) -> u64 {
+        keys.iter().map(|key| key.len() as u64 + KEY_OVERHEAD).sum()
+    }
+
+    /// A key set that gives its rows in the order they come, failing at the path of the scan as the sets in memory do.
+    fn key_set<'t>(&self, combine: Combine, control: &Control) -> KeySet<'t> {
+        KeySet::new(
+            combine,
+            true,
+            self.kept.clone(),
+            control.budgets,
+            self.spill.clone(),
+            control.scan_path.as_ref().into(),
+        )
+    }
+}
+
+/// The rows of several paths, each row once: in memory, the first time each key comes; past the memory budget, the rest
+/// through a key set that gives them in the same order (CU17).
 struct Union<'t> {
     sources: Vec<(Box<dyn Source<'t> + 't>, Columns)>,
     at: usize,
     seen: HashSet<Vec<u8>>,
-    key: Vec<(usize, KeyColumn)>,
+    overflow: Overflow,
+    /// The rows of the key set that took over, once it did.
+    spilled: Option<KeyRows<'t>>,
+}
+
+impl<'t> Union<'t> {
+    /// Hands the keys given so far, `row` of the current path, whose key is new, and the rows of the paths left to a key
+    /// set, and reads its first row.
+    fn spill(&mut self, row: RawRow<'t>, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        let mut set = self.overflow.key_set(Combine::Union, control);
+        let seen = std::mem::take(&mut self.seen);
+        control.release(Overflow::kept(&seen));
+        for key in seen {
+            set.push_key(GIVEN, &key, control)?;
+        }
+        let (_, columns) = &self.sources[self.at];
+        set.push(self.at, columns, &row, control)?;
+        drop(row);
+        for (input, (source, columns)) in self.sources.iter_mut().enumerate().skip(self.at) {
+            while let Some(row) = source.next(control)? {
+                set.push(input, columns, &row, control)?;
+            }
+        }
+        self.at = self.sources.len();
+        self.sources.clear();
+        self.spilled.insert(set.finish(control)?).next(control)
+    }
 }
 
 impl<'t> Source<'t> for Union<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        if let Some(rows) = &mut self.spilled {
+            return rows.next(control);
+        }
         while let Some((source, columns)) = self.sources.get_mut(self.at) {
             match source.next(control)? {
                 Some(row) => {
-                    let key = primary_key(&row, columns, &self.key);
+                    let mut key = Vec::new();
+                    self.overflow.kept.encode(columns, &row, &mut key);
                     // Only the keys it keeps use memory: a row seen before costs nothing more.
                     if !self.seen.contains(&key) {
-                        control.reserve(key.len() as u64 + 32)?;
+                        let bytes = key.len() as u64 + KEY_OVERHEAD;
+                        if self.overflow.spills(bytes, control) {
+                            return self.spill(row, control);
+                        }
+                        control.reserve(bytes)?;
                         self.seen.insert(key);
                         return Ok(Some(owned_row(row, columns)));
                     }
@@ -1817,29 +1897,72 @@ fn owned_row<'t>(row: RawRow<'t>, columns: &Columns) -> RawRow<'t> {
     }
 }
 
-/// The rows of the second path whose primary key the first one gives too.
+/// The rows of the second path whose primary key the first one gives too, in the second path's order: the first path's
+/// keys in memory, or past the memory budget both paths through a key set that keeps that order (CU17).
 struct Intersect<'t> {
     first: Option<(Box<dyn Source<'t> + 't>, Columns)>,
     second: Box<dyn Source<'t> + 't>,
     second_columns: Columns,
     keys: HashSet<Vec<u8>>,
-    key: Vec<(usize, KeyColumn)>,
+    overflow: Overflow,
+    /// The rows of the key set that took over, once it did.
+    spilled: Option<KeyRows<'t>>,
+}
+
+impl<'t> Intersect<'t> {
+    /// Hands the first path's keys so far, `row` and the rest of the first path, and the second path to a key set.
+    fn spill(
+        &mut self,
+        first: &mut (Box<dyn Source<'t> + 't>, Columns),
+        row: RawRow<'t>,
+        control: &mut Control,
+    ) -> Result<()> {
+        let mut set = self
+            .overflow
+            .key_set(Combine::Intersect { inputs: 2 }, control);
+        let keys = std::mem::take(&mut self.keys);
+        control.release(Overflow::kept(&keys));
+        for key in keys {
+            set.push_key(0, &key, control)?;
+        }
+        let (source, columns) = first;
+        set.push(0, columns, &row, control)?;
+        drop(row);
+        while let Some(row) = source.next(control)? {
+            set.push(0, columns, &row, control)?;
+        }
+        while let Some(row) = self.second.next(control)? {
+            set.push(1, &self.second_columns, &row, control)?;
+        }
+        self.spilled = Some(set.finish(control)?);
+        Ok(())
+    }
 }
 
 impl<'t> Source<'t> for Intersect<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
-        if let Some((mut first, columns)) = self.first.take() {
-            while let Some(row) = first.next(control)? {
-                let key = primary_key(&row, &columns, &self.key);
-                control.reserve(key.len() as u64 + 32)?;
-                self.keys.insert(key);
+        if let Some(mut first) = self.first.take() {
+            let mut key = Vec::new();
+            while let Some(row) = first.0.next(control)? {
+                self.overflow.kept.encode(&first.1, &row, &mut key);
+                let bytes = key.len() as u64 + KEY_OVERHEAD;
+                if self.overflow.spills(bytes, control) {
+                    self.spill(&mut first, row, control)?;
+                    break;
+                }
+                control.reserve(bytes)?;
+                self.keys.insert(std::mem::take(&mut key));
             }
         }
+        if let Some(rows) = &mut self.spilled {
+            return rows.next(control);
+        }
+        let mut key = Vec::new();
         while let Some(row) = self.second.next(control)? {
-            if self
-                .keys
-                .contains(&primary_key(&row, &self.second_columns, &self.key))
-            {
+            self.overflow
+                .kept
+                .encode(&self.second_columns, &row, &mut key);
+            if self.keys.contains(&key) {
                 return Ok(Some(row));
             }
         }
@@ -1870,15 +1993,22 @@ pub(crate) fn keyed_source<'t>(
     (Box::new(source), columns)
 }
 
-/// The source of the chosen path over `table`, and how its rows hold the columns, table rows read with `rows`.
+/// The source of the chosen path over `table`, and how its rows hold the columns, table rows read with `rows`; a union
+/// or an intersection spills to `folder`, the store's, when it has one.
 pub(crate) fn source<'t>(
     chosen: Chosen,
     candidates: &Candidates,
     table: Rc<dyn TableAccess<'t> + 't>,
     rows: &Arc<RowColumns>,
+    folder: Option<&Path>,
 ) -> (Box<dyn Source<'t> + 't>, Columns) {
     let mut ranges = chosen.ranges.into_iter();
-    let key = || candidates.primary.clone();
+    let overflow = || Overflow {
+        kept: candidates.kept.clone(),
+        spill: folder.map(|folder| SpillPlace {
+            folder: folder.to_path_buf(),
+        }),
+    };
     match &candidates.list[chosen.at].access {
         Access::FullScan { reverse } => (
             Box::new(FullScan {
@@ -1899,7 +2029,8 @@ pub(crate) fn source<'t>(
                     sources,
                     at: 0,
                     seen: HashSet::new(),
-                    key: key(),
+                    overflow: overflow(),
+                    spilled: None,
                 }),
                 Columns::Table(Arc::clone(rows)),
             )
@@ -1914,7 +2045,8 @@ pub(crate) fn source<'t>(
                     second,
                     second_columns: second_columns.clone(),
                     keys: HashSet::new(),
-                    key: key(),
+                    overflow: overflow(),
+                    spilled: None,
                 }),
                 second_columns,
             )

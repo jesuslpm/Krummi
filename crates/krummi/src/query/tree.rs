@@ -4,8 +4,9 @@
 //! Each operator keeps the rows of its input as they come (table rows, index entries, or owned values), so that a
 //! column is read at the same position all the way up: a column of the table at its position in the schema, a column of
 //! an `aggregate` at its position among the aggregates. `project` only changes which positions its parent reads. The
-//! sorts of `sort`, `top_k`, `key_union` and `key_intersect` are the [`Sorter`] of the queries, with its memory budget and
-//! its spill; the filters, the aggregates and the comparisons are the queries' own.
+//! sorts of `sort` and `top_k` are the [`Sorter`] of the queries, with its memory budget and its spill, and `key_union` and
+//! `key_intersect` are the [`KeySet`] that queries' unions and intersections spill to; the filters, the aggregates and the
+//! comparisons are the queries' own. After a failure, every read of the tree fails ([`Guarded`]).
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -26,7 +27,8 @@ use super::bind::{BoundAggregate, BoundColumn, BoundKey, Pred, ResultColumn};
 use super::bind_plan::{BoundNode, BoundOp, BoundPlan, OutColumn};
 use super::compare::ColumnKind;
 use super::cursor::SortedRows;
-use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow};
+use super::exec::{Accumulator, Arg, Columns, Control, Held, Predicate, RawRow};
+use super::keyset::{Combine, KeptColumns, KeyRows, KeySet};
 use super::limits::ExecutionBudgets;
 use super::lower::{Interval, Slot, filter_slots, intervals, remap, remap_keys};
 use super::model::AggregateFn;
@@ -91,12 +93,12 @@ enum Node {
         count_rows: Option<Arc<str>>,
         input: Box<Node>,
     },
+    /// A `key_union` or `key_intersect`: its inputs give the primary key at the table's positions.
     Keys {
         path: Arc<str>,
         intersect: bool,
-        primary: Vec<(usize, KeyColumn)>,
-        width: usize,
-        inputs: Vec<(Vec<usize>, Node)>,
+        kept: KeptColumns,
+        inputs: Vec<Node>,
     },
 }
 
@@ -144,6 +146,12 @@ struct Built {
 impl Template {
     /// The tree of `plan` over `schema`.
     pub(crate) fn new(plan: &BoundPlan, schema: &TableSchema) -> Template {
+        Template::of(plan, &plan.root, schema)
+    }
+
+    /// The tree of `op`, an operator of `plan`, over `schema`: its slots are those of the plan's filters, then those of
+    /// `op`'s intervals, so that the operators above `op` keep their slots.
+    pub(crate) fn of(plan: &BoundPlan, op: &BoundOp, schema: &TableSchema) -> Template {
         let mut builder = Builder {
             columns: &plan.columns,
             schema,
@@ -151,7 +159,7 @@ impl Template {
             primary: key_columns(&plan.columns, schema, None),
             slots: filter_slots(plan),
         };
-        let built = builder.build(&plan.root);
+        let built = builder.build(op);
         Template {
             root: built.node,
             layout: built.layout.into(),
@@ -161,7 +169,33 @@ impl Template {
 
     /// The root's source and how its rows hold their columns.
     pub(crate) fn open<'t>(&self, context: &Context<'t>) -> (Box<dyn Source<'t> + 't>, Columns) {
-        self.root.open(context)
+        let (source, columns) = self.root.open(context);
+        let guarded = Guarded {
+            source,
+            failed: false,
+        };
+        (Box::new(guarded), columns)
+    }
+}
+
+/// The root of a tree: after a failure every read fails with misuse, so that no later read looks like a clean end
+/// (CF1, CF2 of the one-row cursor PRD), whichever operator failed and whatever it kept.
+struct Guarded<'t> {
+    source: Box<dyn Source<'t> + 't>,
+    failed: bool,
+}
+
+impl<'t> Source<'t> for Guarded<'t> {
+    fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        if self.failed {
+            return Err(Error::Misuse {
+                folder: None,
+                reason: "the execution of the plan failed",
+            });
+        }
+        let next = self.source.next(control);
+        self.failed = next.is_err();
+        next
     }
 }
 
@@ -318,13 +352,12 @@ impl Builder<'_> {
                 input,
             } => {
                 let built = self.build(input);
-                let keys = remap_keys(keys, &built.layout);
-                let mut columns = self.sort_keys(&keys, &built.kinds);
-                // Ties broken by the primary key, ascending (PE3).
+                let mut columns = self.sort_keys(&remap_keys(keys, &built.layout), &built.kinds);
+                // Ties broken by the primary key, ascending (PE3): its columns that are not keys, compared by their
+                // positions in the input as binding does, so that the rows hold the bound output (PE5).
                 for (&at, (_, primary)) in key.iter().zip(&self.primary) {
-                    let at = built.layout[at];
                     if !keys.iter().any(|k| k.col == at) {
-                        columns.push((at, *primary));
+                        columns.push((built.layout[at], *primary));
                     }
                 }
                 let layout: Vec<usize> = columns.iter().map(|(at, _)| *at).collect();
@@ -346,14 +379,19 @@ impl Builder<'_> {
                 let inputs = (keys.iter().zip(inputs))
                     .map(|(key, input)| {
                         let built = self.build(input);
-                        (key.iter().map(|&k| built.layout[k]).collect(), built.node)
+                        // The key comes from the table through operators that let it pass (PE5): its columns are at
+                        // the table's positions.
+                        debug_assert!(
+                            (key.iter().zip(&self.primary))
+                                .all(|(&k, (at, _))| built.layout[k] == *at)
+                        );
+                        built.node
                     })
                     .collect();
                 let node = Node::Keys {
                     path,
                     intersect: matches!(op.node, BoundNode::KeyIntersect { .. }),
-                    primary: self.primary.clone(),
-                    width: self.columns.len(),
+                    kept: KeptColumns::keys(self.primary.clone(), self.columns.len()),
                     inputs,
                 };
                 let layout = self.primary.iter().map(|(at, _)| *at).collect();
@@ -390,10 +428,14 @@ pub(crate) struct Context<'t> {
 }
 
 impl Context<'_> {
+    /// The value of the `count` or `offset` of a `limit`, or the `k` or `offset` of a `top_k`, at `param`; `None` when
+    /// the operator has none. Binding gives those members `u64` parameters, and admission fails a null one before the
+    /// tree opens (PE8): any other value is a broken invariant, never "no limit".
     fn u64_arg(&self, param: Option<usize>) -> Option<u64> {
-        match param.map(|p| &self.values.args[p]) {
-            Some(Arg::Scalar(Value::U64(v))) => Some(*v),
-            _ => None,
+        let param = param?;
+        match &self.values.args[param] {
+            Arg::Scalar(Value::U64(v)) => Some(*v),
+            other => unreachable!("a u64 admitted for a count, an offset or a k: {other:?}"),
         }
     }
 }
@@ -571,37 +613,29 @@ impl Node {
             Node::Keys {
                 path,
                 intersect,
-                primary,
-                width,
+                kept,
                 inputs,
             } => {
-                let inputs: Vec<_> = inputs
-                    .iter()
-                    .map(|(key, node)| {
-                        let (source, columns) = node.open(context);
-                        (source, columns, key.clone())
-                    })
-                    .collect();
-                // The primary key's values, then the input that gave them.
-                let mut project: Vec<usize> = primary.iter().map(|(at, _)| *at).collect();
-                project.push(*width);
-                let sorter = Sorter::new(
-                    primary.clone(),
-                    project.into(),
-                    u64::MAX,
+                let inputs: Vec<_> = inputs.iter().map(|node| node.open(context)).collect();
+                let combine = if *intersect {
+                    Combine::Intersect {
+                        inputs: inputs.len(),
+                    }
+                } else {
+                    Combine::Union
+                };
+                let set = KeySet::new(
+                    combine,
+                    false,
+                    kept.clone(),
                     context.budgets,
                     context.spill.clone(),
                     path.as_ref().into(),
                 );
                 let source = Keys {
-                    count: inputs.len(),
                     inputs,
-                    sorter: Some(sorter),
+                    set: Some(set),
                     rows: None,
-                    primary: primary.clone(),
-                    width: *width,
-                    intersect: *intersect,
-                    group: None,
                 };
                 (Box::new(source), table_columns())
             }
@@ -689,6 +723,8 @@ impl Ord for Head {
 struct Merge<'t> {
     heads: Vec<Option<RawRow<'t>>>,
     heap: BinaryHeap<Head>,
+    /// The memory of the heads, given back as they are read and when the merge is dropped.
+    held: Option<Held>,
     order: Vec<(usize, KeyColumn)>,
     /// Whether the scan goes backward: its streams give their entries in that order.
     backward: bool,
@@ -702,6 +738,7 @@ impl<'t> Merge<'t> {
         Merge {
             heads: (0..streams).map(|_| None).collect(),
             heap: BinaryHeap::new(),
+            held: None,
             order,
             backward,
             started: false,
@@ -727,7 +764,8 @@ impl<'t> Merge<'t> {
                 .encode(&columns.value(&row, *col), &mut key)
                 .expect("a value of its column");
         }
-        control.reserve_at(key.len() as u64 + HEAD_OVERHEAD, path)?;
+        let held = self.held.get_or_insert_with(|| control.held());
+        held.reserve(control, key.len() as u64 + HEAD_OVERHEAD, path)?;
         self.heads[at] = Some(row);
         self.heap.push(Head {
             key,
@@ -735,6 +773,13 @@ impl<'t> Merge<'t> {
             backward: self.backward,
         });
         Ok(())
+    }
+
+    /// Gives back the memory of `head`, read.
+    fn release(&mut self, head: &Head, control: &mut Control) {
+        if let Some(held) = &mut self.held {
+            held.release(control, head.key.len() as u64 + HEAD_OVERHEAD);
+        }
     }
 
     fn next(
@@ -756,12 +801,12 @@ impl<'t> Merge<'t> {
         let Some(top) = self.heap.pop() else {
             return Ok(None);
         };
-        control.release(top.key.len() as u64 + HEAD_OVERHEAD);
+        self.release(&top, control);
         let row = self.heads[top.stream].take();
         // The same entry from other intervals is given once.
         while self.heap.peek().is_some_and(|h| h.key == top.key) {
             let same = self.heap.pop().expect("peeked");
-            control.release(same.key.len() as u64 + HEAD_OVERHEAD);
+            self.release(&same, control);
             self.heads[same.stream] = None;
             self.advance(same.stream, streams, columns, path, control)?;
         }
@@ -923,94 +968,122 @@ impl<'t> Source<'t> for Aggregate<'t> {
 }
 
 /// The primary keys that any of its inputs gives (a union) or all of them (an intersection), each once, in ascending
-/// order: sorted by the [`Sorter`], which spills past the memory budget (PE3).
+/// order: grouped by the [`KeySet`], which spills past the memory budget (PE3).
 struct Keys<'t> {
-    inputs: Vec<(Box<dyn Source<'t> + 't>, Columns, Vec<usize>)>,
-    /// How many inputs it has.
-    count: usize,
-    sorter: Option<Sorter<'t>>,
-    rows: Option<SortedRows<'t>>,
-    primary: Vec<(usize, KeyColumn)>,
-    /// The position of the input's number in the sorted rows, after the table's columns.
-    width: usize,
-    intersect: bool,
-    /// The key of the group being read, its first row and the inputs that gave it.
-    group: Option<(Vec<u8>, RawRow<'t>, Vec<bool>)>,
+    inputs: Vec<(Box<dyn Source<'t> + 't>, Columns)>,
+    set: Option<KeySet<'t>>,
+    rows: Option<KeyRows<'t>>,
 }
-
-impl<'t> Keys<'t> {
-    fn key(&self, row: &RawRow<'_>) -> Vec<u8> {
-        let mut key = Vec::new();
-        for (at, column) in &self.primary {
-            let _ = column.encode(&OWNED.value(row, *at), &mut key);
-        }
-        key
-    }
-
-    /// The rows of the inputs, as owned values at the table's positions with the input's number, sorted.
-    fn sort(&mut self, control: &mut Control) -> Result<()> {
-        let mut sorter = self.sorter.take().expect("sorted once");
-        for (number, (input, columns, key)) in
-            std::mem::take(&mut self.inputs).into_iter().enumerate()
-        {
-            let mut input = input;
-            while let Some(row) = input.next(control)? {
-                let mut values = vec![Value::Null; self.width + 1];
-                for ((at, _), &from) in self.primary.iter().zip(&key) {
-                    values[*at] = columns.value(&row, from).into_owned();
-                }
-                values[self.width] = Value::U64(number as u64);
-                sorter.push(&OWNED, RawRow::Owned(values), control)?;
-            }
-        }
-        self.rows = Some(sorter.finish(&OWNED, control)?);
-        Ok(())
-    }
-}
-
-/// How the rows of owned values are read: by their positions, whatever the map.
-const OWNED: Columns = Columns::Entry(Vec::new());
 
 impl<'t> Source<'t> for Keys<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
-        if self.sorter.is_some() {
-            self.sort(control)?;
-        }
-        let inputs = self.count;
-        loop {
-            let next = self.rows.as_mut().and_then(Iterator::next).transpose()?;
-            if next.is_some() {
-                control.tick()?;
-            }
-            let key = next.as_ref().map(|row| self.key(row));
-            let number = next.as_ref().map(|row| match OWNED.value(row, self.width) {
-                Value::U64(n) => n as usize,
-                _ => unreachable!("the input's number"),
-            });
-            // A row of the group being read only adds its input.
-            if let (Some((group, _, seen)), Some(key), Some(number)) =
-                (&mut self.group, &key, number)
-                && group == key
-            {
-                seen[number] = true;
-                continue;
-            }
-            let done = std::mem::replace(
-                &mut self.group,
-                next.zip(key).zip(number).map(|((row, key), number)| {
-                    let mut seen = vec![false; inputs];
-                    seen[number] = true;
-                    (key, row, seen)
-                }),
-            );
-            match done {
-                Some((_, row, seen)) if !self.intersect || seen.iter().all(|s| *s) => {
-                    return Ok(Some(row));
+        if let Some(mut set) = self.set.take() {
+            let inputs = std::mem::take(&mut self.inputs);
+            for (input, (mut source, columns)) in inputs.into_iter().enumerate() {
+                while let Some(row) = source.next(control)? {
+                    set.push(input, &columns, &row, control)?;
                 }
-                Some(_) => {}
-                None if self.group.is_none() => return Ok(None),
-                None => {}
             }
+            self.rows = Some(set.finish(control)?);
+        }
+        match &mut self.rows {
+            Some(rows) => rows.next(control),
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::value::ColumnType;
+
+    use super::super::exec::OWNED;
+
+    fn control() -> Control {
+        let budgets = ExecutionBudgets {
+            memory_bytes: 1 << 20,
+            spill_bytes: 0,
+            rows_examined: None,
+            deadline_ms: None,
+            in_list: 10,
+        };
+        Control::new(None, budgets, None, Arc::from("/root"))
+    }
+
+    /// Rows of one `i64` column, then a failure when `fails`, and then the end.
+    struct Stream {
+        values: Vec<i64>,
+        fails: bool,
+    }
+
+    impl<'t> Source<'t> for Stream {
+        fn next(&mut self, _: &mut Control) -> Result<Option<RawRow<'t>>> {
+            if self.values.is_empty() {
+                if std::mem::take(&mut self.fails) {
+                    return Err(Error::Misuse {
+                        folder: None,
+                        reason: "a failure of the test",
+                    });
+                }
+                return Ok(None);
+            }
+            Ok(Some(RawRow::Owned(vec![Value::I64(self.values.remove(0))])))
+        }
+    }
+
+    /// R4-merge-reservation-leak of T2's review: the heads' memory goes back when a parent stops reading the merge
+    /// early and drops it, and when it fails.
+    #[test]
+    fn a_merge_gives_back_its_heads_memory_when_dropped_early_or_after_a_failure() {
+        for fails in [false, true] {
+            let mut control = control();
+            let mut streams: Vec<Box<dyn Source<'static>>> = vec![
+                Box::new(Stream {
+                    values: vec![1, 4],
+                    fails: false,
+                }),
+                Box::new(Stream {
+                    values: vec![2],
+                    fails,
+                }),
+            ];
+            let order = vec![(0, KeyColumn::primary(ColumnType::I64))];
+            let path: Arc<str> = Arc::from("/root");
+            let mut merge = Merge::new(streams.len(), order, false);
+            let mut next = |merge: &mut Merge<'static>, control: &mut Control| {
+                merge.next(&mut streams, &OWNED, &path, control)
+            };
+            assert!(next(&mut merge, &mut control).unwrap().is_some());
+            assert!(control.memory() > 0);
+            if fails {
+                assert!(next(&mut merge, &mut control).unwrap().is_some());
+                assert!(next(&mut merge, &mut control).is_err());
+            }
+            drop(merge);
+            assert_eq!(control.memory(), 0, "fails: {fails}");
+        }
+    }
+
+    /// R3-error-then-empty of T2's review: after a failure, a read of the tree fails with misuse, though the operator
+    /// that failed would then give a clean end.
+    #[test]
+    fn after_a_failure_every_read_of_a_tree_fails() {
+        let mut control = control();
+        let mut root = Guarded {
+            source: Box::new(Stream {
+                values: vec![7],
+                fails: true,
+            }),
+            failed: false,
+        };
+        assert!(root.next(&mut control).unwrap().is_some());
+        assert!(root.next(&mut control).is_err());
+        for _ in 0..2 {
+            assert!(matches!(
+                root.next(&mut control),
+                Err(Error::Misuse { reason, .. }) if reason == "the execution of the plan failed"
+            ));
         }
     }
 }

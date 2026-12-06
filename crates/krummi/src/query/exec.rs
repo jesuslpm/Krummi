@@ -5,7 +5,9 @@
 //! disk), skips its offset, keeps its count and projects them. The cursor lends them one at a time; values read from
 //! rows borrow the transaction's pages, the rest are copies.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -44,8 +46,9 @@ pub(crate) struct Control {
     /// The path of the scan, which the budget of rows examined and a failure of reading the store name.
     pub(crate) scan_path: Arc<str>,
     pub(crate) budgets: ExecutionBudgets,
-    /// The memory the execution keeps for its sort, union or intersection (CU16).
-    memory: u64,
+    /// The memory the execution keeps for its sort, union or intersection (CU16), shared with the operators that give
+    /// theirs back when they are dropped ([`Held`]).
+    memory: Rc<Cell<u64>>,
     /// The rows its sort moved, for the test hooks.
     #[cfg(feature = "test-hooks")]
     sorted: u64,
@@ -68,7 +71,7 @@ impl Control {
             since_check: 0,
             scan_path,
             budgets,
-            memory: 0,
+            memory: Rc::default(),
             #[cfg(feature = "test-hooks")]
             sorted: testing::started(),
         }
@@ -82,8 +85,9 @@ impl Control {
 
     /// Keeps `bytes` more memory for the work of the node at `path`: past the budget fails with limit exceeded.
     pub(crate) fn reserve_at(&mut self, bytes: u64, path: &str) -> Result<()> {
-        self.memory = self.memory.saturating_add(bytes);
-        if self.memory > self.budgets.memory_bytes {
+        let memory = self.memory.get().saturating_add(bytes);
+        self.memory.set(memory);
+        if memory > self.budgets.memory_bytes {
             self.check()?;
             return Err(exceeded(
                 names::MEMORY_BYTES,
@@ -96,12 +100,20 @@ impl Control {
 
     /// The memory the execution keeps now, of every operator.
     pub(crate) fn memory(&self) -> u64 {
-        self.memory
+        self.memory.get()
     }
 
     /// Gives back `bytes` of the memory kept.
     pub(crate) fn release(&mut self, bytes: u64) {
-        self.memory = self.memory.saturating_sub(bytes);
+        self.memory.set(self.memory.get().saturating_sub(bytes));
+    }
+
+    /// An empty account of memory for an operator, which gives back what it holds when it is dropped.
+    pub(crate) fn held(&self) -> Held {
+        Held {
+            memory: Rc::clone(&self.memory),
+            bytes: 0,
+        }
     }
 
     /// The cancellation alone.
@@ -203,6 +215,36 @@ impl Control {
     }
 }
 
+/// The memory an operator keeps of its execution's (CS8), given back when the operator is dropped: also when a parent
+/// stops reading it early or the execution fails, so that no reservation outlives its owner.
+pub(crate) struct Held {
+    memory: Rc<Cell<u64>>,
+    bytes: u64,
+}
+
+impl Held {
+    /// Keeps `bytes` more for the work of the node at `path`: past the budget fails with limit exceeded, and the bytes
+    /// are held either way, since the execution counted them.
+    pub(crate) fn reserve(&mut self, control: &mut Control, bytes: u64, path: &str) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        control.reserve_at(bytes, path)
+    }
+
+    /// Gives back `bytes` of those it holds.
+    pub(crate) fn release(&mut self, control: &mut Control, bytes: u64) {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        control.release(bytes);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.memory
+            .set(self.memory.get().saturating_sub(self.bytes));
+    }
+}
+
 pub(crate) fn cancelled() -> Error {
     QueryError::new(ErrorKind::Cancelled, "the execution was cancelled").into()
 }
@@ -246,6 +288,11 @@ pub(crate) enum Columns {
     /// Index entries: the entry's position of each schema position, `usize::MAX` for one the entry lacks.
     Entry(Vec<usize>),
 }
+
+/// How rows of owned values ([`RawRow::Owned`], [`RawRow::Aggregate`]) are read: [`Columns::value`] reads them by their
+/// positions whatever the variant, so an empty map stands for "owned values at the table's positions", the rows that a
+/// key set and a sort's spill give back.
+pub(crate) const OWNED: Columns = Columns::Entry(Vec::new());
 
 impl Columns {
     #[inline]

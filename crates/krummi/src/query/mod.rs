@@ -12,6 +12,7 @@ mod compare;
 mod cursor;
 mod exact;
 mod exec;
+mod keyset;
 mod limits;
 mod lower;
 pub mod model;

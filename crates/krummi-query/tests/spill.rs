@@ -347,3 +347,160 @@ fn ac_cs6_a_spill_past_its_budget_fails_at_the_sort_and_removes_its_files() {
     drop(cursor);
     assert_eq!(sort_files(tmp.path()), None);
 }
+
+/// A store on disk in `folder`, or a temporary one, with `u (id i64 key, a i32, b i32, pad string)` and an index on each
+/// of `a` and `b`: `a` is the id modulo 7 and `b` modulo 11.
+fn indexed(folder: Option<&Path>) -> Store {
+    let store = match folder {
+        Some(folder) => Store::open(folder, &StoreOptions::default()).unwrap(),
+        None => Store::open_temporary(&StoreOptions::default()).unwrap(),
+    };
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("a", ColumnType::I32),
+            Column::new("b", ColumnType::I32),
+            Column::new("pad", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("u", TableMode::CreateNew(&schema))
+        .unwrap();
+    for name in ["a", "b"] {
+        let ix = IndexDefinition::new(format!("ix_{name}"), vec![IndexKey::new(name)]);
+        write
+            .create_index(&table, &ix, IndexMode::CreateNew)
+            .unwrap();
+    }
+    for id in 0..ROWS {
+        let row = [
+            ("id", Value::I64(id)),
+            ("a", Value::I32((id % 7) as i32)),
+            ("b", Value::I32((id % 11) as i32)),
+            ("pad", s(&format!("{id:040}"))),
+        ];
+        write.insert_row(&table, &row).unwrap();
+    }
+    write.commit().unwrap();
+    store
+}
+
+/// The rows of `doc` read by the path the planner describes as `path`, with `options`, and the rows it examined; and
+/// whether the spill's files were in `folder` while it was read, none left after.
+fn by_path(
+    store: &Store,
+    doc: &str,
+    path: &str,
+    options: &ExecuteOptions,
+    folder: &Path,
+) -> krummi::Result<(Vec<Vec<Value<'static>>>, u64, bool)> {
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I32(3)).unwrap();
+    args.set(1, Value::I32(4)).unwrap();
+    let considered = statement.considered(&read, &args).unwrap();
+    let at = (considered.iter())
+        .position(|c| c.description == path)
+        .unwrap_or_else(|| panic!("{path} in {considered:?}"));
+    let mut cursor = statement
+        .execute_alternative(&read, &args, options, at)
+        .unwrap();
+    let mut got = Vec::new();
+    let mut spilled = false;
+    while let Some(row) = cursor.next()? {
+        got.push(row.values().into_iter().map(Value::into_owned).collect());
+        spilled |= sort_files(folder).is_some();
+    }
+    let examined = cursor.rows_examined();
+    drop(cursor);
+    assert_eq!(sort_files(folder), None);
+    Ok((got, examined, spilled))
+}
+
+/// T2b of the plans and explain run: past its memory, the union of an `or` and the intersection of an `and` spill and
+/// give the rows they give in memory, in the same order and examining the same rows, also when the order is the one the
+/// sort asked for; a temporary store fails with limit exceeded at the same path as before.
+#[test]
+fn a_querys_union_and_intersection_spill_and_give_the_same_rows_in_the_same_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = indexed(Some(tmp.path()));
+    let doc = |root: &str| {
+        format!(
+            r#"{{"krummi":"query/1","table":"u","params":[{{"type":"i32"}},{{"type":"i32"}}],"root":{root}}}"#
+        )
+    };
+    let union = doc(
+        r#"{"op":"project","columns":["id","b","pad"],"input":{"op":"filter","predicate":{"op":"or","args":[{"op":"lt","col":"a","value":{"param":0}},{"op":"lt","col":"b","value":{"param":1}}]},"input":{"op":"scan"}}}"#,
+    );
+    // Sorted by a column no path gives: the sort's memory counts with the union's.
+    let sorted_union = doc(
+        r#"{"op":"sort","keys":[{"col":"pad","desc":true}],"input":{"op":"filter","predicate":{"op":"or","args":[{"op":"lt","col":"a","value":{"param":0}},{"op":"lt","col":"b","value":{"param":1}}]},"input":{"op":"scan"}}}"#,
+    );
+    // Sorted by the order of the second index's entries: the intersection gives it, without a sort.
+    let intersect = doc(
+        r#"{"op":"sort","keys":[{"col":"b"},{"col":"id"}],"input":{"op":"filter","predicate":{"op":"and","args":[{"op":"gt","col":"a","value":{"param":0}},{"op":"gt","col":"b","value":{"param":1}}]},"input":{"op":"scan"}}}"#,
+    );
+    let tight = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(32 << 10),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    // Each with the path where a temporary store fails: the scan's, for the union's and the intersection's memory, or the
+    // sort's, which passes the budget first.
+    let scan = "/root/input/input";
+    for (doc, path, expected, fails_at) in [
+        (&union, "union of index ix_a, index ix_b", 3_820, scan),
+        (
+            &sorted_union,
+            "union of index ix_a, index ix_b",
+            3_820,
+            "/root",
+        ),
+        (
+            &intersect,
+            "intersection of index ix_a and index ix_b",
+            1_401,
+            scan,
+        ),
+    ] {
+        let (in_memory, examined, spilled) =
+            by_path(&store, doc, path, &ExecuteOptions::default(), tmp.path()).unwrap();
+        assert!(!spilled);
+        assert_eq!(in_memory.len(), expected, "{path}");
+        let (got, spilled_examined, spilled) =
+            by_path(&store, doc, path, &tight, tmp.path()).unwrap();
+        assert!(spilled, "{path}");
+        assert_eq!(got, in_memory, "{path}");
+        assert_eq!(spilled_examined, examined, "{path}");
+        // A temporary store cannot spill: limit exceeded, as before the key sets.
+        let temporary = indexed(None);
+        let error = by_path(&temporary, doc, path, &tight, tmp.path())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{path}");
+        let q = error.query().unwrap();
+        assert_eq!(q.found, Some(krummi::Detail::text("memory_bytes")));
+        assert_eq!(q.path.as_deref(), Some(fails_at), "{path}");
+    }
+    let ordered = by_path(
+        &store,
+        &intersect,
+        "intersection of index ix_a and index ix_b",
+        &tight,
+        tmp.path(),
+    )
+    .unwrap()
+    .0;
+    let keys: Vec<(i32, i64)> = (ordered.iter())
+        .map(|r| match (&r[2], &r[0]) {
+            (Value::I32(b), Value::I64(id)) => (*b, *id),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(keys.is_sorted(), "{keys:?}");
+}

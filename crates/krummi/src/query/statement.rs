@@ -388,7 +388,8 @@ impl Statement {
 
     /// A test hook, not part of the interface (PE4): the route an execution of a plan with `args` takes: `general` for
     /// the general executor, `lookup` for the lookup by the primary key, `row count` for the `count(*)` the table's row
-    /// count answers, or `stages over` the path of a query's stages; `None` for a query.
+    /// count answers, or `stages over` the path of a query's stages or the key set whose rows they look up (`key union
+    /// of ...`, `key intersection of ...`); `None` for a query.
     #[doc(hidden)]
     pub fn plan_route(&self, args: &Args) -> Option<String> {
         match &self.kind {
@@ -636,6 +637,7 @@ impl Stages<'_> {
                     &compiled.candidates,
                     Rc::clone(&table),
                     &compiled.rows,
+                    tx.folder(),
                 );
                 (RowsFrom::Source(source), columns, ordered, filter)
             }
