@@ -291,3 +291,51 @@ fn ac_cu14_each_json_schema_validates_the_documents_of_its_kind() {
         assert!(!valid(&query, &serde_json::from_str(bad).unwrap()), "{bad}");
     }
 }
+
+#[test]
+fn ac_pe17_the_json_schemas_of_plans_and_executions_validate_the_reference_documents() {
+    let schema = |kind| -> serde_json::Value { serde_json::from_str(&json_schema(kind)).unwrap() };
+    let (plan, execution, query) = (
+        schema(DocumentKind::Plan),
+        schema(DocumentKind::Execution),
+        schema(DocumentKind::Query),
+    );
+    let store = support::documents::plans_fixture();
+    for reference in support::documents::PLANS {
+        let doc: serde_json::Value = serde_json::from_str(&reference.plan(&store)).unwrap();
+        assert!(valid(&plan, &doc), "{doc}");
+        assert!(!valid(&query, &doc), "{doc}");
+        let run: serde_json::Value = serde_json::from_str(&reference.execution(&store)).unwrap();
+        assert!(valid(&execution, &run), "{run}");
+        assert!(!valid(&plan, &run), "{run}");
+    }
+    // execution/1 documents keep validating against the schema of execution/1.1.
+    for doc in support::documents::QUERIES {
+        let run: serde_json::Value = serde_json::from_str(&doc.execution()).unwrap();
+        assert!(valid(&execution, &run));
+        assert!(!valid(&plan, &run));
+    }
+    // Plans the grammar rejects.
+    let good = support::documents::PLANS[0].plan(&store);
+    for bad in [
+        good.replace(r#""dir":"forward""#, r#""dir":"forward","est_rows":3"#),
+        good.replace(r#""dir":"forward""#, r#""dir":"sideways""#),
+        good.replace(r#""ranges":[{}]"#, r#""ranges":[]"#),
+        good.replace(r#""ranges":[{}]"#, r#""ranges":[{"eq":[]}]"#),
+        good.replace(
+            r#""ranges":[{}]"#,
+            r#""ranges":[{"eq":[{"is_null":false}]}]"#,
+        ),
+        good.replace(
+            r#""ranges":[{}]"#,
+            r#""ranges":[{"lower":[{"value":{"param":0}}]}]"#,
+        ),
+        good.replace(r#","params":[]"#, ""),
+        good.replace("plan/1", "plan/x"),
+        good.replace(r#""op":"table_scan""#, r#""op":"hash_join""#),
+    ] {
+        assert!(!valid(&plan, &serde_json::from_str(&bad).unwrap()), "{bad}");
+    }
+    let single = r#"{"krummi":"plan/1","refs":[],"params":[],"root":{"op":"key_union","inputs":[{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":[]}]}}"#;
+    assert!(!valid(&plan, &serde_json::from_str(single).unwrap()));
+}
