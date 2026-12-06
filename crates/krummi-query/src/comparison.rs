@@ -65,9 +65,10 @@ pub fn compare(
     let reference = reference.as_ref();
     reference_is_query(tx, reference)?;
     let q = crate::prepare_execution(tx, reference, options).map_err(|e| under(e, "/reference"))?;
-    let query = (q.statement.query())
-        .expect("a reference of a query")
-        .clone();
+    // The check above found a query; a plan here, which it cannot have missed, fails the same way rather than panic.
+    let Some(query) = q.statement.query().cloned() else {
+        return Err(plan_reference(&version::written(Kind::Plan, (1, 0))));
+    };
     let shape = Shape::of(tx, &query)?;
     let r = Statement::prepare_plan(tx, shape.plan.clone(), "", &PrepareLimits::default())
         .map_err(|e| shape.reference_error(e))?;
@@ -106,7 +107,7 @@ pub fn compare(
         width: shape.width,
         window,
     };
-    let defect = reference.difference(&q_ran);
+    let defect = reference.difference(&q_ran, &mut budget)?;
     let (c_work, c_difference) = match crate::prepare_execution(tx, candidate.as_ref(), options) {
         Err(e) => (Work::default(), Some(candidate_error(e)?)),
         Ok(Prepared {
@@ -123,7 +124,7 @@ pub fn compare(
                 &mut budget,
             )?;
             match ran {
-                Ok(ran) => (work, reference.difference(&ran)),
+                Ok(ran) => (work, reference.difference(&ran, &mut budget)?),
                 Err(e) => (work, Some(candidate_error(e)?)),
             }
         }
@@ -166,14 +167,19 @@ fn reference_is_query(tx: &dyn QueryTx, document: &[u8]) -> Result<()> {
     if version::kind_named(&text) != Some(Kind::Plan.name()) {
         return Ok(());
     }
-    Err(QueryError::document(
+    Err(plan_reference(&text))
+}
+
+/// The failure of a reference whose statement is a plan, the `krummi` of which is `found` (PE16).
+fn plan_reference(found: &str) -> Error {
+    QueryError::document(
         DocumentCode::UnsupportedVersion,
         "/reference/statement/krummi",
         Some(Detail::text(version::expected(Kind::Query))),
-        Some(Detail::text(text.as_str())),
+        Some(Detail::text(found)),
         "the reference of a comparison is a query, not a plan",
     )
-    .into())
+    .into()
 }
 
 /// `error` with `prefix` before its path, or `prefix` as its path when it has neither a path nor a position.
@@ -222,7 +228,7 @@ impl Shape {
         // The layers above the scan, from the top, with the path of the query's node each stands for.
         let mut layers: Vec<(Op, Option<String>)> = Vec::new();
         let mut width = schema.columns().len();
-        let placeholder = || Box::new(scan_placeholder());
+        let pending = || Box::new(pending_input());
         match &query.chain.output {
             Output::Aggregate(aggregates) => {
                 width = aggregates.len();
@@ -234,22 +240,19 @@ impl Shape {
                     let mut columns = project.clone();
                     for key in sort.iter().flatten() {
                         if !columns.iter().any(|c| c.name == key.col.name) {
-                            columns.push(ColumnRef {
-                                name: key.col.name.clone(),
-                                at: Place::default(),
-                            });
+                            columns.push(key.col.clone());
                         }
                     }
                     let op = Op::Project {
                         columns,
-                        input: placeholder(),
+                        input: pending(),
                     };
                     layers.push((op, nodes.project.clone()));
                 }
                 if let Some(keys) = sort {
                     let op = Op::Sort {
                         keys: keys.clone(),
-                        input: placeholder(),
+                        input: pending(),
                     };
                     layers.push((op, nodes.sort.clone()));
                 }
@@ -261,27 +264,30 @@ impl Shape {
         let path = |depth: usize| format!("/root{}", "/input".repeat(depth));
         let scan_path = path(layers.len());
         let mut paths = vec![(scan_path.clone(), nodes.scan.clone())];
+        // The members of the scan have no node of the query: they are at the scan, so that a failure of one of them
+        // names the query's `scan`. The scan and `refs` come from the catalog the transaction sees, so they bind.
+        let scan_place = || Place::new(scan_path.as_str(), 0);
         let mut root = Operator {
             op: Op::TableScan(Scan {
                 source: NameRef {
                     name: query.table.clone(),
-                    at: Place::new(format!("{scan_path}/table"), 0),
+                    at: scan_place(),
                 },
                 ranges: vec![Range {
                     eq: Vec::new(),
                     lower: Vec::new(),
                     upper: Vec::new(),
-                    at: Place::new(format!("{scan_path}/ranges/0"), 0),
+                    at: scan_place(),
                 }],
                 dir: ScanDir::Forward,
-                cols: (schema.columns().iter().enumerate())
-                    .map(|(at, c)| ColumnRef {
+                cols: (schema.columns().iter())
+                    .map(|c| ColumnRef {
                         name: c.name.clone(),
-                        at: Place::new(format!("{scan_path}/cols/{at}"), 0),
+                        at: scan_place(),
                     })
                     .collect(),
             }),
-            at: Place::new(scan_path, 0),
+            at: scan_place(),
         };
         for (depth, (mut op, node)) in layers.into_iter().enumerate().rev() {
             match &mut op {
@@ -342,8 +348,8 @@ impl Shape {
     }
 }
 
-/// A table scan that a layer of the reference plan holds until its input is put in its place.
-fn scan_placeholder() -> Operator {
+/// The input a layer of the reference plan holds until the layer below it, or the scan, is put in its place.
+fn pending_input() -> Operator {
     Operator {
         op: Op::KeyUnion { inputs: Vec::new() },
         at: Place::default(),
@@ -353,14 +359,14 @@ fn scan_placeholder() -> Operator {
 fn aggregate(aggregates: &[Aggregate]) -> Op {
     Op::Aggregate {
         aggregates: aggregates.to_vec(),
-        input: Box::new(scan_placeholder()),
+        input: Box::new(pending_input()),
     }
 }
 
 fn filter_op(predicate: &Expr) -> Op {
     Op::Filter {
         predicate: predicate.clone(),
-        input: Box::new(scan_placeholder()),
+        input: Box::new(pending_input()),
     }
 }
 
@@ -458,14 +464,18 @@ impl Keys {
         let mut key = Vec::new();
         for (at, column) in columns.iter().enumerate().take(width) {
             let value = row.value(at).expect("a value per column");
-            let folded = self.folded.get(at).copied().unwrap_or(false);
-            push_key(&mut key, &value, column, folded);
+            let text = match self.folded.get(at) {
+                Some(true) => Text::Folded,
+                _ => Text::Written,
+            };
+            push_key(&mut key, &value, column, text);
         }
         let mut group = Vec::new();
         if reference {
+            // Sort keys compare as `sort` compares them: a text by its collation (CU8, CU10).
             for &at in &self.sort {
                 let value = row.value(at).expect("a value per column");
-                push_key(&mut group, &value, &columns[at], true);
+                push_key(&mut group, &value, &columns[at], Text::Folded);
             }
         }
         let written = (!reference).then(|| row_text(row, columns));
@@ -477,15 +487,26 @@ impl Keys {
     }
 }
 
+/// How a text value of a column goes into a key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Text {
+    /// By its written form, as every other value.
+    Written,
+    /// By its form folded with its column's collation.
+    Folded,
+}
+
 /// Adds `value`, of `column`, to `key`: a null of the column apart from every other value, which goes by its written
-/// form (PE17), a text by its folded form with its collation when `folded`.
-fn push_key(key: &mut Vec<u8>, value: &Value<'_>, column: &ResultColumn, folded: bool) {
+/// form (PE17), a text as `form` says.
+fn push_key(key: &mut Vec<u8>, value: &Value<'_>, column: &ResultColumn, form: Text) {
     let text = match (value, column.collation) {
         (Value::Null, _) => {
             key.push(0);
             return;
         }
-        (Value::String(s), Some(collation)) if folded => fold(collation, s).into_owned(),
+        (Value::String(s), Some(collation)) if form == Text::Folded => {
+            fold(collation, s).into_owned()
+        }
         _ => values::write_typed(value, &column.ty),
     };
     key.push(1);
@@ -515,6 +536,11 @@ struct Budget {
 }
 
 impl Budget {
+    /// Gives back `bytes` that [`take`](Self::take) counted.
+    fn give(&mut self, bytes: u64) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
     fn take(&mut self, bytes: u64) -> Result<()> {
         self.used = self.used.saturating_add(bytes);
         if self.used <= self.limit {
@@ -632,27 +658,50 @@ impl Difference {
     }
 }
 
+/// An upper bound of the bytes the walk of [`Reference::difference`] holds for `rows` rows of R: a group number per
+/// row and, in each of its two maps made with room for `rows` entries, at most `3 * rows + 16` slots of an entry and a
+/// control byte (a map keeps a power of two of slots, at most 7/8 full, and a group of control bytes more).
+fn walk_bytes(rows: usize) -> u64 {
+    let slots = 3 * rows as u64 + 16;
+    let slot = |entry: usize| slots * (entry as u64 + 1);
+    rows as u64 * size_of::<usize>() as u64
+        + slot(size_of::<((usize, &[u8]), u64)>())
+        + slot(size_of::<(&[u8], u64)>())
+}
+
 impl Reference<'_> {
     /// The first difference of `found` from R, in this order: its columns, its number of rows, then, in one walk, a
     /// row out of order or a row R does not have (CS7, PE16). The walk splits R's rows in groups with the same sort keys
     /// and goes through the positions of the result from 0: each takes, among the rows not yet taken of the group of
     /// R's window row at that position, one equal to its own, so each row of R is taken once. The first position that
     /// cannot is `order` when its row is still among R's untaken rows, in another group, and `row` otherwise.
-    fn difference(&self, found: &Ran) -> Option<Difference> {
+    ///
+    /// The walk's own structures count in the comparison's `budget` while it runs (see [`walk_bytes`]).
+    fn difference(&self, found: &Ran, budget: &mut Budget) -> Result<Option<Difference>> {
         let columns = &self.ran.columns[..self.width];
         if found.columns != columns {
-            return Some(Difference::Columns);
+            return Ok(Some(Difference::Columns));
         }
         let expected = self.window.len();
         if found.rows.len() != expected {
-            return Some(Difference::Count {
+            return Ok(Some(Difference::Count {
                 expected: expected as u64,
                 found: found.rows.len() as u64,
-            });
+            }));
         }
-        let mut groups = Vec::with_capacity(self.ran.rows.len());
-        let mut untaken: HashMap<(usize, &[u8]), u64> = HashMap::new();
-        let mut total: HashMap<&[u8], u64> = HashMap::new();
+        let held = walk_bytes(self.ran.rows.len());
+        budget.take(held)?;
+        let difference = self.walk(found);
+        budget.give(held);
+        Ok(difference)
+    }
+
+    /// The walk of [`difference`](Self::difference) over rows as many as the window's.
+    fn walk(&self, found: &Ran) -> Option<Difference> {
+        let rows = self.ran.rows.len();
+        let mut groups = Vec::with_capacity(rows);
+        let mut untaken: HashMap<(usize, &[u8]), u64> = HashMap::with_capacity(rows);
+        let mut total: HashMap<&[u8], u64> = HashMap::with_capacity(rows);
         for (at, row) in self.ran.rows.iter().enumerate() {
             let group = match groups.last() {
                 Some(&last) if self.ran.rows[at - 1].group == row.group => last,
@@ -683,5 +732,114 @@ impl Reference<'_> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krummi::query::{Place, PrepareLimits, Query, QueryLimits};
+    use krummi::table::value::ColumnType;
+    use krummi::{Column, Schema, Store, StoreOptions, TableMode};
+
+    use super::{Budget, Difference, Kept, Ran, Reference, Shape, walk_bytes};
+    use crate::read::{parse, places};
+
+    fn query(text: &str) -> Query {
+        let budgets = QueryLimits::default()
+            .document(&PrepareLimits::default())
+            .unwrap();
+        crate::read_query(&parse(text.as_bytes(), &budgets).unwrap(), &budgets).unwrap()
+    }
+
+    /// Every place of R that a failure may name maps to a place of the query: an operator of R to the node of the query
+    /// it stands for (the scan's members to the scan), the expressions, keys and columns R took from the query to
+    /// themselves. Only `refs`, which R pins from the catalog the transaction sees, has places of its own.
+    #[test]
+    fn every_place_of_the_reference_plan_maps_to_the_query() {
+        let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+        let mut write = store.write().unwrap();
+        let schema = Schema::new(
+            vec![
+                Column::new("id", ColumnType::I64).not_null(),
+                Column::new("n", ColumnType::I32),
+                Column::new("name", ColumnType::String),
+            ],
+            &["id"],
+        );
+        write
+            .open_table_with("t", TableMode::CreateNew(&schema))
+            .unwrap();
+        write.commit().unwrap();
+        let read = store.read().unwrap();
+        for text in [
+            r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"},{"type":"u64"}],"root":{"op":"project","columns":["name"],"input":{"op":"limit","count":{"param":1},"input":{"op":"sort","keys":[{"col":"n"}],"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}}}"#,
+            r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"min","col":"name","as":"low"}],"input":{"op":"scan"}}}"#,
+            r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#,
+        ] {
+            let mut query = query(text);
+            let shape = Shape::of(&read, &query).unwrap();
+            let mut own = Vec::new();
+            places::query(&mut query, &mut |at: &mut Place| own.push(at.path.clone()));
+            let mut plan = shape.plan.clone();
+            let mut unmapped = Vec::new();
+            places::plan(&mut plan, &mut |at: &mut Place| {
+                let path = &*at.path;
+                let mapped =
+                    shape.paths.iter().any(|(r, _)| r == path) || own.iter().any(|p| **p == *path);
+                if !mapped {
+                    unmapped.push(path.to_owned());
+                }
+            });
+            let pinned = shape.plan.refs[0].columns.len() + shape.plan.refs[0].indexes.len();
+            let refs: Vec<String> = std::iter::once("/refs/0".to_owned())
+                .chain(std::iter::repeat_n(String::new(), pinned))
+                .collect();
+            assert_eq!(unmapped, refs, "{text}");
+        }
+    }
+
+    fn ran(keys: &[&str]) -> Ran {
+        Ran {
+            columns: Vec::new(),
+            rows: (keys.iter())
+                .map(|k| Kept {
+                    key: k.as_bytes().to_vec(),
+                    group: Vec::new(),
+                    written: Some((*k).to_owned()),
+                })
+                .collect(),
+        }
+    }
+
+    /// The walk's structures count in the comparison's memory budget while it runs, and are given back after it.
+    #[test]
+    fn the_walk_counts_in_the_memory_budget_while_it_runs() {
+        let r = ran(&["a", "b", "c"]);
+        let found = ran(&["c", "b", "a"]);
+        let reference = Reference {
+            ran: &r,
+            width: 0,
+            window: 0..3,
+        };
+        let used = 1_000;
+        let needed = used + walk_bytes(3);
+        let mut budget = Budget {
+            limit: needed - 1,
+            used,
+        };
+        let error = reference.difference(&found, &mut budget).err().unwrap();
+        assert_eq!(error.kind(), krummi::ErrorKind::LimitExceeded);
+        let mut budget = Budget {
+            limit: needed,
+            used,
+        };
+        assert!(reference.difference(&found, &mut budget).unwrap().is_none());
+        assert_eq!(budget.used, used);
+        // A difference found before the walk holds nothing.
+        let mut budget = Budget { limit: used, used };
+        assert!(matches!(
+            reference.difference(&ran(&["a"]), &mut budget),
+            Ok(Some(Difference::Count { .. }))
+        ));
     }
 }

@@ -315,15 +315,18 @@ pub(crate) fn explain_plan<'t>(
         control.check()?;
     }
     drop(control);
-    // Its number among the transaction's executions, taken as it starts.
-    // Only an explanation with execution keeps a record.
-    let sequence = call.record.as_ref().map(|_| tx.next_execution());
-    let (execution, measures) = match call.how {
+    let (execution, measures, sequence) = match call.how {
         Explain::Executed(args, _) => {
+            // Its number among the transaction's executions, taken as it starts, when it keeps a record.
+            let sequence = call.record.as_ref().map(|_| tx.next_execution());
             let (execution, measures) = execute(tx, table, &compiled, &args.values, call);
-            (Some(execution), Some(measures))
+            (Some(execution), Some(measures), sequence)
         }
-        Explain::WithoutValues | Explain::WithValues(_) => (None, None),
+        // Only an explanation with execution keeps a record, and only an execution takes a number (PE21).
+        Explain::WithoutValues | Explain::WithValues(_) => {
+            debug_assert!(call.record.is_none(), "a record without an execution");
+            (None, None, None)
+        }
     };
     // Both list the operators of the same bound plan in preorder, so each measure is its estimate's, by the same path.
     // A pairing that breaks that invariant fails with misuse, the class of a broken invariant, rather than a panic

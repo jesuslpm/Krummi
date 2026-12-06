@@ -204,7 +204,9 @@ pub struct ExecutionRecord<'a> {
     pub duration_us: u64,
     /// The CPU time of its thread from the call to its end, in microseconds.
     pub cpu_us: u64,
-    /// The logical pages its thread read from the call to its end, in the cache or from the disk.
+    /// The logical pages its thread read from the call to its end, in the cache or from the disk: with those its
+    /// planning read for the statistics and the estimates, which an explanation's `execution` and a comparison's work
+    /// leave out.
     pub pages: u64,
     /// The rows it gave.
     pub rows: u64,

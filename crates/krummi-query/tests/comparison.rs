@@ -8,8 +8,11 @@ use krummi::table::collation::Collation;
 use krummi::table::json::Json;
 use krummi::table::value::{ColumnType, Value};
 use krummi::{Column, DocumentCode, ErrorKind, Schema, Store, StoreOptions, TableMode};
+use std::sync::{Arc, Mutex};
+
 use krummi_query::{
-    DocumentKind, ExecuteOptions, Explain, compare, json_schema, set_args, with_altered_reference,
+    DocumentKind, ExecuteOptions, ExecutionSink, Explain, Origin, Outcome, Role, compare,
+    json_schema, set_args, with_altered_reference,
 };
 use support::documents::{plan_doc, plans_fixture};
 use support::schema::valid;
@@ -189,10 +192,10 @@ fn ac_pe13_candidate_and_reference_give_the_work_of_the_explanations_of_c_and_q(
     assert!(c.0 > 0 && c.1 > 0 && q.0 > 0 && q.1 > 0, "{c:?} {q:?}");
 }
 
-/// A store with the tables `name (id i64 key, label string ci, rank i32)` and `rows` in each.
 /// The rows of a table of [`ranked`]: `(id, label, rank)`.
 type Ranked<'a> = &'a [(i64, &'a str, i32)];
 
+/// A store with the tables `name (id i64 key, label string ci, rank i32)` and `rows` in each.
 fn ranked(tables: &[(&str, Ranked<'_>)]) -> Store {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
     let mut write = store.write().unwrap();
@@ -403,6 +406,8 @@ fn ac_pe13_results_past_the_memory_of_the_reference_fail_without_a_path() {
     assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
     let q = error.query().unwrap();
     assert_eq!(q.path, None);
+    // As a budget of an execution (CU19): its value in `expected`, its name in `found`.
+    assert_eq!(q.expected, Some(krummi::Detail::text("65536")));
     assert_eq!(q.found, Some(krummi::Detail::text("memory_bytes")));
     // Within the store's default budget, the same comparison is admissible.
     let result = comparison(&store, ALL_T, ALL_T).unwrap();
@@ -419,8 +424,13 @@ fn ac_pe13_a_failing_candidate_is_not_admissible_and_a_failing_reference_fails_t
     assert_eq!(value["verdict"], "not_admissible");
     assert_eq!(value["difference"]["kind"], "error");
     assert_eq!(value["difference"]["error"]["class"], "limit_exceeded");
-    let path = value["difference"]["error"]["path"].as_str().unwrap();
-    assert!(path.starts_with("/candidate"), "{result}");
+    // The execution's own budget error, in the form the comparison's budget error has.
+    assert_eq!(value["difference"]["error"]["expected"], "4096");
+    assert_eq!(value["difference"]["error"]["found"], "memory_bytes");
+    assert_eq!(
+        value["difference"]["error"]["path"],
+        "/candidate/statement/root"
+    );
     // What it did until it failed.
     let examined: u64 = value["candidate"]["rows_examined"]
         .as_str()
@@ -437,12 +447,9 @@ fn ac_pe13_a_failing_candidate_is_not_admissible_and_a_failing_reference_fails_t
     let result = comparison(&store, &missing, ALL_T).unwrap();
     let value: serde_json::Value = serde_json::from_str(&result).unwrap();
     assert_eq!(value["verdict"], "not_admissible");
-    // The path of the binding error carries `/statement` twice: a defect of the execution documents of 17.1, which
-    // `execute` shares, outside this comparison.
-    let path = value["difference"]["error"]["path"].as_str().unwrap();
-    assert!(
-        path.starts_with("/candidate/statement/") && path.ends_with("/root/columns/0"),
-        "{path}"
+    assert_eq!(
+        value["difference"]["error"]["path"],
+        "/candidate/statement/root/columns/0"
     );
     assert_eq!(
         value["candidate"],
@@ -480,18 +487,47 @@ fn ac_pe13_a_failing_candidate_is_not_admissible_and_a_failing_reference_fails_t
     assert_eq!(q.path.as_deref(), Some("/reference/statement/krummi"));
 }
 
+/// A cancellation of C fails the call rather than make C not admissible: the token is cancelled when Q ends, from the
+/// sink, so R and Q run to their end and C is cancelled.
 #[test]
 fn ac_pe13_a_cancelled_candidate_fails_the_call() {
-    let store = support::numbers(100);
-    let read = store.read().unwrap();
     let token = krummi_query::CancelToken::new();
-    token.cancel();
+    let ended: Arc<Mutex<Vec<(Origin, &'static str)>>> = Arc::default();
+    let (cancel, kept) = (token.clone(), Arc::clone(&ended));
+    let sink = ExecutionSink::new(move |record| {
+        let outcome = match record.outcome {
+            Outcome::Finished => "finished",
+            Outcome::Failed(_) => "failed",
+            Outcome::Cancelled => "cancelled",
+            Outcome::Dropped => "dropped",
+        };
+        kept.lock().unwrap().push((record.origin, outcome));
+        if record.origin == Origin::Compare(Role::Query) {
+            cancel.cancel();
+        }
+    });
+    let store = support::numbers_with(
+        100,
+        &StoreOptions {
+            execution_sink: Some(sink),
+            ..StoreOptions::default()
+        },
+    );
+    let read = store.read().unwrap();
     let options = ExecuteOptions {
         cancel: Some(token),
         ..ExecuteOptions::default()
     };
     let error = compare(&read, ALL_T, ALL_T, &options).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Cancelled);
+    // C failed its checks before it started: it gives no record (PE20).
+    assert_eq!(
+        *ended.lock().unwrap(),
+        [
+            (Origin::Compare(Role::Reference), "finished"),
+            (Origin::Compare(Role::Query), "finished")
+        ]
+    );
 }
 
 #[test]
@@ -562,14 +598,5 @@ fn ac_pe17_the_json_schema_of_comparison_validates_its_documents_and_refuses_oth
 fn ac_pe22_krummi_does_not_read_a_comparison() {
     let store = support::numbers(10);
     let result = comparison(&store, ALL_T, ALL_T).unwrap();
-    let error = krummi_query::rewrite(&result).unwrap_err();
-    let q = error.query().unwrap();
-    assert_eq!(q.code, Some(DocumentCode::UnsupportedVersion));
-    assert_eq!(q.path.as_deref(), Some("/krummi"));
-    let read = store.read().unwrap();
-    let error = krummi_query::prepare(&read, &result).unwrap_err();
-    assert_eq!(
-        error.query().unwrap().code,
-        Some(DocumentCode::UnsupportedVersion)
-    );
+    support::not_read_anywhere(&store, &result, ALL_T);
 }

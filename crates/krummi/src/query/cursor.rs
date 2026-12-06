@@ -330,8 +330,9 @@ impl<'t> Cursor<'t> {
         self.control.examined
     }
 
-    /// Not part of the interface: the logical pages this thread read since the execution opened, as its explanation
-    /// counts them (PE11), for the work of a comparison (PE16). The cursor is read on the thread that opened it.
+    /// Not part of the interface: the logical pages this thread read since the execution opened, after a query's
+    /// planning, as its explanation counts them (PE11), for the work of a comparison (PE16). The cursor is read on the
+    /// thread that opened it.
     #[doc(hidden)]
     pub fn pages_read(&self) -> u64 {
         krummi_tx::thread_pages_read().wrapping_sub(self.control.pages_from)

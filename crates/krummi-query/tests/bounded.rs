@@ -10,7 +10,7 @@ use krummi::query::ScalarType;
 use krummi::table::collation::Collation;
 use krummi::table::json::Json;
 use krummi::table::value::{ColumnType, UuidOrder, Value, VectorElement, VectorType};
-use krummi::{Column, DocumentCode, ErrorKind, Schema, Store, StoreOptions, TableMode};
+use krummi::{Column, ErrorKind, Schema, Store, StoreOptions, TableMode};
 use krummi_query::{
     DocumentKind, ExecuteOptions, MAX_BOUNDED_ROWS, execute_bounded, json_schema, read_value,
     value_text,
@@ -109,20 +109,20 @@ fn ac_pe12_every_type_is_written_in_the_forms_of_cu6_and_pe17() {
     };
     let scalars: Vec<(&str, ColumnType, Value<'static>)> = vec![
         ("b", ColumnType::Bool, scalar(T::Bool, "true")),
-        ("i1", ColumnType::I8, scalar(T::I8, "-8")),
-        ("i2", ColumnType::I16, scalar(T::I16, "-16")),
-        ("i4", ColumnType::I32, scalar(T::I32, "-32")),
-        ("i8", ColumnType::I64, scalar(T::I64, "\"-64\"")),
-        ("u1", ColumnType::U8, scalar(T::U8, "8")),
-        ("u2", ColumnType::U16, scalar(T::U16, "16")),
-        ("u4", ColumnType::U32, scalar(T::U32, "32")),
+        ("int8", ColumnType::I8, scalar(T::I8, "-8")),
+        ("int16", ColumnType::I16, scalar(T::I16, "-16")),
+        ("int32", ColumnType::I32, scalar(T::I32, "-32")),
+        ("int64", ColumnType::I64, scalar(T::I64, "\"-64\"")),
+        ("uint8", ColumnType::U8, scalar(T::U8, "8")),
+        ("uint16", ColumnType::U16, scalar(T::U16, "16")),
+        ("uint32", ColumnType::U32, scalar(T::U32, "32")),
         (
-            "u8",
+            "uint64",
             ColumnType::U64,
             scalar(T::U64, "\"18446744073709551615\""),
         ),
-        ("f4", ColumnType::F32, scalar(T::F32, "1.5")),
-        ("f8", ColumnType::F64, scalar(T::F64, "\"NaN\"")),
+        ("float32", ColumnType::F32, scalar(T::F32, "1.5")),
+        ("float64", ColumnType::F64, scalar(T::F64, "\"NaN\"")),
         (
             "dec",
             ColumnType::Decimal {
@@ -283,20 +283,5 @@ fn ac_pe17_the_json_schema_of_result_validates_its_documents_and_refuses_others(
 fn ac_pe22_krummi_does_not_read_a_result() {
     let store = support::numbers(10);
     let result = bounded(&store, ALL, 2).unwrap();
-    let read = store.read().unwrap();
-    let unsupported = |error: krummi::Error| {
-        let q = error.query().unwrap();
-        assert_eq!(q.code, Some(DocumentCode::UnsupportedVersion), "{error}");
-        assert_eq!(q.path.as_deref(), Some("/krummi"));
-    };
-    unsupported(krummi_query::rewrite(&result).unwrap_err());
-    unsupported(krummi_query::prepare(&read, &result).unwrap_err());
-    unsupported(krummi_query::validate(&read, &result).unwrap_err());
-    unsupported(krummi_query::explain_text(&result).unwrap_err());
-    let options = ExecuteOptions::default();
-    unsupported(
-        krummi_query::execute(&read, &result, &options)
-            .err()
-            .unwrap(),
-    );
+    support::not_read_anywhere(&store, &result, ALL);
 }

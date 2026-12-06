@@ -16,10 +16,11 @@ pub const MAX_BOUNDED_ROWS: u64 = 10_000;
 /// describes them with the type descriptor of `store/1`; `rows`, each one the list of its values in the order of
 /// `columns` and in the forms Krummi writes (CU6, PE17), in the cursor's order; and `truncated`, true when the
 /// statement, with its own `limit`, had more than `max_rows` rows. A `max_rows` above [`MAX_BOUNDED_ROWS`] fails with
-/// invalid options, with the other options of the execution (CU14). It reads one row more than `max_rows` to know
-/// whether there are more; a failure of the execution, also when reading that row, fails the call, without the rows
-/// read. When the store has an execution sink, the execution's record has the origin `bounded`, and says finished also
-/// when it stopped at its maximum (PE21).
+/// invalid options, checked as the other options of the execution are (CU14): after the document is prepared and
+/// before it executes. To know whether there are more rows, it reads one row past `max_rows`, so one row when
+/// `max_rows` is 0; a failure of the execution, also when reading that row, fails the call, without the rows read.
+/// When the store has an execution sink, the execution's record has the origin `bounded`, and says finished also when
+/// it stopped at its maximum (PE21).
 pub fn execute_bounded(
     tx: &dyn QueryTx,
     document: impl AsRef<[u8]>,

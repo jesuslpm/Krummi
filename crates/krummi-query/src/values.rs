@@ -357,6 +357,8 @@ pub(crate) fn write_typed(value: &Value<'_>, ty: &ColumnType) -> String {
 
 /// A vector as the list of its elements in order (PE17): `f32` in the form of `f32` of CU6, `f16` as the shortest
 /// number that reads back as the same `f16`, `i8` as an integer (without the vector's scale) and `bit` as 0 or 1.
+/// Every element type writes the whole elements `bytes` holds, at most its dimension: a shorter buffer, which a stored
+/// vector never is, gives fewer elements rather than a panic.
 fn vector_text(bytes: &[u8], vector: &VectorType) -> String {
     let dim = usize::from(vector.dimension);
     let elements: Vec<String> = match vector.element {
@@ -369,7 +371,7 @@ fn vector_text(bytes: &[u8], vector: &VectorType) -> String {
         VectorElement::I8 => (bytes.iter().take(dim))
             .map(|b| (*b as i8).to_string())
             .collect(),
-        VectorElement::Bit => (0..dim)
+        VectorElement::Bit => (0..dim.min(bytes.len().saturating_mul(8)))
             .map(|i| ((bytes[i / 8] >> (i % 8)) & 1).to_string())
             .collect(),
     };
@@ -497,6 +499,39 @@ mod tests {
         // 0.1 is the f16 0x2E66, 0.0999755859375, whose shortest text is 0.1.
         assert_eq!(f16_text(0x2E66), "0.1");
         assert_eq!(f16_text(0x7BFF), "65500.0");
+    }
+
+    #[test]
+    fn a_vector_shorter_than_its_dimension_gives_the_elements_it_holds() {
+        let vector = |element| VectorType {
+            element,
+            dimension: 16,
+            cosine: false,
+        };
+        let f32s: Vec<u8> = [1.5f32, -2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            vector_text(&f32s[..7], &vector(VectorElement::F32)),
+            "[1.5]"
+        );
+        assert_eq!(
+            vector_text(&[0x00, 0x3C, 0x00], &vector(VectorElement::F16)),
+            "[1.0]"
+        );
+        assert_eq!(vector_text(&[1, 255], &vector(VectorElement::I8)), "[1,-1]");
+        assert_eq!(
+            vector_text(&[0b0000_0101], &vector(VectorElement::Bit)),
+            "[1,0,1,0,0,0,0,0]"
+        );
+        assert_eq!(vector_text(&[], &vector(VectorElement::Bit)), "[]");
+        // A whole vector gives its dimension, also when the buffer holds more.
+        let bits = VectorType {
+            dimension: 3,
+            ..vector(VectorElement::Bit)
+        };
+        assert_eq!(vector_text(&[0b0000_0110, 0xFF], &bits), "[0,1,1]");
     }
 
     #[test]

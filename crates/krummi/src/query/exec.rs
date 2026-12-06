@@ -53,8 +53,9 @@ pub(crate) struct Control {
     /// The measures of an explained execution, by operator (PE11 of the plans and explain PRD); `None` in an ordinary
     /// one, which measures nothing.
     pub(crate) meter: Option<Box<Meter>>,
-    /// The logical pages this thread had read when the execution opened, from which a comparison counts its pages as
-    /// its explanation does (PE16).
+    /// The logical pages this thread had read when the execution opened, and again when a query's planning ended,
+    /// from which a comparison counts its pages as its explanation does (PE16): the execution's reads, without its
+    /// planning's.
     pub(crate) pages_from: u64,
     /// The rows its sort moved, for the test hooks.
     #[cfg(feature = "test-hooks")]

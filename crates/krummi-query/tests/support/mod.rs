@@ -131,3 +131,54 @@ pub fn member<'j>(json: &'j str, name: &str) -> Option<&'j str> {
     }
     None
 }
+
+/// That no function of Krummi reads `document`, a `result/1` or `comparison/1` it wrote (PE22): every function that
+/// takes a document fails with `unsupported_version` at its `krummi` (under `/candidate` or `/reference` in a
+/// comparison, where a candidate that fails is not admissible), with `execution` a valid execution document of `store`.
+pub fn not_read_anywhere(store: &Store, document: &str, execution: &str) {
+    let read = store.read().unwrap();
+    let options = ExecuteOptions::default();
+    let unsupported = |error: krummi::Error, path: &str| {
+        let q = error.query().unwrap_or_else(|| panic!("{error}"));
+        assert_eq!(
+            q.code,
+            Some(krummi::DocumentCode::UnsupportedVersion),
+            "{error}"
+        );
+        assert_eq!(q.path.as_deref(), Some(path), "{error}");
+    };
+    unsupported(krummi_query::rewrite(document).unwrap_err(), "/krummi");
+    unsupported(
+        krummi_query::prepare(&read, document).unwrap_err(),
+        "/krummi",
+    );
+    let limits = krummi_query::PrepareLimits::default();
+    unsupported(
+        krummi_query::prepare_with(&read, document, &limits).unwrap_err(),
+        "/krummi",
+    );
+    unsupported(
+        krummi_query::validate(&read, document).unwrap_err(),
+        "/krummi",
+    );
+    unsupported(krummi_query::explain_text(document).unwrap_err(), "/krummi");
+    unsupported(
+        krummi_query::execute(&read, document, &options)
+            .err()
+            .unwrap(),
+        "/krummi",
+    );
+    unsupported(
+        krummi_query::execute_bounded(&read, document, 1, &options).unwrap_err(),
+        "/krummi",
+    );
+    unsupported(
+        krummi_query::compare(&read, execution, document, &options).unwrap_err(),
+        "/reference/krummi",
+    );
+    let compared = krummi_query::compare(&read, document, execution, &options).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&compared).unwrap();
+    assert_eq!(value["verdict"], "not_admissible", "{compared}");
+    assert_eq!(value["difference"]["error"]["code"], "unsupported_version");
+    assert_eq!(value["difference"]["error"]["path"], "/candidate/krummi");
+}

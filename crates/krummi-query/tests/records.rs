@@ -32,6 +32,7 @@ struct Seen {
     error: Option<ErrorKind>,
     started_at: SystemTime,
     duration_us: u64,
+    cpu_us: u64,
     pages: u64,
     rows: u64,
     rows_examined: u64,
@@ -61,6 +62,7 @@ impl Seen {
             },
             started_at: record.started_at,
             duration_us: record.duration_us,
+            cpu_us: record.cpu_us,
             pages: record.pages,
             rows: record.rows,
             rows_examined: record.rows_examined,
@@ -509,6 +511,9 @@ fn ac_pe19_executions_on_several_threads_each_give_a_whole_record() {
         assert!(record.planned);
         assert!(around(record.started_at, started), "{record:?}");
         assert!(record.duration_us > 0 && record.pages > 0, "{record:?}");
+        // One thread's CPU time is no more than the wall-clock time it ran, but for the steps of the clock that measures
+        // it (about 15 ms on Windows).
+        assert!(record.cpu_us <= record.duration_us + 50_000, "{record:?}");
         assert_eq!((record.rows, record.rows_examined), (6_000, 6_000));
         assert!(
             record.memory_bytes > 0 && record.spill_bytes > 0,
@@ -668,4 +673,64 @@ fn ac_pe15_bounded_executions_and_the_three_of_a_comparison_give_their_records()
         got[0].plan
     );
     assert!(got.iter().all(|r| r.transaction_id == read.id()));
+}
+
+/// T6 review, R3-002: the pages of a record count from the call, the planning's reads of the statistics and the
+/// estimates included, as its duration and its CPU time do; those of the cursor ([`Cursor::pages_read`]), of an
+/// explanation's `execution` and of a comparison's `candidate` and `reference` count from the opening of the execution,
+/// after its planning (the PRD leaves when the pages are measured to the implementation).
+///
+/// [`Cursor::pages_read`]: krummi_query::Cursor::pages_read
+#[test]
+fn pe21_a_record_counts_the_pages_of_its_planning_and_an_explanation_those_of_its_execution() {
+    use krummi::{IndexDefinition, IndexKey, IndexMode};
+    let (sink, seen) = keeping();
+    let store = Store::open_temporary(&with_sink(sink)).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("a", ColumnType::I32),
+            Column::new("b", ColumnType::I32),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..5_000i64 {
+        let row = [
+            ("id", Value::I64(id)),
+            ("a", Value::I32((id % 10) as i32)),
+            ("b", Value::I32((id % 7) as i32)),
+        ];
+        write.insert_row(&table, &row).unwrap();
+    }
+    for (name, column) in [("ix_a", "a"), ("ix_b", "b")] {
+        let ix = IndexDefinition::new(name, vec![IndexKey::new(column)]);
+        write
+            .create_index(&table, &ix, IndexMode::CreateNew)
+            .unwrap();
+    }
+    write.commit().unwrap();
+    // Two indexed conditions: planning estimates both indexes, reading their pages.
+    let both = r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"},{"type":"i32"}],"root":{"op":"filter","predicate":{"op":"and","args":[{"op":"eq","col":"a","value":{"param":0}},{"op":"eq","col":"b","value":{"param":1}}]},"input":{"op":"scan"}}}"#;
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, both).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I32(1)).unwrap();
+    args.set(1, Value::I32(2)).unwrap();
+    let options = ExecuteOptions::default();
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    assert!(count(&mut cursor) > 0);
+    let executed = cursor.pages_read();
+    drop(cursor);
+    let recorded = taken(&seen)[0].pages;
+    let explained = statement
+        .explain(&read, Explain::Executed(&args, &options))
+        .unwrap();
+    let explained = explained.diagnostics.execution.unwrap().pages;
+    assert!(executed > 0, "{executed}");
+    assert_eq!(explained, executed);
+    assert!(recorded > executed, "{recorded} {executed}");
 }
