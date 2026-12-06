@@ -146,6 +146,14 @@ impl Control {
         }
     }
 
+    /// An account of `bytes` already kept for an operator, which gives them back when it is dropped.
+    pub(crate) fn holding(&self, bytes: u64) -> Held {
+        Held {
+            memory: Rc::clone(&self.memory),
+            bytes,
+        }
+    }
+
     /// The cancellation alone.
     pub(crate) fn check_cancel(&self) -> Result<()> {
         if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {

@@ -21,7 +21,7 @@ use crate::table::key::KeyColumn;
 use crate::table::value::Value;
 
 use super::cursor::SortedRows;
-use super::exec::{Columns, Control, RawRow, value_bytes};
+use super::exec::{Columns, Control, Held, RawRow, value_bytes};
 use super::limits::{ExecutionBudgets, exceeded, names};
 use super::spill::{decode_row, encode_row};
 
@@ -69,6 +69,21 @@ impl Default for Kept<'_> {
             row: RawRow::Owned(Vec::new()),
             cost: 0,
         }
+    }
+}
+
+/// The rows a sort kept in memory, in order, with the memory reserved for them when they own it: given back when they
+/// are dropped.
+struct HeldRows<'t> {
+    rows: std::vec::IntoIter<Kept<'t>>,
+    _held: Option<Held>,
+}
+
+impl<'t> Iterator for HeldRows<'t> {
+    type Item = Result<RawRow<'t>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next().map(|kept| Ok(kept.row))
     }
 }
 
@@ -264,32 +279,48 @@ impl<'t> Sorter<'t> {
     }
 
     /// The rows in order: those kept in memory as the source gave them, or, after a spill, each with its projected
-    /// values at their columns' positions.
+    /// values at their columns' positions. The memory reserved for the rows kept in memory is theirs: dropping them
+    /// gives it back, so that an operator that drops a finished input does not keep counting it.
     pub(crate) fn finish(self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
-        self.finish_held(columns, control).map(|(rows, _)| rows)
+        let path = self.path.clone();
+        (self.merge(columns, control, true))
+            .map(|(rows, _)| rows)
+            .map_err(|e| at(&path, e))
     }
 
-    /// The rows as [`finish`](Self::finish) gives them, and the memory still reserved for them: that of the rows kept
-    /// in memory, none after a spill.
+    /// The rows as [`finish`](Self::finish) gives them, without the memory still reserved for them, which the caller
+    /// gives back: that of the rows kept in memory, none after a spill.
     pub(crate) fn finish_held(
         self,
         columns: &Columns,
         control: &mut Control,
     ) -> Result<(SortedRows<'t>, u64)> {
         let path = self.path.clone();
-        self.merge(columns, control).map_err(|e| at(&path, e))
+        self.merge(columns, control, false)
+            .map_err(|e| at(&path, e))
     }
 
-    fn merge(mut self, columns: &Columns, control: &mut Control) -> Result<(SortedRows<'t>, u64)> {
+    /// The rows in order and the memory still reserved for the rows kept in memory: none when the rows `own` it.
+    fn merge(
+        mut self,
+        columns: &Columns,
+        control: &mut Control,
+        own: bool,
+    ) -> Result<(SortedRows<'t>, u64)> {
         control.check()?;
         let keep = usize::try_from(self.keep).unwrap_or(usize::MAX);
         if self.runs.is_empty() {
             self.cut(keep.min(self.rows.len()), control)?;
             let held = self.memory as u64;
-            return Ok((
-                Box::new(self.rows.into_iter().map(|kept| Ok(kept.row))),
-                held,
-            ));
+            let (owned, held) = match own {
+                true => (Some(control.holding(held)), 0),
+                false => (None, held),
+            };
+            let rows = HeldRows {
+                rows: self.rows.into_iter(),
+                _held: owned,
+            };
+            return Ok((Box::new(rows), held));
         }
         if !self.rows.is_empty() {
             self.spill_run(columns, control)?;

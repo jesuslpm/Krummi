@@ -2092,3 +2092,51 @@ fn ac_pe5_a_prepared_plan_against_the_invalidation_table() {
     assert_eq!(error.kind(), ErrorKind::DifferentSchema);
     assert_eq!(path(&error), Some("/refs/0/schema_state"));
 }
+
+/// Code review R1 (PE4, CU16): the memory of a sort's rows belongs to them, so an input of a `key_union` that ends and
+/// is dropped gives its sort's memory back before the next input is read: the union fits the budget its widest input
+/// needs, not the sum of them all.
+#[test]
+fn pe4_a_dropped_input_gives_back_the_memory_of_its_sort() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
+    let c = write
+        .open_table_with("c", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 1..=100 {
+        write.insert_row(&c, &[("id", Value::I64(id))]).unwrap();
+    }
+    write.commit().unwrap();
+    let scan = r#"{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":["id"]}"#;
+    let sorted_empty = format!(
+        r#"{{"op":"filter","predicate":{{"op":"lt","col":"id","value":{{"param":0}}}},"input":{{"op":"sort","keys":[{{"col":"id"}}],"input":{scan}}}}}"#
+    );
+    let union = format!(r#"{{"op":"key_union","inputs":[{sorted_empty},{scan}]}}"#);
+    let run = |root: &str, memory: u64| {
+        let doc = plan_doc(&store, &["id"], &[], r#"[{"type":"i64"}]"#, root);
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut args = statement.args();
+        args.set(0, Value::I64(0)).unwrap();
+        let options = ExecuteOptions {
+            limits: ExecutionLimits {
+                memory_bytes: Some(memory),
+                ..ExecutionLimits::default()
+            },
+            ..ExecuteOptions::default()
+        };
+        let mut cursor = statement.execute(&read, &args, &options).unwrap();
+        let mut n = 0;
+        loop {
+            match cursor.next() {
+                Ok(Some(_)) => n += 1,
+                Ok(None) => break Ok(n),
+                Err(e) => break Err(e.kind()),
+            }
+        }
+    };
+    // Each input alone fits; so does the union, whose first input ends before the second is read.
+    assert_eq!(run(&sorted_empty, 40_000), Ok(0));
+    assert_eq!(run(&union, 40_000), Ok(100));
+}

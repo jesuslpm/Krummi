@@ -174,7 +174,17 @@ impl<'t> KeySet<'t> {
     /// The rows it gives, read as [`OWNED`] values; for those in the order they came, sorted again by that order.
     pub(crate) fn finish(self, control: &mut Control) -> Result<KeyRows<'t>> {
         let width = self.kept.width;
-        let (rows, held) = self.sorter.finish_held(&OWNED, control)?;
+        let rows = match self.order {
+            // The rows keep their memory until they are dropped.
+            KeyOrder::Keys => self.sorter.finish(&OWNED, control)?,
+            // The rows kept in memory move to the second sort, which counts them as it takes them: given back first,
+            // so that both never count at once and the second sort can spill as soon as it passes the budget.
+            KeyOrder::Arrival => {
+                let (rows, held) = self.sorter.finish_held(&OWNED, control)?;
+                control.release_at(held, &self.path);
+                rows
+            }
+        };
         let mut selected = KeyRows {
             rows,
             select: Some(Select {
@@ -188,9 +198,6 @@ impl<'t> KeySet<'t> {
         if self.order == KeyOrder::Keys {
             return Ok(selected);
         }
-        // The rows kept in memory move to the second sort, which counts them as it takes them: given back first, so
-        // that both never count at once and the second sort can spill as soon as it passes the budget.
-        control.release_at(held, &self.path);
         let mut by_input = Sorter::new(
             vec![(width + 1, sequence())],
             self.project,
