@@ -4,7 +4,9 @@
 //! its nodes and parameters are counted on the JSON tree that the checked size bounds; an `in` list is checked before
 //! it is copied; an execution's memory, spill and rows examined fail at their budget, not at the table's size; and a
 //! sort admits a row, from a table or a covering index, before it copies any of its values.
-//! The intervals of plans are 17.2's. One test, in a binary of its own, so that no other test allocates meanwhile.
+//! The points of a plan's scan are counted before anything is reserved for them, and a `top_k` reserves nothing in
+//! proportion to its `k` (PE8 of the plans and explain PRD). One test, in a binary of its own, so that no other test
+//! allocates meanwhile.
 
 mod support;
 
@@ -324,4 +326,47 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         counted.peak < 256 << 10 && counted.largest < 256 << 10,
         "covering index: {counted:?}"
     );
+    drop(read);
+
+    // The points of a plan's scan, the product of its two lists (1,000 by 1,001 against the default `in` budget of
+    // 10,000), are counted before anything is reserved for them (PE8).
+    let store = support::documents::plans_fixture();
+    let read = store.read().unwrap();
+    let plan = support::documents::plan_doc(
+        &store,
+        &["country", "id", "status"],
+        &["ix_country"],
+        r#"[{"type":"list","element":{"type":"string"}},{"type":"list","element":{"type":"string"}}]"#,
+        r#"{"op":"index_scan","index":"ix_country","ranges":[{"eq":[{"param":0},{"param":1}]}],"dir":"forward","cols":["id"]}"#,
+    );
+    let statement = krummi_query::prepare(&read, &plan).unwrap();
+    let mut args = statement.args();
+    let list = |n: usize| Some((0..n).map(|i| s(&format!("v{i}"))).collect());
+    args.set_list(0, list(1_000)).unwrap();
+    args.set_list(1, list(1_001)).unwrap();
+    let (error, counted) = failure(&read, &statement, &args, &ExecuteOptions::default());
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(error.query().unwrap().path.as_deref(), Some("/root"));
+    // The two lists normalized take some 100 KiB; a tuple of each point would take tens of MiB.
+    assert!(counted.peak < MIB, "points: {counted:?}");
+
+    // A `top_k` with a `k` of the largest `u64` reserves nothing in proportion to it.
+    let plan = support::documents::plan_doc(
+        &store,
+        &["id"],
+        &[],
+        r#"[{"type":"u64"}]"#,
+        r#"{"op":"top_k","keys":[{"col":"id","desc":true}],"k":{"param":0},"input":{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":["id"]}}"#,
+    );
+    let statement = krummi_query::prepare(&read, &plan).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::U64(u64::MAX)).unwrap();
+    let (rows, counted) = ALLOCATOR.count(|| {
+        let mut cursor = statement
+            .execute(&read, &args, &ExecuteOptions::default())
+            .unwrap();
+        support::rows(&mut cursor).len()
+    });
+    assert_eq!(rows, 5);
+    assert!(counted.peak < 256 << 10, "top_k: {counted:?}");
 }

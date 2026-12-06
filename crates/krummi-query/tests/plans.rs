@@ -1,5 +1,5 @@
-//! Plan documents through their validation (PE2–PE7, PE22 of the plans and explain PRD): AC-PE1 without executing,
-//! AC-PE4, AC-PE5 and the part of AC-PE18 on validating without executing. Executing plans is T2 of 17.2.
+//! Plan documents through their validation (PE2–PE7, PE22 of the plans and explain PRD): AC-PE1, AC-PE4, AC-PE5 and
+//! the part of AC-PE18 on validating without executing. Their executions are in `plan_execution.rs`.
 
 mod support;
 
@@ -8,6 +8,7 @@ use krummi::{Detail, DocumentCode as C, ErrorKind, IndexDefinition, IndexKey, In
 use krummi::{StoreOptions, table::value::ColumnType};
 use krummi_query::with_reader_version;
 use support::documents::{PLANS, plan_doc, plan_refs, plans_fixture, plans_fixture_with};
+use support::{rows, rows_text};
 
 /// The class, code, path, `expected` and `found` of an error.
 type Shape = (
@@ -87,6 +88,26 @@ fn ac_pe1_the_reference_plans_validate_and_rewrite_with_the_same_bytes() {
         assert_eq!(krummi_query::rewrite(&doc).unwrap(), doc);
         let execution = reference.execution(&store);
         assert_eq!(krummi_query::rewrite(&execution).unwrap(), execution);
+    }
+}
+
+#[test]
+fn ac_pe1_the_reference_plans_execute_with_their_rows() {
+    let store = plans_fixture();
+    let read = store.read().unwrap();
+    for reference in PLANS {
+        // As an execution document, and prepared as a statement with the same values.
+        let execution = reference.execution(&store);
+        let mut cursor = krummi_query::execute(&read, &execution, &Default::default())
+            .unwrap_or_else(|e| panic!("{execution}: {e}"));
+        assert_eq!(rows_text(&rows(&mut cursor)), reference.rows, "{execution}");
+        let statement = krummi_query::prepare(&read, reference.plan(&store)).unwrap();
+        let mut args = statement.args();
+        krummi_query::set_args(&mut args, reference.args).unwrap();
+        let mut cursor = statement
+            .execute(&read, &args, &Default::default())
+            .unwrap();
+        assert_eq!(rows_text(&rows(&mut cursor)), reference.rows, "{execution}");
     }
 }
 
@@ -1147,11 +1168,8 @@ fn ac_pe4_the_budgets_of_a_plan_document() {
         ranges: Some(1_000_000),
         ..Default::default()
     };
-    // At the maximum the budget is accepted, and preparing a plan still fails as it does until plans are executed.
-    let error = krummi_query::prepare_with(&read, two_ranges(&store), &at_max)
-        .err()
-        .unwrap();
-    assert_eq!(error.query().unwrap().code, Some(C::UnsupportedVersion));
+    // At the maximum the budget is accepted, and the plan is prepared.
+    assert!(krummi_query::prepare_with(&read, two_ranges(&store), &at_max).is_ok());
 }
 
 #[test]
@@ -1172,7 +1190,7 @@ fn ac_pe4_a_removed_operator_a_later_version_and_the_args_of_an_execution() {
             invalid(
                 C::RemovedConstruct,
                 "/root/op",
-                fails(&store, &doc).3,
+                t("a construct of the reader's version"),
                 t("top_k (removed in 2.0)")
             )
         );
@@ -1332,4 +1350,39 @@ fn ac_pe5_a_vector_index_in_refs_is_an_index_that_does_not_exist() {
             Some(Detail::Null)
         )
     );
+}
+
+#[test]
+fn an_operator_without_op_reports_as_a_query_node_does() {
+    let store = plans_fixture();
+    // The same members around the missing op: the first fault in the document is the unknown member, in both kinds.
+    let query = r#"{"krummi":"query/1","table":"c","params":[],"root":{"table":"c"}}"#;
+    let doc = plan(&store, "[]", r#"{"table":"c"}"#);
+    let unknown = |path: &str| invalid(C::UnknownMember, path, t("one of op"), t("table"));
+    assert_eq!(fails(&store, query), unknown("/root/table"));
+    assert_eq!(fails(&store, &doc), unknown("/root/table"));
+    let query = r#"{"krummi":"query/1","table":"c","params":[],"root":{}}"#;
+    let doc = plan(&store, "[]", "{}");
+    let missing = invalid(C::MissingMember, "/root", t("op"), t("no member op"));
+    assert_eq!(fails(&store, query), missing);
+    assert_eq!(fails(&store, &doc), missing);
+}
+
+#[test]
+fn rewriting_an_execution_with_a_malformed_version_fails_as_an_execution() {
+    // A krummi text that starts with execution/ is read as an execution, as in 17.1; any other is read as a query.
+    for (krummi, expected) in [
+        ("execution/x", "execution/1.1 at most"),
+        ("execution/1.", "execution/1.1 at most"),
+        ("execution/9.0", "execution/1.1 at most"),
+        ("execution", "query/1 at most"),
+    ] {
+        let doc = format!(r#"{{"krummi":"{krummi}","statement":{{}},"args":[]}}"#);
+        let error = krummi_query::rewrite(&doc).err().unwrap();
+        assert_eq!(
+            shape(&error),
+            invalid(C::UnsupportedVersion, "/krummi", t(expected), t(krummi)),
+            "{krummi}"
+        );
+    }
 }
