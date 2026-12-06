@@ -25,7 +25,7 @@ use super::lower::inputs;
 use super::metrics::{Meter, NodeMeasure};
 use super::model::Query;
 use super::operators::Plan;
-use super::plan::{Planning, choose, counts_rows, total_cost};
+use super::plan::{LOOKUP, Planning, choose, counts_rows, total_cost};
 use super::plan_exec::{CompiledPlan, Opening, PlanRows};
 use super::plan_of::{Way, plan_of};
 use super::record::{ExplainRecording, deliver_explained};
@@ -251,6 +251,7 @@ fn blind_choice(
     let candidates = &compiled.candidates;
     let sorted =
         matches!(&compiled.bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
+    let full_scan = 0;
     let mut best: Option<(usize, f64)> = None;
     for (at, candidate) in candidates.list.iter().enumerate() {
         let way = Way::Candidate {
@@ -265,12 +266,17 @@ fn blind_choice(
         let read = (estimates.iter())
             .find(|e| e.path == access.path)
             .map_or(f64::INFINITY, |e| e.cost);
+        // Without values an interval is estimated at its upper bound (PE12), the rows it bounds, and its start costs one
+        // seek: a candidate that bounds its read never reads more than that bound, so it wins the tie with the full
+        // scan, which reads all of it.
         let cost = total_cost(read, None, sorted, candidate.ordered);
-        if cost.is_finite() && best.is_none_or(|(_, least)| cost < least) {
-            best = Some((at, cost));
+        let rank = if at == full_scan { cost } else { cost - LOOKUP };
+        let better =
+            |(chosen, least): (usize, f64)| rank < least || (rank == least && chosen == full_scan);
+        if rank.is_finite() && best.is_none_or(better) {
+            best = Some((at, rank));
         }
     }
-    let full_scan = 0;
     Ok(Way::Candidate {
         at: best.map_or(full_scan, |(at, _)| at),
         used: Vec::new(),

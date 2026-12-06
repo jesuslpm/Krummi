@@ -266,6 +266,34 @@ fn ac_pe7_confidences_follow_the_estimates_and_an_operator_takes_the_weakest() {
     assert!(confidences(&doc).iter().all(|c| c == "exact"), "{doc}");
 }
 
+/// PE9 and PE12: without values an interval of the primary key is an upper bound, the whole table, as many rows as the
+/// full scan reads; the plan explained without values reads the interval, which never reads more, and not the scan.
+#[test]
+fn pe9_without_values_an_interval_of_the_primary_key_wins_the_tie_with_the_full_scan() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(vec![Column::new("id", ColumnType::I64).not_null()], &["id"]);
+    let table = write
+        .open_table_with("c", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..100 {
+        write.insert_row(&table, &[("id", Value::I64(id))]).unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let query = r#"{"krummi":"query/1","table":"c","params":[{"type":"i64"},{"type":"u64"}],"root":{"op":"limit","count":{"param":1},"input":{"op":"sort","keys":[{"col":"id"}],"input":{"op":"filter","predicate":{"op":"ge","col":"id","value":{"param":0}},"input":{"op":"scan"}}}}}"#;
+    let statement = krummi_query::prepare(&read, query).unwrap();
+    let doc = krummi_query::explain(&read, &statement, Explain::WithoutValues).unwrap();
+    let plan = &serde_json::from_str::<serde_json::Value>(&doc).unwrap()["plan"]["root"];
+    let scan = &plan["input"]["input"];
+    assert_eq!(scan["op"], "table_scan", "{doc}");
+    assert_eq!(
+        scan["ranges"],
+        serde_json::json!([{"lower": [{"value": {"param": 0}, "inclusive": true}]}]),
+        "{doc}"
+    );
+}
+
 /// R3-without-values-unique-row-estimate-untested of T4's review (PE12): without values, an equality with a parameter on
 /// the one column of a unique index gives at most one row, estimated; `is_null` on it does not, since a unique index
 /// admits many nulls: it gives the fraction of nulls, estimated too.
