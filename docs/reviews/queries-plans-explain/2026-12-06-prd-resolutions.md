@@ -139,3 +139,32 @@ follow-up scope."
 
 - R5: "Verified resolved: comparison output example matches the diagnostic rule".
 - No finding open. The loop ends after four rounds.
+
+## 2026-12-07 (amendment after implementation)
+
+The implementation left one product question open (Q1 in the closing report
+[queries-plans-explain-report.md](../../../odd/tasks/queries-plans-explain-report.md)). With `in_list` at 0, a query
+and its execution with explanation work, but the plan of that explanation fails to execute. PE8 counted one point for
+a range without lists, against its own promise that "el plan de su explicación cabe en sus presupuestos". The user
+chose that a range without lists counts no points against `in_list`. The PRD goes to version 1.1:
+
+- PE8 counts only the points of the ranges with lists and quotes the user's decision.
+- AC-PE6 adds the case: with `in_list` at 0, the plan of the explanation of a query without lists executes and gives
+  the rows of the query.
+
+This is not a finding of a review. It goes through a follow-up so that Codex checks the amendment against the rest of
+the PRD.
+
+Artifact versions (uncommitted working tree, SHA-256 of the bytes):
+
+- `docs/prd/krummi/queries/queries-plans-explain.prd.md`: `e7856ab6a79af80983f85f77d4b9e21f5dca9838705bce1ac1f4cede8eabcb44`
+- `docs/prd/krummi/queries/queries-plans-explain.prd.en.md`: `93f23d0324c5b41d0f65e56c1a028cf46dcda58076c464b6723685fcdf7b22fa`
+
+## 2026-12-07 (verification, amendment)
+
+Review record: [2026-12-07-prd.md](2026-12-07-prd.md), wrapper status `approved`, threadId
+`01a24ef4-753b-7463-a91d-b5f69ff01def`. Telemetry: coordinator `gpt-6.1-sol` with `high` effort, reviewer
+`krummi-review` on `gpt-6.1-sol` with `high` effort. Verdict quoted: "Ready for implementation within the requested
+follow-up scope."
+
+- No finding open, no open question.
