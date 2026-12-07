@@ -1077,14 +1077,13 @@ mod journal_file_tests {
             .unwrap();
         assert!(failed);
         assert_eq!(faults::count(Op::Snapshot), 1);
-        // Where it fired names the thread that took it and the call that made it.
+        // Where it fired names the call and the thread that took it, then the stack.
         let fired = faults::fired(Op::Snapshot);
         assert_eq!(fired.len(), 1, "{fired:?}");
         assert!(
             fired[0].starts_with("call 0 on thread Some(\"adopter\"):\n"),
             "{fired:?}"
         );
-        assert!(fired[0].contains("snapshot_point"), "{fired:?}");
         assert!(faults::fired(Op::Write).is_empty());
         faults::reset();
         assert!(faults::fired(Op::Snapshot).is_empty());

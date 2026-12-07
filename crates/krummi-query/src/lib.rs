@@ -412,7 +412,8 @@ pub fn explain(tx: &dyn QueryTx, statement: &Statement, how: Explain<'_>) -> Res
 
 /// Krummi writes no explanation it could not read back (PE27): the plan and the normalized query, in the places they
 /// take in an `explain/1` document, may not pass the JSON nesting ceiling, or explaining fails with `too_deep` at the
-/// first value past it, before anything executes. The reader that [`rewrite`] uses decides it. The rest of the
+/// first value past it, before anything executes. The reader that [`rewrite`] uses decides it, on the members of
+/// `explain/1` that [`explain::document`] writes first, in its order: `krummi`, `plan` and `query`. The rest of the
 /// document, `args` and `diagnostics`, nests only a few levels.
 fn within_the_nesting_ceiling(plan: &Plan, query: Option<&krummi::query::Query>) -> Result<()> {
     let mut skeleton = format!(r#"{{"krummi":"explain/1","plan":{}"#, write::plan(plan));
@@ -422,7 +423,8 @@ fn within_the_nesting_ceiling(plan: &Plan, query: Option<&krummi::query::Query>)
     skeleton.push('}');
     match json::parse(skeleton.as_bytes()) {
         Err(too_deep @ json::SyntaxError::TooDeep { .. }) => Err(read::syntax_error(too_deep)),
-        _ => Ok(()),
+        // Krummi writes well-formed JSON without repeated members: the ceiling is the only way it can fail.
+        Err(_) | Ok(_) => Ok(()),
     }
 }
 

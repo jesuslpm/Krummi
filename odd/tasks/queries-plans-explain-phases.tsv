@@ -67,3 +67,8 @@
 2026-12-07T11:56:27+00:00	bg-end	checks	T13 repro loop
 2026-12-07T11:56:39+00:00	bg-start	checks	T13 repro under load
 2026-12-07T12:13:05+00:00	bg-end	checks	T13 repro under load
+2026-12-07T12:13:19+00:00	mark	checks	T13
+2026-12-07T12:13:32+00:00	bg-start	checks	final checks
+2026-12-07T12:34:50+00:00	bg-end	checks	final checks
+2026-12-07T12:35:08+00:00	mark	review	RDD last slice
+2026-12-07T12:36:23+00:00	mark	fix	RDD findings

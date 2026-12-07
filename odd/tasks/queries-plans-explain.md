@@ -411,3 +411,19 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   and its stack, resolved only when asked (`testing::fired`), and the test prints them with the label and the number
   of calls. Unit test: `an_adopted_fault_state_is_shared_between_threads` checks the record (thread `adopter`, the
   calling function, nothing for another operation, empty after `reset`). Risk: none (test-only code).
+- L33 (closing): final checks at 3bb822fe: fmt and clippy clean; `cargo test --workspace` 1,690 passed, 0 failed, 38
+  ignored; `cargo test -p krummi --features test-hooks` 906 passed. RDD of the last slice 9a94e576..3bb822fe (assess:
+  medium, under_budget; the gate tiered it high on "code that starts other processes" in `faults.rs`, which only
+  captures a stack), lenses risk, readability, reliability: approved, lineage review-1969f8fa5b88e0c2; consent granted
+  by the project rule. Its first STATUS timed out under the load of the final checks (`operation_timeout`, mutation not
+  started) and passed when retried after them. Findings, all advisory:
+  - R2-stale-report-pending (WARNING): the closing report's pending items; fixed in the report update.
+  - R2-duplicated-explain-skeleton (SUGGESTION): the check now names its coupling to the member order of
+    `explain::document` and why only the ceiling can fail.
+  - R2-misleading-doc-var-name (SUGGESTION): `past_budget` in `statement_paths.rs`.
+  - R3-pe27-query-statement-unproved-no-execution (WARNING) and R3-pe27-recording-before-check-untested (WARNING): the
+    PE27 test now checks, for the plan and the query statement, the error class, the path prefix (the plan comes first),
+    unchanged usage counters and no record in the store's execution sink.
+  - R3-backtrace-symbol-assert-fragile (WARNING): the assertion on a function name is gone.
+  - R3-fired-backtrace-cost (SUGGESTION): kept. The stack is captured unresolved and resolved only when a test asks,
+    and the record goes at `reset`.

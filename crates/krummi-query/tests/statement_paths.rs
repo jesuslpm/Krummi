@@ -204,8 +204,8 @@ fn pe16_the_errors_of_a_comparison_are_at_the_paths_of_its_documents() {
     assert_eq!(path(&error), "/reference/statement/root/columns/0");
     // An error of R in an expression it took from the query is at the query's expression: a list for `in` past its
     // budget.
-    let max_lookup_points = r#"{"krummi":"execution/1","statement":{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i32"}}],"root":{"op":"filter","predicate":{"op":"in","col":"n","values":{"param":0}},"input":{"op":"scan"}}},"args":[[1,2,3]],"limits":{"max_lookup_points":"2"}}"#;
-    let error = compare(&read, all, max_lookup_points, &ExecuteOptions::default()).unwrap_err();
+    let past_budget = r#"{"krummi":"execution/1","statement":{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i32"}}],"root":{"op":"filter","predicate":{"op":"in","col":"n","values":{"param":0}},"input":{"op":"scan"}}},"args":[[1,2,3]],"limits":{"max_lookup_points":"2"}}"#;
+    let error = compare(&read, all, past_budget, &ExecuteOptions::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
     assert_eq!(path(&error), "/reference/statement/root/predicate");
 }

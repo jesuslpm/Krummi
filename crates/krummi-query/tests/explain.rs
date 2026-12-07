@@ -1480,11 +1480,21 @@ fn a_union_explains_one_entry_per_operator_and_records_what_its_explanation_show
 
 /// PE27, AC-PE1: Krummi does not write an explanation it could not read back. A plan of 127 nested JSON containers (124
 /// operators: 123 `project` over a `table_scan`), prepared with `depth` at 128, runs, and explaining it fails with
-/// `too_deep` the three ways, without executing anything; the plan of 126 is explained the three ways, and each
-/// explanation stays within the ceiling.
+/// `too_deep` the three ways, without executing anything: the usage counters do not move and the store's execution
+/// sink gets no record. A query statement at the ceiling fails alike, at the first value of its plan past it. The plan
+/// of 126 is explained the three ways, and each explanation stays within the ceiling.
 #[test]
 fn pe27_an_explanation_past_the_json_nesting_ceiling_fails_with_too_deep() {
-    let store = plans_fixture();
+    let records = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&records);
+    let sink = krummi_query::ExecutionSink::new(move |_| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let store = support::documents::plans_fixture_with(&StoreOptions {
+        execution_sink: Some(sink),
+        ..StoreOptions::default()
+    });
+    let recorded = || records.load(std::sync::atomic::Ordering::SeqCst);
     let deep = PrepareLimits {
         depth: Some(128),
         ..PrepareLimits::default()
@@ -1504,34 +1514,40 @@ fn pe27_an_explanation_past_the_json_nesting_ceiling_fails_with_too_deep() {
     )
     .unwrap();
     let all = rows(&mut scan.execute(&read, &scan.args(), &options).unwrap()).len();
+    // Explaining `statement` the three ways fails with `too_deep` at a path that starts with `at`, and executes nothing.
+    let refused = |statement: &Statement, at: &str| {
+        let args = statement.args();
+        for how in [
+            Explain::WithoutValues,
+            Explain::WithValues(&args),
+            Explain::Executed(&args, &options),
+        ] {
+            let (usage, records) = (store.usage().unwrap(), recorded());
+            let error = krummi_query::explain(&read, statement, how).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidDocument, "{error}");
+            let q = error.query().unwrap();
+            assert_eq!(q.code, Some(DocumentCode::TooDeep), "{error}");
+            assert!(
+                q.path.as_deref().is_some_and(|p| p.starts_with(at)),
+                "{error}"
+            );
+            assert_eq!(store.usage().unwrap(), usage, "nothing was read");
+            assert_eq!(recorded(), records, "no execution was recorded");
+        }
+    };
 
     let at_ceiling = krummi_query::prepare_with(&read, nested(123), &deep).unwrap();
-    let args = at_ceiling.args();
-    let mut cursor = at_ceiling.execute(&read, &args, &options).unwrap();
+    let before = recorded();
+    let mut cursor = at_ceiling
+        .execute(&read, &at_ceiling.args(), &options)
+        .unwrap();
     assert_eq!(rows(&mut cursor).len(), all);
     drop(cursor);
-    for how in [
-        Explain::WithoutValues,
-        Explain::WithValues(&args),
-        Explain::Executed(&args, &options),
-    ] {
-        let before = store.usage().unwrap();
-        let error = krummi_query::explain(&read, &at_ceiling, how).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidDocument, "{error}");
-        let q = error.query().unwrap();
-        assert_eq!(q.code, Some(DocumentCode::TooDeep), "{error}");
-        assert!(
-            q.path
-                .as_deref()
-                .is_some_and(|p| p.starts_with("/plan/root/input/")),
-            "{error}"
-        );
-        assert_eq!(store.usage().unwrap(), before, "nothing was executed");
-    }
+    assert_eq!(recorded(), before + 1, "the sink records executions");
+    refused(&at_ceiling, "/plan/root/input/input/");
 
     // A query statement at the ceiling: a filter whose predicate alternates 62 levels of `and` and `or`, which do not
-    // flatten (a double `not` would cancel out), 127 containers; its explanation nests the query under `query` and the
-    // plan under `plan`, and fails alike.
+    // flatten (a double `not` would cancel out), 127 containers. The explanation writes its plan first, under `plan`.
     let predicate = (0..62).fold(r#"{"op":"is_null","col":"id"}"#.to_owned(), |arg, level| {
         let op = if level % 2 == 0 { "and" } else { "or" };
         format!(r#"{{"op":"{op}","args":[{{"op":"is_null","col":"name"}},{arg}]}}"#)
@@ -1540,22 +1556,7 @@ fn pe27_an_explanation_past_the_json_nesting_ceiling_fails_with_too_deep() {
         r#"{{"krummi":"query/1","table":"c","params":[],"root":{{"op":"filter","predicate":{predicate},"input":{{"op":"scan"}}}}}}"#
     );
     let at_ceiling = krummi_query::prepare_with(&read, &query, &deep).unwrap();
-    let args = at_ceiling.args();
-    for how in [
-        Explain::WithoutValues,
-        Explain::WithValues(&args),
-        Explain::Executed(&args, &options),
-    ] {
-        let error = krummi_query::explain(&read, &at_ceiling, how).unwrap_err();
-        let q = error.query().unwrap();
-        assert_eq!(q.code, Some(DocumentCode::TooDeep), "{error}");
-        assert!(
-            q.path
-                .as_deref()
-                .is_some_and(|p| p.starts_with("/plan/") || p.starts_with("/query/")),
-            "{error}"
-        );
-    }
+    refused(&at_ceiling, "/plan/root/predicate/args/1/args/1/");
 
     // The plan of 126 is explained the three ways, and each explanation stays within the ceiling: a JSON reader with the
     // ceiling of 128 reads it. Like its plan (PE9), it may pass the default budgets that rewriting reads it with.
