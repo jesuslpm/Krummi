@@ -327,3 +327,16 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   `in_list` at 0 the plan of the explanation of a query without lists executes and gives the rows of the query. Codex
   follow-up of the amendment: approved (`docs/reviews/queries-plans-explain/2026-12-07-prd.md`). Execution reopened
   (ae4beab0). Estimate 1 to 2 h; the user confirmed («Sí, arranca»), start 2026-12-07 06:08:48 UTC.
+- L25 (T10): RED observed in `pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan` (the plan of
+  the explanation failed with "the execution used up its budget in_list of 0"); GREEN with the fix in `plan_exec.rs`.
+  `ac_pe6_the_budgets_and_the_values_an_execution_admits` already had a mixed scan (a 2 x 3 range and an `is_null` range
+  without lists): its budgets go from 7 and 9 to 6 and 8, so it still reaches the budget exactly and exceeds it by one.
+  Checks at 8af207c4: fmt and clippy clean, `cargo test --workspace` 1,688 passed, 0 failed, 38 ignored; `cargo test -p
+  krummi --features test-hooks` 906 passed. RDD of 1cea3107..8af207c4 (assess: medium, under_budget; reviewed as the
+  last slice), lenses reliability, readability: approved, lineage review-0189f825603b243f. Findings: WARNING R2-001 /
+  R3-report-q1-stale (the closing report still describes Q1 as pending under the old rule): fixed in the report update;
+  WARNING R2-002 (Codex's `2026-12-07-prd.md` links the report under `odd/done/`, broken while the run is reopened):
+  kept, the archive at the close makes it valid again and Codex reports are not edited; SUGGESTION R2-003 (the test
+  comment does not say why the budgets dropped by one) and SUGGESTION R3-plan-statement-explain-inlist0-unpinned (no
+  test of a plan statement explained with execution at `in_list` 0): fixed in the next commit.
+

@@ -163,3 +163,31 @@ Follow-up report: [2026-12-06-code-04.md](2026-12-06-code-04.md), fix range `281
 reviewer `krummi-review-critical` on `gpt-6-astra` with `xhigh` effort. Outcome quoted: "None. No demonstrated
 regression caused by the corrections was found. R1–R6 retain their previously verified resolved status." Q1 stays
 pending for the user.
+
+## 2026-12-07 (Q1 decided by the user)
+
+Artifact versions: `8e7f44a7` (PRD v1.1: PE8 counts only the points of the ranges with lists; AC-PE6 adds the case of
+`in_list` 0), `ae4beab0` (execution reopened), `8af207c4` (fix) and `cc296e7f` (tests from its RDD review).
+
+### Q1 — product question: zero `in_list` and replaying an explained full scan
+
+- Disposition: fixed, after the user's decision. To the recommendation that a range without lists counts no points
+  against `in_list`, the user answered «Pero vamoscon la recomendación». The PRD amendment went through a Codex
+  follow-up ([2026-12-07-prd.md](2026-12-07-prd.md), approved).
+- Fix: `8af207c4` skips the ranges without lists when it counts the points of a plan's scan. The planner keeps its
+  minimum of one tuple, the tuple of a prefix without lists, which counts no points; a non-empty `in` list fails its
+  own check first with a budget of 0. Tests:
+  - `pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan` executes the plan of the explanation
+    with `in_list` 0 (RED observed: "the execution used up its budget in_list of 0"). Since `cc296e7f` it also
+    explains that plan statement with execution.
+  - `ac_pe6_the_budgets_and_the_values_an_execution_admits` moves its budgets from 7 and 9 to 6 and 8. Its `is_null`
+    range without lists no longer counts, so the scan still reaches the budget exactly and exceeds it by one.
+  - The guide (`docs/guides/queries.md`, *Executing*) states the new rule.
+- Checks at `8af207c4`:
+  - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+  - `cargo test --workspace`: 1,688 passed, 0 failed, 38 ignored.
+  - `cargo test -p krummi --features test-hooks`: 906 passed.
+- Checks at `cc296e7f`: the `explain` and `plan_execution` tests passed (20 and 11), fmt and the `krummi-query` clippy
+  were clean.
+- RDD of `1cea3107..8af207c4`: approved, lineage `review-0189f825603b243f`.
+- Status: claimed fixed, unverified until a follow-up review.
