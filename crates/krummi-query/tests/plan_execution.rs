@@ -1712,7 +1712,7 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
 
     // Two lists whose points, their product, reach `in_list` (with a repeated value that does not count) and exceed it
     // by one: limit exceeded at the scan, naming `in_list`. The second range, without lists, counts no points (PRD
-    // v1.1).
+    // v1.1; before, it added one, and the budgets were 7 and 9): 2 x 3 = 6 is admitted at 6, and 3 x 3 = 9 exceeds 8.
     let points = |countries: Vec<&'static str>| {
         Op::Lookup(
             vec!["name"],

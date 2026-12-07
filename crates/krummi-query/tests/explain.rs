@@ -781,6 +781,16 @@ fn pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan()
     let mut cursor = replayed.execute(&read, &replayed.args(), &options).unwrap();
     assert_eq!(rows(&mut cursor).len(), 10, "{plan}");
     drop(cursor);
+    // The plan statement, explained with execution, passes the same points check before it explains.
+    let doc = krummi_query::explain(
+        &read,
+        &replayed,
+        Explain::Executed(&replayed.args(), &options),
+    )
+    .unwrap();
+    let ex = &json(&doc)["diagnostics"]["execution"];
+    assert_eq!(ex["outcome"], "finished", "{doc}");
+    assert_eq!(u64_of(&ex["rows"]), 10, "{doc}");
     // An `in` list of the primary key within the budget: its points are the list's values, and they fit.
     let by_ids = r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}}],"root":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}"#;
     let statement = krummi_query::prepare(&read, by_ids).unwrap();
