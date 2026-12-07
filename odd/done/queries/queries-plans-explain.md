@@ -1,6 +1,6 @@
 # queries-plans-explain
 
-Objective: implement the plans and explain PRD ([queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md), v1.0, 17.2; v1.1 amends PE8 and AC-PE6 for T10).
+Objective: implement the plans and explain PRD ([queries-plans-explain.prd.md](../../../docs/prd/krummi/queries/queries-plans-explain.prd.md), v1.0, 17.2; v1.1 amends PE8 and AC-PE6 for T10).
 Branch `feat/queries-plans-explain`, delivery `ask-on-risk`, runner `cargo test --workspace`; measurements on Linux
 (`scripts/runner/Invoke-Linux.ps1`, authorized by the user on 2026-12-06) and Windows. Estimate 12 to 20 h; start
 2026-12-06 06:52:47 UTC.
