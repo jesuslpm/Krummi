@@ -70,8 +70,8 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T9 | closing: RDD of the last slice, Codex review, report | inline | done | see L23 |
 | T10 | S3 (PRD v1.1: a range without lists counts no points) | inline (small) | done | 8af207c4, cc296e7f; see L24-L28 |
 | T11 | S13 | inline (mechanical rename) | done | e150ea1d; see L30 |
-| T12 | S14 | inline | done | see L31 |
-| T13 | S15 | inline | done (not reproduced; diagnosis in place) | see L32 |
+| T12 | S14 | inline | done | 530b6a57, 1fc880f0, 48cc57e2; see L31 |
+| T13 | S15 | inline | done (not reproduced; diagnosis in place) | 3bb822fe, 1fc880f0; see L32 |
 
 ## Log
 
