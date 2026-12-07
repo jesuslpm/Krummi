@@ -146,7 +146,13 @@ pub(crate) struct Call<'a> {
     pub prefix: &'a str,
     /// What the record of an explanation with execution keeps, when the store has a sink (PE20).
     pub record: Option<ExplainRecording>,
+    /// The caller's check of the plan and the normalized query, once they are known and before anything executes.
+    pub check: &'a ExplainCheck<'a>,
 }
+
+/// A check of the plan of an explanation and of its normalized query (`None` for a plan statement), run before the
+/// explanation executes anything; its failure fails the call (PE27 of the plans and explain PRD).
+pub type ExplainCheck<'a> = dyn Fn(&Plan, Option<&Query>) -> Result<()> + 'a;
 
 impl<'a> Call<'a> {
     /// The values it explains with, if any.
@@ -318,6 +324,7 @@ pub(crate) fn explain_plan<'t>(
     control: Control,
 ) -> Result<Explanation> {
     let (query, paths) = query.unzip();
+    (call.check)(&plan, query.as_ref())?;
     let compiled = CompiledPlan::new(&plan, schema, "/plan")?;
     let estimates = estimate_plan(&compiled.bound, schema, &*table, call.values(), &control)
         .map_err(|e| control.store_error(e))?;

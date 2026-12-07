@@ -120,7 +120,7 @@ PE18–PE21, y cuenta también la clave primaria. La celda *Fija* de 17.2 del re
 *Anotación del 2026-12-07 desde los planes y la explicación
 ([queries-plans-explain.prd.md](queries-plans-explain.prd.md), v1.2): CS7 y CS8: el presupuesto que limita los puntos
 de un plan y los elementos de las listas de `in` se llama `max_lookup_points`, y no `in_list` (PE26). CS4: explicar falla con `too_deep` cuando la explicación pasaría el
-techo de anidación JSON, así que toda explicación que Krummi escribe se reescribe (PE27).*
+techo de anidación JSON, así que ninguna explicación que Krummi escribe pasa ese techo (PE27).*
 
 ### Estado de partida
 

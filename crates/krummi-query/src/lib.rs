@@ -403,11 +403,27 @@ pub fn set_args(args: &mut Args, values: impl AsRef<[u8]>) -> Result<()> {
 /// failure of the checks before explaining, or of the wait for a sample of an execution (PE10), fails the call; a
 /// failure of the execution once it started is in the document.
 pub fn explain(tx: &dyn QueryTx, statement: &Statement, how: Explain<'_>) -> Result<String> {
-    let explanation = statement.explain(tx, how)?;
+    let explanation = statement.explain_checked(tx, how, &within_the_nesting_ceiling)?;
     Ok(explain::document(&explain::ExplainDoc::of(
         explanation,
         how.args(),
     )))
+}
+
+/// Krummi writes no explanation it could not read back (PE27): the plan and the normalized query, in the places they
+/// take in an `explain/1` document, may not pass the JSON nesting ceiling, or explaining fails with `too_deep` at the
+/// first value past it, before anything executes. The reader that [`rewrite`] uses decides it. The rest of the
+/// document, `args` and `diagnostics`, nests only a few levels.
+fn within_the_nesting_ceiling(plan: &Plan, query: Option<&krummi::query::Query>) -> Result<()> {
+    let mut skeleton = format!(r#"{{"krummi":"explain/1","plan":{}"#, write::plan(plan));
+    if let Some(query) = query {
+        skeleton.push_str(&format!(r#","query":{}"#, write::query(query)));
+    }
+    skeleton.push('}');
+    match json::parse(skeleton.as_bytes()) {
+        Err(too_deep @ json::SyntaxError::TooDeep { .. }) => Err(read::syntax_error(too_deep)),
+        _ => Ok(()),
+    }
 }
 
 /// The text form of the `explain/1` document `document` for people (PE14): a header, then one line per operator in

@@ -1477,3 +1477,96 @@ fn a_union_explains_one_entry_per_operator_and_records_what_its_explanation_show
     let executed = seen.lock().unwrap().remove(0);
     assert_eq!(executed, shown);
 }
+
+/// PE27, AC-PE1: Krummi does not write an explanation it could not read back. A plan of 127 nested JSON containers (124
+/// operators: 123 `project` over a `table_scan`), prepared with `depth` at 128, runs, and explaining it fails with
+/// `too_deep` the three ways, without executing anything; the plan of 126 is explained the three ways, and each
+/// explanation stays within the ceiling.
+#[test]
+fn pe27_an_explanation_past_the_json_nesting_ceiling_fails_with_too_deep() {
+    let store = plans_fixture();
+    let deep = PrepareLimits {
+        depth: Some(128),
+        ..PrepareLimits::default()
+    };
+    let nested = |projects: usize| {
+        let scan = r#"{"op":"table_scan","table":"c","ranges":[{}],"dir":"forward","cols":["id"]}"#;
+        let root = (0..projects).fold(scan.to_owned(), |input, _| {
+            format!(r#"{{"op":"project","columns":["id"],"input":{input}}}"#)
+        });
+        plan_doc(&store, &["id"], &[], "[]", &root)
+    };
+    let options = ExecuteOptions::default();
+    let read = store.read().unwrap();
+    let scan = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1","table":"c","params":[],"root":{"op":"scan"}}"#,
+    )
+    .unwrap();
+    let all = rows(&mut scan.execute(&read, &scan.args(), &options).unwrap()).len();
+
+    let at_ceiling = krummi_query::prepare_with(&read, nested(123), &deep).unwrap();
+    let args = at_ceiling.args();
+    let mut cursor = at_ceiling.execute(&read, &args, &options).unwrap();
+    assert_eq!(rows(&mut cursor).len(), all);
+    drop(cursor);
+    for how in [
+        Explain::WithoutValues,
+        Explain::WithValues(&args),
+        Explain::Executed(&args, &options),
+    ] {
+        let before = store.usage().unwrap();
+        let error = krummi_query::explain(&read, &at_ceiling, how).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidDocument, "{error}");
+        let q = error.query().unwrap();
+        assert_eq!(q.code, Some(DocumentCode::TooDeep), "{error}");
+        assert!(
+            q.path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/plan/root/input/")),
+            "{error}"
+        );
+        assert_eq!(store.usage().unwrap(), before, "nothing was executed");
+    }
+
+    // A query statement at the ceiling: a filter whose predicate alternates 62 levels of `and` and `or`, which do not
+    // flatten (a double `not` would cancel out), 127 containers; its explanation nests the query under `query` and the
+    // plan under `plan`, and fails alike.
+    let predicate = (0..62).fold(r#"{"op":"is_null","col":"id"}"#.to_owned(), |arg, level| {
+        let op = if level % 2 == 0 { "and" } else { "or" };
+        format!(r#"{{"op":"{op}","args":[{{"op":"is_null","col":"name"}},{arg}]}}"#)
+    });
+    let query = format!(
+        r#"{{"krummi":"query/1","table":"c","params":[],"root":{{"op":"filter","predicate":{predicate},"input":{{"op":"scan"}}}}}}"#
+    );
+    let at_ceiling = krummi_query::prepare_with(&read, &query, &deep).unwrap();
+    let args = at_ceiling.args();
+    for how in [
+        Explain::WithoutValues,
+        Explain::WithValues(&args),
+        Explain::Executed(&args, &options),
+    ] {
+        let error = krummi_query::explain(&read, &at_ceiling, how).unwrap_err();
+        let q = error.query().unwrap();
+        assert_eq!(q.code, Some(DocumentCode::TooDeep), "{error}");
+        assert!(
+            q.path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/plan/") || p.starts_with("/query/")),
+            "{error}"
+        );
+    }
+
+    // The plan of 126 is explained the three ways, and each explanation stays within the ceiling: a JSON reader with the
+    // ceiling of 128 reads it. Like its plan (PE9), it may pass the default budgets that rewriting reads it with.
+    let below = krummi_query::prepare_with(&read, nested(122), &deep).unwrap();
+    let args = below.args();
+    for how in [
+        Explain::WithoutValues,
+        Explain::WithValues(&args),
+        Explain::Executed(&args, &options),
+    ] {
+        let doc = krummi_query::explain(&read, &below, how).unwrap();
+        serde_json::from_str::<Json>(&doc).unwrap();
+    }
+}

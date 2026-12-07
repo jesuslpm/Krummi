@@ -1,6 +1,6 @@
 # queries-plans-explain
 
-Objective: implement the plans and explain PRD ([queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md), v1.0, 17.2; v1.1 amends PE8 and AC-PE6 for T10).
+Objective: implement the plans and explain PRD ([queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md), v1.0, 17.2; v1.1 amends PE8 and AC-PE6 for T10; v1.2 adds PE26 and PE27 for T11 and T12).
 Branch `feat/queries-plans-explain`, delivery `ask-on-risk`, runner `cargo test --workspace`; measurements on Linux
 (`scripts/runner/Invoke-Linux.ps1`, authorized by the user on 2026-12-06) and Windows. Estimate 12 to 20 h; start
 2026-12-06 06:52:47 UTC.
@@ -35,6 +35,24 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   Linux; the explained plan of W33 to W35 at least 0.95 of its query.
 - **S12, documentation.** The guides (`docs/guides/queries.md`, `errors.md`, and those whose behavior changes) describe
   plans, explain, bounded execution, comparison, counters and the sink.
+- **S13, budget name (PE26; AC-PE6).** PE26: "el presupuesto que limita los elementos de una lista de `in` (CU16) y
+  los puntos de un recorrido de un plan (PE8) se llama `max_lookup_points`, y no `in_list`, en todos los sitios donde
+  se nombra: las opciones al abrir, los `limits` de un documento de ejecución y de una llamada, su JSON Schema y el
+  valor `found` de un límite superado. Su valor por defecto (10.000) y su máximo (1.000.000) no cambian. El cambio es
+  limpio: `in_list` deja de aceptarse y falla como cualquier otro nombre desconocido (en un documento, como miembro
+  desconocido de `limits`), sin versión nueva de los documentos". AC-PE6 adds: "un documento de ejecución cuyo
+  `limits` tiene `in_list` falla como cualquier miembro desconocido de `limits`, en `/limits/in_list` (PE26)".
+- **S14, nesting ceiling of an explanation (PE27; AC-PE1; validations table).** PE27: "Si el documento `explain/1` de
+  una sentencia, de consulta o de plan, pasaría el techo de anidación JSON (128 niveles, contado el valor más interno),
+  por ejemplo porque el plan llega al techo y la explicación lo mete en `plan`, explicar falla con `too_deep`, de
+  cualquiera de las tres maneras, sin ejecutar nada, y `path` es el del primer valor de la explicación que pasaría el
+  techo." AC-PE1 adds: "un plan de 127 contenedores JSON anidados (124 operadores, 123 `project` sobre un
+  `table_scan`, con `depth` en 128) se prepara y se ejecuta, y explicarlo, de las tres maneras, falla con `too_deep`,
+  mientras que el de 126 contenedores se explica y su explicación queda dentro del techo (PE27)" (wording of L31).
+- **S15, intermittent test (no PRD; pending item of the closing report).**
+  `tests::ac_v8_a_full_disk_or_no_memory_during_the_commit_of_values_off_their_leaf_applies_nothing` failed once at
+  `crates/krummi/src/tests.rs:411` under a full workspace run. Find the cause and fix it, or, when it cannot be
+  reproduced, make the next failure name its cause.
 
 ## Tasks
 
@@ -51,6 +69,9 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T8 | S11 | inline (runner); fix delegated (writer, context backstop) | done | see L20, L22 |
 | T9 | closing: RDD of the last slice, Codex review, report | inline | done | see L23 |
 | T10 | S3 (PRD v1.1: a range without lists counts no points) | inline (small) | done | 8af207c4, cc296e7f; see L24-L28 |
+| T11 | S13 | inline (mechanical rename) | done | e150ea1d; see L30 |
+| T12 | S14 | inline | done | see L31 |
+| T13 | S15 | inline | pending | |
 
 ## Log
 
@@ -353,3 +374,32 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   lenses reliability, readability: approved, lineage review-93dee19b23a8f0e3. SUGGESTION R2-001 (the T10 row pointed to
   L24-L26) and SUGGESTION R2-002 (an extra blank line at the end of this file): fixed here. Closing report updated for
   T10.
+- L29 (2026-12-07): the user: «Haz los dos pendientes» (the flaky test and the `in_list` rename of the closing
+  report). Asked for the name: «max_lookup_points»; asked whether `in_list` is still accepted: «Cambio limpio». The
+  Codex review of PRD v1.2 ([2026-12-07-prd-02.md](../../docs/reviews/queries-plans-explain/2026-12-07-prd-02.md))
+  approved the rename and raised R1 (an explanation can pass the JSON nesting ceiling). Asked for the rule: «Explicar
+  falla» (PE27). Follow-up [2026-12-07-prd-03.md](../../docs/reviews/queries-plans-explain/2026-12-07-prd-03.md):
+  approved. PRD v1.2 in 69ab577d, reopen in fa01ad77. An explorer read the flaky test (no cargo run): no thread the
+  store starts calls `Op::Temp`, `Op::Reserve` or `Op::Alloc` in that test, so the cause is not established; its
+  proposal is to record in `faults.rs` which thread took the fault. Estimate 2 to 4 h; start 2026-12-07 11:19:36 UTC.
+- L30 (T11): RED observed before the rename: the JSON Schema accepted `limits.in_list`
+  (`ac_pe17_the_json_schemas_of_plans_and_executions_validate_the_reference_documents`), `found` said `in_list`
+  (`ac_cs6_an_in_list_at_its_budget_runs_and_one_past_fails_at_its_expression`,
+  `ac_pe6_the_budgets_and_the_values_an_execution_admits`), and a document with `limits.in_list` ran
+  (`pe26_the_points_budget_is_max_lookup_points_and_in_list_is_an_unknown_member_of_limits`). GREEN after renaming the
+  name, the Rust fields and constants, the schema and the guide; fmt and clippy clean, krummi-query 250 passed. An
+  automatic rename also renamed the old name inside the new tests; restored by hand before the GREEN run. RDD assess
+  9a94e576..e150ea1d: medium, under_budget (pending). Risk: none (item 3 does not apply: the rename was requested).
+- L31 (T12): RED observed in `pe27_an_explanation_past_the_json_nesting_ceiling_fails_with_too_deep` (explaining the
+  plan of 127 containers returned `Ok`). GREEN: core `Statement::explain_checked` runs a caller's check on the plan
+  and the normalized query once they are known and before anything executes (`explain` passes none);
+  `krummi_query::explain` checks with the reader of `rewrite` that the explanation's `plan` and `query` stay within
+  the JSON nesting ceiling. The test also covers a query statement at the ceiling (alternating `and`/`or`, since a
+  double `not` normalizes away and a query chain cannot nest `project`). Run default (no stop to ask): writing the
+  test showed that `rewrite` and `explain_text` read with the default document budgets (`depth` 64), so the
+  explanation of a plan of 126 containers, prepared with `depth` at 128, does not rewrite (`too_deep`, `found`
+  `depth`). The PRD v1.2 promise "toda explicación que Krummi escribe se reescribe y se pasa a texto", written for R1,
+  overpromised; PE9 already says that a plan Krummi writes may exceed the store's document budgets. PE27, AC-PE1, the
+  root annotation and the translations now promise only the fixed ceiling, which no budget can raise; `rewrite` is
+  unchanged. Listed in the closing report (pending: `rewrite` and `explain_text` cannot raise their document budgets).
+  Checks: fmt and clippy clean; krummi and krummi-query 1,157 passed, 0 failed.

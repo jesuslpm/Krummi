@@ -38,7 +38,8 @@ pub use diagnose::Confidence;
 #[cfg(feature = "test-hooks")]
 pub use exec::testing;
 pub use explain::{
-    Diagnostics, ExecutionDiagnostics, Explain, Explanation, NodeDiagnostics, NodeMeasures,
+    Diagnostics, ExecutionDiagnostics, Explain, ExplainCheck, Explanation, NodeDiagnostics,
+    NodeMeasures,
 };
 pub use limits::{
     CancelToken, DocumentBudgets, EXECUTION_BUDGETS, ExecuteOptions, ExecutionBudgets,

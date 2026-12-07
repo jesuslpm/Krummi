@@ -19,7 +19,9 @@ use super::access::{QueryTx, TableAccess};
 use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
 use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
-use super::explain::{Admitted, Call, Chosen, Explain, Explanation, explain_plan, explain_query};
+use super::explain::{
+    Admitted, Call, Chosen, Explain, ExplainCheck, Explanation, explain_plan, explain_query,
+};
 use super::limits::{
     ExecuteOptions, ExecutionBudgets, ExecutionLimits, PrepareLimits, QueryLimits, exceeded, names,
 };
@@ -478,6 +480,17 @@ impl Statement {
     /// token cancels it, failing the call, and a failure of the execution once it started is in the explanation.
     /// Explained with execution in a store with an execution sink, the execution gives it its record (PE20).
     pub fn explain(&self, tx: &dyn QueryTx, how: Explain<'_>) -> Result<Explanation> {
+        self.explain_checked(tx, how, &|_, _| Ok(()))
+    }
+
+    /// [`explain`](Self::explain), with `check` run on the plan and the normalized query once they are known and
+    /// before anything executes: its failure fails the call, as the explanation's other checks do (PE27).
+    pub fn explain_checked(
+        &self,
+        tx: &dyn QueryTx,
+        how: Explain<'_>,
+        check: &ExplainCheck<'_>,
+    ) -> Result<Explanation> {
         let start = std::time::Instant::now();
         let recording = (how.options().is_some())
             .then(|| Recording::start(tx, Origin::Explain))
@@ -510,6 +523,7 @@ impl Statement {
             planning: self.planning,
             prefix: &self.prefix,
             record,
+            check,
         };
         let values = call.values();
         let cancelled_now = || {

@@ -121,8 +121,8 @@ primary key counts too. The *Fixes* cell of 17.2 in the breakdown is fixed in 17
 *Annotation of 2026-12-07 from the plans and explanation
 ([queries-plans-explain.prd.md](queries-plans-explain.prd.md), v1.2; Spanish original): CS7 and CS8: the budget that
 limits the points of a plan and the elements of the `in` lists is called `max_lookup_points`, and not `in_list` (PE26).
-CS4: explaining fails with `too_deep` when the explanation would exceed the JSON nesting ceiling, so every explanation
-Krummi writes is rewritten (PE27).*
+CS4: explaining fails with `too_deep` when the explanation would exceed the JSON nesting ceiling, so no explanation
+Krummi writes exceeds that ceiling (PE27).*
 
 ### Starting state
 
