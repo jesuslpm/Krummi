@@ -266,8 +266,13 @@ bytes are `u64` in their text form; `est_rows` and `cost` are numbers.
 a plan statement. Without execution, explaining waits for a sample of the statistics without a limit, as preparing
 does; with execution, the wait counts in its deadline and its token cancels it, failing the call. The call checks
 first what executing checks that does not depend on executing (the statement, the catalog and, with values, the values
-and the budgets of the `in` lists and the points), and a failure there fails it without a document; a failure of the
-execution once it started (a budget, the deadline, a cancellation, a damage) is in the document, with what was
+and the budgets of the `in` lists and the points), and a failure there fails it without a document. It also fails,
+with invalid document and `too_deep`, when the explanation would pass the JSON nesting ceiling of 128 levels, which no
+budget raises: for example a plan prepared with `depth` raised to its maximum, whose 127 nested objects and arrays the
+explanation would nest one level deeper under `plan`. That check comes before anything executes, and its path is the
+first value of the explanation past the ceiling (`/plan/...` or `/query/...`), not a path of the statement. Like its
+plan, an explanation may pass the default document budgets that `rewrite` and `explain_text` read it with. A failure
+of the execution once it started (a budget, the deadline, a cancellation, a damage) is in the document, with what was
 measured up to it. Its error has the path the statement's own execution would give: the node of the query (under
 `/statement` for the statement of an execution document), or the plan statement's own operator, not the operator's
 pointer in the explanation that `node` gives. An explained query is not checked again against the points of the plan

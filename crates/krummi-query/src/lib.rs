@@ -401,7 +401,9 @@ pub fn set_args(args: &mut Args, values: impl AsRef<[u8]>) -> Result<()> {
 /// chooses, without values or with them, the normalized query of a query statement, the values in `args` when it was
 /// explained with them, and the diagnostics, with what the execution did when it was explained with execution. A
 /// failure of the checks before explaining, or of the wait for a sample of an execution (PE10), fails the call; a
-/// failure of the execution once it started is in the document.
+/// failure of the execution once it started is in the document. An explanation that would pass the JSON nesting
+/// ceiling, which no budget raises, fails with invalid document and `too_deep` before anything executes, at the path of
+/// its first value past the ceiling (`/plan/...` or `/query/...`), not a path of the statement (PE27).
 pub fn explain(tx: &dyn QueryTx, statement: &Statement, how: Explain<'_>) -> Result<String> {
     let explanation = statement.explain_checked(tx, how, &within_the_nesting_ceiling)?;
     Ok(explain::document(&explain::ExplainDoc::of(
