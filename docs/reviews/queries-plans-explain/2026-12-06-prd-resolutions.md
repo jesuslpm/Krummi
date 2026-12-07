@@ -143,7 +143,7 @@ follow-up scope."
 ## 2026-12-07 (amendment after implementation)
 
 The implementation left one product question open (Q1 in the closing report
-[queries-plans-explain-report.md](../../../odd/done/queries/queries-plans-explain-report.md)). With `in_list` at 0, a query
+[queries-plans-explain-report.md](../../../odd/tasks/queries-plans-explain-report.md)). With `in_list` at 0, a query
 and its execution with explanation work, but the plan of that explanation fails to execute. PE8 counted one point for
 a range without lists, against its own promise that "el plan de su explicación cabe en sus presupuestos". The user
 chose that a range without lists counts no points against `in_list`. The PRD goes to version 1.1:
