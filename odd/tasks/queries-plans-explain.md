@@ -71,7 +71,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T10 | S3 (PRD v1.1: a range without lists counts no points) | inline (small) | done | 8af207c4, cc296e7f; see L24-L28 |
 | T11 | S13 | inline (mechanical rename) | done | e150ea1d; see L30 |
 | T12 | S14 | inline | done | see L31 |
-| T13 | S15 | inline | pending | |
+| T13 | S15 | inline | done (not reproduced; diagnosis in place) | see L32 |
 
 ## Log
 
@@ -403,3 +403,11 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   root annotation and the translations now promise only the fixed ceiling, which no budget can raise; `rewrite` is
   unchanged. Listed in the closing report (pending: `rewrite` and `explain_text` cannot raise their document budgets).
   Checks: fmt and clippy clean; krummi and krummi-query 1,157 passed, 0 failed.
+- L32 (T13): not reproduced. 30 runs of the krummi library tests (247 passed each) and 20 rounds of three copies of
+  its test binary at once (60 runs), 0 failures. The stopped first load attempt ran two `cargo test` at once, which
+  wait for each other's build lock, so it gave no load; replaced by running the binary directly. The explorer's
+  reading stands: no thread the store starts calls `Op::Temp`, `Op::Reserve` or `Op::Alloc` in that test. So the next
+  failure names its cause: the fault state records, for each injected fault that fires, its call number, its thread
+  and its stack, resolved only when asked (`testing::fired`), and the test prints them with the label and the number
+  of calls. Unit test: `an_adopted_fault_state_is_shared_between_threads` checks the record (thread `adopter`, the
+  calling function, nothing for another operation, empty after `reset`). Risk: none (test-only code).

@@ -43,6 +43,9 @@ struct State {
     points: usize,
     recording: Option<Vec<Recorded>>,
     skip_syncs: bool,
+    /// Each injected fault that fired: its operation, its call number, its thread's name and the stack of the call,
+    /// resolved only when a test asks for it.
+    fired: Vec<(Op, usize, Option<String>, std::backtrace::Backtrace)>,
 }
 
 thread_local! {
@@ -76,6 +79,17 @@ pub fn inject(op: Op, nth: usize, action: Action) {
 /// Number of calls of `op` on this thread since the last [`reset`].
 pub fn count(op: Op) -> usize {
     with(|s| s.counts.get(&op).copied().unwrap_or(0))
+}
+
+/// Where the faults injected for `op` fired since the last [`reset`], on this thread or on one that shares its state:
+/// for each, the name of its thread and the stack of the call, so that a test can say which call took it.
+pub fn fired(op: Op) -> Vec<String> {
+    with(|s| {
+        (s.fired.iter())
+            .filter(|(o, ..)| *o == op)
+            .map(|(_, nth, thread, stack)| format!("call {nth} on thread {thread:?}:\n{stack}"))
+            .collect()
+    })
 }
 
 /// Makes the flushes to disk of this thread succeed without flushing, for tests that check damage detection and
@@ -132,10 +146,15 @@ pub(crate) mod hooks {
             let count = s.counts.entry(op).or_insert(0);
             let nth = *count;
             *count += 1;
-            s.faults
-                .iter()
+            let action = (s.faults.iter())
                 .find(|(o, n, _)| *o == op && *n == nth)
-                .map(|f| f.2)
+                .map(|f| f.2);
+            if action.is_some() {
+                let thread = std::thread::current().name().map(str::to_owned);
+                let stack = std::backtrace::Backtrace::force_capture();
+                s.fired.push((op, nth, thread, stack));
+            }
+            action
         });
         match action {
             Some(Action::Fail(kind)) => Err(io::Error::new(kind, "injected fault")),

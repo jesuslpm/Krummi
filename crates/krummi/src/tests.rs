@@ -402,15 +402,18 @@ fn ac_v8_a_full_disk_or_no_memory_during_the_commit_of_values_off_their_leaf_app
             testing::reset();
             testing::inject(op, failures, Action::Fail(io_kind));
             let committed = write.commit();
-            let fired = testing::count(op) > failures;
+            let calls = testing::count(op);
+            let fired_at = testing::fired(op);
+            let fired = !fired_at.is_empty();
             testing::reset();
             match committed {
                 Ok(()) => {
                     // The commit succeeds only once the failure no longer fires: an injected failure is never
-                    // swallowed.
+                    // swallowed. Where it fired says which call took it, should it ever happen.
                     assert!(
                         !fired,
-                        "{label}: the injected failure fired and the commit succeeded"
+                        "{label}: the injected failure fired and the commit succeeded; {calls} calls; fired at {}",
+                        fired_at.join("\n")
                     );
                     values_off_their_leaf_committed(&store);
                     let read = store.read().unwrap();

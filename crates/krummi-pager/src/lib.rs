@@ -52,7 +52,7 @@ pub mod testing {
     pub use crate::sort::testing::with_altered_sort_files;
     pub use crate::sys::Op;
     pub use crate::sys::faults::{
-        Action, Context, Model, Recorded, abort_at, adopt, context, count, inject, materialize,
-        points, recorded_len, reset, skip_syncs, start_recording, take_recording,
+        Action, Context, Model, Recorded, abort_at, adopt, context, count, fired, inject,
+        materialize, points, recorded_len, reset, skip_syncs, start_recording, take_recording,
     };
 }
