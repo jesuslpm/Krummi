@@ -427,3 +427,14 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - R3-backtrace-symbol-assert-fragile (WARNING): the assertion on a function name is gone.
   - R3-fired-backtrace-cost (SUGGESTION): kept. The stack is captured unresolved and resolved only when a test asks,
     and the record goes at `reset`.
+- L34 (closing): Codex code review of the run, `849940df..1fc880f0`, in three rounds; the third approved
+  ([2026-12-07-code-02.md](../../docs/reviews/queries-plans-explain/2026-12-07-code-02.md), its resolutions, code-03
+  and code-04). R1: the reopen had rewritten links inside delivered review reports. The first fix restored them to
+  `849940df`, which the earlier archive had already rewritten. The second restored each report to the blob of its
+  delivery commit (`7754235b`). R2: `explain`'s rustdoc and the guide now document the `too_deep` failure (`48cc57e2`).
+  RDD of the slice after the last review, 3bb822fe..f86129f6 (assess: medium, under_budget; reviewed as the last
+  slice), lenses reliability and readability: approved, lineage review-21cf3ee0eb650304. Four advisory SUGGESTIONs,
+  kept as pending in the closing report:
+  - R2/R3-ceiling-check-swallows-other-errors: a `debug_assert!` on the non-`TooDeep` arm;
+  - R2-shadowed-records-name: `records` names two values in the PE27 test;
+  - R3-fired-stack-unasserted: no assertion that a stack follows the header.
