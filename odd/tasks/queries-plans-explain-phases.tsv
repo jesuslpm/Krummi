@@ -72,3 +72,6 @@
 2026-12-07T12:34:50+00:00	bg-end	checks	final checks
 2026-12-07T12:35:08+00:00	mark	review	RDD last slice
 2026-12-07T12:36:23+00:00	mark	fix	RDD findings
+2026-12-07T12:38:10+00:00	bg-start	review	codex-R1 v1.2
+2026-12-07T12:42:50+00:00	bg-end	review	codex-R1 v1.2
+2026-12-07T12:43:08+00:00	mark	fix	Codex R1-R2

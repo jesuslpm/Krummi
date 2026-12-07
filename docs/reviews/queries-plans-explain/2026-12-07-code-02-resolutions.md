@@ -32,3 +32,5 @@ reviewer `krummi-review` on `gpt-6.1-sol` with `high` effort.
   `explain_text` read it with.
 - **Regression test:** `pe27_an_explanation_past_the_json_nesting_ceiling_fails_with_too_deep`.
 - **Status:** claimed, unverified until a follow-up review.
+
+Checks before the follow-up, at 48cc57e2: fmt and clippy clean; `pe27_an_explanation_past_the_json_nesting_ceiling_fails_with_too_deep` passed; `git diff 849940df` on the restored reports is empty.
