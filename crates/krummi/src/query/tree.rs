@@ -1086,7 +1086,7 @@ mod tests {
             spill_bytes: 0,
             rows_examined: None,
             deadline_ms: None,
-            in_list: 10,
+            max_lookup_points: 10,
         };
         Control::new(None, budgets, None, Arc::from("/root"))
     }

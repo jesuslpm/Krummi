@@ -538,7 +538,7 @@ impl Statement {
                 let (table, compiled) = statement.compiled_for(tx)?;
                 if let Some(values) = values {
                     statement.check_nulls(values)?;
-                    compiled.admit(values, Some(budgets.in_list))?;
+                    compiled.admit(values, Some(budgets.max_lookup_points))?;
                 }
                 if cancelled_now() {
                     return Err(cancelled());
@@ -767,9 +767,13 @@ fn admit(bound: &Bound, args: &[Option<Arg>], budgets: ExecutionBudgets) -> Resu
     }
     for (_, param, _, path) in &lists {
         if let Arg::List(Some(list)) = values(*param)
-            && list.len() as u64 > budgets.in_list
+            && list.len() as u64 > budgets.max_lookup_points
         {
-            return Err(exceeded(names::IN_LIST, budgets.in_list, Some(path)));
+            return Err(exceeded(
+                names::MAX_LOOKUP_POINTS,
+                budgets.max_lookup_points,
+                Some(path),
+            ));
         }
     }
     // The list of each `in`, normalized for its own column (CU7).

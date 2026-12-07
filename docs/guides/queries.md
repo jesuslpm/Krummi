@@ -381,11 +381,11 @@ change, or fails with different schema when a column it uses was renamed, droppe
 and `offset` (a null is an invalid value) and the size of the `in` lists (limit exceeded). A plan is checked the same
 way, with the `count` and `offset` of its `limit` and the `k` and `offset` of its `top_k` in the order they appear in
 the document, and with the **points** of each scan: the values its `eq` lists fix, one per combination of their values
-after removing repeated ones, summed over its intervals with lists, may not pass the `in_list` budget (limit exceeded,
-at the scan). An interval without lists counts no points, even though it is read at one point: it is not a lookup by
-lists. So with an `in_list` of 0 a plan whose scans have no lists runs, like the plan an explanation of a query without
-lists wrote. The planner never chooses a path with more points than `in_list` for a query. A statement in a write
-transaction sees the changes the write made before it.
+after removing repeated ones, summed over its intervals with lists, may not pass the `max_lookup_points` budget (limit
+exceeded, at the scan). An interval without lists counts no points, even though it is read at one point: it is not a
+lookup by lists. So with a `max_lookup_points` of 0 a plan whose scans have no lists runs, like the plan an explanation
+of a query without lists wrote. The planner never chooses a path with more points than `max_lookup_points` for a query.
+A statement in a write transaction sees the changes the write made before it.
 
 ## The cursor
 

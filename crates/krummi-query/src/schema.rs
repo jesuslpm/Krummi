@@ -299,7 +299,7 @@ pub fn json_schema(kind: DocumentKind) -> String {
     "limits": {{"type": "object", "properties": {{
       "memory_bytes": {{"$ref": "#/$defs/u64"}}, "spill_bytes": {{"$ref": "#/$defs/u64"}},
       "rows_examined": {{"$ref": "#/$defs/u64"}}, "deadline_ms": {{"$ref": "#/$defs/u64"}},
-      "in_list": {{"$ref": "#/$defs/u64"}}}}, "additionalProperties": false}}
+      "max_lookup_points": {{"$ref": "#/$defs/u64"}}}}, "additionalProperties": false}}
   }},
   "required": ["krummi", "statement", "args"], "additionalProperties": false,
   "anyOf": [{{"properties": {{"statement": {{"$ref": "#/$defs/query"}}}}}},

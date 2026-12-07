@@ -100,7 +100,7 @@ impl Route {
     }
 }
 
-/// What admitting an execution checks against `in_list` (PE8), in the order of the document.
+/// What admitting an execution checks against `max_lookup_points` (PE8), in the order of the document.
 #[derive(Debug)]
 enum Check {
     /// The list of a filter's `in`, at its slot.
@@ -279,16 +279,17 @@ pub(crate) struct Opening {
 }
 
 impl CompiledPlan {
-    /// The values of an execution as its route reads them, once their lists and points pass `in_list` (PE8): the
-    /// scalars, with each list in its slot, normalized for its column (CU7). Without `in_list`, nothing is checked:
-    /// the values were admitted by the query whose explanation this plan is, which never fails by its path's points.
+    /// The values of an execution as its route reads them, once their lists and points pass `max_lookup_points` (PE8):
+    /// the scalars, with each list in its slot, normalized for its column (CU7). Without `max_lookup_points`, nothing is
+    /// checked: the values were admitted by the query whose explanation this plan is, which never fails by its path's
+    /// points.
     #[allow(clippy::type_complexity)]
     pub(crate) fn admit(
         &self,
         values: &[Option<Arg>],
-        in_list: Option<u64>,
+        max_lookup_points: Option<u64>,
     ) -> Result<(Vec<Arg>, Vec<Option<Vec<Value<'static>>>>)> {
-        let over = |n: u64| in_list.filter(|&max| n > max);
+        let over = |n: u64| max_lookup_points.filter(|&max| n > max);
         let value = |p: usize| values[p].as_ref().expect("set");
         let slots = &self.slots;
         let mut lists: Vec<Option<Vec<Value<'static>>>> = vec![None; slots.len()];
@@ -303,7 +304,7 @@ impl CompiledPlan {
                     if let Arg::List(Some(list)) = value(*param)
                         && let Some(max) = over(list.len() as u64)
                     {
-                        return Err(exceeded(names::IN_LIST, max, Some(path)));
+                        return Err(exceeded(names::MAX_LOOKUP_POINTS, max, Some(path)));
                     }
                     normalized(*slot, &mut lists);
                 }
@@ -323,7 +324,7 @@ impl CompiledPlan {
                         points = points.saturating_add(product);
                     }
                     if let Some(max) = over(points) {
-                        return Err(exceeded(names::IN_LIST, max, Some(path)));
+                        return Err(exceeded(names::MAX_LOOKUP_POINTS, max, Some(path)));
                     }
                 }
             }
@@ -404,7 +405,7 @@ impl CompiledPlan {
             budgets,
             spill: spill.clone(),
             folder,
-            max_points: max_points(budgets.in_list),
+            max_points: max_points(budgets.max_lookup_points),
         };
         let (root, columns) = template.open(&context, &mut control)?;
         // Only a sort of the stages spills.
@@ -582,7 +583,7 @@ impl PlanStatement {
         let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx)?;
         self.check_nulls(values)?;
-        let (kept, lists) = compiled.admit(values, Some(budgets.in_list))?;
+        let (kept, lists) = compiled.admit(values, Some(budgets.max_lookup_points))?;
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }

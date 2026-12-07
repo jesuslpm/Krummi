@@ -148,7 +148,7 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
         .unwrap();
     let (error, counted) = failure(&read, &statement, &args, &ExecuteOptions::default());
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
-    assert!(counted.peak < 64 << 10, "in_list: {counted:?}");
+    assert!(counted.peak < 64 << 10, "max_lookup_points: {counted:?}");
 
     // A sort of the 100,000 rows of a temporary store, which cannot spill, with a memory budget of 1 MiB, and a filter
     // that no row passes with a budget of 1,000 rows examined: each fails near its budget.

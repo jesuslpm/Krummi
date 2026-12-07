@@ -242,7 +242,7 @@ fn run(
     );
     let options = ExecuteOptions {
         limits: ExecutionLimits {
-            in_list: Some(1_000_000),
+            max_lookup_points: Some(1_000_000),
             ..ExecutionLimits::default()
         },
         ..ExecuteOptions::default()

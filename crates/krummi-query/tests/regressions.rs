@@ -67,6 +67,35 @@ fn a_budget_of_limits_is_a_u64_in_its_text_form() {
     }
 }
 
+/// PE26, AC-PE6: the budget of the points is `max_lookup_points` in a document's `limits`; the old name `in_list` fails
+/// as any unknown member of `limits`, at its path.
+#[test]
+fn pe26_the_points_budget_is_max_lookup_points_and_in_list_is_an_unknown_member_of_limits() {
+    let store = numbers(3);
+    let read = store.read().unwrap();
+    let mut cursor = krummi_query::execute(
+        &read,
+        execution(r#","limits":{"max_lookup_points":"0"}"#),
+        &ExecuteOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rows(&mut cursor).len(), 3);
+    for old in [
+        r#","limits":{"in_list":"5"}"#,
+        r#","limits":{"max_lookup_points":"5","in_list":"5"}"#,
+    ] {
+        let error = krummi_query::execute(&read, execution(old), &ExecuteOptions::default())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidDocument, "{old}: {error}");
+        assert_eq!(
+            error.query().unwrap().path.as_deref(),
+            Some("/limits/in_list"),
+            "{old}"
+        );
+    }
+}
+
 #[test]
 fn one_list_used_by_two_columns_of_different_collations_matches_each_by_its_own() {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
@@ -229,7 +258,7 @@ fn set_args_reads_values_longer_than_a_document_budget() {
             &args,
             &ExecuteOptions {
                 limits: ExecutionLimits {
-                    in_list: Some(1_000_000),
+                    max_lookup_points: Some(1_000_000),
                     ..ExecutionLimits::default()
                 },
                 ..ExecuteOptions::default()

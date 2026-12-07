@@ -749,15 +749,16 @@ fn pe11_an_operator_never_asked_for_a_row_is_not_completed_even_with_a_quota_of_
 }
 
 /// Code review R3 (PE8): a query never fails by the points of its path, also when it is explained with execution: a
-/// query without an `in` list runs with `in_list` 0, executed and explained alike, as does the plan of its explanation
-/// (PRD v1.1: a range without lists counts no points); and one whose list fits the budget runs its explanation too.
+/// query without an `in` list runs with `max_lookup_points` 0, executed and explained alike, as does the plan of its
+/// explanation (PRD v1.1: a range without lists counts no points); and one whose list fits the budget runs its
+/// explanation too.
 #[test]
 fn pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan() {
     let store = support::numbers(10);
     let read = store.read().unwrap();
-    let in_list = |n: u64| ExecuteOptions {
+    let max_lookup_points = |n: u64| ExecuteOptions {
         limits: ExecutionLimits {
-            in_list: Some(n),
+            max_lookup_points: Some(n),
             ..ExecutionLimits::default()
         },
         ..ExecuteOptions::default()
@@ -765,7 +766,7 @@ fn pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan()
     let scan = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
     let statement = krummi_query::prepare(&read, scan).unwrap();
     let args = statement.args();
-    let options = in_list(0);
+    let options = max_lookup_points(0);
     let mut cursor = statement.execute(&read, &args, &options).unwrap();
     assert_eq!(rows(&mut cursor).len(), 10);
     drop(cursor);
@@ -774,8 +775,8 @@ fn pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan()
     assert_eq!(ex["outcome"], "finished", "{doc}");
     assert!(ex.get("error").is_none(), "{doc}");
     assert_eq!(u64_of(&ex["rows"]), 10, "{doc}");
-    // PRD v1.1: a range without lists counts no points, so the plan of that explanation runs with `in_list` 0 too and
-    // gives the rows of the query.
+    // PRD v1.1: a range without lists counts no points, so the plan of that explanation runs with `max_lookup_points` 0
+    // too and gives the rows of the query.
     let plan = json(&doc)["plan"].to_string();
     let replayed = krummi_query::prepare(&read, &plan).unwrap();
     let mut cursor = replayed.execute(&read, &replayed.args(), &options).unwrap();
@@ -797,7 +798,7 @@ fn pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan()
     let mut args = statement.args();
     args.set_list(0, Some(vec![Value::I64(1), Value::I64(4)]))
         .unwrap();
-    let options = in_list(2);
+    let options = max_lookup_points(2);
     let doc = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
     let ex = &json(&doc)["diagnostics"]["execution"];
     assert_eq!(ex["outcome"], "finished", "{doc}");
@@ -1114,7 +1115,7 @@ fn ac_pe18_explanations_fail_before_explaining_are_not_prepared_and_check_their_
         .unwrap();
     let options = ExecuteOptions {
         limits: ExecutionLimits {
-            in_list: Some(2),
+            max_lookup_points: Some(2),
             ..ExecutionLimits::default()
         },
         ..ExecuteOptions::default()

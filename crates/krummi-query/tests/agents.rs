@@ -372,6 +372,8 @@ fn ac_pe17_the_json_schemas_of_plans_and_executions_validate_the_reference_docum
             r#""args":[],"limits":{"memory_bytes":4096}"#,
         ),
         run.replace(r#""args":[]"#, r#""args":[],"limits":{"pages":"1"}"#),
+        // PE26: the old name of the points budget is not a member of `limits`.
+        run.replace(r#""args":[]"#, r#""args":[],"limits":{"in_list":"1"}"#),
         query_run.replace("execution/1", "execution/2"),
     ] {
         assert!(
@@ -379,6 +381,11 @@ fn ac_pe17_the_json_schemas_of_plans_and_executions_validate_the_reference_docum
             "{bad}"
         );
     }
+    let points = run.replace(
+        r#""args":[]"#,
+        r#""args":[],"limits":{"max_lookup_points":"1"}"#,
+    );
+    assert!(valid(&execution, &serde_json::from_str(&points).unwrap()));
     let later = run.replace("execution/1.1", "execution/1.2");
     assert!(valid(&execution, &serde_json::from_str(&later).unwrap()));
 }

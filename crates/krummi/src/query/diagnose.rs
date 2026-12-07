@@ -140,7 +140,7 @@ pub(crate) fn estimate_plan<'t>(
         kinds: plan.columns.iter().map(|c| c.kind).collect(),
         rows: table.row_count()? as f64,
         control,
-        max_points: max_points(control.budgets.in_list),
+        max_points: max_points(control.budgets.max_lookup_points),
         out: Vec::new(),
     };
     estimator.op(&plan.root)?;

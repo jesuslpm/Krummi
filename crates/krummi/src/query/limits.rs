@@ -55,8 +55,8 @@ const PLAN_CACHE: Budget = Budget {
     default: Some(256),
     max: Some(65_536),
 };
-const IN_LIST: Budget = Budget {
-    name: "in_list",
+const MAX_LOOKUP_POINTS: Budget = Budget {
+    name: "max_lookup_points",
     default: Some(10_000),
     max: Some(1_000_000),
 };
@@ -106,7 +106,7 @@ pub struct ExecutionLimits {
     pub spill_bytes: Option<u64>,
     pub rows_examined: Option<u64>,
     pub deadline_ms: Option<u64>,
-    pub in_list: Option<u64>,
+    pub max_lookup_points: Option<u64>,
 }
 
 /// The query budgets of a store, set when it opens (CU16): those of documents and planning, those of executions, and
@@ -164,7 +164,7 @@ pub struct ExecutionBudgets {
     pub spill_bytes: u64,
     pub rows_examined: Option<u64>,
     pub deadline_ms: Option<u64>,
-    pub in_list: u64,
+    pub max_lookup_points: u64,
 }
 
 impl ExecutionBudgets {
@@ -188,7 +188,7 @@ impl QueryLimits {
         checked(&PARAMS, p.params)?;
         checked(&PLANNING, p.planning)?;
         checked(&RANGES, p.ranges)?;
-        checked(&IN_LIST, e.in_list)?;
+        checked(&MAX_LOOKUP_POINTS, e.max_lookup_points)?;
         checked(&MEMORY_BYTES, e.memory_bytes)?;
         checked(&SPILL_BYTES, e.spill_bytes)?;
         checked(&PLAN_CACHE, self.plan_cache)?;
@@ -220,7 +220,11 @@ impl QueryLimits {
         let s = &self.execution;
         let get = |b: &Budget, c, v| resolve(b, c, v).map(|v| v.expect("a default"));
         Ok(ExecutionBudgets {
-            in_list: get(&IN_LIST, call.in_list, s.in_list)?,
+            max_lookup_points: get(
+                &MAX_LOOKUP_POINTS,
+                call.max_lookup_points,
+                s.max_lookup_points,
+            )?,
             memory_bytes: get(&MEMORY_BYTES, call.memory_bytes, s.memory_bytes)?,
             spill_bytes: get(&SPILL_BYTES, call.spill_bytes, s.spill_bytes)?,
             rows_examined: resolve(&ROWS_EXAMINED, call.rows_examined, s.rows_examined)?,
@@ -247,7 +251,7 @@ pub(crate) mod names {
     pub const MEMORY_BYTES: &str = super::MEMORY_BYTES.name;
     pub const SPILL_BYTES: &str = super::SPILL_BYTES.name;
     pub const ROWS_EXAMINED: &str = super::ROWS_EXAMINED.name;
-    pub const IN_LIST: &str = super::IN_LIST.name;
+    pub const MAX_LOOKUP_POINTS: &str = super::MAX_LOOKUP_POINTS.name;
 }
 
 /// What sets one budget of [`ExecutionLimits`].
@@ -260,7 +264,7 @@ pub const EXECUTION_BUDGETS: [(&str, BudgetSlot); 5] = [
     (SPILL_BYTES.name, |l| &mut l.spill_bytes),
     (ROWS_EXAMINED.name, |l| &mut l.rows_examined),
     (DEADLINE_MS.name, |l| &mut l.deadline_ms),
-    (IN_LIST.name, |l| &mut l.in_list),
+    (MAX_LOOKUP_POINTS.name, |l| &mut l.max_lookup_points),
 ];
 
 /// A token that cancels the executions it was given to, from any thread (CU16). Cloning it gives the same token.

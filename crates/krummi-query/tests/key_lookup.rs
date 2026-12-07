@@ -550,7 +550,7 @@ fn the_limits_the_cancellation_and_the_errors_of_a_list_show_in_the_same_reads()
     let long: Vec<i64> = (0..200).collect();
     let small = ExecuteOptions {
         limits: ExecutionLimits {
-            in_list: Some(199),
+            max_lookup_points: Some(199),
             ..ExecutionLimits::default()
         },
         ..ExecuteOptions::default()

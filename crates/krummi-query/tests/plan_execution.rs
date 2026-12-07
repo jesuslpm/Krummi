@@ -1710,9 +1710,10 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
     drop(cursor);
     drop(read);
 
-    // Two lists whose points, their product, reach `in_list` (with a repeated value that does not count) and exceed it
-    // by one: limit exceeded at the scan, naming `in_list`. The second range, without lists, counts no points (PRD
-    // v1.1; before, it added one, and the budgets were 7 and 9): 2 x 3 = 6 is admitted at 6, and 3 x 3 = 9 exceeds 8.
+    // Two lists whose points, their product, reach `max_lookup_points` (with a repeated value that does not count) and
+    // exceed it by one: limit exceeded at the scan, naming `max_lookup_points`. The second range, without lists, counts no
+    // points (PRD v1.1; before, it added one, and the budgets were 7 and 9): 2 x 3 = 6 is admitted at 6, and 3 x 3 = 9
+    // exceeds 8.
     let points = |countries: Vec<&'static str>| {
         Op::Lookup(
             vec!["name"],
@@ -1736,8 +1737,8 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
             )),
         )
     };
-    let in_list = |n| ExecutionLimits {
-        in_list: Some(n),
+    let max_lookup_points = |n| ExecutionLimits {
+        max_lookup_points: Some(n),
         ..ExecutionLimits::default()
     };
     let read = store.read().unwrap();
@@ -1746,7 +1747,7 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
     let mut values = statement.args();
     krummi_query::set_args(&mut values, &args).unwrap();
     let options = ExecuteOptions {
-        limits: in_list(6),
+        limits: max_lookup_points(6),
         ..ExecuteOptions::default()
     };
     let mut cursor = statement.execute(&read, &values, &options).unwrap();
@@ -1754,17 +1755,20 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
     assert_eq!(rows(&mut cursor).len(), 16);
     drop(cursor);
     let (doc, args) = plan(&store, &points(vec!["ES", "FR", "DE"]));
-    let error = execution_error(&store, &doc, &args, in_list(8));
+    let error = execution_error(&store, &doc, &args, max_lookup_points(8));
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     assert_eq!(path(&error), Some("/root/input"));
-    assert_eq!(error.query().unwrap().found, Some(Detail::text("in_list")));
+    assert_eq!(
+        error.query().unwrap().found,
+        Some(Detail::text("max_lookup_points"))
+    );
     // The query that plan came from looks up by fewer columns and gives the same rows.
     let query = r#"{"krummi":"query/1","table":"c","params":[{"type":"list","element":{"type":"string"}},{"type":"list","element":{"type":"string"}}],"root":{"op":"project","columns":["name"],"input":{"op":"filter","predicate":{"op":"and","args":[{"op":"in","col":"country","values":{"param":0}},{"op":"in","col":"status","values":{"param":1}}]},"input":{"op":"scan"}}}}"#;
     let statement = krummi_query::prepare(&read, query).unwrap();
     let mut values = statement.args();
     krummi_query::set_args(&mut values, r#"[["ES","FR","DE"],["A","B","C"]]"#).unwrap();
     let options = ExecuteOptions {
-        limits: in_list(8),
+        limits: max_lookup_points(8),
         ..ExecuteOptions::default()
     };
     let mut cursor = statement.execute(&read, &values, &options).unwrap();

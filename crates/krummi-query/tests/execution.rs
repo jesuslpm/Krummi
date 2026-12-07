@@ -355,7 +355,7 @@ fn ac_cs6_an_in_list_at_its_budget_runs_and_one_past_fails_at_its_expression() {
     let read = store.read().unwrap();
     let budget = |n| {
         limits(ExecutionLimits {
-            in_list: Some(n),
+            max_lookup_points: Some(n),
             ..ExecutionLimits::default()
         })
     };
@@ -367,7 +367,10 @@ fn ac_cs6_an_in_list_at_its_budget_runs_and_one_past_fails_at_its_expression() {
         error.query().unwrap().path.as_deref(),
         Some("/root/predicate")
     );
-    assert_eq!(error.query().unwrap().found, Some(Detail::text("in_list")));
+    assert_eq!(
+        error.query().unwrap().found,
+        Some(Detail::text("max_lookup_points"))
+    );
 }
 
 #[test]

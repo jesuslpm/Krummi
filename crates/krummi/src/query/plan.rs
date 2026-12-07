@@ -403,12 +403,12 @@ impl Candidates {
     }
 }
 
-/// The most points, key tuples, a path builds from the `in` lists of its prefix with the budget `in_list` (PE8 of the
-/// plans and explain PRD): no more than the budget, so that the plan of its explanation fits it, and at least one, the
-/// tuple of a prefix without lists, which counts no points (PRD v1.1). With a budget of 0 a query has no list to build
-/// more from: a non-empty `in` list fails its own check first.
-pub(crate) fn max_points(in_list: u64) -> usize {
-    usize::try_from(in_list)
+/// The most points, key tuples, a path builds from the `in` lists of its prefix with the budget `max_lookup_points`
+/// (PE8 of the plans and explain PRD): no more than the budget, so that the plan of its explanation fits it, and at least
+/// one, the tuple of a prefix without lists, which counts no points (PRD v1.1). With a budget of 0 a query has no list
+/// to build more from: a non-empty `in` list fails its own check first.
+pub(crate) fn max_points(max_lookup_points: u64) -> usize {
+    usize::try_from(max_lookup_points)
         .unwrap_or(usize::MAX)
         .clamp(1, MAX_POINTS)
 }
@@ -1421,7 +1421,7 @@ pub(crate) fn choose(
     explain: bool,
 ) -> Result<Chosen> {
     let kinds = &bound.kinds;
-    let max_points = max_points(planning.control.budgets.in_list);
+    let max_points = max_points(planning.control.budgets.max_lookup_points);
     let limit = row_limit(bound, args);
     let sorted = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
     // `Candidates::lookup` repeats the rules below for a lookup by the primary key: change them together.

@@ -115,7 +115,7 @@ fn ac_cu10_execute_checks_store_values_options_catalog_count_and_lists_in_this_o
     assert_eq!(kind(&read, &args, &bad_options), ErrorKind::InvalidOptions);
     let small_lists = ExecuteOptions {
         limits: krummi::query::ExecutionLimits {
-            in_list: Some(5),
+            max_lookup_points: Some(5),
             ..Default::default()
         },
         ..ExecuteOptions::default()

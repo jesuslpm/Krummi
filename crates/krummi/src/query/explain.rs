@@ -453,8 +453,8 @@ fn execute<'t>(
     let mut tally = Tally::default();
     let mut from = PlanRows::Source;
     let error = (|| -> Result<()> {
-        let in_list = plan.then_some(call.budgets.in_list);
-        let (kept, lists) = compiled.admit(values, in_list)?;
+        let max_lookup_points = plan.then_some(call.budgets.max_lookup_points);
+        let (kept, lists) = compiled.admit(values, max_lookup_points)?;
         from = compiled.rows_from(&lists);
         let opening = Opening {
             deadline: call.deadline,
