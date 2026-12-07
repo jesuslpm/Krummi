@@ -50,7 +50,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T7 | S10, S12 | delegated (writer, context backstop) | done | see L18 |
 | T8 | S11 | inline (runner); fix delegated (writer, context backstop) | done | see L20, L22 |
 | T9 | closing: RDD of the last slice, Codex review, report | inline | done | see L23 |
-| T10 | S3 (PRD v1.1: a range without lists counts no points) | inline (small) | in progress | see L24 |
+| T10 | S3 (PRD v1.1: a range without lists counts no points) | inline (small) | done | 8af207c4, cc296e7f; see L24-L26 |
 
 ## Log
 
@@ -339,4 +339,14 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   kept, the archive at the close makes it valid again and Codex reports are not edited; SUGGESTION R2-003 (the test
   comment does not say why the budgets dropped by one) and SUGGESTION R3-plan-statement-explain-inlist0-unpinned (no
   test of a plan statement explained with execution at `in_list` 0): fixed in the next commit.
+- L26 (T10): Codex round 5 on `ea93b6fe..450119cb`: approved, Q1 "verified resolved", no finding open
+  (`docs/reviews/queries-plans-explain/2026-12-07-code.md`, recorded in the resolutions). Its probe under `target/` was
+  removed. The closing report is updated for T10.
+- L27 (T10, final checks at 450119cb):
+  - fmt and clippy clean; `cargo test -p krummi --features test-hooks` 906 passed.
+  - The first `cargo test --workspace` failed one test in the `krummi` library,
+    `tests::ac_v8_a_full_disk_or_no_memory_during_the_commit_of_values_off_their_leaf_applies_nothing` (tests.rs:411).
+    It passed 5 of 5 times alone. Neither it nor its fault injection changed on this branch (`git diff 6385e995..HEAD`
+    is empty for them, and the test comes from `main`), so it is a pre-existing intermittent failure under parallel load.
+  - Rerun with `--no-fail-fast`: 1,688 passed, 0 failed, 38 ignored.
 

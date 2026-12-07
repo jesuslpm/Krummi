@@ -191,3 +191,15 @@ Artifact versions: `8e7f44a7` (PRD v1.1: PE8 counts only the points of the range
   were clean.
 - RDD of `1cea3107..8af207c4`: approved, lineage `review-0189f825603b243f`.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-12-07 (verification, round 5)
+
+Follow-up report: [2026-12-07-code.md](2026-12-07-code.md), fix range `ea93b6fe..450119cb`, wrapper status `approved`,
+threadId `01a24f34-60c1-7bb3-8295-7adef852df34`. Telemetry: coordinator `gpt-6.1-sol` with `high` effort, reviewer
+`krummi-review` on `gpt-6.1-sol` with `high` effort. Outcome quoted: "None. Q1's implementation is verified resolved,
+and no demonstrated regression caused by its correction was found. R1–R6 retain their previously verified resolved
+status."
+
+- Q1: "verified resolved". The review's temporary probe, `target/review_q1_v11_probe.rs` and its executable, was
+  removed after the round.
+- No finding open, no open question. The loop ends.
