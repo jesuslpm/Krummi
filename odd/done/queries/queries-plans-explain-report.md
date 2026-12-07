@@ -2,7 +2,7 @@
 
 Informe de cierre de `queries-plans-explain` (2026-12-06; reabierto el 2026-12-07 para T10, la decisión del usuario
 sobre la Q1, y de nuevo ese día para T11 a T13, los dos pendientes que pidió el usuario). Enfoque de ejecución: ODD.
-Origen: [queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md) (17.2, v1.2).
+Origen: [queries-plans-explain.prd.md](../../../docs/prd/krummi/queries/queries-plans-explain.prd.md) (17.2, v1.2).
 Documento de ejecución: [queries-plans-explain.md](queries-plans-explain.md).
 
 En la rama `feat/queries-plans-explain`, último commit de código `48cc57e2`. Sin fusionar y sin publicar.
@@ -43,22 +43,22 @@ En la rama `feat/queries-plans-explain`, último commit de código `48cc57e2`. S
   tras su corrección y dos «escaladas» por un hallazgo de causalidad desconocida descartado con evidencia (tabla RDD).
   Codex: cinco rondas sobre `6385e995..e27adee1`, sus correcciones, el arreglo de rendimiento y el de la Q1; de la
   tercera a la quinta aprobadas, sin hallazgos abiertos; la enmienda del PRD (v1.1) pasó su seguimiento, aprobado
-  ([2026-12-07-prd.md](../../docs/reviews/queries-plans-explain/2026-12-07-prd.md))
-  ([2026-12-06-code.md](../../docs/reviews/queries-plans-explain/2026-12-06-code.md),
-  [2026-12-06-code-02.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-02.md),
-  [2026-12-06-code-03.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-03.md),
-  [2026-12-06-code-04.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-04.md),
-  [2026-12-07-code.md](../../docs/reviews/queries-plans-explain/2026-12-07-code.md),
-  [resoluciones](../../docs/reviews/queries-plans-explain/2026-12-06-code-resolutions.md)). La v1.2: su PRD pasó dos
+  ([2026-12-07-prd.md](../../../docs/reviews/queries-plans-explain/2026-12-07-prd.md))
+  ([2026-12-06-code.md](../../../docs/reviews/queries-plans-explain/2026-12-06-code.md),
+  [2026-12-06-code-02.md](../../../docs/reviews/queries-plans-explain/2026-12-06-code-02.md),
+  [2026-12-06-code-03.md](../../../docs/reviews/queries-plans-explain/2026-12-06-code-03.md),
+  [2026-12-06-code-04.md](../../../docs/reviews/queries-plans-explain/2026-12-06-code-04.md),
+  [2026-12-07-code.md](../../../docs/reviews/queries-plans-explain/2026-12-07-code.md),
+  [resoluciones](../../../docs/reviews/queries-plans-explain/2026-12-06-code-resolutions.md)). La v1.2: su PRD pasó dos
   rondas de Codex, R1 (anidación) decidida por el usuario y verificada
-  ([2026-12-07-prd-02.md](../../docs/reviews/queries-plans-explain/2026-12-07-prd-02.md),
-  [2026-12-07-prd-03.md](../../docs/reviews/queries-plans-explain/2026-12-07-prd-03.md),
-  [resoluciones](../../docs/reviews/queries-plans-explain/2026-12-07-prd-02-resolutions.md)); su código, tres rondas
+  ([2026-12-07-prd-02.md](../../../docs/reviews/queries-plans-explain/2026-12-07-prd-02.md),
+  [2026-12-07-prd-03.md](../../../docs/reviews/queries-plans-explain/2026-12-07-prd-03.md),
+  [resoluciones](../../../docs/reviews/queries-plans-explain/2026-12-07-prd-02-resolutions.md)); su código, tres rondas
   sobre `849940df..1fc880f0` y sus correcciones, aprobada la tercera
-  ([2026-12-07-code-02.md](../../docs/reviews/queries-plans-explain/2026-12-07-code-02.md),
-  [2026-12-07-code-03.md](../../docs/reviews/queries-plans-explain/2026-12-07-code-03.md),
-  [2026-12-07-code-04.md](../../docs/reviews/queries-plans-explain/2026-12-07-code-04.md),
-  [resoluciones](../../docs/reviews/queries-plans-explain/2026-12-07-code-02-resolutions.md)): R1, informes entregados
+  ([2026-12-07-code-02.md](../../../docs/reviews/queries-plans-explain/2026-12-07-code-02.md),
+  [2026-12-07-code-03.md](../../../docs/reviews/queries-plans-explain/2026-12-07-code-03.md),
+  [2026-12-07-code-04.md](../../../docs/reviews/queries-plans-explain/2026-12-07-code-04.md),
+  [resoluciones](../../../docs/reviews/queries-plans-explain/2026-12-07-code-02-resolutions.md)): R1, informes entregados
   que la reapertura había reescrito y que una primera corrección dejó en otros bytes, y R2, el nuevo fallo sin
   documentar.
 - **Hallazgos corregidos por el camino:**

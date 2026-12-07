@@ -1,6 +1,6 @@
 # queries-plans-explain
 
-Objective: implement the plans and explain PRD ([queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md), v1.0, 17.2; v1.1 amends PE8 and AC-PE6 for T10; v1.2 adds PE26 and PE27 for T11 and T12).
+Objective: implement the plans and explain PRD ([queries-plans-explain.prd.md](../../../docs/prd/krummi/queries/queries-plans-explain.prd.md), v1.0, 17.2; v1.1 amends PE8 and AC-PE6 for T10; v1.2 adds PE26 and PE27 for T11 and T12).
 Branch `feat/queries-plans-explain`, delivery `ask-on-risk`, runner `cargo test --workspace`; measurements on Linux
 (`scripts/runner/Invoke-Linux.ps1`, authorized by the user on 2026-12-06) and Windows. Estimate 12 to 20 h; start
 2026-12-06 06:52:47 UTC.
@@ -376,9 +376,9 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   T10.
 - L29 (2026-12-07): the user: «Haz los dos pendientes» (the flaky test and the `in_list` rename of the closing
   report). Asked for the name: «max_lookup_points»; asked whether `in_list` is still accepted: «Cambio limpio». The
-  Codex review of PRD v1.2 ([2026-12-07-prd-02.md](../../docs/reviews/queries-plans-explain/2026-12-07-prd-02.md))
+  Codex review of PRD v1.2 ([2026-12-07-prd-02.md](../../../docs/reviews/queries-plans-explain/2026-12-07-prd-02.md))
   approved the rename and raised R1 (an explanation can pass the JSON nesting ceiling). Asked for the rule: «Explicar
-  falla» (PE27). Follow-up [2026-12-07-prd-03.md](../../docs/reviews/queries-plans-explain/2026-12-07-prd-03.md):
+  falla» (PE27). Follow-up [2026-12-07-prd-03.md](../../../docs/reviews/queries-plans-explain/2026-12-07-prd-03.md):
   approved. PRD v1.2 in 69ab577d, reopen in fa01ad77. An explorer read the flaky test (no cargo run): no thread the
   store starts calls `Op::Temp`, `Op::Reserve` or `Op::Alloc` in that test, so the cause is not established; its
   proposal is to record in `faults.rs` which thread took the fault. Estimate 2 to 4 h; start 2026-12-07 11:19:36 UTC.
@@ -428,7 +428,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   - R3-fired-backtrace-cost (SUGGESTION): kept. The stack is captured unresolved and resolved only when a test asks,
     and the record goes at `reset`.
 - L34 (closing): Codex code review of the run, `849940df..1fc880f0`, in three rounds; the third approved
-  ([2026-12-07-code-02.md](../../docs/reviews/queries-plans-explain/2026-12-07-code-02.md), its resolutions, code-03
+  ([2026-12-07-code-02.md](../../../docs/reviews/queries-plans-explain/2026-12-07-code-02.md), its resolutions, code-03
   and code-04). R1: the reopen had rewritten links inside delivered review reports. The first fix restored them to
   `849940df`, which the earlier archive had already rewritten. The second restored each report to the blob of its
   delivery commit (`7754235b`). R2: `explain`'s rustdoc and the guide now document the `too_deep` failure (`48cc57e2`).
