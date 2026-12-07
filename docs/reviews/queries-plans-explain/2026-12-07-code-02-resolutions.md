@@ -66,3 +66,13 @@ verified resolved."
 - **Remaining step:** the closing archive repeats that comparison after `move_docs.py archive`, and restores any report
   the archive rewrote before its commit.
 - **Status:** claimed, unverified until a follow-up review.
+
+## 2026-12-07 (verification, round 3)
+
+Review record: [2026-12-07-code-04.md](2026-12-07-code-04.md), range `e8f86356..7754235b`, wrapper status `approved`,
+threadId `01a2508c-2f7c-7d63-b494-2ec016baf75d`. Telemetry: coordinator `gpt-6.1-sol` with `high` effort, reviewer
+`krummi-review` on `gpt-6.1-sol` with `high` effort. Verdict quoted: "Approved: R1 verified resolved; no open findings
+or correction-caused regressions found in scope."
+
+- R1: verified resolved.
+- No finding open, no open question. The loop ends after three rounds.
