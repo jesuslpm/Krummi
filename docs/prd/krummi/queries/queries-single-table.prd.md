@@ -70,6 +70,11 @@ al preparar y cubre siempre `result/1` y `comparison/1`. CU20: reescribir y vali
 JSON Schema cubren los tipos nuevos (PE22). CU21: el planificador no elige un camino con más puntos que `in_list`
 (PE8), y la espera al explicar es la de PE10. CU24: hay siete tipos de documento.*
 
+*Anotación del 2026-12-07 desde los planes y la explicación
+([queries-plans-explain.prd.md](queries-plans-explain.prd.md), v1.2): CU4, CU16, CU21 y la tabla de límites: el
+presupuesto `in_list` se llama `max_lookup_points`, con el mismo valor por defecto y el mismo máximo; `in_list` deja de
+aceptarse (PE26).*
+
 ### Formas de los valores
 
 | Tipo | Forma que escribe Krummi | También acepta | Rechaza (todo lo demás; por ejemplo) |

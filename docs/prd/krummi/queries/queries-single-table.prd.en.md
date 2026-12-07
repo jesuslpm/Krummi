@@ -74,6 +74,11 @@ CU20: rewriting and validating without executing accept plans, and the JSON Sche
 the planner never chooses a path with more points than `in_list` (PE8), and the wait when explaining is that of PE10.
 CU24: there are seven document kinds.*
 
+*Annotation of 2026-12-07 from the plans and explanation
+([queries-plans-explain.prd.md](queries-plans-explain.prd.md), v1.2; Spanish original): CU4, CU16, CU21 and the limits
+table: the `in_list` budget is called `max_lookup_points`, with the same default value and the same maximum; `in_list`
+is no longer accepted (PE26).*
+
 ### Forms of values
 
 | Type | Form Krummi writes | Also accepts | Rejects (everything else; for example) |

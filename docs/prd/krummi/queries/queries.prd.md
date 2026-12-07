@@ -117,6 +117,11 @@ disco (PE3; el `k` de los vecinos más cercanos lo fija 17.4); el presupuesto de
 `in` (PE8). CS12: la ejecución acotada da de 0 a 10.000 filas (PE15). CS13: el registro y los contadores son los de
 PE18–PE21, y cuenta también la clave primaria. La celda *Fija* de 17.2 del reparto queda fijada en 17.2.*
 
+*Anotación del 2026-12-07 desde los planes y la explicación
+([queries-plans-explain.prd.md](queries-plans-explain.prd.md), v1.2): CS7 y CS8: el presupuesto que limita los puntos
+de un plan y los elementos de las listas de `in` se llama `max_lookup_points`, y no `in_list` (PE26). CS4: explicar falla con `too_deep` cuando la explicación pasaría el
+techo de anidación JSON, así que toda explicación que Krummi escribe se reescribe (PE27).*
+
 ### Estado de partida
 
 Verificado el 2026-11-28 en el código, en los PRD de los ascendientes y en los documentos de diseño. *Anotación del

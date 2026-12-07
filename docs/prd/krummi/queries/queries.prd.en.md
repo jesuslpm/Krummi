@@ -118,6 +118,12 @@ and has a hard maximum of 1,000,000; the points of a scan are limited by the bud
 bounded execution gives 0 to 10,000 rows (PE15). CS13: the log and the counters are those of PE18–PE21, and the
 primary key counts too. The *Fixes* cell of 17.2 in the breakdown is fixed in 17.2.*
 
+*Annotation of 2026-12-07 from the plans and explanation
+([queries-plans-explain.prd.md](queries-plans-explain.prd.md), v1.2; Spanish original): CS7 and CS8: the budget that
+limits the points of a plan and the elements of the `in` lists is called `max_lookup_points`, and not `in_list` (PE26).
+CS4: explaining fails with `too_deep` when the explanation would exceed the JSON nesting ceiling, so every explanation
+Krummi writes is rewritten (PE27).*
+
 ### Starting state
 
 Verified on 2026-11-28 in the code, in the PRDs of the ancestry and in the design documents. *Annotation of
