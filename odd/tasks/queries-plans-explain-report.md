@@ -1,15 +1,18 @@
 # Planes y explicación de consultas: planes ejecutables, explicación, ejecución acotada, comparación, contadores y registros
 
-Informe de cierre de `queries-plans-explain` (2026-12-06). Enfoque de ejecución: ODD.
-Origen: [queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md) (17.2, v1.0).
+Informe de cierre de `queries-plans-explain` (2026-12-06; reabierto el 2026-12-07 para T10, la decisión del usuario
+sobre la Q1). Enfoque de ejecución: ODD.
+Origen: [queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md) (17.2, v1.1).
 Documento de ejecución: [queries-plans-explain.md](queries-plans-explain.md).
 
-En la rama `feat/queries-plans-explain`, último commit de código `63e598d2`. Sin fusionar y sin publicar.
+En la rama `feat/queries-plans-explain`, último commit de código `cc296e7f`. Sin fusionar y sin publicar.
 
 ## Resultado
 
-- **Especificación:** S1 a S12 entregados (T1 a T8), cada criterio AC-PE1 a AC-PE19 con su test (tabla siguiente).
-  Suite completa a `1cea3107`: 1.688 pasan, 0 fallan, 38 ignorados; con `test-hooks` en `krummi`, 906 pasan; fmt y clippy limpios.
+- **Especificación:** S1 a S12 entregados (T1 a T8, y T10 para la Q1), cada criterio AC-PE1 a AC-PE19 con su test
+  (tabla siguiente). Suite completa a `450119cb` (código final): 1.688 pasan, 0 fallan, 38 ignorados; con `test-hooks`
+  en `krummi`, 906 pasan; fmt y clippy limpios. Una primera corrida falló un test de `main` que esta rama no toca
+  (falla intermitente, ver *Pendiente*); la repetición con `--no-fail-fast` pasó entera.
 - **Aceptación (AC-PE16, PE25):** con 20 rondas alternadas en Linux contra `main` `6385e995`, sin receptor:
 
   | Carga | Rama ÷ `main` | Plan explicado ÷ su consulta |
@@ -30,13 +33,16 @@ En la rama `feat/queries-plans-explain`, último commit de código `63e598d2`. S
   `consulta-lecturas` 2,83 y 5,70; `consulta-intervalos` 3,19 y 4,17; `consulta-intervalos-de-indice` 3,86 y 10,28;
   `intervalo-de-n-por-ts-descendente` 27,07 y 64,73 (`work/runner/20261206T214440.977Z-63e598d27ca6-run`,
   `work/pe16w/sqlite.txt`).
-- **Revisiones y verificación:** 35 revisiones RDD, una por tramo de hasta unas 1.000 líneas: todas aprobadas, tres
+- **Revisiones y verificación:** 37 revisiones RDD, una por tramo de hasta unas 1.000 líneas: todas aprobadas, tres
   tras su corrección y dos «escaladas» por un hallazgo de causalidad desconocida descartado con evidencia (tabla RDD).
-  Codex: cuatro rondas sobre `6385e995..e27adee1`, sus correcciones y el arreglo de rendimiento; la tercera y la cuarta aprobadas, sin hallazgos abiertos
+  Codex: cinco rondas sobre `6385e995..e27adee1`, sus correcciones, el arreglo de rendimiento y el de la Q1; de la
+  tercera a la quinta aprobadas, sin hallazgos abiertos; la enmienda del PRD (v1.1) pasó su seguimiento, aprobado
+  ([2026-12-07-prd.md](../../docs/reviews/queries-plans-explain/2026-12-07-prd.md))
   ([2026-12-06-code.md](../../docs/reviews/queries-plans-explain/2026-12-06-code.md),
   [2026-12-06-code-02.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-02.md),
   [2026-12-06-code-03.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-03.md),
   [2026-12-06-code-04.md](../../docs/reviews/queries-plans-explain/2026-12-06-code-04.md),
+  [2026-12-07-code.md](../../docs/reviews/queries-plans-explain/2026-12-07-code.md),
   [resoluciones](../../docs/reviews/queries-plans-explain/2026-12-06-code-resolutions.md)).
 - **Hallazgos corregidos por el camino:**
   - Las uniones e intersecciones de 17.1 fallaban con `limit_exceeded` al pasar el presupuesto de memoria; PE4 pide
@@ -57,6 +63,9 @@ En la rama `feat/queries-plans-explain`, último commit de código `63e598d2`. S
     incompletos, cursor soltado durante un pánico sin registro) y, en la ronda 2, el corte final de `top_k`, el texto
     `ci` copiado para medirlo y cuotas cero no empezadas dadas por completas: corregidos test primero (`de54d082`,
     `36f37ca3`, `7aae7f00`, `59db8ded`, `976c43b9`, `43714a59`).
+  - Q1, decidida por el usuario: con `in_list` 0, el plan que escribía la explicación de una consulta sin listas fallaba
+    al ejecutarlo, porque PE8 contaba un punto por intervalo sin listas. PRD v1.1: un intervalo sin listas no cuenta
+    (`8e7f44a7`); arreglo `8af207c4` y test `cc296e7f`, RED observado.
 
 ## Cobertura de los criterios de aceptación
 
@@ -66,7 +75,7 @@ En la rama `feat/queries-plans-explain`, último commit de código `63e598d2`. S
 | AC-PE2 | `random_plans.rs` (10.000 consultas generadas) | PASS |
 | AC-PE3 | `plan_execution.rs` (intérprete de referencia) | PASS |
 | AC-PE4, AC-PE5 | `plans.rs`, `plan_execution.rs` | PASS |
-| AC-PE6 | `plan_execution.rs` | PASS |
+| AC-PE6 | `plan_execution.rs`; `explain.rs` (el plan explicado con `in_list` 0, PRD v1.1) | PASS |
 | AC-PE7 a AC-PE11 | `explain.rs`; AC-PE8 cursor soltado en `records.rs` | PASS |
 | AC-PE12 | `bounded.rs` | PASS |
 | AC-PE13 | `comparison.rs` | PASS |
@@ -120,18 +129,25 @@ de cierre (`352c5da8`).
 | `de54d082..59db8ded` (Codex R1) | las cuatro | aprobada | WARNING R4-001/R3-drop-swallows-sink-panic (el `catch_unwind` de `Drop` cubre también el soltado sin desenrollar): se mantiene, un sumidero que entra en pánico pierde su registro en todos los casos (L14); WARNING R3-explained-query-inlist-unproved y R3-expr-path-mapping-untested, SUGGESTIONs de nombres de banderas: pendientes | `review-39db9be8e2818266` |
 | `8a4c7366` (T8, rendimiento) | fiabilidad, legibilidad, resiliencia | aprobada | WARNING R2-peak-byte-literal / R3-001 (el test fija un pico de bytes medido, 274): pendiente; SUGGESTION R3-002 (copia al compartir sin test): corregido en `63e598d2`; SUGGESTION R2-double-option-outparam: pendiente | `review-d33340f2333b3a04` |
 | `63e598d2..1cea3107` (último tramo) | fiabilidad, legibilidad | aprobada | SUGGESTION R2-stale-own-assert / R3-own-count-pin (la última aserción del test fija el valor interno `own`, que ya no se lee): pendiente | `review-fefcd5c0b5b59f69` |
+| `1cea3107..8af207c4` (T10, Q1) | fiabilidad, legibilidad | aprobada | WARNING R2-001 / R3-report-q1-stale (este informe seguía con la Q1 vieja): corregido aquí; WARNING R2-002 (el informe de Codex de la enmienda enlaza `odd/done/`): vale de nuevo al archivar; SUGGESTIONs R2-003 y R3-plan-statement-explain-inlist0-unpinned: corregidas en `cc296e7f` | `review-0189f825603b243f` |
+| `8af207c4..9a94e576` (último tramo) | fiabilidad, legibilidad | aprobada | SUGGESTIONs R2-001 (referencia de T10 a L24-L26) y R2-002 (línea en blanco final): corregidas en el documento de ejecución | `review-93dee19b23a8f0e3` |
 | `976c43b9..43714a59` (Codex R2) | resiliencia, legibilidad, fiabilidad | aprobada | SUGGESTIONs: `filled` ensombrece su clausura, `run`/`union` redefinidos en un test, `Row::value_len` sin test propio de longitudes: pendientes | `review-cfa8612f10b97fd9` |
 
 Evaluaciones sin revisión: los commits de documentación (`8c14c72a`, `cb1e7b9d`, `7fbf500f`, `cea8cf5b`, `c7df2495`,
-`e27adee1`, los informes y resoluciones de Codex, `ab05443e`, `d0f4de39`, `ea93b6fe`, `1cea3107` y este informe) no
-llevan código; los dos últimos entraron en la revisión del último tramo.
+`e27adee1`, los informes y resoluciones de Codex, `ab05443e`, `d0f4de39`, `ea93b6fe`, `1cea3107`, `8e7f44a7`,
+`ae4beab0` y este informe) no llevan código; `ea93b6fe`, `1cea3107`, `8e7f44a7`, `ae4beab0`, `450119cb` y `9a94e576`
+entraron en las revisiones de los tramos que los contienen. La enmienda del PRD, antes de su commit, se evaluó pasiva.
 
 ## Tiempo
 
-- Estimación: 12 h a 20 h. Inicio real: 2026-12-06 06:52:47 UTC. Fin: 2026-12-06 22:30:26 UTC.
-- **Duración activa desde el arranque: 15 h 35 min**, dentro de la estimación. La revisión RDD (6 h 33 min, 42 %) pesa
-  casi tanto como el código y los tests (6 h 43 min, 43 %): 35 tramos revisados uno a uno, porque cada tarea superaba
-  el presupuesto de contexto del revisor. Las mediciones (8 h 12 min en segundo plano) se solaparon con el trabajo.
+- Ejecución principal: estimación 12 h a 20 h; inicio real 2026-12-06 06:52:47 UTC, fin 2026-12-06 22:30:26 UTC;
+  **15 h 35 min activas desde el arranque**, dentro de la estimación. La revisión RDD pesa casi tanto como el código y
+  los tests: 35 tramos revisados uno a uno, porque cada tarea superaba el presupuesto de contexto del revisor. Las
+  mediciones (8 h 12 min en segundo plano) se solaparon con el trabajo.
+- T10 (Q1), reabierta: estimación 1 h a 2 h; arranque confirmado 2026-12-07 06:09:26 UTC, fin 06:54:33 UTC; **45 min
+  activos**, por debajo de la estimación. Casi todo fueron comprobaciones (dos suites completas) y revisiones; el
+  código y los tests, 2 min. La enmienda del PRD y su revisión de Codex, antes del arranque, no están en el registro de
+  fases.
 - Esperas por el usuario: 1 min 48 s, antes del arranque (la pregunta del runner y la estimación).
 
 ### Tiempo por fase
@@ -139,21 +155,22 @@ llevan código; los dos últimos entraron en la revisión del último tramo.
 | Fase | Duración | % del activo | Tramos |
 |---|---|---|---|
 | Exploración y mapa | 9 min 02 s | 1 % | 3 |
-| Código y tests | 6 h 43 min | 43 % | 8 |
-| Checks (fmt, clippy, suite de tests) | 16 min 49 s | 2 % | 1 |
+| Código y tests | 6 h 45 min | 41 % | 9 |
+| Checks (fmt, clippy, suite de tests) | 46 min 02 s | 5 % | 3 |
 | Aceptación | 55 min 51 s | 6 % | 1 |
-| Revisión RDD | 6 h 33 min | 42 % | 13 |
+| Revisión RDD | 6 h 47 min | 41 % | 16 |
 | Correcciones de hallazgos | 59 min 01 s | 6 % | 1 |
-| Cierre (informe y merge) | 0 min 06 s | 0 % | 1 |
-| **Total activo** | **15 h 38 min** | **100 %** | **28** |
+| Cierre (informe y merge) | 0 min 06 s | 0 % | 2 |
+| **Total activo** | **16 h 23 min** | **100 %** | **35** |
 
-- Inicio: 2026-12-06 06:48:21 +00:00. Fin: 2026-12-06 22:30:26 +00:00.
-- Arranque confirmado: 06:52:47. Activo desde el arranque: **15 h 35 min** (compárese con la estimación); antes del arranque: 2 min 38 s.
+- Inicio: 2026-12-06 06:48:21 +00:00. Fin: 2026-12-07 06:54:33 +00:00.
+- Arranque confirmado: 06:09:26. Activo desde el arranque: **16 h 21 min** (compárese con la estimación); antes del arranque: 2 min 38 s.
 - Esperas por el usuario (fuera del activo): 1 min 48 s.
   - 06:50:59–06:52:08 (1 min 09 s): runner question
   - 06:52:08–06:52:47 (0 min 39 s): estimate
-- Pausas entre sesiones (fuera del activo): 1 min 44 s.
+- Pausas entre sesiones (fuera del activo): 7 h 40 min.
   - 2026-12-06 22:27:54 +00:00 – 2026-12-06 22:29:38 +00:00 (1 min 44 s)
+  - 2026-12-06 22:30:26 +00:00 – 2026-12-07 06:09:26 +00:00 (7 h 39 min)
 
 En segundo plano (se solapa con las fases de arriba; no suma al activo):
 
@@ -168,8 +185,9 @@ En segundo plano (se solapa con las fases de arriba; no suma al activo):
 | Aceptación | CU22 SQLite Linux | 21:44:38 | 21:48:56 | 4 min 18 s |
 | Aceptación | CU22 SQLite Windows | 21:45:17 | 22:05:58 | 20 min 41 s |
 | Revisión RDD | codex-R4 | 22:06:19 | 22:10:45 | 4 min 26 s |
+| Revisión RDD | codex-R5 | 06:32:38 | 06:38:25 | 5 min 47 s |
 | **Aceptación (total)** | | | | **8 h 12 min** |
-| **Revisión RDD (total)** | | | | **35 min 43 s** |
+| **Revisión RDD (total)** | | | | **41 min 30 s** |
 
 Tiempo por commit (cada fila va desde el commit anterior; las esperas no cuentan):
 
@@ -237,24 +255,32 @@ Tiempo por commit (cada fila va desde el commit anterior; las esperas no cuentan
 | `63e598d2` | test(queries): pin the memory count carried over when an operator shares it | T8 | 1 min 53 s | Revisión RDD 1 min 42 s, Correcciones de hallazgos 0 min 11 s |
 | `ea93b6fe` | docs(odd): record the T8 measurements and the per-execution cost fix | T8 | 2 h 33 min | Revisión RDD 2 h 33 min |
 | `1cea3107` | docs(reviews): record the Codex round 4 approval of the per-execution cost fix | T8 | 4 min 47 s | Revisión RDD 4 min 47 s |
-| — | después del último commit | T8, T9 | 17 min 43 s | Checks (fmt, clippy, suite de tests) 16 min 49 s, Revisión RDD 0 min 48 s, Cierre (informe y merge) 0 min 06 s |
-| **Total** | | | **15 h 38 min** | |
+| `7bbffb70` | docs: add the queries-plans-explain closing report | T8, T9 | 17 min 43 s | Checks (fmt, clippy, suite de tests) 16 min 49 s, Revisión RDD 0 min 48 s, Cierre (informe y merge) 0 min 06 s |
+| `3d2ad983` | docs: archive the queries-plans-explain execution |  | 0 min 00 s |  |
+| `8e7f44a7` | docs(prd): count no points for a range without lists in plans and explain |  | 0 min 00 s |  |
+| `ae4beab0` | docs: reopen the queries-plans-explain execution |  | 0 min 00 s |  |
+| `8af207c4` | fix(queries): count no points for a plan range without lists | T10 | 16 min 04 s | Código y tests 1 min 58 s, Checks (fmt, clippy, suite de tests) 14 min 06 s |
+| `cc296e7f` | test(queries): pin an explained plan statement with a zero in_list budget | T10 | 6 min 54 s | Checks (fmt, clippy, suite de tests) 0 min 04 s, Revisión RDD 6 min 50 s |
+| `450119cb` | docs(reviews): record the user's decision on Q1 and its fix | T10 | 0 min 10 s | Revisión RDD 0 min 10 s |
+| `9a94e576` | docs(reviews): record the Codex round 5 approval of the Q1 fix | T10 | 21 min 11 s | Checks (fmt, clippy, suite de tests) 15 min 03 s, Revisión RDD 6 min 08 s |
+| — | después del último commit | T10 | 0 min 48 s | Revisión RDD 0 min 48 s |
+| **Total** | | | **16 h 23 min** | |
 
 La medición en Linux de `1146bea3` (3 h 34 min) encontró W33 en 0,904; el arreglo (59 min de correcciones) y la nueva
 medición (2 h 12 min) alargaron T8. La medición de Windows (2 h 00 min) se detuvo sin informe.
 
-## Informe de cambios (`6385e995..1cea3107`)
+## Informe de cambios (`6385e995..HEAD`)
 
 | Área | + | − | Código + | Comentarios + | Archivos |
 |---|---|---|---|---|---|
-| `crates/krummi-query` | 12.465 | 375 | 11.188 | 807 | 29 |
-| `crates/krummi` | 8.918 | 347 | 7.441 | 1.017 | 31 |
-| `docs` | 1.160 | 21 | — | — | 8 |
-| `odd` | 321 | 0 | — | — | 2 |
+| `crates/krummi-query` | 12.483 | 375 | 11.202 | 811 | 29 |
+| `crates/krummi` | 8.924 | 347 | 7.444 | 1.020 | 31 |
+| `docs` | 1.413 | 29 | — | — | 13 |
+| `odd` | 730 | 0 | — | — | 3 |
 | `crates/krummi-pager` | 123 | 4 | 88 | 28 | 4 |
 | `crates/krummi-bench` | 123 | 3 | 97 | 19 | 1 |
 | `crates/krummi-tx` | 25 | 1 | 16 | 6 | 2 |
-| **Total** | **23.135** | **751** | **18.830** | **1.877** | **77** |
+| **Total** | **23.821** | **759** | **18.847** | **1.884** | **83** |
 
 Código + y Comentarios + desglosan las líneas añadidas en archivos de código (Rust, Python, PowerShell, JavaScript/TypeScript, TOML, YAML y shell); las líneas en blanco no cuentan en ninguna de las dos.
 
@@ -288,15 +314,17 @@ ejecución.
 - **L18:** las páginas de un registro incluyen las de su planificación; las de una explicación, solo su ejecución.
 - **L20:** sin valores, un intervalo de la clave primaria gana el empate con el recorrido completo; AC-PE16 mide el
   plan explicado con los valores de cada carga, que toma el mismo camino que su consulta.
-- **Q1 (Codex):** con `in_list` 0 se mantienen PE6 y PE8 al pie de la letra: un intervalo sin listas es un punto, así
-  que todo recorrido de un plan falla, también el del plan que escribió la explicación de una consulta; la consulta y su
-  explicación con ejecución no. Contradice «el plan de su explicación cabe en sus presupuestos» de PE8 solo en ese
-  borde; documentado en `docs/guides/queries.md`.
+- **Q1 (Codex):** primero se mantuvieron PE6 y PE8 al pie de la letra (un intervalo sin listas era un punto). Al cierre
+  la decidió el usuario: un intervalo sin listas no cuenta puntos contra `in_list`, así que el plan de la explicación
+  cabe siempre en sus presupuestos, como promete PE8 (PRD v1.1, T10).
 
 ## Pendiente (no bloqueante)
 
-- **Q1:** confirmar la decisión del borde `in_list` 0 (arriba). No bloquea: es un presupuesto 0 explícito, y la guía lo
-  documenta.
+- El nombre `in_list` se lee como la condición `in`, aunque es el presupuesto de los elementos y puntos de una ejecución
+  (observación del usuario al decidir la Q1). Renombrarlo cambia una clave pública de configuración: un cambio aparte.
+- `tests::ac_v8_a_full_disk_or_no_memory_during_the_commit_of_values_off_their_leaf_applies_nothing` (biblioteca
+  `krummi`, de `main`) falló una vez en la suite completa y pasó 5 de 5 aislado: falla intermitente previa bajo carga,
+  no investigada (L27).
 - En Windows, `GetThreadTimes` avanza en pasos de unos 15 ms, así que una ejecución corta informa `cpu_us` 0.
 - Las lápidas de identidades retiradas ocupan 8 bytes cada una hasta que se cierra el almacén.
 - El test de bytes de `allocations.rs` fija un pico medido (274): un cambio ajeno del tamaño de la búsqueda o de la fila

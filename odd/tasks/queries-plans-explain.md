@@ -50,7 +50,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T7 | S10, S12 | delegated (writer, context backstop) | done | see L18 |
 | T8 | S11 | inline (runner); fix delegated (writer, context backstop) | done | see L20, L22 |
 | T9 | closing: RDD of the last slice, Codex review, report | inline | done | see L23 |
-| T10 | S3 (PRD v1.1: a range without lists counts no points) | inline (small) | done | 8af207c4, cc296e7f; see L24-L26 |
+| T10 | S3 (PRD v1.1: a range without lists counts no points) | inline (small) | done | 8af207c4, cc296e7f; see L24-L28 |
 
 ## Log
 
@@ -349,4 +349,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
     It passed 5 of 5 times alone. Neither it nor its fault injection changed on this branch (`git diff 6385e995..HEAD`
     is empty for them, and the test comes from `main`), so it is a pre-existing intermittent failure under parallel load.
   - Rerun with `--no-fail-fast`: 1,688 passed, 0 failed, 38 ignored.
-
+- L28 (T10): RDD of the last slice 8af207c4..9a94e576 (assess: medium, under_budget; reviewed as the last slice),
+  lenses reliability, readability: approved, lineage review-93dee19b23a8f0e3. SUGGESTION R2-001 (the T10 row pointed to
+  L24-L26) and SUGGESTION R2-002 (an extra blank line at the end of this file): fixed here. Closing report updated for
+  T10.
