@@ -749,8 +749,8 @@ fn pe11_an_operator_never_asked_for_a_row_is_not_completed_even_with_a_quota_of_
 }
 
 /// Code review R3 (PE8): a query never fails by the points of its path, also when it is explained with execution: a
-/// query without an `in` list runs with `in_list` 0, executed and explained alike, and one whose list fits the budget
-/// runs its explanation too.
+/// query without an `in` list runs with `in_list` 0, executed and explained alike, as does the plan of its explanation
+/// (PRD v1.1: a range without lists counts no points); and one whose list fits the budget runs its explanation too.
 #[test]
 fn pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan() {
     let store = support::numbers(10);
@@ -774,6 +774,13 @@ fn pe8_an_explained_query_is_not_admitted_again_against_the_points_of_its_plan()
     assert_eq!(ex["outcome"], "finished", "{doc}");
     assert!(ex.get("error").is_none(), "{doc}");
     assert_eq!(u64_of(&ex["rows"]), 10, "{doc}");
+    // PRD v1.1: a range without lists counts no points, so the plan of that explanation runs with `in_list` 0 too and
+    // gives the rows of the query.
+    let plan = json(&doc)["plan"].to_string();
+    let replayed = krummi_query::prepare(&read, &plan).unwrap();
+    let mut cursor = replayed.execute(&read, &replayed.args(), &options).unwrap();
+    assert_eq!(rows(&mut cursor).len(), 10, "{plan}");
+    drop(cursor);
     // An `in` list of the primary key within the budget: its points are the list's values, and they fit.
     let by_ids = r#"{"krummi":"query/1","table":"t","params":[{"type":"list","element":{"type":"i64"}}],"root":{"op":"filter","predicate":{"op":"in","col":"id","values":{"param":0}},"input":{"op":"scan"}}}"#;
     let statement = krummi_query::prepare(&read, by_ids).unwrap();

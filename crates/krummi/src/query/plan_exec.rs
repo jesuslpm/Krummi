@@ -310,6 +310,10 @@ impl CompiledPlan {
                 Check::Points { path, intervals } => {
                     let mut points = 0u64;
                     for interval in intervals {
+                        // A range without lists counts no points (PE8, PRD v1.1): it is not a lookup by lists.
+                        if interval.is_empty() {
+                            continue;
+                        }
                         let mut product = 1u64;
                         for &slot in interval {
                             normalized(slot, &mut lists);

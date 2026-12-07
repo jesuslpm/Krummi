@@ -1,6 +1,6 @@
 # queries-plans-explain
 
-Objective: implement the plans and explain PRD ([queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md), v1.0, 17.2).
+Objective: implement the plans and explain PRD ([queries-plans-explain.prd.md](../../docs/prd/krummi/queries/queries-plans-explain.prd.md), v1.0, 17.2; v1.1 amends PE8 and AC-PE6 for T10).
 Branch `feat/queries-plans-explain`, delivery `ask-on-risk`, runner `cargo test --workspace`; measurements on Linux
 (`scripts/runner/Invoke-Linux.ps1`, authorized by the user on 2026-12-06) and Windows. Estimate 12 to 20 h; start
 2026-12-06 06:52:47 UTC.
@@ -20,7 +20,8 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   against the input, aggregate `as` as a new column, key provenance (`missing_key`).
 - **S3, plan execution (PE4, PE6, PE8; AC-PE1, AC-PE3, AC-PE6, AC-PE18).** Free tree; specialized paths for the
   existing shapes, a general executor for the rest; intervals with points, bounds, overlap and order; admission
-  (points against `in_list`, null `k`/`offset`/`count`, the `ranges` budget); `top_k`, `key_union` and
+  (points against `in_list`, only those of the ranges with lists since v1.1, so a range without lists counts none;
+  null `k`/`offset`/`count`, the `ranges` budget); `top_k`, `key_union` and
   `key_intersect` spill; the `count(*)` shortcut; `key_lookup` damage; error paths per operator.
 - **S4, explain (PE9–PE13, PE22; AC-PE2, AC-PE7–AC-PE10, AC-PE18).** Three modes; `explain/1`; diagnostics,
   confidence, completion, `search_truncated`; waits; rewrite of explanations with `invalid_diagnostics`.
@@ -49,6 +50,7 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
 | T7 | S10, S12 | delegated (writer, context backstop) | done | see L18 |
 | T8 | S11 | inline (runner); fix delegated (writer, context backstop) | done | see L20, L22 |
 | T9 | closing: RDD of the last slice, Codex review, report | inline | done | see L23 |
+| T10 | S3 (PRD v1.1: a range without lists counts no points) | inline (small) | in progress | see L24 |
 
 ## Log
 
@@ -316,3 +318,12 @@ implementación*. Every criterion below is quoted by ID; its PRD wording is the 
   lenses reliability, readability: approved, lineage review-fefcd5c0b5b59f69; SUGGESTIONs R2-stale-own-assert /
   R3-own-count-pin (the unit test's last assertion pins the internal `own` value) kept as pending. Closing report:
   [queries-plans-explain-report.md](queries-plans-explain-report.md).
+- L24 (2026-12-07, T10): the user, to Q1: «IN con 0 elementos de la lista debería hacer una de dos cosas: fallar con
+  error de sixtaxis como hace SQL Server o considerar la condición como falsa. Yo prefiero la segunda.» Verified: an
+  `in` with an empty list is already false (CU8 of 17.1, `semantics.rs:209`); Q1 was about the `in_list` budget at 0.
+  The user, to the recommendation that a range without lists counts no points: «vaya nombre más malo in_list suena a
+  condición IN. Pero vamoscon la recomendación». The rename of `in_list` is not part of this change (a public
+  configuration key). PRD v1.1 (8e7f44a7): PE8 counts only the points of the ranges with lists; AC-PE6 adds that with
+  `in_list` at 0 the plan of the explanation of a query without lists executes and gives the rows of the query. Codex
+  follow-up of the amendment: approved (`docs/reviews/queries-plans-explain/2026-12-07-prd.md`). Execution reopened
+  (ae4beab0). Estimate 1 to 2 h; the user confirmed («Sí, arranca»), start 2026-12-07 06:08:48 UTC.

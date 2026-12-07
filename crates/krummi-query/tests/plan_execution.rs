@@ -1711,7 +1711,8 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
     drop(read);
 
     // Two lists whose points, their product, reach `in_list` (with a repeated value that does not count) and exceed it
-    // by one: limit exceeded at the scan, naming `in_list`.
+    // by one: limit exceeded at the scan, naming `in_list`. The second range, without lists, counts no points (PRD
+    // v1.1).
     let points = |countries: Vec<&'static str>| {
         Op::Lookup(
             vec!["name"],
@@ -1745,7 +1746,7 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
     let mut values = statement.args();
     krummi_query::set_args(&mut values, &args).unwrap();
     let options = ExecuteOptions {
-        limits: in_list(7),
+        limits: in_list(6),
         ..ExecuteOptions::default()
     };
     let mut cursor = statement.execute(&read, &values, &options).unwrap();
@@ -1753,7 +1754,7 @@ fn ac_pe6_the_budgets_and_the_values_an_execution_admits() {
     assert_eq!(rows(&mut cursor).len(), 16);
     drop(cursor);
     let (doc, args) = plan(&store, &points(vec!["ES", "FR", "DE"]));
-    let error = execution_error(&store, &doc, &args, in_list(9));
+    let error = execution_error(&store, &doc, &args, in_list(8));
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     assert_eq!(path(&error), Some("/root/input"));
     assert_eq!(error.query().unwrap().found, Some(Detail::text("in_list")));

@@ -404,7 +404,9 @@ impl Candidates {
 }
 
 /// The most points, key tuples, a path builds from the `in` lists of its prefix with the budget `in_list` (PE8 of the
-/// plans and explain PRD): no more than the budget, so that the plan of its explanation fits it, and at least one.
+/// plans and explain PRD): no more than the budget, so that the plan of its explanation fits it, and at least one, the
+/// tuple of a prefix without lists, which counts no points (PRD v1.1). With a budget of 0 a query has no list to build
+/// more from: a non-empty `in` list fails its own check first.
 pub(crate) fn max_points(in_list: u64) -> usize {
     usize::try_from(in_list)
         .unwrap_or(usize::MAX)
