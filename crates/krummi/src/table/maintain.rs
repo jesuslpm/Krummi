@@ -19,7 +19,7 @@ use krummi_pager::{Error, Result};
 use krummi_tree::Interval;
 
 use super::catalog::WriteTable;
-use super::index::{EntryLayout, RowEntries, RowEntry, TooLarge};
+use super::index::{EntryLayout, Kind, RowEntries, RowEntry, TooLarge};
 use super::key::{KeyRange, MAX_KEY};
 use super::ranges::interval;
 use super::rows::{Reader, RowCount, Versions};
@@ -146,18 +146,17 @@ impl WriteTransaction<'_> {
         let steps = (indexes.0.iter())
             .map(|index| {
                 let too_large = |fault| self.entry_too_large(table, &index.name, fault);
-                if index.layout.is_multi_entry() {
-                    let new = index.layout.entries(&self.inner, value, key)?;
-                    return new
+                match index.layout.kind() {
+                    Kind::MultiEntry(multi) => (multi.entries(&self.inner, value, key)?)
                         .map(|new| Step::Entries {
                             old: None,
                             new: Some(new),
                         })
-                        .map_err(too_large);
+                        .map_err(too_large),
+                    Kind::Ordinary(ordinary) => (ordinary.entry(&self.inner, value, key)?)
+                        .map(Step::Add)
+                        .map_err(too_large),
                 }
-                (index.layout.entry(&self.inner, value, key)?)
-                    .map(Step::Add)
-                    .map_err(too_large)
             })
             .collect::<Result<Vec<_>>>()?;
         if check_key
@@ -191,25 +190,28 @@ impl WriteTransaction<'_> {
     ) -> Result<Vec<Step>> {
         let steps = (indexes.0.iter())
             .map(|index| {
-                if index.layout.is_multi_entry() {
-                    let new = (index.layout.entries(&self.inner, &new, key)?)
-                        .map_err(|fault| self.entry_too_large(table, &index.name, fault))?;
-                    let Ok(old) = index.layout.entries(&self.inner, &old, key)? else {
-                        panic!("a stored row whose entries its index cannot hold");
-                    };
-                    return Ok(if old == new {
-                        Step::Keep
-                    } else {
-                        Step::Entries {
-                            old: Some(old),
-                            new: Some(new),
-                        }
-                    });
-                }
-                let new = (index.layout.entry(&self.inner, &new, key)?)
+                let ordinary = match index.layout.kind() {
+                    Kind::Ordinary(ordinary) => ordinary,
+                    Kind::MultiEntry(multi) => {
+                        let new = (multi.entries(&self.inner, &new, key)?)
+                            .map_err(|fault| self.entry_too_large(table, &index.name, fault))?;
+                        let Ok(old) = multi.entries(&self.inner, &old, key)? else {
+                            panic!("a stored row whose entries its index cannot hold");
+                        };
+                        return Ok(if old == new {
+                            Step::Keep
+                        } else {
+                            Step::Entries {
+                                old: Some(old),
+                                new: Some(new),
+                            }
+                        });
+                    }
+                };
+                let new = (ordinary.entry(&self.inner, &new, key)?)
                     .map_err(|fault| self.entry_too_large(table, &index.name, fault))?;
                 // The row was checked (L3) and its entry was checked when it was written.
-                let Ok(old) = index.layout.entry(&self.inner, &old, key)? else {
+                let Ok(old) = ordinary.entry(&self.inner, &old, key)? else {
                     panic!("a stored row whose entry its index cannot hold");
                 };
                 Ok(if old.key != new.key {
@@ -305,21 +307,19 @@ impl WriteTransaction<'_> {
         )?;
         let value = |i| row.value(i).expect("a live column");
         (indexes.0.iter())
-            .map(|index| {
-                if index.layout.is_multi_entry() {
-                    let Ok(old) = index.layout.entries(&self.inner, value, key)? else {
+            .map(|index| match index.layout.kind() {
+                Kind::MultiEntry(multi) => {
+                    let Ok(old) = multi.entries(&self.inner, value, key)? else {
                         panic!("a malformed row whose entries its index cannot hold");
                     };
-                    return Ok(Step::Entries {
+                    Ok(Step::Entries {
                         old: Some(old),
                         new: None,
-                    });
+                    })
                 }
-                Ok(Step::Remove(index.layout.entry_key(
-                    &self.inner,
-                    value,
-                    key,
-                )?))
+                Kind::Ordinary(ordinary) => {
+                    Ok(Step::Remove(ordinary.entry_key(&self.inner, value, key)?))
+                }
             })
             .collect()
     }

@@ -6,13 +6,15 @@
 
 mod support;
 
+use std::convert::Infallible;
+
 use krummi::table::json::{Json, JsonRead, JsonStep};
 use krummi::table::testing::StoredIndexEntry;
 use krummi::table::value::{ColumnType, Value};
 use krummi::{
-    Collation, Column, Direction, ElementKey, Error, ErrorKind, IndexDefinition, IndexElements,
-    IndexKey, IndexMode, Nulls, Schema, SchemaDifference, SchemaRule, SizeSubject, Store,
-    StoreOptions, TableMode, WriteTable, WriteTransaction,
+    BulkLoadError, Collation, Column, Direction, ElementKey, Error, ErrorKind, IndexDefinition,
+    IndexElements, IndexKey, IndexMode, Nulls, Schema, SchemaDifference, SchemaRule, SizeSubject,
+    Store, StoreOptions, TableMode, WriteTable, WriteTransaction,
 };
 use krummi_pager::format::{Header, PAGE_SIZE, header_copies, write_header_pages};
 use support::{folder_of, open, stores};
@@ -81,6 +83,27 @@ fn s(text: &str) -> Value<'static> {
     Value::String(text.to_owned().into())
 }
 
+fn json(text: &str) -> Value<'static> {
+    Value::Json(Json::new(text.to_owned()))
+}
+
+/// The size and the position of the element of an entry of `by_line` in `t` too large (IX10, TJ16).
+fn entry_too_large(error: Error) -> (u64, Option<u32>) {
+    match error {
+        Error::InvalidSize {
+            what: SizeSubject::IndexEntry,
+            received,
+            min: 1,
+            max: 2048,
+            table: Some(table),
+            index: Some(index),
+            element,
+            ..
+        } if (&*table, &*index) == ("t", "by_line") => (received, element),
+        other => panic!("expected an entry of by_line too large, got {other:?}"),
+    }
+}
+
 fn entries_written(store: &Store, index: &str) -> u64 {
     let usage = store.usage().unwrap();
     usage
@@ -144,13 +167,9 @@ fn ac_tj14_a_store_of_format_16_is_of_a_previous_format() {
 // ---------------------------------------------------------------------------------------------------------------
 // Entries (AC-TJ9)
 
-/// AC-TJ9 (TJ16): each row has one entry per distinct combination of the properties of its elements, equal as keys
-/// (`Ana` and `ANA` in a `ci` property are one); a property that is absent, JSON's `null` or of another class is null,
-/// and so are the properties of an element that is not an object; a row whose array is empty, absent, not an array or
-/// whose column is null has none. Creating the index over the rows gives the entries that writing them gives.
-#[test]
-fn ac_tj9_one_entry_per_distinct_combination() {
-    let docs: [(i64, Option<&str>); 9] = [
+/// The documents of [`ac_tj9_one_entry_per_distinct_combination`], by primary key.
+fn distinct_docs() -> [(i64, Option<&'static str>); 9] {
+    [
         (
             1,
             Some(
@@ -174,15 +193,28 @@ fn ac_tj9_one_entry_per_distinct_combination() {
             9,
             Some(r#"{"lineas":[{"producto":"bea","cantidad":1,"otra":true}]}"#),
         ),
-    ];
-    let expected = vec![
+    ]
+}
+
+/// The entries of [`distinct_docs`] in [`by_line`], in the index's order.
+fn distinct_entries() -> Vec<(Vec<Value<'static>>, Vec<Value<'static>>)> {
+    vec![
         (vec![Value::Null, Value::Null], vec![Value::I64(2)]),
         (vec![Value::Null, Value::Null], vec![Value::I64(3)]),
         (vec![Value::Null, Value::I64(3)], vec![Value::I64(2)]),
         (vec![s("ana"), Value::I64(2)], vec![Value::I64(1)]),
         (vec![s("bea"), Value::I64(1)], vec![Value::I64(1)]),
         (vec![s("bea"), Value::I64(1)], vec![Value::I64(9)]),
-    ];
+    ]
+}
+
+/// AC-TJ9 (TJ16): each row has one entry per distinct combination of the properties of its elements, equal as keys
+/// (`Ana` and `ANA` in a `ci` property are one); a property that is absent, JSON's `null` or of another class is null,
+/// and so are the properties of an element that is not an object; a row whose array is empty, absent, not an array or
+/// whose column is null has none. Creating the index over the rows gives the entries that writing them gives.
+#[test]
+fn ac_tj9_one_entry_per_distinct_combination() {
+    let (docs, expected) = (distinct_docs(), distinct_entries());
     stores(|store, _| {
         // Written row by row.
         let mut write = store.write().unwrap();
@@ -437,6 +469,266 @@ fn ac_tj9_an_entry_too_large_fails_without_effect() {
         check(error, received);
         assert!(write.describe_table("t").unwrap().indexes().is_empty());
         write.commit().unwrap();
+    });
+}
+
+/// AC-TJ9 (TJ16, IX10): an entry of exactly 2,048 bytes is written, and one of 2,049 fails with its size and the
+/// position of its element.
+#[test]
+fn ac_tj9_an_entry_of_2048_bytes_is_the_largest() {
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        let table = create_table(&mut write);
+        write
+            .create_index(&table, &by_line(), IndexMode::CreateNew)
+            .unwrap();
+        // The key: the text with its type code and terminator, a null `cantidad`, and the primary key of one byte of
+        // magnitude.
+        let doc = |entry: usize| {
+            let text = "x".repeat(entry - 5);
+            json(&format!(r#"{{"lineas":[{{"producto":"{text}"}}]}}"#))
+        };
+        write
+            .insert_row(&table, &[("id", Value::I64(1)), ("doc", doc(2048))])
+            .unwrap();
+        let sizes = |write: &WriteTransaction<'_>, table: &WriteTable<'_>| -> Vec<usize> {
+            let found = write.stored_index_entries(table, "by_line").unwrap();
+            found.unwrap().iter().map(|e| e.bytes.len()).collect()
+        };
+        assert_eq!(sizes(&write, &table), [2048]);
+        let error = write
+            .insert_row(&table, &[("id", Value::I64(2)), ("doc", doc(2049))])
+            .unwrap_err();
+        assert_eq!(entry_too_large(error), (2049, Some(0)));
+        assert!(write.get_row(&table, &[Value::I64(2)]).unwrap().is_none());
+        assert_eq!(sizes(&write, &table), [2048]);
+        write.commit().unwrap();
+        assert_eq!(entries_written(store, "by_line"), 1);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Every row write (AC-TJ9; R3 and R4 of the RDD review of T2)
+
+/// AC-TJ9 (TJ16, E13): a bulk load, which inserts, keeps a multi-entry index as inserts do: the entries of each row,
+/// counted as written; a row with an entry too large aborts the whole load with the error of the insert.
+#[test]
+fn ac_tj9_a_bulk_load_writes_the_entries_of_each_row() {
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        let table = create_table(&mut write);
+        write
+            .create_index(&table, &by_line(), IndexMode::CreateNew)
+            .unwrap();
+        write.commit().unwrap();
+        let row = |id: i64, doc: Option<&str>| {
+            Ok::<_, Infallible>(vec![
+                ("id", Value::I64(id)),
+                ("doc", doc.map_or(Value::Null, json)),
+            ])
+        };
+        let stored = |store: &Store| {
+            let write = store.write().unwrap();
+            let table = write.open_table("t").unwrap();
+            entries(&write, &table, "by_line")
+        };
+        let rows = distinct_docs().map(|(id, doc)| row(id, doc));
+        assert_eq!(store.bulk_load("t", rows).unwrap(), 9);
+        assert_eq!(stored(store), distinct_entries());
+        assert_eq!(entries_written(store, "by_line"), 6);
+        let long = "x".repeat(2100);
+        let too_large = format!(r#"{{"lineas":[{{"producto":"a"}},{{"producto":"{long}"}}]}}"#);
+        let rows = [
+            row(10, Some(r#"{"lineas":[{"producto":"b"}]}"#)),
+            row(11, Some(&too_large)),
+        ];
+        let BulkLoadError::Store(error) = store.bulk_load("t", rows).unwrap_err();
+        assert_eq!(entry_too_large(error), ((1 + 2100 + 1) + 1 + 2, Some(1)));
+        assert_eq!(stored(store), distinct_entries());
+        assert_eq!(entries_written(store, "by_line"), 6);
+    });
+}
+
+/// AC-TJ9 (TJ16, PE18): updating an ordinary key column of a multi-entry index changes the start of the key of every
+/// entry of the row, so all its old entries go and all its new ones come, each counted as written, also those whose
+/// element did not change; the entries of another row stay.
+#[test]
+fn ac_tj9_updating_an_ordinary_key_column_replaces_every_entry() {
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        let table = create_table(&mut write);
+        let definition =
+            IndexDefinition::new("by_line", vec![IndexKey::new("n")]).with_elements(lines());
+        write
+            .create_index(&table, &definition, IndexMode::CreateNew)
+            .unwrap();
+        let doc = r#"{"lineas":[{"producto":"Ana","cantidad":2},{"producto":"ANA","cantidad":2},{"producto":"Bea","cantidad":1}]}"#;
+        for id in [1, 2] {
+            write
+                .insert_row(
+                    &table,
+                    &[
+                        ("id", Value::I64(id)),
+                        ("n", Value::I64(1)),
+                        ("doc", json(doc)),
+                    ],
+                )
+                .unwrap();
+        }
+        write.commit().unwrap();
+        assert_eq!(entries_written(store, "by_line"), 4);
+        let line = |n: i64, p: &str, c: i64, id: i64| {
+            (
+                vec![Value::I64(n), s(p), Value::I64(c)],
+                vec![Value::I64(id)],
+            )
+        };
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        let row = [("id", Value::I64(1)), ("n", Value::I64(2))];
+        assert!(write.update_row(&table, &row).unwrap());
+        assert_eq!(
+            entries(&write, &table, "by_line"),
+            [
+                line(1, "ana", 2, 2),
+                line(1, "bea", 1, 2),
+                line(2, "ana", 2, 1),
+                line(2, "bea", 1, 1),
+            ]
+        );
+        // The column and one element change together: every entry is still replaced.
+        let changed =
+            r#"{"lineas":[{"producto":"Ana","cantidad":2},{"producto":"Cid","cantidad":4}]}"#;
+        let row = [
+            ("id", Value::I64(1)),
+            ("n", Value::I64(3)),
+            ("doc", json(changed)),
+        ];
+        assert!(write.update_row(&table, &row).unwrap());
+        assert_eq!(
+            entries(&write, &table, "by_line"),
+            [
+                line(1, "ana", 2, 2),
+                line(1, "bea", 1, 2),
+                line(3, "ana", 2, 1),
+                line(3, "cid", 4, 1),
+            ]
+        );
+        write.commit().unwrap();
+        // 4 inserted, then twice 2 removed and 2 added.
+        assert_eq!(entries_written(store, "by_line"), 12);
+    });
+}
+
+/// AC-TJ9 (TJ16, PE18; IC5 of the collation PRD): a `ci` key column has its folded form in the key of each entry and
+/// its text, as the row holds it, in the entry's value, so changing only its case rewrites the value of every entry of
+/// the row, each counted as written; an identical update counts none.
+#[test]
+fn ac_tj9_changing_the_case_of_a_ci_column_rewrites_every_entry() {
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("tag", ColumnType::String).with_collation(Collation::Ci),
+            Column::new("doc", ColumnType::Json),
+        ],
+        &["id"],
+    );
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        let table = write
+            .open_table_with("t", TableMode::CreateNew(&schema))
+            .unwrap();
+        let definition =
+            IndexDefinition::new("by_line", vec![IndexKey::new("tag")]).with_elements(lines());
+        write
+            .create_index(&table, &definition, IndexMode::CreateNew)
+            .unwrap();
+        let doc = json(r#"{"lineas":[{"producto":"a","cantidad":1},{"producto":"b"}]}"#);
+        write
+            .insert_row(
+                &table,
+                &[("id", Value::I64(1)), ("tag", s("Ana")), ("doc", doc)],
+            )
+            .unwrap();
+        write.commit().unwrap();
+        assert_eq!(entries_written(store, "by_line"), 2);
+        let expected = [
+            (vec![s("ana"), s("a"), Value::I64(1)], vec![Value::I64(1)]),
+            (vec![s("ana"), s("b"), Value::Null], vec![Value::I64(1)]),
+        ];
+        for written in [4, 4] {
+            let mut write = store.write().unwrap();
+            let table = write.open_table("t").unwrap();
+            let row = [("id", Value::I64(1)), ("tag", s("ANA"))];
+            assert!(write.update_row(&table, &row).unwrap());
+            assert_eq!(entries(&write, &table, "by_line"), expected);
+            write.commit().unwrap();
+            assert_eq!(entries_written(store, "by_line"), written);
+        }
+    });
+}
+
+/// R4 of the RDD review of T2 (TJ16, P13): the entries of a row are reserved in the transaction's fallible way, the
+/// list of its elements' entries included, so memory the system does not give fails the write with out of memory,
+/// which leaves the index as it was and the transaction unable to commit (T11), instead of ending the process.
+#[test]
+fn ac_tj9_memory_for_the_entries_of_a_row_fails_with_out_of_memory() {
+    use krummi_pager::testing::{self, Action, Op};
+    let elements: Vec<String> = (0..100).map(|i| format!(r#"{{"cantidad":{i}}}"#)).collect();
+    let doc = format!(r#"{{"lineas":[{}]}}"#, elements.join(","));
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        let table = create_table(&mut write);
+        write
+            .create_index(&table, &by_line(), IndexMode::CreateNew)
+            .unwrap();
+        write.commit().unwrap();
+        let row = [("id", Value::I64(1)), ("doc", json(&doc))];
+        let stored = |store: &Store| {
+            let read = store.read().unwrap();
+            let table = read.open_table("t").unwrap();
+            read.stored_index_entries(&table, "by_line")
+                .unwrap()
+                .unwrap()
+                .len()
+        };
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        testing::reset();
+        write.insert_row(&table, &row).unwrap();
+        let reservations = testing::count(Op::Alloc);
+        testing::reset();
+        assert_eq!(entries(&write, &table, "by_line").len(), 100);
+        drop(write);
+        let mut requested = Vec::new();
+        for nth in 0..reservations {
+            let mut write = store.write().unwrap();
+            let table = write.open_table("t").unwrap();
+            testing::reset();
+            testing::inject(
+                Op::Alloc,
+                nth,
+                Action::Fail(std::io::ErrorKind::OutOfMemory),
+            );
+            let written = write.insert_row(&table, &row);
+            testing::reset();
+            let Err(error) = written else {
+                continue;
+            };
+            let Error::OutOfMemory { requested: bytes } = error else {
+                panic!("{nth}: {error}");
+            };
+            requested.push(bytes);
+            assert_eq!(
+                write.commit().unwrap_err().kind(),
+                ErrorKind::OutOfMemory,
+                "{nth}: T11"
+            );
+            assert_eq!(stored(store), 0, "{nth}");
+        }
+        // The list of the row's entries, as it doubles from 64 to 128 of them.
+        let parts = 64 * std::mem::size_of::<Vec<u8>>() as u64;
+        assert!(requested.contains(&parts), "{requested:?}");
     });
 }
 
