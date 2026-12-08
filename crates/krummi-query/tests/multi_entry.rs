@@ -59,16 +59,7 @@ fn store() -> Store {
     let o = write
         .open_table_with("o", TableMode::CreateNew(&schema))
         .unwrap();
-    let lines = IndexDefinition::new("by_line", Vec::new())
-        .with_elements(IndexElements::new(
-            "doc",
-            vec![name("lines")],
-            vec![
-                ElementKey::new(vec![name("p")], JsonRead::String(Collation::Ci)),
-                ElementKey::new(vec![name("c")], JsonRead::I64),
-            ],
-        ))
-        .with_included(&["n"]);
+    let lines = by_line_index();
     let regions = IndexDefinition::new("by_region", vec![IndexKey::new("region")]).with_elements(
         IndexElements::new(
             "doc",
@@ -97,6 +88,20 @@ fn store() -> Store {
     }
     write.commit().unwrap();
     store
+}
+
+/// The multi-entry index `by_line` of [`store`].
+fn by_line_index() -> IndexDefinition {
+    IndexDefinition::new("by_line", Vec::new())
+        .with_elements(IndexElements::new(
+            "doc",
+            vec![name("lines")],
+            vec![
+                ElementKey::new(vec![name("p")], JsonRead::String(Collation::Ci)),
+                ElementKey::new(vec![name("c")], JsonRead::I64),
+            ],
+        ))
+        .with_included(&["n"])
 }
 
 /// A `plan/1.1` over `o` that pins `columns` and `indexes`, with `params` and `root`.
@@ -1067,4 +1072,140 @@ fn ac_tj19_rewrite_keeps_the_version_of_an_explanation_whose_plan_reads_a_multi_
     );
     // `rewrite` has no catalog: the plan keeps its declared version, and so the explanation.
     assert_eq!(krummi_query::rewrite(&explained).unwrap(), explained);
+}
+
+/// AC-CS4 with a multi-entry index that a plan uses (CS5, the table of invalidation): a query plans again when the index
+/// is dropped and when it is created again, and its next explanation shows it; a plan that reads it fails with
+/// different schema once it is dropped, and also once it is created again; a plan that does not read it runs while an
+/// index is created. The table is emptied first, so that every path reads nothing and the explanation without values
+/// takes the multi-entry index, as `ac_tj10_the_plan_of_an_any_through_a_multi_entry_index_is_a_plan_1_1` shows.
+#[test]
+fn ac_cs4_a_multi_entry_index_dropped_and_created_again_plans_the_query_again_and_fails_its_plan() {
+    let store = store();
+    let mut write = store.write().unwrap();
+    let o = write.open_table("o").unwrap();
+    for id in 0..DOCS.len() as i64 {
+        write.delete_row(&o, &[Value::I64(id)]).unwrap();
+    }
+    write.commit().unwrap();
+    let doc = query(STRING, &quantifier("any", &p("eq", "ci", 0)));
+    let args = r#"["C"]"#;
+    let (statement, values) = prepared(&store, &doc, args);
+    let reads_by_line = |store: &Store| {
+        let read = store.read().unwrap();
+        let considered = statement.considered(&read, &values).unwrap();
+        let explained = krummi_query::explain(&read, &statement, Explain::WithoutValues).unwrap();
+        (
+            considered.iter().any(|c| c.description.contains("by_line")),
+            explained.contains(r#""index":"by_line""#),
+        )
+    };
+    let rows_of = |store: &Store| {
+        let read = store.read().unwrap();
+        let mut cursor = statement
+            .execute(&read, &values, &ExecuteOptions::default())
+            .unwrap();
+        let mut ids: Vec<i64> = rows(&mut cursor).iter().map(|r| as_i64(&r[0])).collect();
+        ids.sort_unstable();
+        ids
+    };
+    // The planner reads `by_line` for this `any` (AC-TJ10): its explanation shows it.
+    assert_eq!(reads_by_line(&store), (true, true));
+    let by_index = execution(
+        &by_line(&store, STRING, r#"[{"eq":[{"param":0}]}]"#, "forward"),
+        args,
+    );
+    let by_region = execution(
+        &plan(
+            &store,
+            &["doc", "id", "region"],
+            &["by_region"],
+            "",
+            &ix("by_region", "[{}]", "forward", r#"["id"]"#),
+        ),
+        "[]",
+    );
+    let fails = |store: &Store, doc: &str| {
+        let read = store.read().unwrap();
+        let error = krummi_query::execute(&read, doc, &ExecuteOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("{doc} ran"));
+        assert_eq!(error.kind(), ErrorKind::DifferentSchema, "{error}");
+    };
+    let change = |drop: bool| {
+        let mut write = store.write().unwrap();
+        let o = write.open_table("o").unwrap();
+        if drop {
+            write.drop_index(&o, "by_line").unwrap();
+        } else {
+            write
+                .create_index(&o, &by_line_index(), IndexMode::CreateNew)
+                .unwrap();
+        }
+        write.commit().unwrap();
+    };
+    let before = rows_of(&store);
+    assert!(before.is_empty());
+    change(true);
+    assert_eq!(reads_by_line(&store), (false, false));
+    assert_eq!(rows_of(&store), before);
+    fails(&store, &by_index);
+    // A plan that does not read the index runs while one is created; the query plans again with it.
+    assert!(ids(&store, &by_region).is_empty());
+    change(false);
+    assert!(ids(&store, &by_region).is_empty());
+    assert_eq!(reads_by_line(&store), (true, true));
+    assert_eq!(rows_of(&store), before);
+    fails(&store, &by_index);
+}
+
+/// AC-CS14's comparison with a multi-entry index (PE16, TJ14): the plan that reads it for an `any` and keeps its
+/// `filter` is admissible; without its `filter` it gives every row with an entry in the interval, once per entry, and
+/// is not admissible; and with the test hook that alters the reference, the engine is at fault.
+#[test]
+fn ac_cs14_a_plan_through_a_multi_entry_index_compares_admissible_only_with_its_filter() {
+    let store = store();
+    let any = quantifier("any", &p("eq", "ci", 0));
+    let doc = query(STRING, &any);
+    // The plan the planner writes for it (`ac_tj10_the_plan_of_an_any_through_a_multi_entry_index_is_a_plan_1_1`).
+    let through_index = plan(
+        &store,
+        &["doc", "id", "n"],
+        &["by_line"],
+        STRING,
+        &format!(
+            r#"{{"op":"project","columns":["id"],"input":{{"op":"filter","predicate":{any},"input":{{"op":"key_lookup","table":"o","cols":["doc","id"],"input":{{"op":"key_union","inputs":[{}]}}}}}}}}"#,
+            ix(
+                "by_line",
+                r#"[{"eq":[{"param":0}]}]"#,
+                "forward",
+                r#"["id"]"#
+            )
+        ),
+    );
+    let reference = execution(&doc, r#"["A"]"#);
+    let candidate = execution(&through_index, r#"["A"]"#);
+    let read = store.read().unwrap();
+    let options = ExecuteOptions::default();
+    let verdict = |candidate: &str| {
+        let compared = krummi_query::compare(&read, candidate, &reference, &options).unwrap();
+        support::member(&compared, "verdict").unwrap().to_owned()
+    };
+    assert_eq!(verdict(&candidate), r#""admissible""#);
+    // Without its filter, the plan gives a row for each entry of `a`, in the order of `c`: row 7 twice.
+    let unfiltered = execution(
+        &by_line(&store, STRING, r#"[{"eq":[{"param":0}]}]"#, "forward"),
+        r#"["A"]"#,
+    );
+    assert_eq!(ids(&store, &unfiltered), [3, 0, 7, 7, 1]);
+    assert_eq!(verdict(&unfiltered), r#""not_admissible""#);
+    let altered = krummi_query::with_altered_reference(|| {
+        krummi_query::compare(&read, &candidate, &reference, &options)
+    })
+    .unwrap();
+    assert_eq!(
+        support::member(&altered, "verdict"),
+        Some(r#""engine_defect""#),
+        "{altered}"
+    );
 }
