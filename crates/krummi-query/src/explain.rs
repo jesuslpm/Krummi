@@ -19,6 +19,8 @@ use crate::write;
 /// (none without values) and its diagnostics.
 pub(crate) struct ExplainDoc {
     pub plan: Plan,
+    /// The `krummi` its plan declares, when it was read from a document; empty for an explanation of a statement.
+    pub declared_plan: String,
     pub query: Option<Query>,
     pub args: Option<Vec<String>>,
     pub search_truncated: bool,
@@ -74,6 +76,7 @@ impl ExplainDoc {
         let d = explanation.diagnostics;
         ExplainDoc {
             plan: explanation.plan,
+            declared_plan: String::new(),
             query: explanation.query,
             args,
             search_truncated: d.search_truncated,

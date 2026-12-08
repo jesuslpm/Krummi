@@ -404,6 +404,8 @@ impl Builder<'_> {
                 let mut layout: Vec<usize> = Vec::with_capacity(columns.len());
                 for (at, _) in &columns {
                     let at = match at.checked_sub(self.columns.len()) {
+                        // A property of a multi-entry index reads no column: it keeps its own position, as binding
+                        // lays it out.
                         Some(number) => self.extractions[number].col.unwrap_or(*at),
                         None => *at,
                     };

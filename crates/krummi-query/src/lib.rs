@@ -130,12 +130,11 @@ fn prepare_plan(
     prefix: &str,
     limits: &PrepareLimits,
 ) -> Result<Statement> {
-    const CONSTRUCT: &str = version::MULTI_ENTRY_INDEX;
     let statement = Statement::prepare_plan(tx, plan, prefix, limits)?;
-    let admitted =
-        version::check(found, Kind::Plan).is_ok_and(|v| version::has(Kind::Plan, v, CONSTRUCT));
+    let admitted = version::check(found, Kind::Plan)
+        .is_ok_and(|v| version::has(Kind::Plan, v, version::MULTI_ENTRY_INDEX));
     if statement.plan().is_some_and(|p| p.multi_entry) && !admitted {
-        let expected = version::written(Kind::Plan, version::added(CONSTRUCT));
+        let expected = version::written(Kind::Plan, version::added(version::MULTI_ENTRY_INDEX));
         return Err(QueryError::document(
             DocumentCode::UnsupportedVersion,
             format!("{prefix}/krummi"),
@@ -513,13 +512,7 @@ pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
         Some("execution") => {}
         Some("explain") => {
             let doc = read_explanation(&node, &budgets)?;
-            let Json::Object(members) = &node.value else {
-                unreachable!("an explanation that was read is an object")
-            };
-            let declared = (members.iter().find(|(n, _)| n == "plan"))
-                .and_then(|(_, plan)| krummi_member(plan))
-                .unwrap_or_default();
-            let release = write::rewrite_release(&doc.plan, declared);
+            let release = write::rewrite_release(&doc.plan, &doc.declared_plan);
             return Ok(explain::document_at(&doc, release));
         }
         Some("plan") => {

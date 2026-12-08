@@ -999,12 +999,14 @@ fn ac_tj11_a_sort_and_a_filter_over_a_multi_entry_index_scan_give_its_rows_also_
     for (doc, want) in [(&per_entry, &want), (&once, &distinct)] {
         let mut cursor = krummi_query::execute(&read, doc, &ExecuteOptions::default()).unwrap();
         assert_eq!(&padded_ids(&rows(&mut cursor)), want, "{doc}");
-        // Past its memory budget the sort spills, and gives the same rows.
+        // Past its memory budget the sort spills, and gives the same rows: this execution adds its own files to the
+        // sort folder, whatever an earlier one left there.
+        let files = || std::fs::read_dir(tmp.path().join("krummi.sort")).map_or(0, |d| d.count());
+        let before = files();
         let mut cursor = krummi_query::execute(&read, doc, &small).unwrap();
         let first = (cursor.next().unwrap())
             .map(|r| r.values().into_iter().map(Value::into_owned).collect());
-        let spilled = std::fs::read_dir(tmp.path().join("krummi.sort")).map(|d| d.count());
-        assert!(spilled.is_ok_and(|files| files > 0), "{doc}");
+        assert!(files() > before, "{doc}");
         let mut got = vec![first.expect("a row")];
         got.extend(rows(&mut cursor));
         assert_eq!(&padded_ids(&got), want, "{doc}");

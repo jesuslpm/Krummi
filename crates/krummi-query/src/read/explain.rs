@@ -111,9 +111,13 @@ impl Reader<'_> {
             None => None,
         };
         let plan = plan?;
+        let declared_plan = (top.get("plan").and_then(crate::krummi_member))
+            .unwrap_or_default()
+            .to_owned();
         kind_ok.then_some((
             ExplainDoc {
                 plan,
+                declared_plan,
                 query,
                 args: None,
                 search_truncated: truncated,
