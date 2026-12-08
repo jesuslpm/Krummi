@@ -158,6 +158,7 @@ fn pattern(p: &str, text: &str) -> bool {
         "^(0|[1-9][0-9]*)$" => digits(text),
         // A document of its kind from version 1.1 on: an execution, which may have a plan; an explanation, which may
         // hold a plan and a query of 17.3; a store, which may have a multi-entry index (TJ19).
+        // It assumes every pattern ending in FROM_1_1 is `^` and a plain kind name before it, with no alternation.
         _ if p.ends_with(FROM_1_1) => {
             let kind = &p[1..p.len() - FROM_1_1.len()];
             (text.strip_prefix(kind))

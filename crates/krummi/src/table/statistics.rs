@@ -284,8 +284,10 @@ impl EntryGathers {
         };
         let mut first = Gather::of(element);
         let mut combinations: Vec<Gather> = (2..=key.len()).map(|_| Gather::of(element)).collect();
-        let counts = (self.entries.seen(), self.entries.kept.len() as u64);
-        for entry in self.entries.into_kept() {
+        let seen = self.entries.seen();
+        let kept = self.entries.into_kept();
+        let counts = (seen, kept.len() as u64);
+        for entry in kept {
             let mut rest = &entry[..];
             for (at, column) in key.iter().enumerate() {
                 let Some(value) = column.decode(&mut rest) else {

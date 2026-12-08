@@ -330,6 +330,14 @@ const EXACT_ORDER: [Ty; 7] = [
     Ty::Date,
 ];
 
+/// The reads a `min` or `max` of a JSON extraction is generated with: the numeric and date ones of [`EXACT_ORDER`],
+/// without `bool` and text.
+const MIN_MAX_READS: [Ty; 5] = [Ty::I64, Ty::U64, Ty::F64, Ty::Decimal, Ty::Date];
+
+/// The prefix of the names of the generated multi-entry indexes, `mx{at}` ([`multi_entry`]), which the coverage
+/// counters look for in the planner's descriptions and in the explained plans.
+const MULTI_ENTRY_PREFIX: &str = "mx";
+
 fn collation_name(collation: Collation) -> &'static str {
     match collation {
         Collation::Binary => "binary",
@@ -485,7 +493,7 @@ fn multi_entry(
     if rng.chance(30) {
         keys[0] = keys[0].clone().nulls_last();
     }
-    let definition = IndexDefinition::new(format!("mx{at}"), ordinary)
+    let definition = IndexDefinition::new(format!("{MULTI_ENTRY_PREFIX}{at}"), ordinary)
         .with_elements(IndexElements::new(column, path, keys));
     if rng.chance(30) {
         (definition.with_included(&[column]), bounded)
@@ -1015,7 +1023,7 @@ fn generate(rng: &mut Rng, table: &TableSpec, constructs: Constructs) -> Generat
                 let reads: &[Ty] = match f {
                     "count" if b.rng.chance(30) => &[],
                     "count" => &READS,
-                    "min" | "max" => &EXACT_ORDER[2..],
+                    "min" | "max" => &MIN_MAX_READS,
                     _ => &[Ty::I64, Ty::F64, Ty::Decimal],
                 };
                 let item = b.item(col, reads);
@@ -1264,7 +1272,10 @@ fn compare(
         {
             reached.chosen_keyed += 1;
         }
-        let multi_entry = |c: &&krummi::query::Considered| c.description.contains("index mx");
+        let multi_entry = |c: &&krummi::query::Considered| {
+            c.description
+                .contains(&format!("index {MULTI_ENTRY_PREFIX}"))
+        };
         if considered.iter().any(|c| multi_entry(&c)) {
             reached.multi_entry_considered += 1;
         }
@@ -1401,7 +1412,7 @@ fn explanations(constructs: Constructs) -> Explained {
             if plan.contains(r#""prefix":{"param""#) || plan.contains(r#""like_prefix":{"param""#) {
                 reached.text_ranges += 1;
             }
-            if plan.contains(r#""index":"mx"#) {
+            if plan.contains(&format!(r#""index":"{MULTI_ENTRY_PREFIX}"#)) {
                 reached.multi_entry += 1;
             }
             let prepared = krummi_query::prepare(tx, plan).unwrap();

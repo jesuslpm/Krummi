@@ -482,12 +482,12 @@ fn ac_cs3_mutated_documents_never_panic_and_fail_with_their_classes() {
     assert!(ran > CASES / 100, "{ran}");
 }
 
-/// The `execution` document of version `krummi` of the plan of each query's explanation with its values, the queries
+/// The `execution` document of version `execution_version` of the plan of each query's explanation with its values, the queries
 /// given with their `args`: the plans Krummi writes.
 fn explained_plans<'q>(
     store: &Store,
     queries: impl IntoIterator<Item = (&'q str, &'q str)>,
-    krummi: &str,
+    execution_version: &str,
 ) -> Vec<String> {
     let read = store.read().unwrap();
     queries
@@ -500,7 +500,7 @@ fn explained_plans<'q>(
                 krummi_query::explain(&read, &statement, Explain::WithValues(&args)).unwrap();
             let explained: Json = serde_json::from_str(&explained).unwrap();
             let mut execution = serde_json::json!({
-                "krummi": krummi,
+                "krummi": execution_version,
                 "statement": explained["plan"],
                 "args": explained["args"],
             });

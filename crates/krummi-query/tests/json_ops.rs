@@ -968,8 +968,8 @@ fn ac_cs14_a_query_of_extractions_validates_as_its_explanation_and_runs_bounded(
         r#"["id",{"col":"doc","path":["arr"],"as":"arr"},{"col":"doc","path":["s"],"read":{"type":"string","collation":"ci"},"as":"s"}]"#,
     );
     let validated = krummi_query::validate(&read, &doc).unwrap();
-    // The arguments of the `or` sorted by their operation: `is_null` before `exists` (TJ12) on another path, `s` before
-    // `z`.
+    // The arguments of the `or` sorted by their operand first (TJ12): the path `["s"]` before `["z"]`, so the `exists`
+    // precedes the `is_null`, whose operation would come first on the same operand.
     assert!(
         validated.contains(r#"{"op":"or","args":[{"op":"exists","col":"doc","path":["s"]},{"op":"is_null","col":"doc","path":["z"]}]}"#),
         "{validated}"
