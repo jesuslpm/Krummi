@@ -22,15 +22,21 @@ use crate::version::{self, Kind};
 fn operand_release(o: &Operand) -> usize {
     let path = match o.elem {
         true => version::added("elem"),
-        false => o.path.as_ref().map_or(0, |_| version::added("path")),
+        false => o
+            .path
+            .as_ref()
+            .map_or(version::FIRST, |_| version::added("path")),
     };
-    let read = o.read.as_ref().map_or(0, |_| version::added("read"));
+    let read = o
+        .read
+        .as_ref()
+        .map_or(version::FIRST, |_| version::added("read"));
     path.max(read)
 }
 
 /// The release whose versions have every construct of `e` (TJ19).
 fn expr_release(e: &Expr) -> usize {
-    let own = version::added(e.op()).max(e.operand().map_or(0, operand_release));
+    let own = version::added(e.op()).max(e.operand().map_or(version::FIRST, operand_release));
     match e {
         Expr::And { args, .. } | Expr::Or { args, .. } => {
             args.iter().map(expr_release).fold(own, usize::max)
@@ -46,19 +52,19 @@ fn expr_release(e: &Expr) -> usize {
 fn columns_release(columns: &[Projected]) -> usize {
     (columns.iter())
         .map(|p| operand_release(&p.col))
-        .fold(0, usize::max)
+        .fold(version::FIRST, usize::max)
 }
 
 fn keys_release(keys: &[SortKey]) -> usize {
     (keys.iter())
         .map(|k| operand_release(&k.col))
-        .fold(0, usize::max)
+        .fold(version::FIRST, usize::max)
 }
 
 fn aggregates_release(list: &[Aggregate]) -> usize {
     (list.iter().filter_map(|a| a.col.as_ref()))
         .map(operand_release)
-        .fold(0, usize::max)
+        .fold(version::FIRST, usize::max)
 }
 
 /// The release of declarations: the first with `json` parameters when one is.
@@ -69,17 +75,18 @@ fn params_release(params: &[Param]) -> usize {
     if params.iter().any(json) {
         version::added("json")
     } else {
-        0
+        version::FIRST
     }
 }
 
 /// The release whose versions have every construct of `query`: Krummi writes it with that release's version.
 pub(crate) fn query_release(query: &Query) -> usize {
-    let filter = (query.chain.filter.as_ref()).map_or(0, |f| expr_release(&f.predicate));
+    let filter =
+        (query.chain.filter.as_ref()).map_or(version::FIRST, |f| expr_release(&f.predicate));
     let output = match &query.chain.output {
         Output::Rows { sort, project, .. } => {
-            let keys = sort.as_deref().map_or(0, keys_release);
-            keys.max(project.as_deref().map_or(0, columns_release))
+            let keys = sort.as_deref().map_or(version::FIRST, keys_release);
+            keys.max(project.as_deref().map_or(version::FIRST, columns_release))
         }
         Output::Aggregate(list) => aggregates_release(list),
     };
@@ -96,23 +103,24 @@ pub(crate) fn plan_release(plan: &Plan) -> usize {
             Op::Aggregate { aggregates, .. } => aggregates_release(aggregates),
             Op::TableScan(scan) | Op::IndexScan(scan) => (scan.ranges.iter())
                 .map(|r| {
-                    let member =
-                        |p: &Option<_>, name| p.as_ref().map_or(0, |_| version::added(name));
+                    let member = |p: &Option<_>, name| {
+                        p.as_ref().map_or(version::FIRST, |_| version::added(name))
+                    };
                     member(&r.prefix, "prefix").max(member(&r.like_prefix, "like_prefix"))
                 })
                 .max()
-                .unwrap_or(0),
+                .unwrap_or(version::FIRST),
             Op::KeyUnion { inputs } if inputs.len() == 1 => {
                 version::added("key_union of one input")
             }
-            _ => 0,
+            _ => version::FIRST,
         };
         o.op.inputs().iter().map(operator).fold(own, usize::max)
     }
     let multi_entry = if plan.multi_entry {
         version::added(version::MULTI_ENTRY_INDEX)
     } else {
-        0
+        version::FIRST
     };
     (operator(&plan.root).max(params_release(&plan.params))).max(multi_entry)
 }

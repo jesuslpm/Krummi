@@ -9,8 +9,8 @@ use krummi::table::json::{JsonRead, JsonStep};
 use krummi::table::value::UuidOrder;
 use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
-    Collation, Column, ElementKey, IndexDefinition, IndexElements, IndexKey, IndexMode, Schema,
-    Store, StoreOptions, TableMode, VectorIndexDefinition,
+    Collation, Column, Detail, DocumentCode, ElementKey, IndexDefinition, IndexElements, IndexKey,
+    IndexMode, Schema, Store, StoreOptions, TableMode, VectorIndexDefinition,
 };
 use krummi_query::{DocumentKind, ExecuteOptions, json_schema};
 use support::{rows, s, schema::valid};
@@ -197,9 +197,14 @@ fn ac_cu14_the_description_of_the_store_has_the_members_and_order_of_cu20() {
     let table = write
         .open_table_with("b", TableMode::CreateNew(&schema))
         .unwrap();
+    // Two keys of different order, so that the bytes pin each key's members and the keys' order (TJ19 shares the writer
+    // of a key's order with the keys of the multi-entry indexes).
     let ix = IndexDefinition::new(
         "ix_name",
-        vec![IndexKey::new("name").descending().nulls_last()],
+        vec![
+            IndexKey::new("name").descending().nulls_last(),
+            IndexKey::new("amount"),
+        ],
     )
     .with_included(&["flag"]);
     write
@@ -235,7 +240,7 @@ fn ac_cu14_the_description_of_the_store_has_the_members_and_order_of_cu20() {
             r#"{{"name":"ref","id":"{}","type":{{"type":"uuid","order":"sql_server"}},"nullable":true}},"#,
             r#"{{"name":"v","id":"{}","type":{{"type":"vector","element":"f32","dim":4,"cosine":true}},"nullable":true}},"#,
             r#"{{"name":"doc","id":"{}","type":{{"type":"json"}},"nullable":true}}],"#,
-            r#""primary_key":["id"],"indexes":[{{"name":"ix_name","id":"{}","unique":false,"keys":[{{"col":"name","desc":true,"nulls":"last"}}],"include":["flag"]}}],"#,
+            r#""primary_key":["id"],"indexes":[{{"name":"ix_name","id":"{}","unique":false,"keys":[{{"col":"name","desc":true,"nulls":"last"}},{{"col":"amount","desc":false,"nulls":"first"}}],"include":["flag"]}}],"#,
             r#""vector_indexes":[{{"name":"vx","id":"{}","col":"v"}}]}}]}}"#
         ),
         id(ta.table_id()),
@@ -363,6 +368,86 @@ fn ac_tj14_a_multi_entry_index_is_described_in_store_1_1() {
             !valid(&schema, &serde_json::from_str(&broken).unwrap()),
             "{broken}"
         );
+    }
+}
+
+/// TJ19 on the JSON Schemas (`schema.rs`): each describes the current version of its kind, and ties to a version only
+/// what a document holds and a store's multi-entry indexes. An `explain/1` holds a plan and a query of 17.2, so one
+/// that holds a `plan/1.1` or a `query/1.1` fails its schema; only a `store/1.1` or later has an index with `elements`.
+/// Neither the constructs of a version, such as a `prefix` in a `query/1`, nor a later minor version are in the
+/// schemas: the reader rejects them.
+#[test]
+fn tj19_the_schemas_tie_to_a_version_what_a_document_holds_and_the_multi_entry_indexes() {
+    let schema = |kind| -> serde_json::Value { serde_json::from_str(&json_schema(kind)).unwrap() };
+    let value = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+    let store = store();
+    let read = store.read().unwrap();
+    let query = r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"}],"root":{"op":"filter","predicate":{"op":"eq","col":"a","value":{"param":0}},"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, query).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    assert!(
+        explained.starts_with(r#"{"krummi":"explain/1","#),
+        "{explained}"
+    );
+    let explain = schema(DocumentKind::Explain);
+    assert!(valid(&explain, &value(&explained)), "{explained}");
+    let later = |doc: &str, kind: &str| {
+        let from = format!(r#""krummi":"{kind}/1""#);
+        assert_eq!(doc.matches(&from).count(), 1, "{doc}");
+        doc.replace(&from, &format!(r#""krummi":"{kind}/1.1""#))
+    };
+    for held in ["plan", "query"] {
+        let holding = later(&explained, held);
+        assert!(!valid(&explain, &value(&holding)), "{holding}");
+        let newer = later(&holding, "explain");
+        assert!(valid(&explain, &value(&newer)), "{newer}");
+    }
+    // A construct of 17.3 in a `query/1` passes the schema; the reader rejects it.
+    let prefix = r#"{"krummi":"query/1","table":"t","params":[{"type":"string"}],"root":{"op":"filter","predicate":{"op":"prefix","col":"c","value":{"param":0}},"input":{"op":"scan"}}}"#;
+    assert!(valid(&schema(DocumentKind::Query), &value(prefix)));
+    // A store: `elements` only from `store/1.1` on, and any later minor version.
+    let stores = schema(DocumentKind::Store);
+    let elements = r#"{"krummi":"store/1.1","tables":[{"name":"t","id":"0000000000000001","schema_version":1,"schema_state":"0000000000000002","index_state":"0000000000000003","columns":[{"name":"doc","id":"0000000000000004","type":{"type":"json"},"nullable":true}],"primary_key":["doc"],"indexes":[{"name":"m","id":"0000000000000005","unique":false,"keys":[],"elements":{"col":"doc","path":[],"keys":[{"elem":[],"read":{"type":"i64"},"desc":false,"nulls":"first"}]},"include":[]}],"vector_indexes":[]}]}"#;
+    assert!(valid(&stores, &value(elements)));
+    let first = elements.replace("store/1.1", "store/1");
+    assert!(!valid(&stores, &value(&first)), "{first}");
+    let other = elements.replace("store/1.1", "store/1.7");
+    assert!(valid(&stores, &value(&other)), "{other}");
+}
+
+/// TJ19 on the description of the store (`version.rs` registers its kind): `rewrite` and `validate` still do not take a
+/// `store` document, of any version, and fail with `unsupported_version` at `/krummi`, naming the kinds they take.
+#[test]
+fn tj19_rewrite_and_validate_do_not_take_a_store_document() {
+    let store = store();
+    let read = store.read().unwrap();
+    for version in ["store/1", "store/1.1"] {
+        let doc = format!(r#"{{"krummi":"{version}","tables":[]}}"#);
+        for (call, error, expected) in [
+            (
+                "rewrite",
+                krummi_query::rewrite(&doc).unwrap_err(),
+                "query/1.1 at most or plan/1.1 at most or execution/1.2 at most or explain/1.1 at most",
+            ),
+            (
+                "validate",
+                krummi_query::validate(&read, &doc).unwrap_err(),
+                "query/1.1 at most or plan/1.1 at most",
+            ),
+        ] {
+            let q = error.query().unwrap();
+            assert_eq!(
+                q.code,
+                Some(DocumentCode::UnsupportedVersion),
+                "{call} {version}"
+            );
+            assert_eq!(q.path.as_deref(), Some("/krummi"), "{call} {version}");
+            assert_eq!(q.expected, Some(Detail::text(expected)), "{call} {version}");
+            assert_eq!(q.found, Some(Detail::text(version)), "{call} {version}");
+            let message = format!("this call does not take {version} documents");
+            assert!(error.to_string().contains(&message), "{call}: {error}");
+        }
     }
 }
 

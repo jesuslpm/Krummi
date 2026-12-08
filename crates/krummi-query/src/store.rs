@@ -81,14 +81,14 @@ pub(crate) fn path(steps: &[JsonStep]) -> String {
 }
 
 /// The `elements` member of a multi-entry index in `store/1.1` (TJ19), every member always written.
-fn elements(out: &mut String, elements: &SchemaElements) {
+fn elements(out: &mut String, multi_entry: &SchemaElements) {
     let _ = write!(
         out,
         r#","elements":{{"col":{},"path":{},"keys":["#,
-        string(&elements.name),
-        path(&elements.path)
+        string(&multi_entry.name),
+        path(&multi_entry.path)
     );
-    for (j, k) in elements.keys.iter().enumerate() {
+    for (j, k) in multi_entry.keys.iter().enumerate() {
         if j > 0 {
             out.push(',');
         }
@@ -198,7 +198,7 @@ pub fn describe_store(tx: &dyn QueryTx) -> Result<String> {
     let release = if multi_entry {
         version::added("elements")
     } else {
-        0
+        version::FIRST
     };
     let mut out = format!(
         r#"{{"krummi":{},"tables":["#,

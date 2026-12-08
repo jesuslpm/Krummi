@@ -78,6 +78,9 @@ const RELEASES: [Release; 3] = [
     ],
 ];
 
+/// The first release, 17.1: that of every construct not in [`ADDED`], and of the documents without one.
+pub(crate) const FIRST: usize = 0;
+
 /// The release of 17.3, the text and JSON conditions.
 const TEXT_JSON: usize = 2;
 
@@ -123,15 +126,15 @@ fn in_release(kind: Kind, release: usize) -> Version {
 pub(crate) fn release_of(kind: Kind, version: Version) -> usize {
     (RELEASES.iter())
         .rposition(|r| r[kind.index()].is_some_and(|v| v <= version))
-        .unwrap_or(0)
+        .unwrap_or(FIRST)
 }
 
-/// The release that added `construct`: 0 for every construct of the first release of its kind.
+/// The release that added `construct`: [`FIRST`] for every construct of the first release of its kind.
 pub(crate) fn added(construct: &str) -> usize {
     ADDED
         .iter()
         .find(|(c, _)| *c == construct)
-        .map_or(0, |(_, release)| *release)
+        .map_or(FIRST, |(_, release)| *release)
 }
 
 /// Whether a document of `kind` and `version` may have `construct`.

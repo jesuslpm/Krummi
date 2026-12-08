@@ -1,8 +1,14 @@
 //! The JSON Schemas of the kinds of documents (CU20 of the single-table queries PRD; U6 of design document 11; PE17;
 //! TJ19 of the text and JSON conditions PRD), each of its current version: `query/1.1`, `plan/1.1`, `execution/1.2`,
 //! `explain/1.1`, `store/1.1`, `result/1` and `comparison/1`, draft 2020-12, for generators and documentation. A document
-//! of an earlier version is valid against the schema of its kind too, but for the constructs its version lacks. They describe the grammar and the members; Krummi's validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
-//! not in them. They are not distributed as files.
+//! of an earlier version is valid against the schema of its kind too. They describe the grammar and the members; Krummi's
+//! validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading
+//! order are not in them. Nor are most rules of versions: a schema takes any `1.N`, a later one too, which the reader
+//! rejects, and takes the constructs of the current version in a document of an earlier one, such as a `prefix` in a
+//! `query/1`, which the reader also rejects (TJ19). It ties to a version only what a document holds and a store's
+//! multi-entry indexes: an `execution/1` holds a query of 17.1, an `execution/1.1` a query or a plan of 17.1 and 17.2,
+//! an `explain/1` a plan and a query of 17.2, and only a `store/1.1` or later has an index with `elements`. They are not
+//! distributed as files.
 
 /// The kinds that have a JSON Schema. `Execution` describes `execution/1.2`, whose statement is a query or a plan; a
 /// document of `execution/1` is valid against it too, with a query of 17.1, and one of `execution/1.1` with a query or
@@ -326,6 +332,9 @@ pub fn json_schema(kind: DocumentKind) -> String {
     "diagnostics": {{"$ref": "#/$defs/diagnostics"}}
   }},
   "required": ["krummi", "plan", "diagnostics"], "additionalProperties": false,
+  "anyOf": [{{"properties": {{"krummi": {{"pattern": "^explain/1\\.[1-9][0-9]*$"}}}}}},
+    {{"properties": {{"plan": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}},
+      "query": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}}}}}}],
   "$defs": {{{EXPLAIN_DEFS}, {defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Query => format!(
@@ -358,6 +367,8 @@ pub fn json_schema(kind: DocumentKind) -> String {
     "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}}
   },
   "required": ["krummi", "tables"], "additionalProperties": false,
+  "anyOf": [{"properties": {"krummi": {"pattern": "^store/1\\.[1-9][0-9]*$"}}},
+    {"properties": {"tables": {"items": {"properties": {"indexes": {"items": {"not": {"required": ["elements"]}}}}}}}}],
   "$defs": {
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     @COLUMN_TYPE@

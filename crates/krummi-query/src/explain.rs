@@ -114,7 +114,10 @@ pub(crate) fn document(doc: &ExplainDoc) -> String {
 /// Writes `doc` with its plan at the release `plan_release`, and itself at the lowest release that has its plan's and
 /// its query's (TJ19).
 pub(crate) fn document_at(doc: &ExplainDoc, plan_release: usize) -> String {
-    let query = doc.query.as_ref().map_or(0, write::query_release);
+    let query = doc
+        .query
+        .as_ref()
+        .map_or(version::FIRST, write::query_release);
     let mut out = format!(
         "{{\"krummi\":{},\"plan\":",
         string(&version::written(Kind::Explain, plan_release.max(query)))

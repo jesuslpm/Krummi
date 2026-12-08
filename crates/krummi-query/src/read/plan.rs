@@ -286,7 +286,10 @@ impl Reader<'_> {
         };
         let plan = self.held(holder, |r| r.plan(node, path));
         if let Some(v) = version.filter(|v| *v < EXECUTION_OF_PLANS) {
-            let needed = version::written(Kind::Execution, version::holding(Kind::Plan, 0));
+            let needed = version::written(
+                Kind::Execution,
+                version::holding(Kind::Plan, version::FIRST),
+            );
             // What the reader of that execution's version expects there: a query of its release.
             let query = match version::holds(Kind::Execution, v, Kind::Query) {
                 Some(most) => format!("{} at most", version::text(Kind::Query, most)),
