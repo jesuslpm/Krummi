@@ -898,12 +898,12 @@ impl EntryLayout {
             let places = self.included_places.iter().copied();
             let originals = self.original_places.iter().copied();
             let values: Vec<Value<'v>> = places.chain(originals).map(value).collect();
-            let len = included.encoded_len(&values);
-            if len > MAX_ROW {
-                return Ok(Err(TooLarge::Included(len)));
+            let encoding = included.prepare(&values);
+            if encoding.len() > MAX_ROW {
+                return Ok(Err(TooLarge::Included(encoding.len())));
             }
-            krummi_tree::reserve(tx, &mut entry_value, len)?;
-            included.encode_into(&values, &mut entry_value);
+            krummi_tree::reserve(tx, &mut entry_value, encoding.len())?;
+            included.encode_prepared(&values, &encoding, &mut entry_value);
         }
         Ok(Ok(entry_value))
     }

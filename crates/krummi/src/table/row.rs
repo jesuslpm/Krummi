@@ -14,14 +14,17 @@
 //! Fixed-width primary key columns are not in the row, only in the key; `string` and `bytes` primary key columns
 //! are in both, so that they read without a copy. A null fixed column keeps its slot (zeros); a null variable column
 //! takes no bytes. A JSON value is its stored form v1 (document 13): the header byte [`FORM_TEXT_V1`], then its
-//! normalized text. Reads are zero-copy and O(1) per column, and never panic on bytes that do not fit the layout:
-//! they report [`RowDamaged`].
+//! normalized text; or, with its navigation index D1 (TJ24 of the text and JSON conditions PRD), the header byte
+//! [`FORM_TEXT_V1_INDEXED`], the text's length as a `u32`, the text and the index. A value is written with its index
+//! when it has a container over the index's threshold and the row fits with it, else without (see
+//! [`RowLayout::encoded_len`]). Reads are zero-copy and O(1) per column, and never panic on bytes that do not fit the
+//! layout: they report [`RowDamaged`].
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::convert::Infallible;
 
-use super::json::{FORM_TEXT_V1, Json};
+use super::json::{FORM_TEXT_V1, FORM_TEXT_V1_INDEXED, Json, build_index, stored_parts};
 use super::projection::ReadAs;
 use super::value::{
     ColumnType, Decimal, Value, fits_precision, is_of_type, stored_in_domain, vector_norm,
@@ -299,9 +302,42 @@ impl RowLayout {
     }
 
     /// The stored length of the row of `values` (see [`RowLayout::encode`]), without encoding it: the size that
-    /// [`MAX_ROW`] limits (E18).
+    /// [`MAX_ROW`] limits (E18). It counts the navigation index (D1) of each normalized JSON value that has one and
+    /// that the row fits with, in version order: one that would take the row over [`MAX_ROW`] is not stored (TJ24), so
+    /// a row over it is over it with the texts alone (JS2, JS4).
     pub fn encoded_len(&self, values: &[Value<'_>]) -> usize {
-        let variable = self.variable_len(values);
+        self.prepare(values).len
+    }
+
+    /// The navigation indexes the row of `values` stores, and its stored length with them (see
+    /// [`RowLayout::encoded_len`]), to check its size and then encode it without building them again.
+    pub(crate) fn prepare(&self, values: &[Value<'_>]) -> Encoding {
+        let mut variable = self.variable_len(values);
+        let mut indexes = Vec::new();
+        for (i, value) in values.iter().enumerate() {
+            // Only a normalized text is written: a value given and not normalized is measured as it is.
+            let Some(index) = (match value {
+                Value::Json(json) => json.text().and_then(build_index),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let with = variable + INDEXED_EXTRA + index.len();
+            if self.stored_len(with) <= MAX_ROW {
+                variable = with;
+                indexes.resize_with(values.len(), || None);
+                indexes[i] = Some(index);
+            }
+        }
+        Encoding {
+            len: self.stored_len(variable),
+            variable,
+            indexes,
+        }
+    }
+
+    /// The stored length of a row whose variable section takes `variable` bytes.
+    fn stored_len(&self, variable: usize) -> usize {
         self.offsets_start + self.variables.saturating_sub(1) * offset_width(variable).1 + variable
     }
 
@@ -311,14 +347,20 @@ impl RowLayout {
     /// that does not allow nulls: a slot is never written with another type's bytes, nor a null as zeros.
     pub fn encode(&self, values: &[Value<'_>]) -> Vec<u8> {
         let mut row = Vec::new();
-        self.encode_into(values, &mut row);
+        self.encode_prepared(values, &self.prepare(values), &mut row);
         row
     }
 
-    /// Writes the row of `values` (see [`RowLayout::encode`]) into the empty `row`, which allocates nothing when it
-    /// already has room for [`RowLayout::encoded_len`] bytes: the payload of an index entry's included columns is
-    /// reserved first, so that a refused allocation fails the write instead of the process (IX2, P13).
-    pub(crate) fn encode_into(&self, values: &[Value<'_>], row: &mut Vec<u8>) {
+    /// Writes the row of `values` (see [`RowLayout::encode`]), with the indexes of `encoding`, its
+    /// [`RowLayout::prepare`], into the empty `row`, which allocates nothing when it already has room for its length:
+    /// the payload of an index entry's included columns is reserved first, so that a refused allocation fails the write
+    /// instead of the process (IX2, P13).
+    pub(crate) fn encode_prepared(
+        &self,
+        values: &[Value<'_>],
+        encoding: &Encoding,
+        row: &mut Vec<u8>,
+    ) {
         debug_assert!(row.is_empty(), "the row is written from its start");
         assert_eq!(values.len(), self.columns.len(), "one value per column");
         for (column, value) in self.columns.iter().zip(values) {
@@ -333,7 +375,7 @@ impl RowLayout {
                 ),
             }
         }
-        let variable = self.variable_len(values);
+        let variable = encoding.variable;
         let (code, width) = offset_width(variable);
         let var_start = self.offsets_start + self.variables.saturating_sub(1) * width;
         row.reserve_exact(var_start + variable);
@@ -354,7 +396,10 @@ impl RowLayout {
                     row[offset..offset + width].copy_from_slice(&fixed_bytes(value)[..width]);
                 }
                 Place::Variable(j) => {
-                    end += variable_bytes_len(&self.columns[i].ty, value);
+                    end += variable_bytes_len(&self.columns[i].ty, value)
+                        + encoding
+                            .index(i)
+                            .map_or(0, |index| INDEXED_EXTRA + index.len());
                     if j + 1 < self.variables {
                         let at = self.offsets_start + j * width;
                         row[at..at + width].copy_from_slice(&(end as u32).to_le_bytes()[..width]);
@@ -364,7 +409,7 @@ impl RowLayout {
         }
         for (i, value) in values.iter().enumerate() {
             if let Place::Variable(_) = self.places[i] {
-                write_variable(&self.columns[i].ty, value, row);
+                write_variable(&self.columns[i].ty, value, encoding.index(i), row);
             }
         }
     }
@@ -406,6 +451,29 @@ impl RowLayout {
     }
 }
 
+/// The navigation indexes (D1) of the JSON values of a row and its stored length with them: what
+/// [`RowLayout::prepare`] gives and [`RowLayout::encode_prepared`] writes.
+pub(crate) struct Encoding {
+    len: usize,
+    variable: usize,
+    /// The index of the value of each column that is stored with one; empty when none is.
+    indexes: Vec<Option<Vec<u8>>>,
+}
+
+impl Encoding {
+    /// The row's stored length.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    fn index(&self, i: usize) -> Option<&[u8]> {
+        self.indexes.get(i).and_then(Option::as_deref)
+    }
+}
+
+/// The bytes a navigation index adds to a JSON value besides its own: the text's length.
+const INDEXED_EXTRA: usize = 4;
+
 /// The schema version of a row, which picks its layout.
 pub fn row_version(bytes: &[u8]) -> Result<u16, RowDamaged> {
     match bytes {
@@ -446,7 +514,7 @@ fn variable_bytes_len(ty: &ColumnType, value: &Value<'_>) -> usize {
     }
 }
 
-fn write_variable(ty: &ColumnType, value: &Value<'_>, row: &mut Vec<u8>) {
+fn write_variable(ty: &ColumnType, value: &Value<'_>, index: Option<&[u8]>, row: &mut Vec<u8>) {
     match (ty, value) {
         (_, Value::String(text)) => row.extend_from_slice(text.as_bytes()),
         (_, Value::Bytes(bytes)) => row.extend_from_slice(bytes),
@@ -461,8 +529,19 @@ fn write_variable(ty: &ColumnType, value: &Value<'_>, row: &mut Vec<u8>) {
                 json.is_normalized(),
                 "a JSON document normalized for its column"
             );
-            row.push(FORM_TEXT_V1);
-            row.extend_from_slice(json.as_bytes());
+            match index {
+                None => {
+                    row.push(FORM_TEXT_V1);
+                    row.extend_from_slice(json.as_bytes());
+                }
+                Some(index) => {
+                    let len = u32::try_from(json.as_bytes().len()).expect("a text within a row");
+                    row.push(FORM_TEXT_V1_INDEXED);
+                    row.extend_from_slice(&len.to_le_bytes());
+                    row.extend_from_slice(json.as_bytes());
+                    row.extend_from_slice(index);
+                }
+            }
         }
         (_, Value::Null) => {}
         _ => panic!("a value of another type than its variable column"),
@@ -694,7 +773,7 @@ fn check_stored(ty: &ColumnType, bytes: &[u8]) -> Result<(), RowDamaged> {
         }
         ColumnType::String => std::str::from_utf8(bytes).is_ok(),
         ColumnType::Vector(vector) => bytes.len() == vector.stored_len(),
-        ColumnType::Json => json_text(bytes).is_some(),
+        ColumnType::Json => stored_parts(bytes).is_some(),
         _ => true,
     };
     if valid { Ok(()) } else { Err(RowDamaged) }
@@ -802,20 +881,11 @@ fn decode_with<'r, E>(
             }
             Value::Vector(Cow::Borrowed(&bytes[..vector.value_len()]))
         }
-        ColumnType::Json => Value::Json(Json::normalized(Cow::Borrowed(
-            json_text(bytes).ok_or_else(damaged)?,
-        ))),
+        ColumnType::Json => {
+            let (body, index_len) = stored_parts(bytes).ok_or_else(damaged)?;
+            Value::Json(Json::stored(body, index_len))
+        }
     })
-}
-
-/// The text of a stored JSON value in stored form v1 (document 13): its header byte, then UTF-8; `None` for one of
-/// another form or whose text is not UTF-8. The text is not checked to be a normalized document (L1).
-#[inline]
-pub(crate) fn json_text(bytes: &[u8]) -> Option<&str> {
-    match bytes.split_first() {
-        Some((&FORM_TEXT_V1, text)) => std::str::from_utf8(text).ok(),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

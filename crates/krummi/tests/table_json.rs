@@ -1,8 +1,8 @@
 //! The JSON columns of the tables (7.5, `docs/prd/krummi/tables/tables-json.prd.md`) through the public API: the
 //! round trip of the corpus (AC-JS1), the faults of a write with their table and column (AC-JS3 at table level), the
 //! column null against the document `null` (AC-JS4), reads without a copy (AC-JS7), the schema rules and defaults
-//! (AC-JS8), the identical update (AC-JS9), the largest document (AC-JS10), the format (AC-JS12) and the statistics
-//! (AC-JS13). Each criterion runs on a store on disk and on a temporary one, except the parts that reopen or rewrite
+//! (AC-JS8), the identical update (AC-JS9), the largest document (AC-JS10), the format (AC-JS12), the statistics
+//! (AC-JS13) and the navigation index D1 (AC-TJ16 of the text and JSON conditions PRD). Each criterion runs on a store on disk and on a temporary one, except the parts that reopen or rewrite
 //! the store's files, which run on disk only.
 
 // The reader tests' generator and reference model (AC-JS11 (2)), of which these tests use a part.
@@ -11,6 +11,8 @@
 mod generator;
 mod support;
 
+#[path = "table_json/navigation_index.rs"]
+mod navigation_index;
 #[path = "table_json/reads.rs"]
 mod reads;
 #[path = "table_json/round_trip.rs"]

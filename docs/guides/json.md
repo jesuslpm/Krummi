@@ -155,6 +155,12 @@ not canonical: `{"a":1,"b":2}` and `{"b":2,"a":1}`, or `{"n":1}` and `{"n":1.0}`
 a row (at most 256 MiB) counts the normalized text, so an indented document that is too large as given is admitted
 when its normalized text fits.
 
+A document with an object or array whose text is longer than 256 bytes is stored with a navigation index after its
+text: the position of each property and element of those containers, which `get`, `element` and `pointer` jump
+through (see [Costs](#costs)). The index counts for the row's size, but never makes a document fail: when the row
+does not fit with it, the document is stored without it. It changes nothing that is read: the text, navigation, typed
+reads, equality and the queries' results are the same with and without it.
+
 ```rust
 use krummi::table::json::Json;
 use krummi::table::value::{ColumnType, Value};
@@ -594,9 +600,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Writing** validates and normalizes the document in one pass over its text, plus sorting each object's property
   names to find repeats: O(n log n) at worst.
 - **Reading** the whole document costs no copy: `json.text()` borrows the page.
-- **Navigating walks the text.** A document is stored as its normalized text, with no index of its properties, so
-  `get`, `element`, `pointer` and `len` scan the text from the start of the object or array: reading a late property,
-  or an element late in a large array, walks every value before it. To read several properties of one object, iterate
+- **Writing a large document** also builds its navigation index, in one more pass over its text. The index holds one
+  entry per object or array longer than 256 bytes, with three positions per property and two per element, of 2 bytes
+  each when the text and its index are under 64 KiB, else 4; the stored value grows by the index and 4 bytes.
+- **Navigating jumps through large containers and walks small ones.** In an object or array whose text is longer than
+  256 bytes, `get` finds a property by a binary search of its sorted names and `element` an element by its position,
+  without scanning the values before it; the value found is then read from its text. In smaller ones, and in a
+  document stored without its index, `get`, `element` and `pointer` scan the text from the start of the object or
+  array. `len`, `members()` and `elements()` always scan. To read several properties of one small object, iterate
   `members()` once instead of calling `get` for each.
 - **Typed reads** borrow their text when they can: `as_text` and the names of `members()` copy only a string with
   escapes; numbers are read without expanding their exponents.

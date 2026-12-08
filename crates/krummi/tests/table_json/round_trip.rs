@@ -39,7 +39,7 @@ fn nested(kinds: &[bool]) -> Node {
 }
 
 /// The corpus of AC-JS1: each document's model and the text given for it.
-fn corpus() -> Vec<(Node, String)> {
+pub(super) fn corpus() -> Vec<(Node, String)> {
     let mut rng = Rng(0x4b_4a53_0001);
     let mut models = vec![
         Node::Null,

@@ -7,6 +7,7 @@
 //! repeats already present in the open objects are also faults, at smaller positions, so the reported fault is the
 //! smallest of all three (JS8).
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use krummi_pager::{JsonCause, JsonFault};
@@ -490,6 +491,17 @@ fn push_escaped(out: &mut String, c: char) {
         '\u{0}'..='\u{1f}' => write!(out, "\\u{:04x}", c as u32).expect("writing to a string"),
         _ => out.push(c),
     }
+}
+
+/// The text between the quotes of the normalized string of `text` (JS4 (4)): `text` itself when it has nothing to
+/// escape.
+pub(super) fn escaped(text: &str) -> Cow<'_, str> {
+    if !text.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    text.chars().for_each(|c| push_escaped(&mut out, c));
+    Cow::Owned(out)
 }
 
 /// The characters of a normalized string's text between its quotes, with its escapes decoded.

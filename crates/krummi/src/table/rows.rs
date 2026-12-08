@@ -494,11 +494,13 @@ impl Reader {
 
     /// The row of `values`, one per live column, in the current version, after checking its size (E18).
     fn encode(&self, values: &[Value<'_>]) -> std::result::Result<Vec<u8>, Fault> {
-        let len = self.layout.encoded_len(values);
-        if len > MAX_ROW {
-            return Err(Fault::Size(SizeSubject::Row, len));
+        let encoding = self.layout.prepare(values);
+        if encoding.len() > MAX_ROW {
+            return Err(Fault::Size(SizeSubject::Row, encoding.len()));
         }
-        Ok(self.layout.encode(values))
+        let mut row = Vec::new();
+        self.layout.encode_prepared(values, &encoding, &mut row);
+        Ok(row)
     }
 
     /// The encoded primary key of `key`, its values in key order, to read or delete a row: a key with fewer values

@@ -49,9 +49,13 @@ impl Extraction {
         let Value::Json(json) = value else {
             return Value::Null;
         };
-        match json.into_text() {
-            Some(Cow::Borrowed(text)) => self.of(JsonValue::new(text)),
-            Some(Cow::Owned(text)) => self.of(JsonValue::new(&text)).into_owned(),
+        // Through the document's navigation index when it was stored with one (TJ24): borrowed from the row, or
+        // from an owned copy, whose value is then copied.
+        if let Some(document) = json.borrowed_document() {
+            return self.of(document);
+        }
+        match json.document() {
+            Some(document) => self.of(document).into_owned(),
             None => Value::Null,
         }
     }
