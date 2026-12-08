@@ -1,2 +1,62 @@
 2026-12-08T06:29:18+00:00	start	explore	
 2026-12-08T06:33:38+00:00	mark	implement	T1
+2026-12-08T07:21:49+00:00	mark	review	RDD T1
+2026-12-08T07:23:50+00:00	mark	implement	T2
+2026-12-08T08:11:34+00:00	mark	implement	T3
+2026-12-08T09:14:50+00:00	mark	fix	RDD T3 correction
+2026-12-08T09:37:40+00:00	mark	implement	T3b
+2026-12-08T10:05:20+00:00	mark	implement	T4
+2026-12-08T11:36:25+00:00	mark	review	RDD T5
+2026-12-08T12:09:08+00:00	mark	fix	T5b review findings
+2026-12-08T12:35:58+00:00	mark	review	RDD T5b
+2026-12-08T12:36:15+00:00	mark	implement	T6
+2026-12-08T13:34:14+00:00	mark	review	RDD T6
+2026-12-08T13:36:17+00:00	mark	fix	T6b review findings
+2026-12-08T14:11:06+00:00	mark	review	RDD T6b
+2026-12-08T14:11:22+00:00	mark	implement	T7
+2026-12-08T14:53:48+00:00	mark	review	RDD T7
+2026-12-08T15:11:16+00:00	mark	fix	T7b findings
+2026-12-08T15:41:43+00:00	mark	review	RDD T7b
+2026-12-08T15:41:56+00:00	mark	implement	T8
+2026-12-08T16:33:05+00:00	mark	review	RDD T8a
+2026-12-08T16:53:43+00:00	mark	review	RDD T9
+2026-12-08T16:54:22+00:00	bg-start	acceptance	query_overhead Linux
+2026-12-08T16:54:44+00:00	bg-end	acceptance	query_overhead Linux
+2026-12-08T16:55:00+00:00	bg-start	acceptance	query_overhead Linux retry
+2026-12-08T16:58:51+00:00	bg-start	acceptance	bench Windows
+2026-12-08T16:59:07+00:00	mark	docs	T11 docs
+2026-12-08T17:01:36+00:00	bg-end	acceptance	query_overhead Linux retry
+2026-12-08T17:01:50+00:00	bg-start	acceptance	query_overhead Linux base
+2026-12-08T17:04:14+00:00	bg-end	acceptance	query_overhead Linux base
+2026-12-08T17:04:28+00:00	bg-start	acceptance	bench and sqlite Linux
+2026-12-08T17:17:45+00:00	bg-end	acceptance	bench Windows
+2026-12-08T17:18:41+00:00	mark	implement	T10 D1
+2026-12-08T17:33:08+00:00	bg-end	acceptance	bench and sqlite Linux
+2026-12-08T18:10:37+00:00	mark	verify	T10 verifier
+2026-12-08T18:10:45+00:00	bg-start	acceptance	bench and sqlite Linux D1
+2026-12-08T18:47:53+00:00	bg-end	acceptance	bench and sqlite Linux D1
+2026-12-08T18:48:17+00:00	bg-start	acceptance	N11 Linux
+2026-12-08T18:54:43+00:00	mark	review	RDD T10
+2026-12-08T19:30:25+00:00	mark	review	RDD T10b
+2026-12-08T19:37:00+00:00	bg-start	acceptance	bench and json_measure Windows D1
+2026-12-08T20:00:33+00:00	bg-end	acceptance	bench and json_measure Windows D1
+2026-12-08T20:00:53+00:00	bg-start	acceptance	query_overhead W36 Windows D1
+2026-12-08T20:04:45+00:00	bg-end	acceptance	query_overhead W36 Windows D1
+2026-12-08T20:04:59+00:00	bg-start	acceptance	bench Windows D1 rerun
+2026-12-08T20:23:30+00:00	bg-end	acceptance	bench Windows D1 rerun
+2026-12-08T20:23:45+00:00	mark	review	RDD last slice
+2026-12-08T20:24:05+00:00	bg-end	acceptance	N11 Linux
+2026-12-08T20:25:28+00:00	bg-start	acceptance	N11 Linux follow-up
+2026-12-08T20:25:33+00:00	bg-start	acceptance	N11 Windows
+2026-12-08T20:27:18+00:00	bg-end	acceptance	N11 Windows
+2026-12-08T20:27:29+00:00	bg-start	acceptance	N11 Windows retry
+2026-12-08T20:39:56+00:00	bg-end	acceptance	N11 Windows retry
+2026-12-08T20:40:12+00:00	bg-start	acceptance	N11 Windows follow-up
+2026-12-08T20:40:39+00:00	mark	docs	T12 annotations
+2026-12-08T20:46:21+00:00	bg-end	acceptance	N11 Linux follow-up
+2026-12-08T21:34:12+00:00	bg-end	acceptance	N11 Windows follow-up
+2026-12-08T21:34:29+00:00	mark	checks	final checks
+2026-12-08T21:51:50+00:00	bg-start	review	codex-R1
+2026-12-08T21:56:54+00:00	bg-end	review	codex-R1
+2026-12-08T21:57:22+00:00	mark	close	closing report
+2026-12-08T21:57:27+00:00	end		
