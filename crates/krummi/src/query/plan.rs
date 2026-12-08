@@ -3,7 +3,8 @@
 //!
 //! For a bound query and its table's schema, the planner lists once its candidate paths: the full scan; the primary
 //! key and each index, each with the prefix of key columns that the top-level conjunction fixes (by `eq`, `in` or
-//! `is_null`) and the bounds that it puts on the next one, forward and, when it gives the order asked for, backward;
+//! `is_null`) and the bounds that it puts on the next one (or, without bounds, the start of its values that a `prefix`
+//! or the literal part of a `like` gives, TJ14 of the text and JSON conditions PRD), forward and, when it gives the order asked for, backward;
 //! an index whose entries hold every column the query needs is read without its rows; an `or` whose branches all
 //! have a keyed path, as their union; and an `and` of two keyed paths among the cheapest, as their intersection.
 //!
@@ -22,19 +23,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::Result;
-use crate::table::key::KeyColumn;
+use crate::table::key::{KeyColumn, Span};
 use crate::table::projection::RowColumns;
 use crate::table::value::{ColumnType, Decimal, Value};
 use crate::table::{Condition, Direction, Look, Nulls, Order, TableSchema};
 
 use super::access::{Entries, Rows, TableAccess};
-use super::bind::{Bound as BoundQuery, BoundColumn, BoundOutput, Pred};
+use super::bind::{Bound as BoundQuery, BoundColumn, BoundOutput, Pred, TextTest};
 use super::compare::{ColumnKind, compare, integer};
 use super::exec::{Arg, Columns, Control, RawRow};
 use super::keyset::{Combine, GIVEN, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::metrics::measured_input;
 use super::model::{AggregateFn, CmpOp, ParamType, ScalarType};
 use super::sort::SpillPlace;
+use super::text::literal_prefix;
 
 /// The most bytes of a key or of a prefix with its bound (E18, IX9).
 const MAX_KEY: usize = 2048;
@@ -96,6 +98,14 @@ pub(crate) enum Point {
     Null,
 }
 
+/// What bounds the key column after a path's prefix by the start of its values (TJ14 of the text and JSON conditions
+/// PRD): a `prefix` parameter, or, when `like`, a pattern whose literal part does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextBound {
+    pub(crate) param: usize,
+    pub(crate) like: bool,
+}
+
 /// A path through the primary key (`index` is `None`) or an index.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Keyed {
@@ -108,6 +118,8 @@ pub(crate) struct Keyed {
     /// The bounds on the key column after the prefix: each a parameter and whether it is included.
     pub(crate) lower: Vec<(usize, bool)>,
     pub(crate) upper: Vec<(usize, bool)>,
+    /// Without bounds, the start of the values of the key column after the prefix.
+    pub(crate) text: Option<TextBound>,
     pub(crate) reverse: bool,
     /// For an index whose entries hold every column the query needs: the entry's position of each schema position.
     pub(crate) covering: Option<Vec<usize>>,
@@ -130,6 +142,7 @@ impl Keyed {
         prefix: Vec<Point>,
         lower: Vec<(usize, bool)>,
         upper: Vec<(usize, bool)>,
+        text: Option<TextBound>,
         reverse: bool,
         covering: Option<Vec<usize>>,
         consumed: Vec<usize>,
@@ -141,6 +154,7 @@ impl Keyed {
             prefix,
             lower,
             upper,
+            text,
             reverse,
             covering,
             unique,
@@ -173,7 +187,11 @@ impl Access {
             format!(
                 "{name}{}{}{}",
                 if k.covering.is_some() { " entries" } else { "" },
-                if k.prefix.is_empty() && k.lower.is_empty() && k.upper.is_empty() {
+                if k.prefix.is_empty()
+                    && k.lower.is_empty()
+                    && k.upper.is_empty()
+                    && k.text.is_none()
+                {
                     " (all)"
                 } else {
                     ""
@@ -617,6 +635,7 @@ fn keyed(
     let mut prefix = Vec::new();
     let mut consumed = Vec::new();
     let (mut lower, mut upper) = (Vec::new(), Vec::new());
+    let mut text = None;
     for (col, column) in &key {
         let fixed = leaves.iter().enumerate().find_map(|(i, leaf)| match leaf {
             Pred::Cmp {
@@ -651,6 +670,9 @@ fn keyed(
                         consumed.push(i);
                     }
                 }
+                if lower.is_empty() && upper.is_empty() {
+                    text = text_bound(leaves, *col, &mut consumed);
+                }
                 break;
             }
         }
@@ -663,10 +685,29 @@ fn keyed(
         prefix,
         lower,
         upper,
+        text,
         reverse: false,
         covering: None,
         consumed,
     }
+}
+
+/// The start of the values of the key column `col` that a text leaf gives (TJ14): a `prefix`, which the path then
+/// consumes, before the literal part of a `like`, which stays for the filter to recheck.
+fn text_bound(leaves: &[&Pred], col: usize, consumed: &mut Vec<usize>) -> Option<TextBound> {
+    let (i, op, param) = (leaves.iter().enumerate())
+        .filter_map(|(i, leaf)| match leaf {
+            Pred::Text { op, col: c, param } if *c == col => Some((i, *op, *param)),
+            _ => None,
+        })
+        .min_by_key(|(_, op, _)| *op == TextTest::Like)?;
+    if op != TextTest::Like {
+        consumed.push(i);
+    }
+    Some(TextBound {
+        param,
+        like: op != TextTest::Prefix,
+    })
 }
 
 /// The order a path gives: its key columns with their directions and null orders, then for an index the primary key
@@ -779,7 +820,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         if let Some(i) = index {
             k.covering = covering(bound, schema, i);
         }
-        let useful = !k.consumed.is_empty();
+        let useful = !k.consumed.is_empty() || k.text.is_some();
         for reverse in [false, true] {
             let mut k = k.clone();
             k.reverse = reverse;
@@ -805,7 +846,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
             let best = std::iter::once(None)
                 .chain(ordinary_indexes(schema))
                 .map(|index| keyed(&leaves, bound, schema, index))
-                .filter(|k| !k.consumed.is_empty())
+                .filter(|k| !k.consumed.is_empty() || k.text.is_some())
                 .max_by_key(|k| (k.prefix.len(), k.consumed.len()));
             match best {
                 Some(k) => paths.push(k),
@@ -1037,6 +1078,8 @@ pub(crate) struct Ranges {
     prefixes: Vec<Vec<Value<'static>>>,
     lower: Bound<Value<'static>>,
     upper: Bound<Value<'static>>,
+    /// The value that the values of the column after the prefix start with, instead of bounds (TJ14).
+    start: Option<Value<'static>>,
     /// Whether the prefix covers every column of the primary key: lookups by key.
     points: bool,
     /// Whether the prefix covers every column of the path's key.
@@ -1068,12 +1111,21 @@ impl Ranges {
         self.points
     }
 
+    /// What the ranges put on the column after each prefix: their bounds, or the start of its values.
+    pub(crate) fn span(&self) -> Span<'_, 'static> {
+        match &self.start {
+            Some(start) => Span::StartsWith(start),
+            None => Span::Bounds(self.lower.as_ref(), self.upper.as_ref()),
+        }
+    }
+
     /// The ranges of a path that no row can be in.
     fn empty() -> Ranges {
         Ranges {
             prefixes: Vec::new(),
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
+            start: None,
             points: false,
             whole: false,
             exact: false,
@@ -1220,7 +1272,19 @@ pub(crate) fn ranges(
     // A prefix that stopped before its last column leaves its leaves, and the bounds, to the filter.
     exact &= used == k.prefix.len();
     let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
+    let mut start = None;
     if used == k.prefix.len() && used < k.key.len() {
+        // The start of the values: a null starts no value; a pattern's literal part, which its admission checked.
+        if let Some(text) = k.text {
+            start = match &args[text.param] {
+                Arg::Scalar(Value::Null) => return None,
+                Arg::Scalar(Value::String(pattern)) if text.like => {
+                    Some(Value::String(literal_prefix(pattern).0.into()))
+                }
+                Arg::Scalar(v) => Some(v.clone().into_owned()),
+                Arg::List(_) => unreachable!("a scalar"),
+            };
+        }
         let (col, column) = &k.key[used];
         let kind = &kinds[*col];
         // Bounds hold the rows above or below a value; an index's column that takes nulls holds them past an open side,
@@ -1264,6 +1328,7 @@ pub(crate) fn ranges(
         prefixes,
         lower,
         upper,
+        start,
         points: full_key,
         whole: used == k.key.len(),
         exact,
@@ -1426,6 +1491,12 @@ pub(crate) fn estimate_rows(
             upper: ranges.upper.clone(),
         })?;
         fraction *= (range.rows / rows).min(1.0);
+    } else if let Some(start) = &ranges.start
+        && used < k.key.len()
+        && planning.allow()?
+    {
+        let column = columns[k.key[used].0].name.as_str();
+        fraction *= (table.estimate_prefix(column, start)?.rows / rows).min(1.0);
     }
     Ok(fraction * rows)
 }
@@ -1682,9 +1753,8 @@ fn looked_cost(
         let mut look = Look::default();
         for at in 0..r.prefixes.len().min(Look::STEPS) {
             let at = if end { r.prefixes.len() - 1 - at } else { at };
-            let (lower, upper) = (r.lower.as_ref(), r.upper.as_ref());
             let reverse = k.reverse != end;
-            table.look_at_index(index, &r.prefixes[at], lower, upper, reverse, &mut look)?;
+            table.look_at_index(index, &r.prefixes[at], r.span(), reverse, &mut look)?;
             if look.is_over() {
                 break;
             }
@@ -1742,7 +1812,11 @@ impl<'t> Source<'t> for FullScan<'t> {
             None => {
                 let rows = self
                     .table
-                    .range(&[], Bound::Unbounded, Bound::Unbounded, self.reverse)
+                    .range(
+                        &[],
+                        Span::Bounds(Bound::Unbounded, Bound::Unbounded),
+                        self.reverse,
+                    )
                     .map_err(|e| control.store_error(e))?;
                 self.rows.insert(rows)
             }
@@ -1824,22 +1898,21 @@ impl<'t> Source<'t> for KeyedScan<'t> {
                     None => continue,
                 }
             }
-            let lower = self.ranges.lower.as_ref();
-            let upper = self.ranges.upper.as_ref();
+            let span = self.ranges.span();
             self.current = match &self.index {
                 None => Current::Rows(
                     self.table
-                        .range(prefix, lower, upper, self.reverse)
+                        .range(prefix, span, self.reverse)
                         .map_err(|e| control.store_error(e))?,
                 ),
                 Some(index) if self.covering => Current::Entries(
                     self.table
-                        .index_entries(index, prefix, lower, upper, self.reverse)
+                        .index_entries(index, prefix, span, self.reverse)
                         .map_err(|e| control.store_error(e))?,
                 ),
                 Some(index) => Current::Through(
                     self.table
-                        .index_rows(index, prefix, lower, upper, self.reverse)
+                        .index_rows(index, prefix, span, self.reverse)
                         .map_err(|e| control.store_error(e))?,
                 ),
             };

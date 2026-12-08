@@ -102,7 +102,7 @@
 //! ```
 
 use std::fmt;
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeBounds;
 use std::sync::Arc;
 
 use krummi_pager::{Error, Result, SchemaDifference, SchemaRule, SizeSubject};
@@ -110,8 +110,8 @@ use krummi_tree::PageSource;
 
 use super::catalog::{ReadTable, WriteTable};
 use super::index::{EntryLayout, SchemaIndex};
-use super::index_key::{decode_entry_value, index_range, split_entry};
-use super::key::{KeyColumn, KeyError, KeyRange, MAX_KEY};
+use super::index_key::{decode_entry_value, index_span, split_entry};
+use super::key::{KeyColumn, KeyError, KeyRange, MAX_KEY, Span};
 use super::projection::{ReadAs, from_value};
 use super::ranges::{Ahead, ReadIndexRows, Scan, Through, WriteIndexRows, interval};
 use super::row::Row;
@@ -412,8 +412,8 @@ impl Folder<'_> {
         }
     }
 
-    /// The index `name` of `table`, whose schema is `schema`, and the interval of `prefix`, `lower` and `upper` on
-    /// it (IX9), with the failures of IX10 after the name's size and the handle: a different schema for an index the
+    /// The index `name` of `table`, whose schema is `schema`, and the interval of `prefix` and `span` on it (IX9,
+    /// TJ14), with the failures of IX10 after the name's size and the handle: a different schema for an index the
     /// table does not have; an invalid schema, with the rule [`SchemaRule::MultiEntryIndex`], for a multi-entry index
     /// unless `multi_entry` (IX8, TJ16: the tables API does not read one); then an invalid value, with the table and the
     /// column when a value breaks it, or the size of a prefix, with the table and the index (B8). The interval of a
@@ -425,8 +425,7 @@ impl Folder<'_> {
         schema: &TableSchema,
         name: &str,
         prefix: &[Value<'v>],
-        lower: Bound<&Value<'v>>,
-        upper: Bound<&Value<'v>>,
+        span: Span<'_, 'v>,
         multi_entry: bool,
     ) -> Result<Found> {
         let at = (schema.index_position(name)).ok_or_else(|| self.missing_index(table, name))?;
@@ -442,7 +441,7 @@ impl Folder<'_> {
             ));
         }
         let key = EntryLayout::key_columns(schema, index);
-        let range = index_range(&key, prefix, lower, upper).map_err(|error| match error {
+        let range = index_span(&key, prefix, span).map_err(|error| match error {
             KeyError::Value { column, rule } => Error::InvalidValue {
                 json: None,
                 folder: self.owned(),
@@ -639,17 +638,23 @@ impl ReadTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<ReadIndexRows<'_>> {
+        self.index_rows_in(table, index, prefix, Span::of(&bounds))
+    }
+
+    /// The rows of an interval of an index whose next column has `span` (TJ14), as [`index_rows`](Self::index_rows)
+    /// gives them.
+    pub(crate) fn index_rows_in<'v>(
+        &self,
+        table: &ReadTable<'_>,
+        index: &str,
+        prefix: &[Value<'v>],
+        span: Span<'_, 'v>,
+    ) -> Result<ReadIndexRows<'_>> {
         self.folder.check_index_name(index)?;
         self.check_table(table)?;
-        let found = self.folder.find_index(
-            &table.name,
-            &table.schema,
-            index,
-            prefix,
-            bounds.start_bound(),
-            bounds.end_bound(),
-            false,
-        )?;
+        let found =
+            self.folder
+                .find_index(&table.name, &table.schema, index, prefix, span, false)?;
         let reader = &self
             .readers
             .keep(table.history, || Arc::clone(&table.reader))
@@ -680,7 +685,8 @@ impl ReadTransaction<'_> {
     }
 
     /// Goes on with `look` at an interval of an index, from its end if `reverse`, for the planner of queries. Fails as
-    /// [`index_rows`](Self::index_rows).
+    /// [`index_rows`](Self::index_rows). The tests' form of [`look_at_index_in`](Self::look_at_index_in).
+    #[cfg(test)]
     pub(crate) fn look_at_index<'v>(
         &self,
         table: &ReadTable<'_>,
@@ -690,17 +696,25 @@ impl ReadTransaction<'_> {
         reverse: bool,
         look: &mut Look,
     ) -> Result<()> {
+        self.look_at_index_in(table, index, prefix, Span::of(&bounds), reverse, look)
+    }
+
+    /// Goes on with `look` at an interval of an index whose next column has `span` (TJ14), from its end if `reverse`,
+    /// for the planner of queries. Fails as [`index_rows`](Self::index_rows).
+    pub(crate) fn look_at_index_in<'v>(
+        &self,
+        table: &ReadTable<'_>,
+        index: &str,
+        prefix: &[Value<'v>],
+        span: Span<'_, 'v>,
+        reverse: bool,
+        look: &mut Look,
+    ) -> Result<()> {
         self.folder.check_index_name(index)?;
         self.check_table(table)?;
-        let found = self.folder.find_index(
-            &table.name,
-            &table.schema,
-            index,
-            prefix,
-            bounds.start_bound(),
-            bounds.end_bound(),
-            false,
-        )?;
+        let found =
+            self.folder
+                .find_index(&table.name, &table.schema, index, prefix, span, false)?;
         let root = table.index_roots[found.at];
         look.take(&self.inner, root, table.rows_root, &found, reverse)
     }
@@ -715,7 +729,7 @@ impl ReadTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<ReadIndexEntries<'_>> {
-        self.scan_index_entries(table, index, prefix, bounds, false)
+        self.scan_index_entries(table, index, prefix, Span::of(&bounds), false)
     }
 
     /// The entries of an interval of an index, as [`index_entries`](Self::index_entries) gives them, also of a
@@ -727,20 +741,14 @@ impl ReadTransaction<'_> {
         table: &ReadTable<'_>,
         index: &str,
         prefix: &[Value<'v>],
-        bounds: impl RangeBounds<Value<'v>>,
+        span: Span<'_, 'v>,
         multi_entry: bool,
     ) -> Result<ReadIndexEntries<'_>> {
         self.folder.check_index_name(index)?;
         self.check_table(table)?;
-        let found = self.folder.find_index(
-            &table.name,
-            &table.schema,
-            index,
-            prefix,
-            bounds.start_bound(),
-            bounds.end_bound(),
-            multi_entry,
-        )?;
+        let found =
+            self.folder
+                .find_index(&table.name, &table.schema, index, prefix, span, multi_entry)?;
         let columns = EntryColumns::new(&table.schema, &table.schema.indexes()[found.at]);
         Ok(ReadIndexEntries(EntryScan::new(
             &self.inner,
@@ -766,17 +774,23 @@ impl WriteTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<WriteIndexRows<'_>> {
+        self.index_rows_in(table, index, prefix, Span::of(&bounds))
+    }
+
+    /// The rows of an interval of an index whose next column has `span` (TJ14), as [`index_rows`](Self::index_rows)
+    /// gives them.
+    pub(crate) fn index_rows_in<'v>(
+        &self,
+        table: &WriteTable<'_>,
+        index: &str,
+        prefix: &[Value<'v>],
+        span: Span<'_, 'v>,
+    ) -> Result<WriteIndexRows<'_>> {
         self.folder.check_index_name(index)?;
         let state = self.live_table(table)?;
-        let found = self.folder.find_index(
-            &state.name,
-            &state.schema,
-            index,
-            prefix,
-            bounds.start_bound(),
-            bounds.end_bound(),
-            false,
-        )?;
+        let found =
+            self.folder
+                .find_index(&state.name, &state.schema, index, prefix, span, false)?;
         let reader = &self
             .readers
             .keep(write_key(&state.reader), || Arc::clone(&state.reader))
@@ -807,6 +821,7 @@ impl WriteTransaction<'_> {
     }
 
     /// Goes on with `look` at an interval of an index, as [`ReadTransaction::look_at_index`].
+    #[cfg(test)]
     pub(crate) fn look_at_index<'v>(
         &self,
         table: &WriteTable<'_>,
@@ -816,17 +831,25 @@ impl WriteTransaction<'_> {
         reverse: bool,
         look: &mut Look,
     ) -> Result<()> {
+        self.look_at_index_in(table, index, prefix, Span::of(&bounds), reverse, look)
+    }
+
+    /// Goes on with `look` at an interval of an index whose next column has `span` (TJ14), from its end if `reverse`,
+    /// for the planner of queries. Fails as [`index_rows`](Self::index_rows).
+    pub(crate) fn look_at_index_in<'v>(
+        &self,
+        table: &WriteTable<'_>,
+        index: &str,
+        prefix: &[Value<'v>],
+        span: Span<'_, 'v>,
+        reverse: bool,
+        look: &mut Look,
+    ) -> Result<()> {
         self.folder.check_index_name(index)?;
         let state = self.live_table(table)?;
-        let found = self.folder.find_index(
-            &state.name,
-            &state.schema,
-            index,
-            prefix,
-            bounds.start_bound(),
-            bounds.end_bound(),
-            false,
-        )?;
+        let found =
+            self.folder
+                .find_index(&state.name, &state.schema, index, prefix, span, false)?;
         let root = state.index_roots[found.at];
         look.take(&self.inner, root, state.rows_root, &found, reverse)
     }
@@ -839,7 +862,7 @@ impl WriteTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<WriteIndexEntries<'_>> {
-        self.scan_index_entries(table, index, prefix, bounds, false)
+        self.scan_index_entries(table, index, prefix, Span::of(&bounds), false)
     }
 
     /// The entries of an interval of an index, as [`ReadTransaction::scan_index_entries`] gives them.
@@ -848,20 +871,14 @@ impl WriteTransaction<'_> {
         table: &WriteTable<'_>,
         index: &str,
         prefix: &[Value<'v>],
-        bounds: impl RangeBounds<Value<'v>>,
+        span: Span<'_, 'v>,
         multi_entry: bool,
     ) -> Result<WriteIndexEntries<'_>> {
         self.folder.check_index_name(index)?;
         let state = self.live_table(table)?;
-        let found = self.folder.find_index(
-            &state.name,
-            &state.schema,
-            index,
-            prefix,
-            bounds.start_bound(),
-            bounds.end_bound(),
-            multi_entry,
-        )?;
+        let found =
+            self.folder
+                .find_index(&state.name, &state.schema, index, prefix, span, multi_entry)?;
         let columns = EntryColumns::new(&state.schema, &state.schema.indexes()[found.at]);
         let counters = state.counters.index(state.schema.indexes()[found.at].id);
         Ok(WriteIndexEntries(EntryScan::new(

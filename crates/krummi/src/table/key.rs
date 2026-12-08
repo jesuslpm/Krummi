@@ -475,6 +475,69 @@ pub(crate) fn range_bounds(
     })
 }
 
+/// What an interval puts on the key column after its prefix: bounds on its values, or that its values start with a
+/// `string` or `bytes` value, compared by their folded forms (TJ14 of the text and JSON conditions PRD). Not part of
+/// the interface.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum Span<'a, 'v> {
+    Bounds(Bound<&'a Value<'v>>, Bound<&'a Value<'v>>),
+    StartsWith(&'a Value<'v>),
+}
+
+impl<'a, 'v> Span<'a, 'v> {
+    /// The bounds of `bounds`.
+    pub(crate) fn of(bounds: &'a impl std::ops::RangeBounds<Value<'v>>) -> Span<'a, 'v> {
+        Span::Bounds(bounds.start_bound(), bounds.end_bound())
+    }
+}
+
+/// The byte bounds of the entries that start with the encoded prefix `p` and whose next element, of `next`, is a value
+/// that starts with `start` (TJ14): from `P ‖ E`, E the element of `start` without its terminator, up to the first
+/// bytes after every key that starts with `P ‖ E`; a column whose null element starts with E (a descending `bytes`
+/// with its nulls last, and an empty `start`) ends before its nulls, which sort after its values. No key starts with a
+/// `P ‖ E` longer than [`MAX_KEY`]: its range is empty. Fails with the rule a null or a value of another type breaks.
+pub(crate) fn starts_bounds(
+    p: Vec<u8>,
+    next: &KeyColumn,
+    start: &Value<'_>,
+) -> Result<KeyRange, ValueRule> {
+    if matches!(start, Value::Null) {
+        return Err(ValueRule::InvalidRange);
+    }
+    if !matches!(next.ty, ColumnType::String | ColumnType::Bytes) {
+        return Err(ValueRule::WrongType);
+    }
+    let mut low = p.clone();
+    next.encode(start, &mut low)?;
+    // The terminator: `00`, and `00 01` inverted in a descending column.
+    low.truncate(low.len() - if next.descending() { 2 } else { 1 });
+    if low.len() > MAX_KEY {
+        low.truncate(MAX_KEY);
+        return Ok(KeyRange {
+            lower: Included(low.clone()),
+            upper: Excluded(low),
+        });
+    }
+    let upper = if next.nullable && next.null().starts_with(&low[p.len()..]) {
+        fit([p.as_slice(), next.null()].concat(), Excluded, Included)
+    } else {
+        // The first bytes after every extension of `low`: its last byte that is not `FF`, one more.
+        match low.iter().rposition(|&b| b != 0xFF) {
+            Some(at) => {
+                let mut end = low[..=at].to_vec();
+                end[at] += 1;
+                Excluded(end)
+            }
+            None => Unbounded,
+        }
+    };
+    Ok(KeyRange {
+        lower: Included(low),
+        upper,
+    })
+}
+
 pub(crate) fn bound_map<'a, T, E>(
     bound: Bound<&Value<'a>>,
     f: impl Fn(&Value<'a>) -> Result<T, E>,

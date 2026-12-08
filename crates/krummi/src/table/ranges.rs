@@ -57,21 +57,23 @@
 //! ```
 
 use std::borrow::Cow;
-use std::ops::Bound::Excluded;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use krummi_pager::Result;
+use krummi_pager::{Error, Result, ValueRule};
 use krummi_tree::{Interval, PageSource};
 
 use super::catalog::{ReadTable, WriteTable};
 use super::index_key::split_entry;
-use super::key::{KeyColumn, KeyRange};
+use super::key::{KeyColumn, KeyRange, Span, starts_bounds};
 use super::rows::{At, Reader, RowCount, TableRow, Versions, write_key};
+use super::schema::TableSchema;
+use super::stats::element_column;
 use super::usage::{Counted, Rows};
 use super::value::Value;
-use crate::{ReadTransaction, WriteTransaction};
+use crate::{Folder, ReadTransaction, WriteTransaction};
 
 /// A scan of the rows of a range of a table's primary key, or of an interval of one of its indexes: `L` leads from
 /// each entry of the scanned tree to its row. Each scan is compiled for its own `L`, so the scans of the primary key
@@ -671,6 +673,43 @@ rows_iterator!(WriteRows);
 rows_iterator!(ReadIndexRows);
 rows_iterator!(WriteIndexRows);
 
+/// The byte bounds of the rows of the table `table` of `folder`, read by `reader` with the schema `schema`, whose primary
+/// key starts with `prefix` and whose next key column has `span`: bounds, as [`Reader::key_range`] takes them with its
+/// failures, or the values that start with a value (TJ14 of the text and JSON conditions PRD), folded with the column's
+/// collation, with the failures of the prefix alone and then, with the column, of a null or a value of another type.
+fn key_span<'v>(
+    reader: &Reader,
+    schema: &TableSchema,
+    folder: Folder<'_>,
+    table: &str,
+    prefix: &[Value<'v>],
+    span: Span<'_, 'v>,
+) -> Result<KeyRange> {
+    let start = match span {
+        Span::Bounds(lower, upper) => return reader.key_range(folder, table, prefix, lower, upper),
+        Span::StartsWith(start) => start,
+    };
+    let whole = reader.key_range(folder, table, prefix, Unbounded, Unbounded)?;
+    let invalid = |column: Option<&str>, rule| Error::InvalidValue {
+        json: None,
+        folder: folder.owned(),
+        table: Some(table.to_owned()),
+        column: column.map(str::to_owned),
+        sequence: None,
+        rule,
+    };
+    let key = schema.key_ids().get(prefix.len());
+    let Some(column) = key.and_then(|&id| schema.column_by_id(id)) else {
+        return Err(invalid(None, ValueRule::InvalidRange));
+    };
+    let p = match whole.lower {
+        Included(p) => p,
+        _ => Vec::new(),
+    };
+    starts_bounds(p, &element_column(column), start)
+        .map_err(|rule| invalid(Some(&column.name), rule))
+}
+
 impl ReadTransaction<'_> {
     /// A scan of the rows of `table` whose primary key starts with the values `prefix` and whose next key column is
     /// within `bounds`, in key order, as the snapshot has them (E12; see the module's documentation). Fails, in this
@@ -686,13 +725,25 @@ impl ReadTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<ReadRows<'_>> {
+        self.range_rows_in(table, prefix, Span::of(&bounds))
+    }
+
+    /// The rows of a range of `table` whose next key column has `span` (TJ14), as
+    /// [`range_rows`](Self::range_rows) gives them.
+    pub(crate) fn range_rows_in<'v>(
+        &self,
+        table: &ReadTable<'_>,
+        prefix: &[Value<'v>],
+        span: Span<'_, 'v>,
+    ) -> Result<ReadRows<'_>> {
         self.check_table(table)?;
-        let range = table.reader.key_range(
+        let range = key_span(
+            &table.reader,
+            &table.schema,
             self.folder,
             &table.name,
             prefix,
-            bounds.start_bound(),
-            bounds.end_bound(),
+            span,
         )?;
         Ok(ReadRows(
             Scan::new(
@@ -722,13 +773,25 @@ impl WriteTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<WriteRows<'_>> {
+        self.range_rows_in(table, prefix, Span::of(&bounds))
+    }
+
+    /// The rows of a range of `table` whose next key column has `span` (TJ14), as
+    /// [`range_rows`](Self::range_rows) gives them.
+    pub(crate) fn range_rows_in<'v>(
+        &self,
+        table: &WriteTable<'_>,
+        prefix: &[Value<'v>],
+        span: Span<'_, 'v>,
+    ) -> Result<WriteRows<'_>> {
         let state = self.live_table(table)?;
-        let range = state.reader.key_range(
+        let range = key_span(
+            &state.reader,
+            &state.schema,
             self.folder,
             &state.name,
             prefix,
-            bounds.start_bound(),
-            bounds.end_bound(),
+            span,
         )?;
         Ok(WriteRows(
             Scan::new(

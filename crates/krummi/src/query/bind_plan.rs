@@ -22,12 +22,14 @@ use super::access::{QueryTx, TableAccess};
 use super::bind::{
     BoundAggregate, BoundColumn, BoundKey, First, Pred, ResultColumn, admits, aggregate_type,
     bound_columns, compile, identity, invalid, leaf_mismatch, leaves, operand_kind, result_column,
+    text_types,
 };
 use super::compare::{ColumnKind, matches};
 use super::extract::{Extraction, kind_of, number};
 use super::model::{AggregateFn, ColumnRef, Operand, Param, ParamRef, ParamType, Place, SortKey};
 use super::normalize::normalize;
 use super::operators::{EqValue, Op, Operator, Plan, Range, RangeBound, Scan, ScanDir, TableRef};
+use super::plan::TextBound;
 
 /// A plan bound to the catalog a transaction sees: what its executions and its explanations read.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,13 +107,22 @@ pub(crate) struct BoundScan {
     pub cols: Vec<usize>,
 }
 
-/// A bound interval (PE6): `eq` fixes the first columns of the scan's key, and the bounds the next one.
+/// A bound interval (PE6): `eq` fixes the first columns of the scan's key, and the bounds, or the value its values
+/// start with (TJ14 of the text and JSON conditions PRD), the next one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundRange {
     pub path: Box<str>,
     pub eq: Vec<BoundEq>,
     pub lower: Vec<BoundBound>,
     pub upper: Vec<BoundBound>,
+    pub text: Option<TextBound>,
+}
+
+impl BoundRange {
+    /// Whether the interval has no members, so it is the whole key.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.eq.is_empty() && self.lower.is_empty() && self.upper.is_empty() && self.text.is_none()
+    }
 }
 
 /// An element of a bound `eq`.
@@ -660,6 +671,17 @@ impl Binder<'_> {
         }
     }
 
+    /// The `prefix` (or, when `like`, `like_prefix`) `r` of an interval on the column `column` (TJ14, TJ18).
+    fn text_param(&mut self, r: &ParamRef, column: usize, like: bool) {
+        let c = &self.columns[column];
+        let op = if like { "like_prefix" } else { "prefix" };
+        if let Some((expected, found, message)) =
+            text_types(op, like, &c.name, &c.kind.ty, self.param(r))
+        {
+            self.mismatch(&r.at, expected, found, message);
+        }
+    }
+
     fn bounds(&mut self, bounds: &[RangeBound], column: Option<usize>) -> Vec<BoundBound> {
         bounds
             .iter()
@@ -679,6 +701,21 @@ impl Binder<'_> {
     /// bounds when it covers them all.
     fn range(&mut self, r: &Range, key: &[KeyColumn]) -> BoundRange {
         let prefix = self.prefix;
+        // The members that bound the column after `eq`, in the order the errors name them.
+        let bounding: Vec<&str> = [
+            ("lower", !r.lower.is_empty()),
+            ("upper", !r.upper.is_empty()),
+            ("prefix", r.prefix.is_some()),
+            ("like_prefix", r.like_prefix.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect();
+        let text = match (&r.prefix, &r.like_prefix) {
+            (Some(p), _) => Some((p, false)),
+            (None, Some(p)) => Some((p, true)),
+            (None, None) => None,
+        };
         if r.eq.len() > key.len() {
             self.binding.note(r.at.order, || {
                 invalid(
@@ -697,8 +734,7 @@ impl Binder<'_> {
                     ),
                 )
             });
-        } else if r.eq.len() == key.len() && !(r.lower.is_empty() && r.upper.is_empty()) {
-            let bound = if r.lower.is_empty() { "upper" } else { "lower" };
+        } else if let (true, Some(&bound)) = (r.eq.len() == key.len(), bounding.first()) {
             self.binding.note(r.at.order, || {
                 invalid(
                     DocumentCode::InvalidRange,
@@ -710,6 +746,18 @@ impl Binder<'_> {
                     ),
                     bound,
                     format!("the interval has a bound ({bound}) and eq fixes the whole key"),
+                )
+            });
+        } else if text.is_some() && bounding.len() > 1 {
+            let found = bounding.join(" and ");
+            self.binding.note(r.at.order, || {
+                invalid(
+                    DocumentCode::InvalidRange,
+                    &r.at,
+                    prefix,
+                    "lower and upper, prefix or like_prefix, one of them",
+                    found.as_str(),
+                    format!("the interval has {found}, which bound the same column"),
                 )
             });
         }
@@ -730,11 +778,18 @@ impl Binder<'_> {
                 })
                 .collect();
         let next = key.get(r.eq.len()).map(|k| k.column);
+        if let (Some((p, like)), Some(column)) = (text, next) {
+            self.text_param(p, column, like);
+        }
         BoundRange {
             path: format!("{prefix}{}", r.at.path).into(),
             eq,
             lower: self.bounds(&r.lower, next),
             upper: self.bounds(&r.upper, next),
+            text: text.map(|(p, like)| TextBound {
+                param: p.index,
+                like,
+            }),
         }
     }
 

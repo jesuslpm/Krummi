@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use crate::table::TableSchema;
 
-use super::bind::{Bound as BoundQuery, BoundAggregate, BoundColumn, BoundKey, BoundOutput, Pred};
+use super::bind::{
+    Bound as BoundQuery, BoundAggregate, BoundColumn, BoundKey, BoundOutput, Pred, TextTest,
+};
 use super::bind_plan::{BoundEq, BoundNode, BoundOp, BoundPlan, BoundRange, BoundScan};
 use super::compare::ColumnKind;
 use super::model::{CmpOp, NodePaths};
@@ -213,6 +215,25 @@ fn interval(
             });
         }
     }
+    // The start of the values of the next column (TJ14): a `like_prefix` holds those that start with its pattern's
+    // literal part, which its leaf tests.
+    let mut text = None;
+    if let Some(t) = range.text {
+        let op = if t.like {
+            TextTest::LikePrefix
+        } else {
+            TextTest::Prefix
+        };
+        if next < key.len() {
+            consumed.push(leaves.len());
+            text = Some(t);
+        }
+        leaves.push(Pred::Text {
+            op,
+            col: scan.key[next].column,
+            param: t.param,
+        });
+    }
     let whole = consumed.len() == leaves.len();
     let keyed = (!empty).then(|| {
         Keyed::new(
@@ -222,6 +243,7 @@ fn interval(
             prefix,
             lower,
             upper,
+            text,
             scan.backward,
             covering,
             consumed,
@@ -480,7 +502,7 @@ pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
     );
     let Interval { leaves, keyed, .. } = interval.pop().expect("one interval");
     let keyed = keyed?;
-    let unbounded = range.eq.is_empty() && range.lower.is_empty() && range.upper.is_empty();
+    let unbounded = range.is_whole();
     let access = if index.is_none() && unbounded {
         Access::FullScan {
             reverse: scan.backward,

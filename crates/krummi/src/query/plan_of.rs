@@ -530,12 +530,7 @@ impl<'a> Writer<'a> {
         };
         match access {
             ReadPath::Whole { reverse } => {
-                let range = Range {
-                    eq: Vec::new(),
-                    lower: Vec::new(),
-                    upper: Vec::new(),
-                    at: self.place(format!("{path}/ranges/0")),
-                };
+                let range = Range::whole(self.place(format!("{path}/ranges/0")));
                 self.scan(None, vec![range], *reverse, needed, path, at)
             }
             ReadPath::Keyed(k, used) if k.index.is_some() && k.covering.is_none() => {
@@ -648,8 +643,8 @@ impl<'a> Writer<'a> {
         Operator { op, at }
     }
 
-    /// The interval of `k` at `path`: the first `used` columns of its prefix (all, when `None`), and its bounds when it
-    /// keeps every column of its prefix.
+    /// The interval of `k` at `path`: the first `used` columns of its prefix (all, when `None`), and its bounds, or the
+    /// value or pattern its next column starts with, when it keeps every column of its prefix.
     fn range(&mut self, k: &Keyed, used: Option<usize>, path: String) -> Range {
         let at = self.place(path.clone());
         let n = used.unwrap_or(k.prefix.len()).min(k.prefix.len());
@@ -676,10 +671,21 @@ impl<'a> Writer<'a> {
         };
         let lower = bounds("lower", &k.lower);
         let upper = bounds("upper", &k.upper);
+        let (mut prefix, mut like_prefix) = (None, None);
+        if let Some(text) = k.text.filter(|_| n == k.prefix.len()) {
+            let (member, side) = if text.like {
+                ("like_prefix", &mut like_prefix)
+            } else {
+                ("prefix", &mut prefix)
+            };
+            *side = Some(self.param(text.param, format!("{path}/{member}")));
+        }
         Range {
             eq,
             lower,
             upper,
+            prefix,
+            like_prefix,
             at,
         }
     }

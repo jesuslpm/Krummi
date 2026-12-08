@@ -98,6 +98,10 @@ const ADDED: &[(&str, usize)] = &[
     // The type of a parameter (TJ10).
     ("json", TEXT_JSON),
     ("elements", TEXT_JSON),
+    // The member of an interval that bounds by a pattern's literal part, beside `prefix` (TJ14).
+    ("like_prefix", TEXT_JSON),
+    // A `key_union` of one input (TJ14).
+    ("key_union of one input", TEXT_JSON),
 ];
 
 /// The version of `execution` that accepts a plan as its statement.

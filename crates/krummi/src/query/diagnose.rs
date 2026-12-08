@@ -5,7 +5,9 @@
 //! With values, a scan's intervals are estimated as the planner estimates its paths, from the statistics of 7.3; without
 //! them, an equality on the whole primary key or on a unique index of one column gives at most one row, `is_null` the
 //! fraction of nulls, any other equality the average frequency of its columns, and an interval or an `in` list the whole
-//! table. An operator's confidence is the weakest of its own and its inputs'.
+//! table. A filter is estimated, with values, when the statistics estimate each condition of its predicate (TJ15 of the
+//! text and JSON conditions PRD), and otherwise counts the rows of its input. An operator's confidence is the weakest of
+//! its own and its inputs'.
 
 use crate::Result;
 use crate::table::Condition;
@@ -13,11 +15,13 @@ use crate::table::TableSchema;
 use crate::table::value::Value;
 
 use super::access::TableAccess;
+use super::bind::{Pred, TextTest};
 use super::bind_plan::{BoundEq, BoundNode, BoundOp, BoundPlan, BoundRange, BoundScan};
 use super::compare::ColumnKind;
 use super::exec::{Arg, Control, normalize_list};
 use super::lower::{Interval, Slot, filter_slots, inputs, intervals};
 use super::plan::{ENTRY, FETCH, LOOKUP, Planning, ROW, SORT, estimate_rows, max_points, ranges};
+use super::text::{Rest, literal_prefix};
 
 /// How much to trust an estimate (PE12), from the strongest to the weakest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -183,8 +187,13 @@ impl Estimator<'_, '_> {
                 cost: costs + first.rows * FETCH,
                 ..first
             },
-            BoundNode::Filter { .. } => {
-                Estimate::new(first.rows, weakest(Confidence::UpperBound), costs)
+            BoundNode::Filter { predicate, input } => {
+                match self.condition_rows(predicate, input)? {
+                    Some(rows) => {
+                        Estimate::new(rows.min(first.rows), weakest(Confidence::Estimated), costs)
+                    }
+                    None => Estimate::new(first.rows, weakest(Confidence::UpperBound), costs),
+                }
             }
             BoundNode::Project { .. } => first,
             BoundNode::Sort { .. } => Estimate {
@@ -215,6 +224,68 @@ impl Estimator<'_, '_> {
         node.confidence = estimate.confidence;
         node.cost = estimate.cost;
         Ok(estimate)
+    }
+
+    /// The rows of the table that `pred` makes true, with the values, when the statistics estimate each of its conditions
+    /// (TJ15 of the text and JSON conditions PRD): a `prefix` on a column, as the interval of the values that start with
+    /// it, and a `like` without unescaped wildcards, as an equality, or whose only one is a final `%`, as a prefix; in an
+    /// `and` the fewest, in an `or` their sum, and in a `not` the rest of the table. `None` without values or with any
+    /// other condition, whose selectivity is not estimated, or a condition on an extraction. `input` is the filter's.
+    fn condition_rows(&self, pred: &Pred, input: &BoundOp) -> Result<Option<f64>> {
+        let Some(values) = self.values else {
+            return Ok(None);
+        };
+        Ok(match pred {
+            Pred::Text { op, col, param } => {
+                let column = input.output.get(*col).and_then(|c| c.table);
+                let (Some(column), Some(Arg::Scalar(value))) = (column, &values[*param]) else {
+                    return Ok(None);
+                };
+                let column = self.plan.columns[column].name.as_str();
+                let prefix = |start: &Value<'_>| -> Result<Option<f64>> {
+                    Ok(Some(self.table.estimate_prefix(column, start)?.rows))
+                };
+                match (op, value) {
+                    // A null makes the condition unknown on every row.
+                    (_, Value::Null) => Some(0.0),
+                    (TextTest::Prefix, start) => prefix(start)?,
+                    (_, Value::String(pattern)) => match literal_prefix(pattern) {
+                        (literal, Rest::None) if *op == TextTest::Like => {
+                            let value = Value::String(literal.into());
+                            Some(
+                                self.table
+                                    .estimate(&Condition::Equal { column, value })?
+                                    .rows,
+                            )
+                        }
+                        (literal, Rest::Any) => prefix(&Value::String(literal.into()))?,
+                        (literal, _) if *op == TextTest::LikePrefix => {
+                            prefix(&Value::String(literal.into()))?
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            Pred::And(args) | Pred::Or(args) => {
+                let mut all = Vec::with_capacity(args.len());
+                for arg in args {
+                    match self.condition_rows(arg, input)? {
+                        Some(rows) => all.push(rows),
+                        None => return Ok(None),
+                    }
+                }
+                Some(if matches!(pred, Pred::And(_)) {
+                    all.into_iter().fold(self.rows, f64::min)
+                } else {
+                    all.into_iter().sum::<f64>().min(self.rows)
+                })
+            }
+            Pred::Not(arg) => {
+                (self.condition_rows(arg, input)?).map(|rows| (self.rows - rows).max(0.0))
+            }
+            _ => None,
+        })
     }
 
     /// The rows of a `limit` or `top_k` window over `input` rows, and its own confidence: exact with the values of its
@@ -266,7 +337,7 @@ impl Estimator<'_, '_> {
         let per_row = if index.is_some() { ENTRY } else { ROW };
         let mut total = Estimate::new(0.0, Confidence::Exact, 0.0);
         for (interval, range) in found.iter().zip(&scan.ranges) {
-            let unbounded = range.eq.is_empty() && range.lower.is_empty() && range.upper.is_empty();
+            let unbounded = range.is_whole();
             let one = if self.rows == 0.0 || interval.keyed.is_none() {
                 IntervalEstimate::new(0.0, Confidence::Exact, LOOKUP)
             } else if unbounded {
@@ -322,7 +393,7 @@ impl Estimator<'_, '_> {
             .eq
             .iter()
             .any(|e| matches!(e, BoundEq::Param { list: true, .. }));
-        let bounded = !range.lower.is_empty() || !range.upper.is_empty();
+        let bounded = !range.lower.is_empty() || !range.upper.is_empty() || range.text.is_some();
         if lists || bounded {
             return Ok(IntervalEstimate::new(
                 self.rows,

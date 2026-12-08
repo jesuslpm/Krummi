@@ -46,9 +46,10 @@ pub(crate) enum Pred {
         list: usize,
         path: Box<str>,
     },
-    /// A `prefix` or a `like` (TJ2, TJ3): the column's own collation compares them.
+    /// A `prefix` or a `like` (TJ2, TJ3), or the `like_prefix` of a plan's interval (TJ14): the column's own collation
+    /// compares them.
     Text {
-        op: TextOp,
+        op: TextTest,
         col: usize,
         param: usize,
     },
@@ -69,6 +70,24 @@ pub(crate) enum Pred {
     Not(Box<Pred>),
     And(Vec<Pred>),
     Or(Vec<Pred>),
+}
+
+/// What a [`Pred::Text`] tests: a text operation of the queries, or that the value starts with the literal part of a
+/// pattern, as a `like_prefix` interval of a plan bounds it (TJ14 of the text and JSON conditions PRD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextTest {
+    Prefix,
+    Like,
+    LikePrefix,
+}
+
+impl From<TextOp> for TextTest {
+    fn from(op: TextOp) -> TextTest {
+        match op {
+            TextOp::Prefix => TextTest::Prefix,
+            TextOp::Like => TextTest::Like,
+        }
+    }
 }
 
 /// A sort key of a bound query.
@@ -645,36 +664,10 @@ fn text_mismatch(
     params: &[Param],
     prefix: &str,
 ) {
-    let (admitted, columns) = match op {
-        TextOp::Prefix => (
-            matches!(kind.ty, ColumnType::String | ColumnType::Bytes),
-            "a string or bytes column",
-        ),
-        TextOp::Like => (kind.ty == ColumnType::String, "a string column"),
-    };
+    let like = op == TextOp::Like;
     let ty = param(params, value).ty;
-    let (expected, found, message) = if !admitted {
-        (
-            columns.to_owned(),
-            format!("{} on a {} column", op.name(), kind.ty),
-            format!(
-                "{} does not take column {name} of type {}",
-                op.name(),
-                kind.ty
-            ),
-        )
-    } else if matches!(ty, ParamType::Scalar(s) if matches(s, &kind.ty)) {
+    let Some((expected, found, message)) = text_types(op.name(), like, name, &kind.ty, ty) else {
         return;
-    } else {
-        (
-            format!("a parameter that matches a {} column", kind.ty),
-            format!("{} with a {ty} parameter", op.name()),
-            format!(
-                "{} on column {name} of type {} with a parameter of type {ty}",
-                op.name(),
-                kind.ty
-            ),
-        )
     };
     first.note(leaf.at().order, || {
         invalid(
@@ -686,6 +679,41 @@ fn text_mismatch(
             message,
         )
     });
+}
+
+/// The `expected`, `found` and message of the type mismatch of the text operation `op` on the column `name` of type
+/// `column` with a parameter of type `ty` (TJ18): a pattern (`like`) takes a `string` column, a prefix a `string` or
+/// `bytes` column, and both a parameter of the column's type; `None` when they match.
+pub(crate) fn text_types(
+    op: &str,
+    like: bool,
+    name: &str,
+    column: &ColumnType,
+    ty: ParamType,
+) -> Option<(String, String, String)> {
+    let (admitted, columns) = if like {
+        (*column == ColumnType::String, "a string column")
+    } else {
+        (
+            matches!(column, ColumnType::String | ColumnType::Bytes),
+            "a string or bytes column",
+        )
+    };
+    if !admitted {
+        Some((
+            columns.to_owned(),
+            format!("{op} on a {column} column"),
+            format!("{op} does not take column {name} of type {column}"),
+        ))
+    } else if matches!(ty, ParamType::Scalar(s) if matches(s, column)) {
+        None
+    } else {
+        Some((
+            format!("a parameter that matches a {column} column"),
+            format!("{op} with a {ty} parameter"),
+            format!("{op} on column {name} of type {column} with a parameter of type {ty}"),
+        ))
+    }
 }
 
 /// Whether the aggregate `func` admits a column of `ty` (CU12).
@@ -857,7 +885,7 @@ pub(crate) fn compile(
             }
         }
         Expr::Text { op, col, value, .. } => Pred::Text {
-            op: *op,
+            op: (*op).into(),
             col: position(col),
             param: value.index,
         },

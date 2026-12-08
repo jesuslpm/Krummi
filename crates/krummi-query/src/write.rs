@@ -94,6 +94,17 @@ pub(crate) fn plan_release(plan: &Plan) -> usize {
             Op::Project { columns, .. } => columns_release(columns),
             Op::Sort { keys, .. } | Op::TopK { keys, .. } => keys_release(keys),
             Op::Aggregate { aggregates, .. } => aggregates_release(aggregates),
+            Op::TableScan(scan) | Op::IndexScan(scan) => (scan.ranges.iter())
+                .map(|r| {
+                    let member =
+                        |p: &Option<_>, name| p.as_ref().map_or(0, |_| version::added(name));
+                    member(&r.prefix, "prefix").max(member(&r.like_prefix, "like_prefix"))
+                })
+                .max()
+                .unwrap_or(0),
+            Op::KeyUnion { inputs } if inputs.len() == 1 => {
+                version::added("key_union of one input")
+            }
             _ => 0,
         };
         o.op.inputs().iter().map(operator).fold(own, usize::max)
@@ -520,10 +531,11 @@ fn range(out: &mut String, r: &Range) {
             out.push(',');
         }
         first = false;
-        let _ = write!(out, "\"{name}\":[");
+        let _ = write!(out, "\"{name}\":");
     };
     if !r.eq.is_empty() {
         member(out, "eq");
+        out.push('[');
         for (i, e) in r.eq.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -538,8 +550,15 @@ fn range(out: &mut String, r: &Range) {
     for (name, list) in [("lower", &r.lower), ("upper", &r.upper)] {
         if !list.is_empty() {
             member(out, name);
+            out.push('[');
             bounds(out, list);
             out.push(']');
+        }
+    }
+    for (name, p) in [("prefix", &r.prefix), ("like_prefix", &r.like_prefix)] {
+        if let Some(p) = p {
+            member(out, name);
+            param_ref(out, p);
         }
     }
     out.push('}');

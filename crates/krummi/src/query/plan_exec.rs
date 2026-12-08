@@ -484,8 +484,21 @@ fn value_checks(plan: &Plan, prefix: &str) -> Vec<ValueCheck> {
             };
             out.push((r.at.order, check));
         }
-        if let Op::Filter { predicate, .. } = &o.op {
-            pattern_checks(predicate, prefix, out);
+        match &o.op {
+            Op::Filter { predicate, .. } => pattern_checks(predicate, prefix, out),
+            // The pattern of a `like_prefix`, at its interval (TJ18).
+            Op::TableScan(scan) | Op::IndexScan(scan) => {
+                for range in &scan.ranges {
+                    if let Some(p) = &range.like_prefix {
+                        let check = ValueCheck::Pattern {
+                            param: p.index,
+                            path: format!("{prefix}{}", range.at.path).into(),
+                        };
+                        out.push((p.at.order, check));
+                    }
+                }
+            }
+            _ => {}
         }
         for input in o.op.inputs() {
             walk(input, prefix, out);

@@ -113,6 +113,9 @@ pub(crate) mod places {
                     for bound in range.lower.iter_mut().chain(&mut range.upper) {
                         param_ref(&mut bound.value, f);
                     }
+                    for p in range.prefix.iter_mut().chain(&mut range.like_prefix) {
+                        param_ref(p, f);
+                    }
                 }
                 columns(&mut scan.cols, f);
             }
@@ -584,9 +587,16 @@ impl Reader<'_> {
         ok.then_some(out)
     }
 
-    /// An interval (PE6): `eq`, `lower` and `upper`, each optional and never empty.
+    /// An interval (PE6): `eq`, `lower` and `upper`, each optional and never empty; and, in the versions that have them,
+    /// `prefix` and `like_prefix`, each a parameter (TJ14).
     fn range(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Range> {
-        let o = self.object(node, path, &["eq", "lower", "upper"], &[])?;
+        let (kind, version) = self.declared;
+        let allowed: &[&str] = if version::has(kind, version, "prefix") {
+            &["eq", "lower", "upper", "prefix", "like_prefix"]
+        } else {
+            &["eq", "lower", "upper"]
+        };
+        let o = self.object(node, path, allowed, &[])?;
         let eq = match o.get("eq") {
             None => Some(Vec::new()),
             Some(n) => self.eq_values(n, &o.at("eq"), refs),
@@ -599,10 +609,17 @@ impl Reader<'_> {
             None => Some(Vec::new()),
             Some(n) => self.bounds(n, &o.at("upper"), refs),
         };
+        let mut param = |member: &str| match o.get(member) {
+            None => Some(None),
+            Some(n) => self.param_ref(n, &o.at(member), refs).map(Some),
+        };
+        let (prefix, like_prefix) = (param("prefix"), param("like_prefix"));
         Some(Range {
             eq: eq?,
             lower: lower?,
             upper: upper?,
+            prefix: prefix?,
+            like_prefix: like_prefix?,
             at: Place::new(path, node.order),
         })
     }
@@ -852,9 +869,14 @@ impl Reader<'_> {
                 }
             }
             _ => {
+                // A `key_union` of one input removes the repeated keys of its input (TJ14).
+                let (kind, version) = self.declared;
+                let one =
+                    name == "key_union" && version::has(kind, version, "key_union of one input");
+                let least = if one { 1 } else { 2 };
                 let inputs = o
                     .get("inputs")
-                    .and_then(|n| self.inputs(n, &o.at("inputs"), depth, refs))?;
+                    .and_then(|n| self.inputs(n, &o.at("inputs"), least, depth, refs))?;
                 if name == "key_union" {
                     Op::KeyUnion { inputs }
                 } else {
@@ -873,22 +895,28 @@ impl Reader<'_> {
         &mut self,
         node: &Node,
         path: &str,
+        least: usize,
         depth: u64,
         refs: &mut Refs,
     ) -> Option<Vec<Operator>> {
         let items = self.array(node, path)?;
-        if items.len() < 2 {
+        if items.len() < least {
+            let at_least = if least == 1 {
+                "one operator"
+            } else {
+                "two operators"
+            };
             self.fault(
                 node.order,
                 DocumentCode::InvalidArity,
                 path,
-                text("at least two operators"),
+                text(&format!("at least {at_least}")),
                 text(if items.is_empty() {
                     "no operator"
                 } else {
                     "one operator"
                 }),
-                format!("{path} has fewer than two operators"),
+                format!("{path} has fewer than {at_least}"),
             );
         }
         let mut out = Vec::with_capacity(items.len());

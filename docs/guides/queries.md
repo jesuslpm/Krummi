@@ -161,6 +161,13 @@ the path of its `like` expression, the pattern in `found` and `\ followed by %, 
 empty table and without a cursor; also when explaining with values. It is checked with the null `count`, `offset` and
 `k`, in the order the document has them, and before the budgets.
 
+With the values, the planner may read a `prefix` as an interval of the primary key or of an index whose next key column
+is that column, and a `like` as the interval of its pattern's literal part, up to its first unescaped wildcard, with
+the `like` checked again over its rows; it chooses by cost, as for any other path. An explanation estimates a `prefix`
+with the values as the interval of the values that start with it, and a `like` without unescaped wildcards as an
+equality, or whose only one is a final `%` as a prefix, all with `estimated`; any other `like`, and every one without
+values, counts the rows of its input with `upper_bound`.
+
 ### JSON extractions: `path`, `read` and `exists`
 
 From `query/1.1` and `plan/1.1`, an operand on a `json` column can take a **path** into the document and a typed
@@ -334,11 +341,13 @@ that is not JSON with `type_mismatch`. The `nodes` and `depth` budgets count eac
 ### Versions
 
 Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix`, `like`, an
-extraction or a quantifier is `query/1.1` (a plan `plan/1.1`, an explanation `explain/1.1`, and an execution of either `execution/1.2`), and a query
+extraction or a quantifier is `query/1.1` (a plan with them, a `prefix` or `like_prefix` interval or a `key_union` of
+one input `plan/1.1`, an explanation `explain/1.1`, and an execution of either `execution/1.2`), and a query
 without them stays `query/1`, byte for byte. A document that says an earlier version and uses them fails as a reader
 of that version would: a `query/1` or `plan/1` with `prefix`, `like`, `exists`, `any` or `all` fails with `unknown_op`, with
-`path`, `read` or `elem` with `unknown_member`, with an object in `columns` with `wrong_kind` and with a `json` parameter with
-`invalid_type`; and an `execution/1` or `execution/1.1` whose statement is `query/1.1` or `plan/1.1` fails with
+`path`, `read` or `elem` (or, in a `plan/1` interval, `prefix` or `like_prefix`) with `unknown_member`, with an object in
+`columns` with `wrong_kind`, with a `json` parameter with `invalid_type` and with a `key_union` of one input with
+`invalid_arity`; and an `execution/1` or `execution/1.1` whose statement is `query/1.1` or `plan/1.1` fails with
 `unsupported_version` at `/statement/krummi`.
 
 A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
@@ -390,11 +399,21 @@ and exactly those indexes. Identities are 16 lowercase hexadecimal digits, as in
 | `project` | `columns`, `input` | Its `columns`. |
 | `aggregate` | `aggregates`, `input` | One column per aggregate, named by its `as`, even when a column of the table has that name. |
 | `top_k` | `keys`, `k`, `offset` (optional), `input` | Its keys, then the primary key columns that are not keys. |
-| `key_union`, `key_intersect` | `inputs` (two or more) | The primary key. |
+| `key_union` | `inputs` (one or more; two or more in `plan/1`) | The primary key. |
+| `key_intersect` | `inputs` (two or more) | The primary key. |
 
-`ranges` is a non-empty list of intervals `{"eq", "lower", "upper"}`, the three optional and none empty: `eq` fixes the
-first columns of the key (the index key followed by the primary key, or the primary key), each with a parameter, a list
-parameter or `{"is_null": true}`; `lower` and `upper` bound the next column with `{"value", "inclusive"}`. `dir` is
+`ranges` is a non-empty list of intervals `{"eq", "lower", "upper", "prefix", "like_prefix"}`, all optional and none
+empty: `eq` fixes the first columns of the key (the index key followed by the primary key, or the primary key), each
+with a parameter, a list parameter or `{"is_null": true}`; `lower` and `upper` bound the next column with
+`{"value", "inclusive"}`. In `plan/1.1`, instead of `lower` and `upper`, `prefix` (`{"param": i}` of a `string` or
+`bytes` parameter) or `like_prefix` (`{"param": i}` of a `string` pattern), never both, keep the values of the next
+column that start with the parameter, or with the pattern's literal part up to its first unescaped wildcard (empty when
+it starts with one), folded with that column's collation: `{"prefix":{"param":0}}`, or after fixing a column
+`{"eq":[{"param":1}],"like_prefix":{"param":2}}`. They leave out the nulls; a null parameter, or a prefix longer than
+any key, matches no entry, without an error. The column must be a `string`, or a `bytes` with `prefix` and a `bytes`
+parameter; another column or parameter fails with `type_mismatch` at the member. An interval with `prefix` or
+`like_prefix` and also `lower`, `upper` or the other, or whose `eq` fixes the whole key, fails with `invalid_range`. A
+`like_prefix` pattern is checked when the execution is admitted, as a `like` one, at the path of its interval. `dir` is
 `"forward"` or `"backward"`. `cols` may be empty in a scan, not in a lookup. Each operator resolves the names it uses
 among the columns its input gives; the input of `key_lookup` and `top_k`, and each input of `key_union` and
 `key_intersect`, must give the whole primary key, read from the table.
@@ -450,13 +469,68 @@ A plan gives the rows its operators say, in the order they say: a scan gives eac
 intervals once, in the order of the entries in its `dir`, even when the intervals overlap or come unordered; a null in
 `eq` or in a bound matches no entry, and a null or empty list leaves its interval without points. `top_k` gives the
 `k` rows after `offset` in the order of its keys, ties broken by the primary key ascending; `key_union` and
-`key_intersect` give each primary key once, in ascending order. Sorts, `top_k`, `key_union` and `key_intersect` spill
+`key_intersect` give each primary key once, in ascending order, so a `key_union` of one input removes the keys its
+input repeats. Sorts, `top_k`, `key_union` and `key_intersect` spill
 past their memory as a query's sort does. An `aggregate` of `count` alone over a `table_scan` of the whole table counts
 its rows without reading them. A `key_lookup` that does not find the row of a key its input gave fails with damaged:
 in a snapshot, an index entry always has its row. A plan that has the shape of a query runs as that query would on the
 same path, with its speed: also a `key_lookup` over the `key_union` of two or more scans, or the `key_intersect` of two,
 each with one interval, under a query's filter, sort, limit, aggregates and projection, which reads its keys through the
 same key set a query's union or intersection spills to.
+
+A `prefix` interval reads an index only where its values start with the parameter, folded with the column's
+collation:
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Collation, Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("name", ColumnType::String).with_collation(Collation::Ci),
+        ],
+        &["id"],
+    );
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    let ix = IndexDefinition::new("ix_name", vec![IndexKey::new("name")]);
+    write.create_index(&t, &ix, IndexMode::CreateNew)?;
+    for (id, name) in [(1, "Jose"), (2, "JOSEFA"), (3, "Juan"), (4, "josé")] {
+        write.insert_row(&t, &[("id", Value::I64(id)), ("name", Value::String(name.into()))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let t = read.describe_table("t")?;
+    let id = |v: u64| format!("{v:016x}");
+    let plan = format!(
+        r#"{{"krummi":"plan/1.1","refs":[{{"table":"t","id":"{}","schema_state":"{}","schema_version":{},"columns":{{"id":"{}","name":"{}"}},"indexes":{{"ix_name":"{}"}}}}],"params":[{{"type":"string"}}],"root":{{"op":"index_scan","index":"ix_name","ranges":[{{"prefix":{{"param":0}}}}],"dir":"forward","cols":["id"]}}}}"#,
+        id(t.table_id()),
+        id(t.schema_state()),
+        t.version(),
+        id(t.column("id").unwrap().id),
+        id(t.column("name").unwrap().id),
+        id(t.index("ix_name").unwrap().id),
+    );
+    assert_eq!(krummi_query::rewrite(&plan)?, plan);
+
+    // `jose` in `ci`: `Jose` and `JOSEFA`, in the order of the index; `josé` has an accent.
+    let statement = krummi_query::prepare(&read, &plan)?;
+    let mut args = statement.args();
+    args.set(0, Value::String("jose".into()))?;
+    let mut cursor = statement.execute(&read, &args, &Default::default())?;
+    let mut ids = Vec::new();
+    while let Some(row) = cursor.next()? {
+        if let Some(Value::I64(id)) = row.value(0) {
+            ids.push(id);
+        }
+    }
+    assert_eq!(ids, [1, 2]);
+    Ok(())
+}
+```
 
 An `execution/1.1` document can carry a plan as its `statement`; an `"execution/1"` one with a plan fails with
 `unsupported_version` at `/statement/krummi`. Krummi writes each document with the lowest version that has what it
@@ -498,7 +572,11 @@ interval, the one row of an `aggregate`), `estimated` (from the statistics with 
 `is_null` by its fraction of nulls and an equality on the whole primary key or a one-column unique index),
 `average` (without values, from the average frequency of the equality's columns) and `upper_bound` (not estimated:
 the rows of the input, or the whole table). An operator's is the weakest of its own and its inputs'. Without values,
-an equality that is not exact takes the average frequency, and a range or an `in` list is an upper bound.
+an equality that is not exact takes the average frequency, and a range, a `prefix` or `like_prefix` interval or an `in`
+list is an upper bound. A filter estimates its predicate with the values when the statistics estimate each condition
+in it (a `prefix`, and a `like` as in [Text conditions](#text-conditions-prefix-and-like)), the fewest rows of an
+`and`, the sum of an `or` and the rest of the table for a `not`, with `estimated`; otherwise, also with a condition on
+an extraction, `exists`, `all` or `any`, it counts the rows of its input with `upper_bound`.
 
 With execution, each entry also has the `rows` the operator gave, `completed`, its `time_us` with its inputs,
 `memory_bytes`, the most its own structures kept, and `spill_bytes`, what it wrote to disk; `execution` has its
@@ -530,7 +608,8 @@ instrumentation an ordinary one does not have.
 
 `krummi_query::explain_text(document)` gives an explanation as text for people: a header with the kind, the table,
 `search truncated` when it was, and, executed, the outcome and the totals; then one line per operator in preorder,
-indented by its depth, with its arguments (each parameter as its value, else its name or `$i`), `est` with its
+indented by its depth, with its arguments (a scan's intervals in brackets, such as `[= $1 and like_prefix $2]`, and
+each parameter as its value, else its name or `$i`), `est` with its
 confidence and, executed, `act` with the rows, `*` when not completed, its time, and its memory and spill when not
 zero. Its layout is not a contract, and Krummi does not read it:
 
@@ -637,7 +716,7 @@ way, with the `count` and `offset` of its `limit` and the `k` and `offset` of it
 the document, and with the **points** of each scan: the values its `eq` lists fix, one per combination of their values
 after removing repeated ones, summed over its intervals with lists, may not pass the `max_lookup_points` budget (limit
 exceeded, at the scan). An interval without lists counts no points, even though it is read at one point: it is not a
-lookup by lists. So with a `max_lookup_points` of 0 a plan whose scans have no lists runs, like the plan an explanation
+lookup by lists; nor do `prefix` and `like_prefix`, which start at a key in both directions. So with a `max_lookup_points` of 0 a plan whose scans have no lists runs, like the plan an explanation
 of a query without lists wrote. The planner never chooses a path with more points than `max_lookup_points` for a query.
 A statement in a write transaction sees the changes the write made before it.
 
@@ -950,8 +1029,10 @@ is not JSON has a line and a column instead. In an execution document the statem
 (`/candidate/statement/root/columns/0`). The first failure wins, by phase (syntax, structure, binding, types and,
 for plans, invariants) and, within one, by the order in which the document is read. Plans have codes of their own:
 `invalid_refs` (a `refs` not in the form or with other columns or indexes than the plan uses, or a name not in it),
-`too_many_ranges`, `invalid_range` (an interval with more `eq` values than its key has columns, or with bounds when
-`eq` fixes the whole key), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an
+`too_many_ranges`, `invalid_range` (an interval with more `eq` values than its key has columns, with bounds, `prefix`
+or `like_prefix` when `eq` fixes the whole key, or with `prefix` or `like_prefix` beside `lower`, `upper` or the other,
+with `lower and upper, prefix or like_prefix, one of them` in `expected` and the members it has, such as
+`lower and prefix`, in `found`), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an
 input that does not give the primary key from the table). A `path` into a JSON column fails with `invalid_path` at
 the step that is not a name or a position from 0 to 4294967295, or at `path` when it has no steps or more than 128 (at
 `elem` when it has more than 128, or none in an `exists`), and an `elem` out of its place with `misplaced_elem`. When

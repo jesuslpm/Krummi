@@ -176,7 +176,8 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
       "additionalProperties": false}},
     "interval": {"type": "object", "properties": {
       "eq": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/eq_value"}},
-      "lower": {"$ref": "#/$defs/bounds"}, "upper": {"$ref": "#/$defs/bounds"}}, "additionalProperties": false},
+      "lower": {"$ref": "#/$defs/bounds"}, "upper": {"$ref": "#/$defs/bounds"},
+      "prefix": {"$ref": "#/$defs/ref"}, "like_prefix": {"$ref": "#/$defs/ref"}}, "additionalProperties": false},
     "ranges": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/interval"}},
     "dir": {"enum": ["forward", "backward"]},
     "operator": {
@@ -208,7 +209,10 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
         {"type": "object", "properties": {"op": {"const": "top_k"}, "keys": {"$ref": "#/$defs/sort_keys"},
           "k": {"$ref": "#/$defs/ref"}, "offset": {"$ref": "#/$defs/ref"}, "input": {"$ref": "#/$defs/operator"}},
           "required": ["op", "keys", "k", "input"], "additionalProperties": false},
-        {"type": "object", "properties": {"op": {"enum": ["key_union", "key_intersect"]}, "inputs": {"type": "array",
+        {"type": "object", "properties": {"op": {"const": "key_union"}, "inputs": {"type": "array",
+          "minItems": 1, "items": {"$ref": "#/$defs/operator"}}}, "required": ["op", "inputs"],
+          "additionalProperties": false},
+        {"type": "object", "properties": {"op": {"const": "key_intersect"}, "inputs": {"type": "array",
           "minItems": 2, "items": {"$ref": "#/$defs/operator"}}}, "required": ["op", "inputs"],
           "additionalProperties": false}
       ]

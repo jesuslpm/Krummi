@@ -357,7 +357,7 @@ impl Builder<'_> {
                             .iter()
                             .all(|a| a.func == AggregateFn::Count && a.col.is_none())
                             && matches!(scan.ranges.as_slice(),
-                                [r] if r.eq.is_empty() && r.lower.is_empty() && r.upper.is_empty()) =>
+                                [r] if r.is_whole()) =>
                     {
                         Some(Arc::from(&*input.path))
                     }

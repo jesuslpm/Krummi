@@ -43,6 +43,54 @@ pub(crate) fn valid_pattern(pattern: &str) -> bool {
     true
 }
 
+/// What follows the literal part of a pattern (TJ15 of the text and JSON conditions PRD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rest {
+    /// Nothing: the pattern has no unescaped wildcard, so it matches its literal part alone.
+    None,
+    /// Only a final `%`: it matches the values that start with its literal part.
+    Any,
+    /// Another wildcard, or more.
+    Other,
+}
+
+/// The literal part of the pattern `pattern`, up to its first unescaped wildcard and unescaped, not folded (empty when
+/// it starts with one), and what follows it (TJ14, TJ15). The pattern was admitted: a `\` at its end stands for
+/// nothing.
+pub(crate) fn literal_prefix(pattern: &str) -> (String, Rest) {
+    let mut literal = String::new();
+    let mut chars = pattern.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '%' | '_' => {
+                let rest = if c == '%' && at + 1 == pattern.len() {
+                    Rest::Any
+                } else {
+                    Rest::Other
+                };
+                return (literal, rest);
+            }
+            ESCAPE => literal.extend(chars.next().map(|(_, c)| c)),
+            other => literal.push(other),
+        }
+    }
+    (literal, Rest::None)
+}
+
+/// Whether `value` starts with the literal part of the `like` pattern `pattern` ([`literal_prefix`]), under
+/// `collation`; `None` when either is null: what a `like_prefix` interval of a plan holds (TJ14).
+pub(crate) fn like_prefix(
+    collation: Collation,
+    value: &Value<'_>,
+    pattern: &Value<'_>,
+) -> Option<bool> {
+    let Value::String(p) = pattern else {
+        return None;
+    };
+    let literal = Value::String(literal_prefix(p).0.into());
+    prefix(collation, value, &literal)
+}
+
 /// What a pattern's character stands for once its literal runs are folded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Token {
@@ -204,6 +252,35 @@ mod tests {
         assert!(!like_of(Collation::Ci, "JOSÉ", "jose"));
         assert_eq!(like(binary, &Value::Null, &text("%")), None);
         assert_eq!(like(binary, &text("a"), &Value::Null), None);
+    }
+
+    #[test]
+    fn text_literal_prefix_stops_at_the_first_unescaped_wildcard() {
+        for (pattern, literal, rest) in [
+            ("Jose", "Jose", Rest::None),
+            ("Jose%", "Jose", Rest::Any),
+            ("Jos_", "Jos", Rest::Other),
+            ("%ose", "", Rest::Other),
+            ("%", "", Rest::Any),
+            ("a%b%", "a", Rest::Other),
+            ("x\\%%", "x%", Rest::Any),
+            ("a\\_b", "a_b", Rest::None),
+            ("back\\\\%", "back\\", Rest::Any),
+            ("", "", Rest::None),
+        ] {
+            assert_eq!(
+                literal_prefix(pattern),
+                (literal.to_owned(), rest),
+                "{pattern}"
+            );
+        }
+        let ci = Collation::Ci;
+        assert_eq!(
+            like_prefix(ci, &text("JOSEFA"), &text("jos_x%")),
+            Some(true)
+        );
+        assert_eq!(like_prefix(ci, &text("JUAN"), &text("jos%")), Some(false));
+        assert_eq!(like_prefix(ci, &Value::Null, &text("jos%")), None);
     }
 
     #[test]

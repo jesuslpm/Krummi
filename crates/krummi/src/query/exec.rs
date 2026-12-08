@@ -19,13 +19,13 @@ use crate::table::value::{ColumnType, Decimal, Value};
 use crate::table::{IndexEntry, TableRow};
 use crate::{Error, Result};
 
-use super::bind::{BoundAggregate, Pred, ResultColumn};
+use super::bind::{BoundAggregate, Pred, ResultColumn, TextTest};
 use super::compare::{ColumnKind, compare, float, integer};
 use super::exact::{DecimalSum, ExactSum};
 use super::extract::{Extraction, exists};
 use super::limits::{CancelToken, ExecutionBudgets, exceeded, names};
 use super::metrics::Meter;
-use super::model::{AggregateFn, CmpOp, Quantifier, TextOp};
+use super::model::{AggregateFn, CmpOp, Quantifier};
 use super::text;
 
 /// The value of a parameter in an execution: a scalar, or the list of an `in` (`None` when the list is null), sorted
@@ -545,8 +545,9 @@ impl Predicate<'_> {
                 let v = columns.value_in(row, *col, element);
                 let collation = self.kinds[*col].collation;
                 match op {
-                    TextOp::Prefix => text::prefix(collation, &v, p),
-                    TextOp::Like => text::like(collation, &v, p),
+                    TextTest::Prefix => text::prefix(collation, &v, p),
+                    TextTest::Like => text::like(collation, &v, p),
+                    TextTest::LikePrefix => text::like_prefix(collation, &v, p),
                 }
             }
             Pred::IsNull { col } => Some(columns.value_in(row, *col, element) == Value::Null),

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::catalog::{ReadTable, WriteTable};
-use super::key::KeyColumn;
+use super::key::{KeyColumn, starts_bounds};
 use super::schema::{SchemaColumn, TableSchema, TableStats};
 use super::statistics::{Built, stats_column, stored, stored_prefix};
 use super::stats::{ColumnStats, element_column, is_large_folded};
@@ -575,20 +575,38 @@ impl Condition<'_> {
 
 /// The values of `condition` on `column` of `table`, with the failures of ST12: a value of another type or out of
 /// its domain, a null as a bound; the first value that fails, equality, then the lower bound and the upper one.
-fn check(
-    folder: Folder<'_>,
-    table: &str,
-    column: &SchemaColumn,
-    condition: &Condition<'_>,
-) -> Result<Checked> {
-    let fail = |rule| Error::InvalidValue {
+/// The failure of a value of `column` of `table` that breaks `rule`.
+fn value_fault(folder: Folder<'_>, table: &str, column: &SchemaColumn, rule: ValueRule) -> Error {
+    Error::InvalidValue {
         json: None,
         folder: folder.owned(),
         table: Some(table.to_owned()),
         column: Some(column.name.clone()),
         sequence: None,
         rule,
-    };
+    }
+}
+
+/// The interval of the elements of `column` whose values start with `start` (TJ15): a null, or a value that is not a
+/// `string` or `bytes` of the column's type, fails.
+fn check_prefix(
+    folder: Folder<'_>,
+    table: &str,
+    column: &SchemaColumn,
+    start: &Value<'_>,
+) -> Result<Checked> {
+    let range = starts_bounds(Vec::new(), &element_column(column), start)
+        .map_err(|rule| value_fault(folder, table, column, rule))?;
+    Ok(Checked::Range(range.lower, range.upper))
+}
+
+fn check(
+    folder: Folder<'_>,
+    table: &str,
+    column: &SchemaColumn,
+    condition: &Condition<'_>,
+) -> Result<Checked> {
+    let fail = |rule| value_fault(folder, table, column, rule);
     let key = element_column(column);
     let encode = |value: &Value<'_>| -> Result<(Value<'static>, Vec<u8>)> {
         let value = normalize(&column.ty, false, value.clone().into_owned()).map_err(fail)?;
@@ -995,8 +1013,35 @@ impl ReadTransaction<'_> {
             }
             return Ok(estimate);
         }
-        let column = stats_column(self.folder, &table.name, &table.schema, condition.column())?;
-        let checked = check(self.folder, &table.name, column, condition)?;
+        self.estimate_column(table, condition.column(), |column| {
+            check(self.folder, &table.name, column, condition)
+        })
+    }
+
+    /// An estimate of how many rows of `table` have a value of `column` that starts with `start`, a `string` or `bytes`
+    /// value, compared by their folded forms (TJ15 of the text and JSON conditions PRD): the interval of the values
+    /// that start with it, with the failures and rules of [`estimate`](Self::estimate).
+    pub(crate) fn estimate_prefix(
+        &self,
+        table: &ReadTable<'_>,
+        column: &str,
+        start: &Value<'_>,
+    ) -> Result<Estimate> {
+        self.check_table(table)?;
+        self.estimate_column(table, column, |column| {
+            check_prefix(self.folder, &table.name, column, start)
+        })
+    }
+
+    /// The estimate of a condition on `column` of `table` that `check` checks.
+    fn estimate_column(
+        &self,
+        table: &ReadTable<'_>,
+        column: &str,
+        check: impl FnOnce(&SchemaColumn) -> Result<Checked>,
+    ) -> Result<Estimate> {
+        let column = stats_column(self.folder, &table.name, &table.schema, column)?;
+        let checked = check(column)?;
         let rows = self.row_count(table)?;
         if rows == 0 {
             return Ok(Estimate {
@@ -1112,9 +1157,37 @@ impl WriteTransaction<'_> {
             }
             return Ok(estimate);
         }
-        let column =
-            stats_column(self.folder, &state.name, &state.schema, condition.column())?.clone();
-        let checked = check(self.folder, &state.name, &column, condition)?;
+        drop(state);
+        self.estimate_column(table, condition.column(), |name, column| {
+            check(self.folder, name, column, condition)
+        })
+    }
+
+    /// An estimate of how many rows of `table` have a value of `column` that starts with `start`, as
+    /// [`ReadTransaction::estimate_prefix`] gives it, counting the rows this write sees.
+    pub(crate) fn estimate_prefix(
+        &self,
+        table: &WriteTable<'_>,
+        column: &str,
+        start: &Value<'_>,
+    ) -> Result<Estimate> {
+        self.check_write_table(table)?;
+        self.folder.check_column_name(column)?;
+        self.estimate_column(table, column, |name, column| {
+            check_prefix(self.folder, name, column, start)
+        })
+    }
+
+    /// The estimate of a condition on `column` of `table` that `check` checks, given the table's name.
+    fn estimate_column(
+        &self,
+        table: &WriteTable<'_>,
+        column: &str,
+        check: impl FnOnce(&str, &SchemaColumn) -> Result<Checked>,
+    ) -> Result<Estimate> {
+        let state = self.live_table(table)?;
+        let column = stats_column(self.folder, &state.name, &state.schema, column)?.clone();
+        let checked = check(&state.name, &column)?;
         let (rows, stats, name, schema, id) = (
             state.count,
             state.stats,

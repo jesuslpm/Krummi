@@ -248,11 +248,7 @@ fn operator_lines(doc: &ExplainDoc, op: &Operator, depth: usize, out: &mut Vec<(
         Op::TableScan(scan) | Op::IndexScan(scan) => {
             let _ = write!(line, " {}", scan.source.name);
             // A range without members is the whole key: the line shows only the narrower ones.
-            for r in scan
-                .ranges
-                .iter()
-                .filter(|r| !r.eq.is_empty() || !r.lower.is_empty() || !r.upper.is_empty())
-            {
+            for r in scan.ranges.iter().filter(|r| !r.is_whole()) {
                 let _ = write!(line, " {}", range(doc, r));
             }
             let _ = write!(line, " {} {}", scan.dir.name(), names(&scan.cols));
@@ -332,6 +328,11 @@ fn range(doc: &ExplainDoc, r: &Range) -> String {
         for b in list {
             let op = if b.inclusive { inclusive } else { strict };
             parts.push(format!("{op} {}", param(doc, &b.value)));
+        }
+    }
+    for (name, p) in [("prefix", &r.prefix), ("like_prefix", &r.like_prefix)] {
+        if let Some(p) = p {
+            parts.push(format!("{name} {}", param(doc, p)));
         }
     }
     format!("[{}]", parts.join(" and "))

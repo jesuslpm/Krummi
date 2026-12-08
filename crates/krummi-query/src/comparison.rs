@@ -308,12 +308,7 @@ impl Shape {
                     name: query.table.clone(),
                     at: scan_place(),
                 },
-                ranges: vec![Range {
-                    eq: Vec::new(),
-                    lower: Vec::new(),
-                    upper: Vec::new(),
-                    at: scan_place(),
-                }],
+                ranges: vec![Range::whole(scan_place())],
                 dir: ScanDir::Forward,
                 cols: (schema.columns().iter())
                     .map(|c| ColumnRef {
