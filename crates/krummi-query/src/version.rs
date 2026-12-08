@@ -21,6 +21,8 @@ pub(crate) enum Kind {
     Execution,
     Plan,
     Explain,
+    /// The description of a store, which only Krummi writes (CU20).
+    Store,
 }
 
 impl Kind {
@@ -31,6 +33,7 @@ impl Kind {
             Kind::Execution => 1,
             Kind::Plan => 2,
             Kind::Explain => 3,
+            Kind::Store => 4,
         }
     }
 
@@ -40,6 +43,7 @@ impl Kind {
             Kind::Execution => "execution",
             Kind::Plan => "plan",
             Kind::Explain => "explain",
+            Kind::Store => "store",
         }
     }
 
@@ -50,23 +54,41 @@ impl Kind {
 }
 
 /// A release of the documents: the version of each kind in it, by [`Kind::index`], `None` for a kind not there yet.
-type Release = [Option<Version>; 4];
+type Release = [Option<Version>; 5];
 
-/// The releases of the documents, oldest first: 17.1, with `query/1` and `execution/1`; 17.2, with `plan/1`, `explain/1`
-/// and `execution/1.1`, whose statement may be a plan; and 17.3, with `query/1.1`, `plan/1.1`, `explain/1.1` and
-/// `execution/1.2`, which add the text and JSON conditions (TJ19).
+/// The releases of the documents, oldest first: 17.1, with `query/1`, `execution/1` and `store/1`; 17.2, with `plan/1`,
+/// `explain/1` and `execution/1.1`, whose statement may be a plan; and 17.3, with `query/1.1`, `plan/1.1`,
+/// `explain/1.1` and `execution/1.2`, which add the text and JSON conditions, and `store/1.1`, which adds the
+/// multi-entry indexes (TJ19).
 const RELEASES: [Release; 3] = [
-    [Some((1, 0)), Some((1, 0)), None, None],
-    [Some((1, 0)), Some((1, 1)), Some((1, 0)), Some((1, 0))],
-    [Some((1, 1)), Some((1, 2)), Some((1, 1)), Some((1, 1))],
+    [Some((1, 0)), Some((1, 0)), None, None, Some((1, 0))],
+    [
+        Some((1, 0)),
+        Some((1, 1)),
+        Some((1, 0)),
+        Some((1, 0)),
+        Some((1, 0)),
+    ],
+    [
+        Some((1, 1)),
+        Some((1, 2)),
+        Some((1, 1)),
+        Some((1, 1)),
+        Some((1, 1)),
+    ],
 ];
 
 /// The release of 17.3, the text and JSON conditions.
 const TEXT_JSON: usize = 2;
 
-/// The constructs of `query`, `plan` and `explain` documents that a release after the first added, with that release:
-/// the one place that says which versions have them (TJ19). Every other construct is of the first release of its kind.
-const ADDED: &[(&str, usize)] = &[("prefix", TEXT_JSON), ("like", TEXT_JSON)];
+/// The constructs of `query`, `plan`, `explain` and `store` documents that a release after the first added, with that
+/// release: the one place that says which versions have them (TJ19). Every other construct is of the first release of
+/// its kind.
+const ADDED: &[(&str, usize)] = &[
+    ("prefix", TEXT_JSON),
+    ("like", TEXT_JSON),
+    ("elements", TEXT_JSON),
+];
 
 /// The version of `execution` that accepts a plan as its statement.
 pub(crate) const EXECUTION_OF_PLANS: Version = (1, 1);

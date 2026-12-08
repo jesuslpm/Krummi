@@ -5,11 +5,12 @@
 mod support;
 
 use krummi::table::VectorMetric;
+use krummi::table::json::{JsonRead, JsonStep};
 use krummi::table::value::UuidOrder;
 use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
-    Collation, Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions,
-    TableMode, VectorIndexDefinition,
+    Collation, Column, ElementKey, IndexDefinition, IndexElements, IndexKey, IndexMode, Schema,
+    Store, StoreOptions, TableMode, VectorIndexDefinition,
 };
 use krummi_query::{DocumentKind, ExecuteOptions, json_schema};
 use support::{rows, s, schema::valid};
@@ -262,6 +263,107 @@ fn ac_cu14_the_description_of_the_store_has_the_members_and_order_of_cu20() {
         &schema,
         &serde_json::from_str(r#"{"krummi":"store/1"}"#).unwrap()
     ));
+}
+
+/// AC-TJ14 (TJ19): a store with a multi-entry index is described as `store/1.1`, which adds to that index its
+/// `elements` after its ordinary key columns, with every member written, also an empty path, and each read written as a
+/// column's type descriptor; the description passes the JSON Schema of `store/1.1`. Without one, the description is
+/// still `store/1` (above).
+#[test]
+fn ac_tj14_a_multi_entry_index_is_described_in_store_1_1() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("doc", ColumnType::Json),
+            Column::new("n", ColumnType::I32),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("pedidos", TableMode::CreateNew(&schema))
+        .unwrap();
+    let name = |n: &str| JsonStep::Name(n.to_owned());
+    let lines =
+        IndexDefinition::new("pedidos_lineas", Vec::new()).with_elements(IndexElements::new(
+            "doc",
+            vec![name("lineas")],
+            vec![
+                ElementKey::new(vec![name("producto")], JsonRead::String(Collation::Binary)),
+                ElementKey::new(vec![name("cantidad")], JsonRead::I64),
+            ],
+        ));
+    let whole = IndexDefinition::new("whole", vec![IndexKey::new("n").descending()])
+        .with_elements(IndexElements::new(
+            "doc",
+            Vec::new(),
+            vec![
+                ElementKey::new(
+                    vec![JsonStep::Position(0)],
+                    JsonRead::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                )
+                .descending()
+                .nulls_last(),
+                ElementKey::new(Vec::new(), JsonRead::String(Collation::CiAi)),
+            ],
+        ))
+        .with_included(&["doc"]);
+    for definition in [&lines, &whole] {
+        write
+            .create_index(&table, definition, IndexMode::CreateNew)
+            .unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let described = krummi_query::describe_store(&read).unwrap();
+    let t = read.describe_table("pedidos").unwrap();
+    let id = |name: &str| format!("{:016x}", t.index(name).unwrap().id);
+    assert!(
+        described.starts_with(r#"{"krummi":"store/1.1","tables":["#),
+        "{described}"
+    );
+    let example = format!(
+        concat!(
+            r#"{{"name":"pedidos_lineas","id":"{}","unique":false,"keys":[],"#,
+            r#""elements":{{"col":"doc","path":["lineas"],"keys":["#,
+            r#"{{"elem":["producto"],"read":{{"type":"string","collation":"binary"}},"desc":false,"nulls":"first"}},"#,
+            r#"{{"elem":["cantidad"],"read":{{"type":"i64"}},"desc":false,"nulls":"first"}}]}},"#,
+            r#""include":[]}}"#
+        ),
+        id("pedidos_lineas")
+    );
+    let other = format!(
+        concat!(
+            r#"{{"name":"whole","id":"{}","unique":false,"keys":[{{"col":"n","desc":true,"nulls":"first"}}],"#,
+            r#""elements":{{"col":"doc","path":[],"keys":["#,
+            r#"{{"elem":[0],"read":{{"type":"decimal","precision":10,"scale":2}},"desc":true,"nulls":"last"}},"#,
+            r#"{{"elem":[],"read":{{"type":"string","collation":"ci_ai"}},"desc":false,"nulls":"first"}}]}},"#,
+            r#""include":["doc"]}}"#
+        ),
+        id("whole")
+    );
+    assert!(
+        described.contains(&format!(r#""indexes":[{example},{other}]"#)),
+        "{described}"
+    );
+    let schema: serde_json::Value =
+        serde_json::from_str(&json_schema(DocumentKind::Store)).unwrap();
+    assert!(valid(&schema, &serde_json::from_str(&described).unwrap()));
+    for (from, to) in [
+        (r#""path":[]"#, r#""path":[-1]"#),
+        (r#""elem":[0],"#, r#""elem":[0],"x":1,"#),
+    ] {
+        let broken = described.replace(from, to);
+        assert_ne!(broken, described);
+        assert!(
+            !valid(&schema, &serde_json::from_str(&broken).unwrap()),
+            "{broken}"
+        );
+    }
 }
 
 #[test]

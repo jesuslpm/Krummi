@@ -201,7 +201,7 @@ also when the store refuses writes after a failed write.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `format_version` | `u32` | The format version of the store. A store of another version does not open (`DifferentFormat`). |
+| `format_version` | `u32` | The format version of the store: 17, the version that stores the definitions of [multi-entry indexes](indexes.md#multi-entry-indexes). A store of another version, 16 and earlier included, does not open (`DifferentFormat`). |
 | `page_size` | `u32` | The page size in bytes: always 8,192. |
 | `size_bytes` | `u64` | The size of `krummi.data` in bytes, without an incomplete final page; in a temporary store, the memory its pages take. |
 | `page_count` | `u64` | The number of pages, header pages included: `size_bytes / page_size`. |

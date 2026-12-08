@@ -1,6 +1,6 @@
 //! The JSON Schemas of the kinds of documents (CU20 of the single-table queries PRD; U6 of design document 11; PE17;
 //! TJ19 of the text and JSON conditions PRD), each of its current version: `query/1.1`, `plan/1.1`, `execution/1.2`,
-//! `explain/1.1`, `store/1`, `result/1` and `comparison/1`, draft 2020-12, for generators and documentation. A document
+//! `explain/1.1`, `store/1.1`, `result/1` and `comparison/1`, draft 2020-12, for generators and documentation. A document
 //! of an earlier version is valid against the schema of its kind too, but for the constructs its version lacks. They describe the grammar and the members; Krummi's validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
 //! not in them. They are not distributed as files.
 
@@ -311,16 +311,29 @@ pub fn json_schema(kind: DocumentKind) -> String {
       {{"properties": {{"krummi": {{"pattern": "^execution/1\\.([2-9]|[1-9][0-9]+)$"}}}}}}]}}],
   "$defs": {{"u64": {{"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}, {defs}, {PLAN_DEFS}}}}}"##
         ),
-        DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1",
-  "title": "store/1", "type": "object",
+        DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1.1",
+  "title": "store/1.1", "type": "object",
   "properties": {
-    "krummi": {"const": "store/1"},
+    "krummi": {"type": "string", "pattern": "^store/1(\\.(0|[1-9][0-9]*))?$"},
     "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}}
   },
   "required": ["krummi", "tables"], "additionalProperties": false,
   "$defs": {
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     @COLUMN_TYPE@
+    "path": {"type": "array", "maxItems": 128, "items": {"oneOf": [{"type": "string"},
+      {"type": "integer", "minimum": 0, "maximum": 4294967295}]}},
+    "elements": {
+      "type": "object",
+      "properties": {
+        "col": {"type": "string"}, "path": {"$ref": "#/$defs/path"},
+        "keys": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "object", "properties": {
+          "elem": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/column_type"}, "desc": {"type": "boolean"},
+          "nulls": {"enum": ["first", "last"]}}, "required": ["elem", "read", "desc", "nulls"],
+          "additionalProperties": false}}
+      },
+      "required": ["col", "path", "keys"], "additionalProperties": false
+    },
     "table": {
       "type": "object",
       "properties": {
@@ -334,6 +347,7 @@ pub fn json_schema(kind: DocumentKind) -> String {
           "id": {"$ref": "#/$defs/identity"}, "unique": {"type": "boolean"}, "keys": {"type": "array", "items": {
           "type": "object", "properties": {"col": {"type": "string"}, "desc": {"type": "boolean"},
           "nulls": {"enum": ["first", "last"]}}, "required": ["col", "desc", "nulls"], "additionalProperties": false}},
+          "elements": {"$ref": "#/$defs/elements"},
           "include": {"type": "array", "items": {"type": "string"}}},
           "required": ["name", "id", "unique", "keys", "include"], "additionalProperties": false}},
         "vector_indexes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"},

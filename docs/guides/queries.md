@@ -890,10 +890,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Function | Gives |
 |---|---|
-| `krummi_query::describe_store(&tx)` | The `store/1` description: each table with its identity, schema version and state, columns, primary key, indexes and vector indexes. |
+| `krummi_query::describe_store(&tx)` | The store description, `store/1`, or `store/1.1` when a table has a multi-entry index: each table with its identity, schema version and state, columns, primary key, indexes (with the `elements` of a multi-entry index) and vector indexes. |
 | `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or a plan in Krummi's form, or its error, without executing it. |
 | `krummi_query::rewrite(document)` | A query, plan, execution or explanation document of any version in Krummi's form, not normalized, written with the lowest version that has its constructs. |
-| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of the current version of a kind: `query/1.1`, `plan/1.1`, `execution/1.2` (which also describes `execution/1` and `execution/1.1`), `explain/1.1`, `store/1`, `result/1` or `comparison/1`. |
+| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of the current version of a kind: `query/1.1`, `plan/1.1`, `execution/1.2` (which also describes `execution/1` and `execution/1.1`), `explain/1.1`, `store/1.1`, `result/1` or `comparison/1`. |
 | `krummi_query::explain(&tx, &statement, how)` | The `explain/1` document of a statement, without values, with values or executed ([Explaining](#explaining)). |
 | `krummi_query::explain_text(document)` | An `explain/1` document as text for people. |
 | `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, of an `execution/1.1` one, whose statement may be a plan, or of an `execution/1.2` one, whose statement may be `query/1.1` or `plan/1.1`. |
