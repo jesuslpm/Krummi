@@ -448,8 +448,8 @@ pub(crate) fn top_k_column(extractions: &[Extraction], output: &[OutColumn], col
     match col.checked_sub(output.len()) {
         None => col,
         // A key whose column did not resolve has no extraction: it fails binding, whatever this gives.
-        Some(number) => (extractions.get(number))
-            .and_then(|x| output.iter().position(|c| c.table == Some(x.col)))
+        Some(number) => (extractions.get(number).and_then(|x| x.col))
+            .and_then(|from| output.iter().position(|c| c.table == Some(from)))
             .unwrap_or(col),
     }
 }

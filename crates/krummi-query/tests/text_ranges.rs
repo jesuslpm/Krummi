@@ -638,14 +638,24 @@ fn ac_tj19_the_plans_with_prefix_intervals_are_written_as_plan_1_1_with_their_me
         r#"{"like_prefix":{"param":2},"eq":[{"param":1}]}"#,
     );
     assert_eq!(krummi_query::rewrite(&reordered).unwrap(), written);
-    // Without the constructs of 17.3, a `plan/1.1` is written as `plan/1`, and its execution as `execution/1.1`.
-    let plain = ix_plan(
+    // Without the constructs of 17.3, a `plan/1.1` is written as `plan/1`, and its execution as `execution/1.1`; but
+    // one with an `index_scan`, which may read a multi-entry index that only the catalog tells, keeps its version.
+    let scan = ix_plan(
         &store,
         "ix_b",
         "b",
         STRING,
         r#"[{"eq":[{"param":0}]}]"#,
         "forward",
+    );
+    assert_eq!(krummi_query::rewrite(&scan).unwrap(), scan);
+    let plain = plan(
+        &store,
+        "t",
+        &["b", "id"],
+        &[],
+        STRING,
+        r#"{"op":"filter","predicate":{"op":"eq","col":"b","value":{"param":0}},"input":{"op":"table_scan","table":"t","ranges":[{}],"dir":"forward","cols":["id","b"]}}"#,
     );
     let old = plain.replace("plan/1.1", "plan/1");
     assert_eq!(krummi_query::rewrite(&plain).unwrap(), old);

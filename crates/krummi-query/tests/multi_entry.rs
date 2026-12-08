@@ -472,12 +472,44 @@ fn ac_tj15_a_multi_entry_index_scan_is_explained_at_the_upper_bound_of_the_table
         text.contains("index_scan by_line [= $0] forward (id)"),
         "{text}"
     );
-    // Validated against the catalog, the plan is written as plan/1.1; rewritten without it, as the lowest version of its
-    // constructs, which do not tell a multi-entry index from another.
+    // Validated against the catalog, the plan is written as plan/1.1.
     assert_eq!(krummi_query::validate(&read, &doc).unwrap(), doc);
+}
+
+#[test]
+fn ac_tj19_rewrite_keeps_the_declared_version_of_a_plan_with_an_index_scan() {
+    let store = store();
+    let read = store.read().unwrap();
+    // A plan/1.1 whose only 1.1 construct is an index_scan of a multi-entry index, which `rewrite` cannot tell without
+    // the catalog: it keeps its version, and what it writes validates and prepares.
+    let doc = by_line(&store, STRING, r#"[{"eq":[{"param":0}]}]"#, "forward");
+    let rewritten = krummi_query::rewrite(&doc).unwrap();
+    assert_eq!(rewritten, doc);
+    assert_eq!(krummi_query::validate(&read, &rewritten).unwrap(), doc);
+    krummi_query::prepare(&read, &rewritten).unwrap();
+    // As the statement of an execution, which stays execution/1.2 and runs.
+    let exec = execution(&doc, r#"["a"]"#);
+    let rewritten = krummi_query::rewrite(&exec).unwrap();
+    assert_eq!(rewritten, exec);
+    assert_eq!(ids(&store, &rewritten), [3, 0, 7, 7, 1]);
+    // A plan/1 stays plan/1, alone and in an execution/1.1: the documents of 17.2 keep their bytes.
+    let old = doc.replace("plan/1.1", "plan/1");
+    assert_eq!(krummi_query::rewrite(&old).unwrap(), old);
+    let old_exec = format!(r#"{{"krummi":"execution/1.1","statement":{old},"args":["a"]}}"#);
+    assert_eq!(krummi_query::rewrite(&old_exec).unwrap(), old_exec);
+    // Without an index_scan, the lowest version with its constructs: a plan/1.1 of a table_scan is a plan/1.
+    let scan = plan(
+        &store,
+        &["id"],
+        &[],
+        "",
+        r#"{"op":"table_scan","table":"o","ranges":[{}],"dir":"forward","cols":["id"]}"#,
+    );
+    let lowest = scan.replace("plan/1.1", "plan/1");
+    assert_eq!(krummi_query::rewrite(&scan).unwrap(), lowest);
     assert_eq!(
-        krummi_query::rewrite(&doc).unwrap(),
-        doc.replace("plan/1.1", "plan/1")
+        krummi_query::rewrite(execution(&scan, "[]")).unwrap(),
+        format!(r#"{{"krummi":"execution/1.1","statement":{lowest},"args":[]}}"#)
     );
 }
 
@@ -524,6 +556,14 @@ fn considered(store: &Store, doc: &str, args: &str) -> Vec<String> {
     let read = store.read().unwrap();
     let considered = statement.considered(&read, &args).unwrap();
     considered.into_iter().map(|c| c.description).collect()
+}
+
+/// The position of the path described as `description` among those the planner considers for `doc` with `args`.
+fn alternative(store: &Store, doc: &str, args: &str, description: &str) -> usize {
+    let paths = considered(store, doc, args);
+    (paths.iter())
+        .position(|d| d == description)
+        .unwrap_or_else(|| panic!("{description}: {doc}: {paths:?}"))
 }
 
 /// The ids, sorted, and the rows examined of `doc` with `args` through the path the planner considered at `at`.
@@ -597,19 +637,19 @@ fn ac_tj10_the_planner_reads_a_multi_entry_index_for_an_any_and_gives_each_row_o
         ),
     ];
     for (doc, args, want, index) in &cases {
-        let paths = considered(&store, doc, args);
-        let at = (paths.iter())
-            .position(|d| d == &format!("union of index {index}"))
-            .unwrap_or_else(|| panic!("{doc}: {paths:?}"));
-        let (scan, _) = through(&store, doc, args, 0);
-        assert_eq!(&scan, want, "{doc}");
-        let (got, examined) = through(&store, doc, args, at);
+        let scan = alternative(&store, doc, args, "full scan");
+        let (rows, _) = through(&store, doc, args, scan);
+        assert_eq!(&rows, want, "{doc}");
+        let union = alternative(&store, doc, args, &format!("union of index {index}"));
+        let (got, examined) = through(&store, doc, args, union);
         assert_eq!(&got, want, "{doc}");
         // Each entry read is examined with its row (CU16), at least one for each row it gives.
         assert!(examined >= 2 * want.len() as u64, "{doc}: {examined}");
     }
     // The entries of `a`: rows 0, 1 and 3 once and row 7 twice, each examined with its row.
-    let (_, examined) = through(&store, &cases[0].0, cases[0].1, 1);
+    let (doc, args, ..) = &cases[0];
+    let union = alternative(&store, doc, args, "union of index by_line");
+    let (_, examined) = through(&store, doc, args, union);
     assert_eq!(examined, 10);
 }
 
@@ -716,4 +756,165 @@ fn ac_tj10_the_plan_of_an_any_through_a_multi_entry_index_is_a_plan_1_1() {
         .execute(&read, &args, &ExecuteOptions::default())
         .unwrap();
     assert!(rows(&mut cursor).is_empty());
+}
+
+#[test]
+fn ac_tj11_an_index_scan_of_a_multi_entry_index_in_a_write_reads_its_own_changes() {
+    let store = store();
+    let doc = by_line(&store, STRING, r#"[{"eq":[{"param":0}]}]"#, "forward");
+    let doc = execution(&doc, r#"["a"]"#);
+    let mut write = store.write().unwrap();
+    let o = write.open_table("o").unwrap();
+    let row = [
+        ("id", Value::I64(8)),
+        ("region", Value::String("N".into())),
+        (
+            "doc",
+            Value::Json(Json::new(r#"{"lines":[{"p":"a","c":0},{"p":"z","c":1}]}"#)),
+        ),
+        ("n", Value::I64(80)),
+    ];
+    write.insert_row(&o, &row).unwrap();
+    assert!(write.delete_row(&o, &[Value::I64(1)]).unwrap());
+    // The entries of `a` in the write: the new row's first, by `c`, and none of the deleted row 1.
+    let mut cursor = krummi_query::execute(&write, &doc, &ExecuteOptions::default()).unwrap();
+    let got: Vec<i64> = rows(&mut cursor).iter().map(|r| as_i64(&r[0])).collect();
+    assert_eq!(got, [8, 3, 0, 7, 7]);
+    drop(cursor);
+    drop(write);
+    // Without the write, the committed entries.
+    assert_eq!(ids(&store, &doc), [3, 0, 7, 7, 1]);
+}
+
+/// The rows of `w` in [`spilling_store`].
+const TAGGED: i64 = 2_000;
+
+/// The padding of the row `id`: 200 bytes.
+fn pad(id: i64) -> String {
+    format!("{id:0>200}")
+}
+
+/// The distinct tags of the row `id`.
+fn tags(id: i64) -> Vec<i64> {
+    let mut tags = vec![id % 7, id % 5, id % 3];
+    tags.sort_unstable();
+    tags.dedup();
+    tags
+}
+
+/// A store on disk in `folder` with `w (id i64 key, doc json, pad string)` holding [`TAGGED`] rows, each with the
+/// [`tags`] of its id as the elements `{"t":tag}` of `doc` at `tags` and its [`pad`], and the multi-entry index
+/// `by_tag` keyed by `t` read as an `i64` and including `pad`, so that sorting its entries passes 256 KiB.
+fn spilling_store(folder: &std::path::Path) -> Store {
+    let store = Store::open(folder, &StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("doc", ColumnType::Json),
+            Column::new("pad", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let w = write
+        .open_table_with("w", TableMode::CreateNew(&schema))
+        .unwrap();
+    let index = IndexDefinition::new("by_tag", Vec::new())
+        .with_elements(IndexElements::new(
+            "doc",
+            vec![name("tags")],
+            vec![ElementKey::new(vec![name("t")], JsonRead::I64)],
+        ))
+        .with_included(&["pad"]);
+    write
+        .create_index(&w, &index, IndexMode::CreateNew)
+        .unwrap();
+    for id in 0..TAGGED {
+        let elements: Vec<String> = tags(id).iter().map(|t| format!(r#"{{"t":{t}}}"#)).collect();
+        let doc = format!(r#"{{"tags":[{}]}}"#, elements.join(","));
+        let row = [
+            ("id", Value::I64(id)),
+            ("doc", Value::Json(Json::new(&doc))),
+            ("pad", Value::String(pad(id).into())),
+        ];
+        write.insert_row(&w, &row).unwrap();
+    }
+    write.commit().unwrap();
+    store
+}
+
+/// The ids and the paddings of `rows`, each checked to be its id's.
+fn padded_ids(rows: &[Vec<Value<'static>>]) -> Vec<i64> {
+    rows.iter()
+        .map(|r| {
+            let id = as_i64(&r[0]);
+            assert_eq!(r[1], Value::String(pad(id).into()), "{id}");
+            id
+        })
+        .collect()
+}
+
+#[test]
+fn ac_tj11_a_sort_and_a_filter_over_a_multi_entry_index_scan_give_its_rows_also_when_it_spills() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = spilling_store(tmp.path());
+    let small = ExecuteOptions {
+        limits: krummi::query::ExecutionLimits {
+            memory_bytes: Some(256 << 10),
+            ..Default::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let refs = plan_refs_of(&store, "w", &["doc", "id", "pad"], &["by_tag"]);
+    let scan = |cols: &str| {
+        ix(
+            "by_tag",
+            r#"[{"lower":[{"value":{"param":0},"inclusive":true}]}]"#,
+            "forward",
+            cols,
+        )
+    };
+    let sorted = |input: String| {
+        format!(
+            r#"{{"krummi":"plan/1.1","refs":{refs},"params":[{I64},{I64}],"root":{{"op":"sort","keys":[{{"col":"id","desc":true}}],"input":{{"op":"filter","predicate":{{"op":"gt","col":"id","value":{{"param":1}}}},"input":{input}}}}}}}"#
+        )
+    };
+    let args = r#"["2","100"]"#;
+    // A row for each of its entries with a tag from 2 on, by `id` descending.
+    let per_entry = execution(&sorted(scan(r#"["id","pad"]"#)), args);
+    let mut want: Vec<i64> = (101..TAGGED)
+        .flat_map(|id| tags(id).into_iter().filter(|t| *t >= 2).map(move |_| id))
+        .collect();
+    want.sort_unstable_by(|a, b| b.cmp(a));
+    // Each row once, through the union and the lookup: the rows of the query of an `any`.
+    let once = execution(
+        &sorted(format!(
+            r#"{{"op":"key_lookup","table":"w","cols":["id","pad"],"input":{{"op":"key_union","inputs":[{}]}}}}"#,
+            scan(r#"["id"]"#)
+        )),
+        args,
+    );
+    let query = format!(
+        r#"{{"krummi":"query/1.1","table":"w","params":[{I64},{I64}],"root":{{"op":"project","columns":["id","pad"],"input":{{"op":"sort","keys":[{{"col":"id","desc":true}}],"input":{{"op":"filter","predicate":{{"op":"and","args":[{{"op":"gt","col":"id","value":{{"param":1}}}},{{"op":"any","col":"doc","path":["tags"],"where":{{"op":"ge","elem":["t"],"read":{{"type":"i64"}},"value":{{"param":0}}}}}}]}},"input":{{"op":"scan"}}}}}}}}}}"#
+    );
+    let query = execution(&query, args);
+    let read = store.read().unwrap();
+    let mut by_query = krummi_query::execute(&read, &query, &ExecuteOptions::default()).unwrap();
+    let by_query = padded_ids(&rows(&mut by_query));
+    let mut distinct = want.clone();
+    distinct.dedup();
+    assert_eq!(by_query, distinct);
+    for (doc, want) in [(&per_entry, &want), (&once, &distinct)] {
+        let mut cursor = krummi_query::execute(&read, doc, &ExecuteOptions::default()).unwrap();
+        assert_eq!(&padded_ids(&rows(&mut cursor)), want, "{doc}");
+        // Past its memory budget the sort spills, and gives the same rows.
+        let mut cursor = krummi_query::execute(&read, doc, &small).unwrap();
+        let first = (cursor.next().unwrap())
+            .map(|r| r.values().into_iter().map(Value::into_owned).collect());
+        let spilled = std::fs::read_dir(tmp.path().join("krummi.sort")).map(|d| d.count());
+        assert!(spilled.is_ok_and(|files| files > 0), "{doc}");
+        let mut got = vec![first.expect("a row")];
+        got.extend(rows(&mut cursor));
+        assert_eq!(&padded_ids(&got), want, "{doc}");
+    }
 }

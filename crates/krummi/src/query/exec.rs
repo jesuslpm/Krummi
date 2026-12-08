@@ -383,11 +383,11 @@ impl Extended {
             return value.reborrow();
         }
         let x = &self.extractions[at - self.width];
-        // The property of a multi-entry index is in the entry the row is (TJ14).
-        if x.is_property() {
-            return self.base.value(row, at);
+        match x.col {
+            Some(col) => x.apply(self.value(row, col)),
+            // The property of a multi-entry index is in the entry the row is (TJ14).
+            None => self.base.value(row, at),
         }
-        x.apply(self.value(row, x.col))
     }
 }
 

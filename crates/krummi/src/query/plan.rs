@@ -570,7 +570,8 @@ fn needed(bound: &BoundQuery) -> HashSet<usize> {
         }
         BoundOutput::Aggregate(aggregates) => out.extend(aggregates.iter().filter_map(|a| a.col)),
     }
-    // An extraction reads its JSON column; an element operand, the array of its quantifier, which is there already.
+    // An extraction reads its JSON column; an element operand, the array of its quantifier, which is there already; a
+    // property of a multi-entry index, none.
     let width = bound.columns.len();
     out.into_iter()
         .filter_map(|mut at| {
@@ -579,7 +580,7 @@ fn needed(bound: &BoundQuery) -> HashSet<usize> {
                 if x.elem {
                     return None;
                 }
-                at = x.col;
+                at = x.col?;
             }
             Some(at)
         })
@@ -870,7 +871,7 @@ fn multi_entry_paths(leaves: &[&Pred], bound: &BoundQuery, schema: &TableSchema)
         } else {
             (bound.extractions.iter())
                 .position(|x| {
-                    !x.elem && x.col == json && x.read.is_none() && *x.path == *elements.path
+                    !x.elem && x.col == Some(json) && x.read.is_none() && *x.path == *elements.path
                 })
                 .map(|x| width + x)
         };

@@ -609,22 +609,19 @@ impl<'a> Writer<'a> {
             Some(index) => {
                 self.indexes.insert(index.to_owned());
                 let definition = self.schema.index(index).expect("an index of the table");
+                let mut ids: Vec<_> = definition.key.iter().map(|k| k.id).collect();
                 // A multi-entry index's JSON column and included columns are in `refs` too (TJ14).
-                let elements = definition.elements.as_ref();
-                let ids = (definition.key.iter().map(|k| k.id))
-                    .chain(elements.iter().map(|e| e.id))
-                    .chain(
-                        elements
-                            .iter()
-                            .flat_map(|_| definition.included.iter().map(|c| c.id)),
-                    );
+                if let Some(elements) = &definition.elements {
+                    ids.push(elements.id);
+                    ids.extend(definition.included.iter().map(|c| c.id));
+                    self.multi_entry = true;
+                }
                 for id in ids {
                     let column = (self.schema.columns().iter())
                         .find(|c| c.id == id)
                         .expect("a column of the index");
                     self.read.insert(column.name.clone());
                 }
-                self.multi_entry |= elements.is_some();
                 index.to_owned()
             }
             None => self.query.table.clone(),

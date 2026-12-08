@@ -149,8 +149,10 @@ pub(crate) fn intervals(
 ) -> Vec<Interval> {
     let properties = properties(scan, index, schema);
     let key = scan_key_columns(columns, schema, index, &properties);
-    let unique = index.is_none_or(|i| schema.indexes()[i].unique);
-    let multi_entry = !properties.is_empty();
+    let path_kind = PathKind {
+        unique: index.is_none_or(|i| schema.indexes()[i].unique),
+        multi_entry: !properties.is_empty(),
+    };
     let name = index.map(|i| (i, schema.indexes()[i].name.as_str()));
     let covering = index
         .filter(|_| covering)
@@ -163,7 +165,7 @@ pub(crate) fn intervals(
                 scan,
                 &key,
                 name,
-                (unique, multi_entry),
+                path_kind,
                 covering.clone(),
                 columns,
                 slots,
@@ -172,14 +174,23 @@ pub(crate) fn intervals(
         .collect()
 }
 
-/// An interval of `scan` over `key`, of a unique index or primary key, or of a multi-entry index, as the pair says.
+/// The kind of the path of a scan's intervals.
+#[derive(Debug, Clone, Copy)]
+struct PathKind {
+    /// Whether it is a unique index's or the primary key's.
+    unique: bool,
+    /// Whether it is a multi-entry index's (TJ14 of the text and JSON conditions PRD).
+    multi_entry: bool,
+}
+
+/// An interval of `scan` over `key`, through a path of the kind `path_kind`.
 #[allow(clippy::too_many_arguments)]
 fn interval(
     range: &BoundRange,
     scan: &BoundScan,
     key: &[(usize, KeyColumn)],
     index: Option<(usize, &str)>,
-    (unique, multi_entry): (bool, bool),
+    path_kind: PathKind,
     covering: Option<Vec<usize>>,
     columns: &[BoundColumn],
     slots: &mut Vec<Slot>,
@@ -295,8 +306,8 @@ fn interval(
     let keyed = (!empty).then(|| {
         Keyed::new(
             index,
-            unique,
-            multi_entry,
+            path_kind.unique,
+            path_kind.multi_entry,
             key.to_vec(),
             prefix,
             lower,

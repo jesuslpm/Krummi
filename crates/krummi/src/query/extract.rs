@@ -15,35 +15,27 @@ use super::compare::ColumnKind;
 
 /// An extraction: the value at `path` of the JSON column at `col` (a position of the rows), read as JSON or with
 /// `read` (TJ6); or, for an element operand (TJ11), the value at `path` of the element of the innermost quantifier,
-/// whatever `col` is.
+/// whatever `col` is; or, without `col`, a [`property`](Extraction::property) of a multi-entry index.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Extraction {
-    pub col: usize,
+    pub col: Option<usize>,
     pub path: Box<[JsonStep]>,
     pub read: Option<JsonRead>,
     /// Whether it starts at the element of the innermost quantifier, not at the column at `col`.
     pub elem: bool,
 }
 
-/// The `col` of a [`property`](Extraction::property): no position of the rows.
-const PROPERTY: usize = usize::MAX;
-
 impl Extraction {
     /// The property at `path`, read with `read`, of the elements of a multi-entry index that a plan's `index_scan` reads
-    /// (TJ14): its value is no extraction of a JSON column but the one its entry holds, which the rows of the scan hold
-    /// at its position.
+    /// (TJ14): its value is no extraction of a JSON column, so it has no `col`, but the one its entry holds, which the
+    /// rows of the scan hold at its position.
     pub(crate) fn property(path: &[JsonStep], read: JsonRead) -> Extraction {
         Extraction {
-            col: PROPERTY,
+            col: None,
             path: path.into(),
             read: Some(read),
             elem: false,
         }
-    }
-
-    /// Whether it is a [`property`](Extraction::property).
-    pub(crate) fn is_property(&self) -> bool {
-        self.col == PROPERTY
     }
 
     /// The kind of its values: its read's type and collation, or `json`.
@@ -116,7 +108,7 @@ pub(crate) fn number(
     read: Option<JsonRead>,
     elem: bool,
 ) -> usize {
-    let col = if elem { 0 } else { col };
+    let col = Some(if elem { 0 } else { col });
     match list
         .iter()
         .position(|x| x.col == col && *x.path == *path && x.read == read && x.elem == elem)

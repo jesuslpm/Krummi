@@ -110,11 +110,25 @@ pub(crate) fn plan_release(plan: &Plan) -> usize {
         o.op.inputs().iter().map(operator).fold(own, usize::max)
     }
     let multi_entry = if plan.multi_entry {
-        version::added("multi-entry index")
+        version::added(version::MULTI_ENTRY_INDEX)
     } else {
         0
     };
     (operator(&plan.root).max(params_release(&plan.params))).max(multi_entry)
+}
+
+/// The release `rewrite` writes `plan` with, read from a document whose `krummi` is `declared` (TJ19): that of
+/// [`plan_release`], but not before the declared version's when the plan has an `index_scan`, which may read a
+/// multi-entry index that only the catalog tells and `rewrite` does not see.
+pub(crate) fn rewrite_release(plan: &Plan, declared: &str) -> usize {
+    fn index_scan(o: &Operator) -> bool {
+        matches!(o.op, Op::IndexScan(_)) || o.op.inputs().iter().any(index_scan)
+    }
+    let release = plan_release(plan);
+    match version::check(declared, Kind::Plan) {
+        Ok(v) if index_scan(&plan.root) => release.max(version::release_of(Kind::Plan, v)),
+        _ => release,
+    }
 }
 
 /// `query` in Krummi's form.
@@ -397,15 +411,16 @@ pub(crate) fn expr(out: &mut String, e: &Expr) {
 /// `plan` in Krummi's form.
 pub(crate) fn plan(plan: &Plan) -> String {
     let mut out = String::new();
-    write_plan(&mut out, plan);
+    write_plan(&mut out, plan, plan_release(plan));
     out
 }
 
-pub(crate) fn write_plan(out: &mut String, plan: &Plan) {
+/// Writes `plan` in Krummi's form with the version of the release `release`.
+pub(crate) fn write_plan(out: &mut String, plan: &Plan, release: usize) {
     let _ = write!(
         out,
         "{{\"krummi\":{},\"refs\":[",
-        string(&version::written(Kind::Plan, plan_release(plan)))
+        string(&version::written(Kind::Plan, release))
     );
     let id = |v: u64| string(&format!("{v:016x}"));
     for (i, r) in plan.refs.iter().enumerate() {

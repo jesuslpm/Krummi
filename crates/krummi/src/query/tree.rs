@@ -404,7 +404,7 @@ impl Builder<'_> {
                 let mut layout: Vec<usize> = Vec::with_capacity(columns.len());
                 for (at, _) in &columns {
                     let at = match at.checked_sub(self.columns.len()) {
-                        Some(number) => self.extractions[number].col,
+                        Some(number) => self.extractions[number].col.unwrap_or(*at),
                         None => *at,
                     };
                     if !layout.contains(&at) {

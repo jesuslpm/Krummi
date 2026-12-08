@@ -115,7 +115,7 @@ pub(crate) fn document(doc: &ExplainDoc) -> String {
         "{{\"krummi\":{},\"plan\":",
         string(&version::written(Kind::Explain, doc_release(doc)))
     );
-    write::write_plan(&mut out, &doc.plan);
+    write::write_plan(&mut out, &doc.plan, write::plan_release(&doc.plan));
     if let Some(query) = &doc.query {
         out.push_str(",\"query\":");
         write::write_query(&mut out, query);

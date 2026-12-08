@@ -103,8 +103,11 @@ const ADDED: &[(&str, usize)] = &[
     // A `key_union` of one input (TJ14).
     ("key_union of one input", TEXT_JSON),
     // An `index_scan` of a multi-entry index, which only the catalog tells (TJ14).
-    ("multi-entry index", TEXT_JSON),
+    (MULTI_ENTRY_INDEX, TEXT_JSON),
 ];
+
+/// The construct of an `index_scan` of a multi-entry index in [`ADDED`].
+pub(crate) const MULTI_ENTRY_INDEX: &str = "multi-entry index";
 
 /// The version of `execution` that accepts a plan as its statement.
 pub(crate) const EXECUTION_OF_PLANS: Version = (1, 1);
@@ -117,7 +120,7 @@ fn in_release(kind: Kind, release: usize) -> Version {
 }
 
 /// The release of `version` of `kind`: the last whose version of the kind is not later.
-fn release_of(kind: Kind, version: Version) -> usize {
+pub(crate) fn release_of(kind: Kind, version: Version) -> usize {
     (RELEASES.iter())
         .rposition(|r| r[kind.index()].is_some_and(|v| v <= version))
         .unwrap_or(0)
