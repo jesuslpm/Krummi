@@ -229,13 +229,17 @@ impl Estimator<'_, '_> {
     }
 
     /// The rows of the table that `pred` makes true, or false if `negated`, with the values, when the statistics
-    /// estimate each of its conditions (TJ15 of the text and JSON conditions PRD): a `prefix` on a column, as the
-    /// interval of the values that start with it, and a `like` without unescaped wildcards, as an equality, or whose only
-    /// one is a final `%`, as a prefix; false, the rest of the column's values that are not null, and neither with a null
-    /// value, which makes the condition unknown. In an `and` the fewest, in an `or` their sum, and a `not` gives the
-    /// rows its argument makes false: three-valued logic keeps `not (a and b)` as `not a or not b`. `None` without values
-    /// or with any other condition, whose selectivity is not estimated, or a condition on an extraction. `input` is the
-    /// filter's.
+    /// estimate each of its conditions (TJ15 of the text and JSON conditions PRD). `input` is the filter's.
+    ///
+    /// - A `prefix` on a column is estimated as the interval of the values that start with it; a `like` without
+    ///   unescaped wildcards as an equality, and one whose only unescaped wildcard is a final `%` as a prefix.
+    /// - Negated, a condition gives the table's rows minus the column's nulls minus the rows it makes true.
+    /// - A null value makes the condition unknown on every row: 0 rows, negated or not.
+    /// - An `and` gives the fewest of its arguments and an `or` their sum, capped at the table's rows; a `not` negates
+    ///   its argument, and negation swaps `and` and `or` (three-valued logic keeps `not (a and b)` as
+    ///   `not a or not b`).
+    /// - `None` without values, with any other condition, whose selectivity is not estimated, or with a condition on
+    ///   an extraction.
     fn condition_rows(&self, pred: &Pred, input: &BoundOp, negated: bool) -> Result<Option<f64>> {
         let Some(values) = self.values else {
             return Ok(None);

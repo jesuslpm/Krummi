@@ -1046,7 +1046,8 @@ fn ac_tj12_a_not_or_an_or_of_text_conditions_is_estimated_with_three_valued_logi
     let not = |p: &str| format!(r#"{{"op":"not","arg":{p}}}"#);
     let or = format!(r#"{{"op":"or","args":[{p0},{p1}]}}"#);
     let and = format!(r#"{{"op":"and","args":[{p0},{p1}]}}"#);
-    // The estimates of 7.3 the filter combines: the values of `b` that start with a prefix, its nulls, and the rows.
+    // The public estimates of the statistics PRD (7.3, ST1 and ST2) the filter combines: the values of `b` that start
+    // with a prefix, its nulls, and the rows.
     let t = read.open_table("t").unwrap();
     let starting = |lower: &str, upper: &str| {
         let interval = Condition::Range {
@@ -1196,4 +1197,79 @@ fn a_write_transaction_scans_and_estimates_the_prefix_of_its_own_rows() {
         filter_estimate(&write, &doc, &arg("wq")),
         ("estimated".to_owned(), rows, 50)
     );
+}
+
+#[test]
+fn ac_tj12_a_negated_like_is_estimated_as_the_negation_of_its_equality_or_prefix() {
+    let store = store();
+    store.analyze("t", None).unwrap();
+    store.analyze("k", None).unwrap();
+    let read = store.read().unwrap();
+    let t = read.open_table("t").unwrap();
+    let estimate = |condition: Condition<'_>| read.estimate(&t, &condition).unwrap().rows;
+    let all = ids_of_t().count() as f64;
+    let nulls = estimate(Condition::Equal {
+        column: "b",
+        value: Value::Null,
+    });
+    let not_like = r#"{"op":"not","arg":{"op":"like","col":"b","value":{"param":0}}}"#;
+    let doc = filter_plan(&store, 1, not_like);
+    let given =
+        |keep: &dyn Fn(&str) -> bool| (ids_of_t().filter_map(text)).filter(|b| !keep(b)).count();
+    // Without wildcards, the negation of an equality: the rows neither null nor equal to it.
+    let equal = estimate(Condition::Equal {
+        column: "b",
+        value: s("zz0001"),
+    });
+    assert_eq!(
+        filter_estimate(&read, &doc, r#"["zz0001"]"#),
+        (
+            "estimated".to_owned(),
+            all - nulls - equal,
+            given(&|b| b == "zz0001")
+        )
+    );
+    // With a final `%` alone, the negation of a prefix.
+    let starting = estimate(Condition::Range {
+        column: "b",
+        lower: Bound::Included(s("zz00")),
+        upper: Bound::Excluded(s("zz01")),
+    });
+    assert_eq!(
+        filter_estimate(&read, &doc, r#"["zz00%"]"#),
+        (
+            "estimated".to_owned(),
+            all - nulls - starting,
+            given(&|b| b.starts_with("zz00"))
+        )
+    );
+    // Any other pattern is not estimated: the filter keeps its input's rows as an upper bound.
+    let (confidence, _, gives) = filter_estimate(&read, &doc, r#"["%z%"]"#);
+    assert_eq!(
+        (confidence.as_str(), gives),
+        ("upper_bound", given(&|b| b.contains('z')))
+    );
+    // The empty prefix starts every value that is not null: its negation gives no row, and its estimate, from
+    // approximate statistics, is never below 0 rows.
+    let every = estimate(Condition::Range {
+        column: "b",
+        lower: Bound::Included(s("")),
+        upper: Bound::Unbounded,
+    });
+    assert_eq!(
+        filter_estimate(&read, &doc, r#"["%"]"#),
+        ("estimated".to_owned(), (all - nulls - every).max(0.0), 0)
+    );
+    // A column that cannot be null: its nulls are estimated as none, and the explanation does not fail.
+    let k = plan(
+        &store,
+        "k",
+        &["name"],
+        &[],
+        STRING,
+        r#"{"op":"filter","predicate":{"op":"not","arg":{"op":"prefix","col":"name","value":{"param":0}}},"input":{"op":"table_scan","table":"k","ranges":[{}],"dir":"forward","cols":["name"]}}"#,
+    );
+    let (confidence, rows, gives) = filter_estimate(&read, &k, r#"["jos"]"#);
+    assert_eq!((confidence.as_str(), gives), ("estimated", 6));
+    assert!((0.0..=NAMES.len() as f64).contains(&rows), "{rows}");
 }
