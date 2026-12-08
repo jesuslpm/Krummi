@@ -276,9 +276,12 @@ impl Shape {
                     };
                     layers.push((op, nodes.project.clone()));
                 } else {
-                    // R's columns are the table's, and the query's keys are columns of it.
-                    sort_at.extend(keys.iter().filter_map(|k| {
-                        (schema.columns().iter()).position(|c| c.name == k.col.col.name)
+                    // R's columns are the table's, and the query's keys are columns of it: binding checked them, so a
+                    // key that is not one would misplace every later key.
+                    sort_at.extend(keys.iter().map(|k| {
+                        (schema.columns().iter())
+                            .position(|c| c.name == k.col.col.name)
+                            .expect("a sort key of a bound query is a column of its table")
                     }));
                 }
                 if let Some(keys) = sort {
@@ -480,7 +483,8 @@ fn key_position(columns: &[Projected], key: &SortKey) -> Option<usize> {
 
 /// The name of the column the reference plan adds for its sort key `i`, an extraction that the query does not project.
 /// It only labels R's column: a result column of the query may have the same name, since any name of 1 to 1,024 bytes
-/// is valid, and the comparison finds the key by its position ([`Shape::sort`]).
+/// is valid, and the comparison finds the key by its position ([`Shape::sort`]). The leading NUL only makes a clash
+/// unlikely in R's own output; it guarantees nothing.
 fn sort_key_name(i: usize) -> String {
     format!("\0sort key {i}")
 }

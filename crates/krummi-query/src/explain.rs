@@ -381,6 +381,8 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
 
 /// An operand as the text shows it: the column, or `elem` for an element operand, then each step of its path in
 /// brackets, a name as a JSON string, and `::` and the type of its read, such as `doc["tags"][0]::string(ci)` (TJ14).
+/// The fluent API also names the default result column of an aggregate over an extraction with this text, so changing
+/// it renames those columns.
 pub(crate) fn operand(o: &Operand) -> String {
     let mut out = if o.elem {
         "elem".to_owned()

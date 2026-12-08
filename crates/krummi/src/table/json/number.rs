@@ -511,7 +511,6 @@ mod tests {
         runs[2]
     }
 
-    /// AC-JS6: a number is read without expanding its exponent (JS7).
     /// An exponent of more than 36 digits takes what moving the point adds on its last 36 digits, and carries into or
     /// borrows from the digits before them, with either sign.
     #[test]
@@ -532,6 +531,7 @@ mod tests {
         }
     }
 
+    /// AC-JS6: a number is read without expanding its exponent (JS7).
     #[test]
     fn ac_js6_huge_exponent_is_read_without_expanding_it() {
         let huge = JsonValue::new("1e999999999999");
