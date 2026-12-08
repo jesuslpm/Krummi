@@ -601,9 +601,14 @@ fn navigation_with_a_damaged_index_terminates() {
         }
     }
     // The counts are informational: a damaged index may give a wrong value (L2). What the test asserts is that every
-    // trial ends, without a panic or a loop, which would hang it.
+    // trial ends without a panic, and in bounded work: the bound is ten times the slowest trial ever seen (143 ms in a
+    // debug build), loose enough for a loaded runner, tight enough to catch a quadratic rescan.
     eprintln!(
         "damage: {trials} trials, {wrong} pointer results differing from the scan, slowest {slowest} ms"
+    );
+    assert!(
+        slowest < 20_000,
+        "a damaged index made one navigation take {slowest} ms"
     );
 }
 

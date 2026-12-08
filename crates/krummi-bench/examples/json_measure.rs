@@ -163,7 +163,7 @@ fn stored(folder: &Path, kind: Kind) -> Res<Stored> {
                 let json = row.json(1).ok_or("null")?;
                 sizes.text += json.as_bytes().len() as u64;
                 sizes.index += json.navigation_index_len() as u64;
-                sizes.indexed += u64::from(json.has_navigation_index());
+                sizes.rows_with_index += u64::from(json.has_navigation_index());
             }
         }
     }
@@ -174,12 +174,15 @@ fn stored(folder: &Path, kind: Kind) -> Res<Stored> {
     Ok(sizes)
 }
 
-/// The stored bytes of [`stored`].
+/// What [`stored`] reads of a store's documents.
 #[derive(Default)]
 struct Stored {
+    /// The bytes of their text.
     text: u64,
+    /// The bytes of their navigation indexes.
     index: u64,
-    indexed: u64,
+    /// How many carry a navigation index.
+    rows_with_index: u64,
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -275,7 +278,7 @@ fn main() -> Res<()> {
         let (text, index) = (per_row(sizes.text), per_row(sizes.index));
         println!(
             "{label}\t{rows}\t{kind}\t{text:.1}\t{index:.1}\t{}",
-            sizes.indexed
+            sizes.rows_with_index
         );
     }
     Ok(())
