@@ -1,0 +1,803 @@
+//! The extractions of JSON columns in the queries (TJ5–TJ10, TJ12, TJ13, TJ14, TJ18 and TJ19 of the text and JSON
+//! conditions PRD): AC-TJ3 (each `read`, filtered, projected, sorted and aggregated, and read typed from the cursor),
+//! AC-TJ4 (`exists` and `is_null`), AC-TJ5 (`json` parameters and equality by meaning), AC-TJ7 (their normalized form),
+//! AC-TJ8 (their errors) and AC-TJ14 (the versions of the documents that have them), and the fluent API that writes
+//! them (TJ1).
+
+mod support;
+
+use krummi::table::json::{Json, JsonRead, JsonStep};
+use krummi::table::value::{ColumnType, Value};
+use krummi::{
+    Collation, Column, Detail, DocumentCode as C, ErrorKind, Schema, Store, StoreOptions, TableMode,
+};
+use krummi_query::fluent::{Column as Projected, Constant, asc, col, count, max, sum, table};
+use krummi_query::{DocumentKind, ExecuteOptions, JsonDocument, Text, json_schema};
+use support::{member, rows, schema::valid};
+
+/// The documents of the table `d`, by `id`; `None` is a null column.
+const DOCS: [Option<&str>; 9] = [
+    Some(
+        r#"{"a":1,"s":"Ana","d":"2024-05-06","ts":"2024-01-02T03:04:05+01:00","b":true,"arr":[10,{"x":"y"}],"z":null}"#,
+    ),
+    Some(r#"{"a":1.0,"s":"ana","b":false,"arr":[],"z":1}"#),
+    Some(r#"{"a":1e0,"s":"Bob","arr":"no"}"#),
+    Some(r#"{"a":"1","s":2}"#),
+    Some("null"),
+    None,
+    Some("[1,2]"),
+    Some(r#"{"a":2.5,"s":"ANA","d":"2024-13-01"}"#),
+    Some("5"),
+];
+
+/// The documents of the table `j`, to compare by meaning (TJ9).
+const MEANINGS: [Option<&str>; 15] = [
+    Some(r#"{"a":1,"b":2}"#),
+    Some(r#"{"b":2,"a":1.0}"#),
+    Some(r#"{"a":1,"b":3}"#),
+    Some("[1,2]"),
+    Some("[2,1]"),
+    Some(r#""1""#),
+    Some("1"),
+    Some("10e-1"),
+    Some(r#""A""#),
+    Some(r#""A""#),
+    Some("-0"),
+    Some("0"),
+    Some(r#"{"k":[1,{"x":"é"}]}"#),
+    Some(r#"{"k":[1.0,{"x":"é"}]}"#),
+    None,
+];
+
+/// A store with `d (id i64 key, doc json, n i32)` holding [`DOCS`] and `j (id i64 key, doc json, n i32)` holding
+/// [`MEANINGS`]; `n` is the id.
+fn store() -> Store {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("doc", ColumnType::Json),
+            Column::new("n", ColumnType::I32),
+        ],
+        &["id"],
+    );
+    for (name, docs) in [("d", &DOCS[..]), ("j", &MEANINGS[..])] {
+        let t = write
+            .open_table_with(name, TableMode::CreateNew(&schema))
+            .unwrap();
+        for (id, doc) in docs.iter().enumerate() {
+            let doc = doc.map_or(Value::Null, |d| Value::Json(Json::new(d)));
+            let row = [
+                ("id", Value::I64(id as i64)),
+                ("doc", doc),
+                ("n", Value::I32(id as i32)),
+            ];
+            write.insert_row(&t, &row).unwrap();
+        }
+    }
+    write.commit().unwrap();
+    store
+}
+
+/// A `query/1.1` of `table` with the declarations `params`, the filter `predicate` and `columns` projected.
+fn query(table: &str, params: &str, predicate: &str, columns: &str) -> String {
+    format!(
+        r#"{{"krummi":"query/1.1","table":"{table}","params":[{params}],"root":{{"op":"project","columns":{columns},"input":{{"op":"filter","predicate":{predicate},"input":{{"op":"scan"}}}}}}}}"#
+    )
+}
+
+/// An `execution/1.2` of `statement` with `args`.
+fn execution(statement: &str, args: &str) -> String {
+    format!(r#"{{"krummi":"execution/1.2","statement":{statement},"args":{args}}}"#)
+}
+
+/// The rows the document `doc` gives, each in Krummi's form, in their order.
+fn texts(store: &Store, doc: &str) -> Vec<String> {
+    let read = store.read().unwrap();
+    let mut cursor = krummi_query::execute(&read, doc, &ExecuteOptions::default())
+        .unwrap_or_else(|e| panic!("{doc}: {e}"));
+    (rows(&mut cursor).iter())
+        .map(|r| {
+            let values: Vec<String> = r.iter().map(krummi_query::value_text).collect();
+            format!("[{}]", values.join(","))
+        })
+        .collect()
+}
+
+/// The ids of the rows `predicate` keeps, over `table`, with `params` and `args`, ascending.
+fn ids(store: &Store, table: &str, params: &str, predicate: &str, args: &str) -> Vec<i64> {
+    let doc = execution(&query(table, params, predicate, r#"["id"]"#), args);
+    let mut out: Vec<i64> = (texts(store, &doc).iter())
+        .map(|t| t.trim_matches(['[', ']', '"']).parse().unwrap())
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+#[test]
+fn ac_tj3_each_read_projects_the_values_of_js7_and_null_where_tj6_says() {
+    let store = store();
+    let columns = r#"["id",{"col":"doc","path":["a"],"read":{"type":"i64"},"as":"a_i64"},{"col":"doc","path":["a"],"read":{"type":"f64"},"as":"a_f64"},{"col":"doc","path":["a"],"read":{"type":"decimal","precision":5,"scale":2},"as":"a_dec"},{"col":"doc","path":["s"],"read":{"type":"string"},"as":"s"},{"col":"doc","path":["b"],"read":{"type":"bool"},"as":"b"},{"col":"doc","path":["d"],"read":{"type":"date"},"as":"d"},{"col":"doc","path":["ts"],"read":{"type":"timestamp"},"as":"ts"},{"col":"doc","path":["arr",1,"x"],"as":"x"},{"col":"doc","path":["arr",0],"read":{"type":"u64"},"as":"u"},{"col":"doc","read":{"type":"i64"},"as":"whole"},{"col":"doc","path":[0],"as":"first"}]"#;
+    let statement = format!(
+        r#"{{"krummi":"query/1.1","table":"d","params":[],"root":{{"op":"project","columns":{columns},"input":{{"op":"sort","keys":[{{"col":"id"}}],"input":{{"op":"scan"}}}}}}}}"#
+    );
+    assert_eq!(
+        texts(&store, &execution(&statement, "[]")),
+        [
+            r#"["0","1",1.0,"1.00","Ana",true,"2024-05-06","2024-01-02T02:04:05.000000Z","y","10",null,null]"#,
+            r#"["1","1",1.0,"1.00","ana",false,null,null,null,null,null,null]"#,
+            r#"["2","1",1.0,"1.00","Bob",null,null,null,null,null,null,null]"#,
+            r#"["3",null,null,null,null,null,null,null,null,null,null,null]"#,
+            r#"["4",null,null,null,null,null,null,null,null,null,null,null]"#,
+            r#"["5",null,null,null,null,null,null,null,null,null,null,null]"#,
+            r#"["6",null,null,null,null,null,null,null,null,null,null,1]"#,
+            r#"["7",null,2.5,"2.50","ANA",null,null,null,null,null,null,null]"#,
+            r#"["8",null,null,null,null,null,null,null,null,null,"5",null]"#,
+        ]
+    );
+    // The result columns: named `as`, of the type of their read or json, always nullable.
+    let read = store.read().unwrap();
+    let prepared = krummi_query::prepare(&read, &statement).unwrap();
+    let described: Vec<(String, ColumnType, bool, Option<Collation>)> = (prepared.columns())
+        .into_iter()
+        .map(|c| (c.name, c.ty, c.nullable, c.collation))
+        .collect();
+    assert_eq!(described[1], ("a_i64".into(), ColumnType::I64, true, None));
+    assert_eq!(
+        described[4],
+        (
+            "s".into(),
+            ColumnType::String,
+            true,
+            Some(Collation::Binary)
+        )
+    );
+    assert_eq!(described[8], ("x".into(), ColumnType::Json, true, None));
+    // The cursor reads each one typed: a read as its type, an extraction without read as JSON.
+    let mut cursor = prepared
+        .execute(&read, &prepared.args(), &ExecuteOptions::default())
+        .unwrap();
+    let row = cursor.next().unwrap().unwrap();
+    assert_eq!(row.get::<Option<i64>>(1).unwrap(), Some(1));
+    assert_eq!(row.get::<Option<f64>>(2).unwrap(), Some(1.0));
+    assert_eq!(row.get::<Option<Text>>(4).unwrap().as_deref(), Some("Ana"));
+    assert_eq!(row.get::<Option<bool>>(5).unwrap(), Some(true));
+    let x = row.get::<Option<JsonDocument>>(8).unwrap().unwrap();
+    assert_eq!(x.text(), Some(r#""y""#));
+    assert_eq!(row.get::<Option<u64>>(9).unwrap(), Some(10));
+}
+
+#[test]
+fn ac_tj3_extractions_filter_sort_and_aggregate_without_errors() {
+    let store = store();
+    let i64_param = r#"{"type":"i64"}"#;
+    let a_is = r#"{"op":"eq","col":"doc","path":["a"],"read":{"type":"i64"},"value":{"param":0}}"#;
+    assert_eq!(ids(&store, "d", i64_param, a_is, r#"["1"]"#), [0, 1, 2]);
+    let a_over =
+        r#"{"op":"gt","col":"doc","path":["a"],"read":{"type":"f64"},"value":{"param":0}}"#;
+    assert_eq!(ids(&store, "d", r#"{"type":"f64"}"#, a_over, "[2]"), [7]);
+    let s_like = r#"{"op":"like","col":"doc","path":["s"],"read":{"type":"string","collation":"ci"},"value":{"param":0}}"#;
+    assert_eq!(
+        ids(&store, "d", r#"{"type":"string"}"#, s_like, r#"["an_"]"#),
+        [0, 1, 7]
+    );
+    // Sorted by an extraction that is not projected, `ci`, nulls last, then by id.
+    let sorted = r#"{"krummi":"query/1.1","table":"d","params":[],"root":{"op":"project","columns":["id"],"input":{"op":"sort","keys":[{"col":"doc","path":["s"],"read":{"type":"string","collation":"ci"},"nulls":"last"},{"col":"id"}],"input":{"op":"scan"}}}}"#;
+    assert_eq!(
+        texts(&store, &execution(sorted, "[]")).join(""),
+        r#"["0"]["1"]["7"]["2"]["3"]["4"]["5"]["6"]["8"]"#
+    );
+    let aggregates = r#"{"krummi":"query/1.1","table":"d","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"count","col":"doc","path":["a"],"as":"c"},{"fn":"sum","col":"doc","path":["a"],"read":{"type":"i64"},"as":"total"},{"fn":"min","col":"doc","path":["s"],"read":{"type":"string"},"as":"low"},{"fn":"max","col":"doc","path":["s"],"read":{"type":"string"},"as":"high"},{"fn":"avg","col":"doc","path":["a"],"read":{"type":"f64"},"as":"mean"}],"input":{"op":"scan"}}}"#;
+    assert_eq!(
+        texts(&store, &execution(aggregates, "[]")),
+        [r#"["5","3","ANA","ana",1.375]"#]
+    );
+}
+
+#[test]
+fn ac_tj4_exists_and_is_null_tell_json_null_from_absence_and_are_never_unknown() {
+    let store = store();
+    let exists = r#"{"op":"exists","col":"doc","path":["z"]}"#;
+    assert_eq!(ids(&store, "d", "", exists, "[]"), [0, 1]);
+    let not_exists = format!(r#"{{"op":"not","arg":{exists}}}"#);
+    assert_eq!(
+        ids(&store, "d", "", &not_exists, "[]"),
+        [2, 3, 4, 5, 6, 7, 8]
+    );
+    let is_null = r#"{"op":"is_null","col":"doc","path":["z"]}"#;
+    assert_eq!(
+        ids(&store, "d", "", is_null, "[]"),
+        [0, 2, 3, 4, 5, 6, 7, 8]
+    );
+    // JSON's `null` at the path: both true.
+    let both = format!(r#"{{"op":"and","args":[{exists},{is_null}]}}"#);
+    assert_eq!(ids(&store, "d", "", &both, "[]"), [0]);
+    // A stored `null` document is not a null column (CU8); its paths are not there.
+    let whole = r#"{"op":"is_null","col":"doc"}"#;
+    assert_eq!(ids(&store, "d", "", whole, "[]"), [5]);
+    let positions = r#"{"op":"exists","col":"doc","path":[1]}"#;
+    assert_eq!(ids(&store, "d", "", positions, "[]"), [6]);
+}
+
+#[test]
+fn ac_tj5_json_parameters_match_by_meaning_and_not_by_text() {
+    let store = store();
+    let json = r#"{"type":"json"}"#;
+    let eq = r#"{"op":"eq","col":"doc","value":{"param":0}}"#;
+    let cases: [(&str, &[i64]); 8] = [
+        (r#"[{"b":2,"a":1}]"#, &[0, 1]),
+        ("[[1,2]]", &[3]),
+        ("[1]", &[6, 7]),
+        (r#"["1"]"#, &[5]),
+        (r#"["A"]"#, &[8, 9]),
+        ("[0]", &[10, 11]),
+        (r#"[{"k":[1e0,{"x":"é"}]}]"#, &[12, 13]),
+        ("[null]", &[]),
+    ];
+    for (args, expected) in cases {
+        assert_eq!(ids(&store, "j", json, eq, args), expected, "{args}");
+    }
+    let list = r#"{"type":"list","element":{"type":"json"}}"#;
+    let is_in = r#"{"op":"in","col":"doc","values":{"param":0}}"#;
+    assert_eq!(
+        ids(
+            &store,
+            "j",
+            list,
+            is_in,
+            r#"[[[2,1],"A",1.00,{"a":1.0,"b":2},1,1e0]]"#
+        ),
+        [0, 1, 4, 6, 7, 8, 9]
+    );
+    // An extraction without read is JSON too.
+    let at_a = r#"{"op":"eq","col":"doc","path":["a"],"value":{"param":0}}"#;
+    assert_eq!(ids(&store, "j", json, at_a, "[1.0]"), [0, 1, 2]);
+    // A parameter's value is read by the rules of documents: a repeated member is `duplicate_member`.
+    let read = store.read().unwrap();
+    let doc = execution(&query("j", json, eq, r#"["id"]"#), r#"[{"a":1,"a":2}]"#);
+    let error = krummi_query::execute(&read, &doc, &ExecuteOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.query().unwrap().code, Some(C::DuplicateMember));
+    assert_eq!(error.query().unwrap().path.as_deref(), Some("/args/0"));
+    // Krummi writes it in its normalized text, without spaces.
+    let spaced = execution(
+        &query("j", json, eq, r#"["id"]"#),
+        r#"[ { "b" : 2 , "a" : 1.0 } ]"#,
+    );
+    let rewritten = krummi_query::rewrite(&spaced).unwrap();
+    assert_eq!(member(&rewritten, "args"), Some(r#"[{"b":2,"a":1.0}]"#));
+}
+
+/// The error of preparing `doc` over [`store`].
+fn prepare_error(doc: &str) -> krummi::Error {
+    let store = store();
+    let read = store.read().unwrap();
+    krummi_query::prepare(&read, doc)
+        .err()
+        .unwrap_or_else(|| panic!("{doc} is valid"))
+}
+
+fn assert_invalid(doc: &str, code: C, path: &str, expected: &str, found: &str) {
+    let error = prepare_error(doc);
+    assert_eq!(error.kind(), ErrorKind::InvalidDocument, "{doc}");
+    let q = error.query().unwrap();
+    assert_eq!(q.code, Some(code), "{doc}");
+    assert_eq!(q.path.as_deref(), Some(path), "{doc}");
+    assert_eq!(q.expected, Some(Detail::text(expected)), "{doc}");
+    assert_eq!(q.found, Some(Detail::text(found)), "{doc}");
+}
+
+/// A query of `d` filtered by `predicate`, with the declarations `params`.
+fn filtered(params: &str, predicate: &str) -> String {
+    query("d", params, predicate, r#"["id"]"#)
+}
+
+/// A query of `d` projecting `columns`.
+fn projecting(columns: &str) -> String {
+    format!(
+        r#"{{"krummi":"query/1.1","table":"d","params":[],"root":{{"op":"project","columns":{columns},"input":{{"op":"scan"}}}}}}"#
+    )
+}
+
+#[test]
+fn ac_tj8_each_invalid_extraction_fails_with_its_code_path_expected_and_found() {
+    let at = "/root/input/predicate";
+    let i64_param = r#"{"type":"i64"}"#;
+    let with_path = |path: &str| {
+        filtered(
+            i64_param,
+            &format!(
+                r#"{{"op":"eq","col":"doc","path":{path},"read":{{"type":"i64"}},"value":{{"param":0}}}}"#
+            ),
+        )
+    };
+    let step = "a name or a position from 0 to 4294967295";
+    for (path, failing, found) in [
+        (r#"["a",-1]"#, "/1", "-1"),
+        ("[1.0]", "/0", "1.0"),
+        ("[1e0]", "/0", "1e0"),
+        ("[-0]", "/0", "-0"),
+        ("[4294967296]", "/0", "4294967296"),
+        ("[true]", "/0", "true"),
+    ] {
+        assert_invalid(
+            &with_path(path),
+            C::InvalidPath,
+            &format!("{at}/path{failing}"),
+            step,
+            found,
+        );
+    }
+    assert_invalid(
+        &with_path("[]"),
+        C::InvalidPath,
+        &format!("{at}/path"),
+        "1 to 128 steps",
+        "0 steps",
+    );
+    let long = format!("[{}]", vec!["0"; 129].join(","));
+    assert_invalid(
+        &with_path(&long),
+        C::InvalidPath,
+        &format!("{at}/path"),
+        "1 to 128 steps",
+        "129 steps",
+    );
+    // The largest position is valid.
+    let store = store();
+    let read = store.read().unwrap();
+    assert!(krummi_query::prepare(&read, with_path("[4294967295]")).is_ok());
+    assert_invalid(
+        &with_path(r#""a""#),
+        C::WrongKind,
+        &format!("{at}/path"),
+        "an array",
+        "a string",
+    );
+    // Misplaced members.
+    let read_in_and = filtered(
+        "",
+        r#"{"op":"and","read":{"type":"i64"},"args":[{"op":"exists","col":"doc","path":["a"]},{"op":"exists","col":"doc","path":["b"]}]}"#,
+    );
+    let error = prepare_error(&read_in_and);
+    assert_eq!(error.query().unwrap().code, Some(C::UnknownMember));
+    assert_eq!(
+        error.query().unwrap().path.as_deref(),
+        Some("/root/input/predicate/read")
+    );
+    let collation = with_path(r#"["a"]"#).replace(
+        r#""read":{"type":"i64"}"#,
+        r#""read":{"type":"i64","collation":"ci"}"#,
+    );
+    assert_invalid(
+        &collation,
+        C::UnknownMember,
+        &format!("{at}/read/collation"),
+        "one of type",
+        "collation",
+    );
+    // Missing members.
+    assert_invalid(
+        &projecting(r#"[{"col":"doc","as":"x"}]"#),
+        C::MissingMember,
+        "/root/columns/0",
+        "path or read",
+        "neither",
+    );
+    assert_invalid(
+        &projecting(r#"[{"col":"doc","path":["a"]}]"#),
+        C::MissingMember,
+        "/root/columns/0",
+        "as",
+        "no member as",
+    );
+    assert_invalid(
+        &filtered("", r#"{"op":"exists","col":"doc"}"#),
+        C::MissingMember,
+        at,
+        "path",
+        "no member path",
+    );
+    // Types of reads.
+    let read_of = |read: &str| {
+        filtered(
+            "",
+            &format!(r#"{{"op":"is_null","col":"doc","path":["a"],"read":{read}}}"#),
+        )
+    };
+    let reads = "a type of a read: string, bool, i64, u64, f64, decimal, date or timestamp";
+    assert_invalid(
+        &read_of(r#"{"type":"i32"}"#),
+        C::InvalidType,
+        &format!("{at}/read"),
+        reads,
+        "i32 is not a type of a read",
+    );
+    assert_invalid(
+        &read_of(r#"{"type":"decimal","precision":40,"scale":2}"#),
+        C::InvalidType,
+        &format!("{at}/read"),
+        reads,
+        "decimal(40, 2)",
+    );
+    assert_invalid(
+        &read_of(r#"{"type":"string","collation":"cs"}"#),
+        C::InvalidOption,
+        &format!("{at}/read/collation"),
+        "binary, ci or ci_ai",
+        "cs",
+    );
+    // The type phase.
+    assert_invalid(
+        &filtered("", r#"{"op":"is_null","col":"n","path":["a"]}"#),
+        C::TypeMismatch,
+        at,
+        "a json column",
+        "path on a i32 column",
+    );
+    assert_invalid(
+        &filtered("", r#"{"op":"is_null","col":"n","read":{"type":"i64"}}"#),
+        C::TypeMismatch,
+        at,
+        "a json column",
+        "read on a i32 column",
+    );
+    assert_invalid(
+        &filtered(
+            "",
+            r#"{"op":"exists","col":"doc","path":["a"],"read":{"type":"i64"}}"#,
+        ),
+        C::TypeMismatch,
+        at,
+        "exists without read",
+        "exists with read",
+    );
+    let json = r#"{"type":"json"}"#;
+    assert_invalid(
+        &filtered(
+            json,
+            r#"{"op":"lt","col":"doc","path":["a"],"value":{"param":0}}"#,
+        ),
+        C::TypeMismatch,
+        at,
+        "eq, in or is_null on a json value",
+        "lt with a json parameter",
+    );
+    assert_invalid(
+        &filtered(
+            i64_param,
+            r#"{"op":"eq","col":"doc","path":["a"],"value":{"param":0}}"#,
+        ),
+        C::TypeMismatch,
+        at,
+        "a parameter that matches a json column",
+        "eq with a i64 parameter",
+    );
+    assert_invalid(
+        &filtered(
+            json,
+            r#"{"op":"eq","col":"doc","path":["a"],"read":{"type":"i64"},"value":{"param":0}}"#,
+        ),
+        C::TypeMismatch,
+        at,
+        "a parameter that matches a i64 column",
+        "eq with a json parameter",
+    );
+    let sum_text = r#"{"krummi":"query/1.1","table":"d","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"sum","col":"doc","path":["s"],"read":{"type":"string"},"as":"x"}],"input":{"op":"scan"}}}"#;
+    assert_eq!(
+        prepare_error(sum_text).query().unwrap().code,
+        Some(C::TypeMismatch)
+    );
+    // Repeated names: two sort keys on the same operand, and a repeated `as`.
+    let keys = r#"{"krummi":"query/1.1","table":"d","params":[],"root":{"op":"sort","keys":[{"col":"doc","path":["a"],"read":{"type":"i64"}},{"col":"doc","path":["a"],"read":{"type":"i64"},"desc":true}],"input":{"op":"scan"}}}"#;
+    assert_invalid(
+        keys,
+        C::DuplicateName,
+        "/root/keys/1/col",
+        "an operand that no other sort key has",
+        "doc",
+    );
+    // ... the same path with another read is another operand.
+    let other = keys.replace(
+        r#""read":{"type":"i64"},"desc""#,
+        r#""read":{"type":"f64"},"desc""#,
+    );
+    assert!(krummi_query::prepare(&read, other).is_ok());
+    assert_invalid(
+        &projecting(r#"["id",{"col":"doc","path":["a"],"as":"id"}]"#),
+        C::DuplicateName,
+        "/root/columns/1/as",
+        "a name no other result column has",
+        "id",
+    );
+}
+
+#[test]
+fn ac_tj7_extractions_normalize_by_operand_then_operation_and_write_their_members_in_order() {
+    let store = store();
+    let read = store.read().unwrap();
+    let args = [
+        r#"{"op":"exists","col":"doc","path":["z"]}"#,
+        r#"{"op":"eq","col":"doc","path":["a"],"read":{"type":"i64"},"value":{"param":0}}"#,
+        r#"{"op":"is_null","col":"doc","path":["a"]}"#,
+        r#"{"op":"eq","col":"doc","path":[0],"value":{"param":1}}"#,
+        r#"{"op":"not","arg":{"op":"exists","col":"doc","path":["a"]}}"#,
+        r#"{"op":"lt","col":"doc","path":["a"],"read":{"type":"i64"},"value":{"param":0}}"#,
+        r#"{"op":"eq","col":"doc","path":["a"],"read":{"type":"string"},"value":{"param":2}}"#,
+        r#"{"op":"exists","col":"doc","path":["z"]}"#,
+    ];
+    let params = r#"{"type":"i64"},{"type":"json"},{"type":"string"}"#;
+    let normalized = |args: &[&str]| {
+        let doc = filtered(
+            params,
+            &format!(r#"{{"op":"and","args":[{}]}}"#, args.join(",")),
+        );
+        let validated = krummi_query::validate(&read, &doc).unwrap();
+        member(&validated, "root").unwrap().to_owned()
+    };
+    let expected = r#"{"op":"project","columns":["id"],"input":{"op":"filter","predicate":{"op":"and","args":[{"op":"eq","col":"doc","path":[0],"value":{"param":1}},{"op":"is_null","col":"doc","path":["a"]},{"op":"not","arg":{"op":"exists","col":"doc","path":["a"]}},{"op":"eq","col":"doc","path":["a"],"read":{"type":"i64"},"value":{"param":0}},{"op":"lt","col":"doc","path":["a"],"read":{"type":"i64"},"value":{"param":0}},{"op":"eq","col":"doc","path":["a"],"read":{"type":"string","collation":"binary"},"value":{"param":2}},{"op":"exists","col":"doc","path":["z"]}]},"input":{"op":"scan"}}}"#;
+    assert_eq!(normalized(&args), expected);
+    let mut reversed = args;
+    reversed.reverse();
+    assert_eq!(normalized(&reversed), expected);
+    // Projection, sort keys and aggregates write `col`, `path`, `read` and then their own members.
+    let doc = r#"{"krummi":"query/1.1","table":"d","params":[],"root":{"op":"project","columns":["id",{"as":"s","read":{"collation":"ci","type":"string"},"path":["s"],"col":"doc"}],"input":{"op":"sort","keys":[{"nulls":"last","desc":true,"read":{"scale":1,"precision":4,"type":"decimal"},"path":["a"],"col":"doc"}],"input":{"op":"scan"}}}}"#;
+    assert_eq!(
+        krummi_query::rewrite(doc).unwrap(),
+        r#"{"krummi":"query/1.1","table":"d","params":[],"root":{"op":"project","columns":["id",{"col":"doc","path":["s"],"read":{"type":"string","collation":"ci"},"as":"s"}],"input":{"op":"sort","keys":[{"col":"doc","path":["a"],"read":{"type":"decimal","precision":4,"scale":1},"desc":true,"nulls":"last"}],"input":{"op":"scan"}}}}"#
+    );
+}
+
+#[test]
+fn ac_tj14_a_document_of_an_earlier_version_fails_on_each_extraction_construct() {
+    let store = store();
+    let read = store.read().unwrap();
+    let old = |doc: String| doc.replace("query/1.1", "query/1");
+    let fails = |doc: &str, code: C, path: &str| {
+        let error = krummi_query::prepare(&read, doc).err().unwrap();
+        let q = error.query().unwrap();
+        assert_eq!(q.code, Some(code), "{doc}");
+        assert_eq!(q.path.as_deref(), Some(path), "{doc}");
+    };
+    let at = "/root/input/predicate";
+    let exists = filtered("", r#"{"op":"exists","col":"doc","path":["a"]}"#);
+    assert!(krummi_query::prepare(&read, &exists).is_ok());
+    fails(&old(exists), C::UnknownOp, &format!("{at}/op"));
+    let path = filtered("", r#"{"op":"is_null","col":"doc","path":["a"]}"#);
+    fails(&old(path), C::UnknownMember, &format!("{at}/path"));
+    let read_member = filtered("", r#"{"op":"is_null","col":"doc","read":{"type":"i64"}}"#);
+    fails(&old(read_member), C::UnknownMember, &format!("{at}/read"));
+    let item = projecting(r#"[{"col":"doc","path":["a"],"as":"a"}]"#);
+    fails(&old(item), C::WrongKind, "/root/columns/0");
+    let json = filtered(
+        r#"{"type":"json"}"#,
+        r#"{"op":"eq","col":"doc","value":{"param":0}}"#,
+    );
+    let error = krummi_query::prepare(&read, old(json)).err().unwrap();
+    let q = error.query().unwrap();
+    assert_eq!(q.code, Some(C::InvalidType));
+    assert_eq!(q.path.as_deref(), Some("/params/0"));
+    assert_eq!(q.found, Some(Detail::text("json parameters do not exist")));
+    let key = r#"{"krummi":"query/1","table":"d","params":[],"root":{"op":"sort","keys":[{"col":"doc","path":["a"],"read":{"type":"i64"}}],"input":{"op":"scan"}}}"#;
+    fails(key, C::UnknownMember, "/root/keys/0/path");
+    let aggregate = r#"{"krummi":"query/1","table":"d","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"count","col":"doc","path":["a"],"as":"c"}],"input":{"op":"scan"}}}"#;
+    fails(aggregate, C::UnknownMember, "/root/aggregates/0/path");
+}
+
+#[test]
+fn ac_tj14_krummi_writes_query_1_1_for_extractions_and_keeps_older_documents() {
+    let item = projecting(r#"[{"col":"doc","path":["a"],"as":"a"}]"#);
+    assert_eq!(krummi_query::rewrite(&item).unwrap(), item);
+    let json = filtered(
+        r#"{"type":"json"}"#,
+        r#"{"op":"eq","col":"doc","value":{"param":0}}"#,
+    );
+    assert_eq!(krummi_query::rewrite(&json).unwrap(), json);
+    let run = execution(&json, "[[1]]");
+    assert_eq!(krummi_query::rewrite(&run).unwrap(), run);
+    // A document without the constructs of 17.3 keeps its version and its bytes.
+    let plain = projecting(r#"["id"]"#).replace("query/1.1", "query/1");
+    assert_eq!(krummi_query::rewrite(&plain).unwrap(), plain);
+}
+
+#[test]
+fn ac_tj14_the_documents_with_extractions_pass_their_json_schemas() {
+    let schema = |kind| -> serde_json::Value { serde_json::from_str(&json_schema(kind)).unwrap() };
+    let value = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+    let query_schema = schema(DocumentKind::Query);
+    let predicate = r#"{"op":"and","args":[{"op":"exists","col":"doc","path":["a",0]},{"op":"eq","col":"doc","path":["s"],"read":{"type":"string","collation":"ci"},"value":{"param":0}},{"op":"in","col":"doc","values":{"param":1}}]}"#;
+    let params = r#"{"type":"string"},{"type":"list","element":{"type":"json"}}"#;
+    let columns = r#"["id",{"col":"doc","path":["a"],"read":{"type":"decimal","precision":4,"scale":1},"as":"a"}]"#;
+    let doc = query("d", params, predicate, columns);
+    assert!(valid(&query_schema, &value(&doc)));
+    let run = execution(&doc, r#"["x",[{"a":1},[1,2]]]"#);
+    assert!(valid(&schema(DocumentKind::Execution), &value(&run)));
+    for bad in [
+        doc.replace(r#""path":["a",0]"#, r#""path":[]"#),
+        doc.replace(r#""path":["a",0]"#, r#""path":[-1]"#),
+        doc.replace(r#","as":"a""#, ""),
+        doc.replace(r#""collation":"ci""#, r#""collation":"cs""#),
+    ] {
+        assert!(!valid(&query_schema, &value(&bad)), "{bad}");
+    }
+    let store = store();
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    assert!(valid(&schema(DocumentKind::Explain), &value(&explained)));
+    let plan = member(&explained, "plan").unwrap();
+    assert!(valid(&schema(DocumentKind::Plan), &value(plan)));
+}
+
+#[test]
+fn ac_tj14_plans_project_sort_and_aggregate_extractions_and_top_k_gives_the_json_column_once() {
+    let store = store();
+    let read = store.read().unwrap();
+    // A query with a projected extraction and a top-k over an extraction: its plan, prepared again, gives the same rows.
+    let doc = r#"{"krummi":"query/1.1","table":"d","params":[{"type":"u64"}],"root":{"op":"project","columns":["id",{"col":"doc","path":["s"],"read":{"type":"string"},"as":"s"}],"input":{"op":"limit","count":{"param":0},"input":{"op":"sort","keys":[{"col":"doc","path":["a"],"read":{"type":"f64"},"desc":true,"nulls":"last"},{"col":"id"}],"input":{"op":"scan"}}}}}"#;
+    let expected = [r#"["7","ANA"]"#, r#"["0","Ana"]"#, r#"["1","ana"]"#];
+    assert_eq!(texts(&store, &execution(doc, r#"["3"]"#)), expected);
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    let plan = member(&explained, "plan").unwrap();
+    assert!(plan.starts_with(r#"{"krummi":"plan/1.1""#), "{plan}");
+    assert_eq!(
+        texts(&store, &execution(plan, r#"["3"]"#)),
+        expected,
+        "{plan}"
+    );
+    // The same plan with a `top_k`, whose key on an extraction gives the JSON column it comes from, once, for the
+    // extraction its `project` reads.
+    let top_k = plan
+        .replace(
+            r#""op":"limit","count":{"param":0},"input":{"op":"sort","keys":"#,
+            r#""op":"top_k","keys":"#,
+        )
+        .replace(
+            r#""nulls":"first"}],"input":{"op":"table_scan""#,
+            r#""nulls":"first"}],"k":{"param":0},"input":{"op":"table_scan""#,
+        );
+    let top_k = &top_k[..top_k.len() - 1];
+    assert!(top_k.contains(r#""op":"top_k""#), "{top_k}");
+    assert_eq!(
+        texts(&store, &execution(top_k, r#"["3"]"#)),
+        expected,
+        "{top_k}"
+    );
+    let with_doc = top_k.replace(r#""columns":["id","#, r#""columns":["id","doc","#);
+    let rows = texts(&store, &execution(&with_doc, r#"["1"]"#));
+    assert_eq!(rows, [format!(r#"["7",{},"ANA"]"#, DOCS[7].unwrap())]);
+    // A filter on an extraction is a residual filter of upper bound confidence.
+    let filtered = filtered(
+        r#"{"type":"i64"}"#,
+        r#"{"op":"eq","col":"doc","path":["a"],"read":{"type":"i64"},"value":{"param":0}}"#,
+    );
+    let statement = krummi_query::prepare(&read, &filtered).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    let text = krummi_query::explain_text(&explained).unwrap();
+    assert!(text.contains(r#"filter doc["a"]::i64 = $0"#), "{text}");
+    assert!(
+        explained.contains(r#""confidence":"upper_bound""#),
+        "{explained}"
+    );
+}
+
+/// A `json` constant of the fluent API.
+fn json_constant(text: &str) -> Constant {
+    Constant::try_from(Value::Json(Json::new(text))).unwrap()
+}
+
+#[test]
+fn tj1_the_fluent_api_writes_extractions_exists_and_json_constants_as_their_json() {
+    let store = store();
+    let read = store.read().unwrap();
+    let query = table("d")
+        .filter(
+            col("doc")
+                .path(["a"])
+                .read(JsonRead::I64)
+                .eq(1i64)
+                .and(col("doc").path(["z"]).exists().not()),
+        )
+        .sort([
+            asc(col("doc").path(["s"]).read(JsonRead::String(Collation::Ci))),
+            asc("id"),
+        ])
+        .project([
+            Projected::from("id"),
+            (col("doc").path([JsonStep::from("arr"), JsonStep::from(0)])).named("first"),
+        ]);
+    let json = r#"{"krummi":"query/1.1","table":"d","params":[{"type":"i64"}],"root":{"op":"project","columns":["id",{"col":"doc","path":["arr",0],"as":"first"}],"input":{"op":"sort","keys":[{"col":"doc","path":["s"],"read":{"type":"string","collation":"ci"},"desc":false,"nulls":"first"},{"col":"id","desc":false,"nulls":"first"}],"input":{"op":"filter","predicate":{"op":"and","args":[{"op":"eq","col":"doc","path":["a"],"read":{"type":"i64"},"value":{"param":0}},{"op":"not","arg":{"op":"exists","col":"doc","path":["z"]}}]},"input":{"op":"scan"}}}}}"#;
+    assert_eq!(query.document(), json);
+    assert_eq!(krummi_query::rewrite(json).unwrap(), json);
+    // A JSON constant is a `json` parameter, which matches by meaning.
+    let by_meaning = table("j")
+        .filter(col("doc").eq(json_constant(r#"{ "b": 2, "a": 1.0 }"#)))
+        .project(["id"]);
+    assert!(
+        by_meaning
+            .document()
+            .contains(r#""params":[{"type":"json"}]"#)
+    );
+    let mut cursor = by_meaning.run(&read, &ExecuteOptions::default()).unwrap();
+    let found: Vec<String> = (rows(&mut cursor).iter())
+        .map(|r| krummi_query::value_text(&r[0]))
+        .collect();
+    assert_eq!(found, [r#""0""#, r#""1""#]);
+    // Aggregates of extractions.
+    let totals = table("d").aggregate([
+        count(col("doc").path(["a"])).named("c"),
+        sum(col("doc").path(["a"]).read(JsonRead::I64)).named("t"),
+        max(col("doc")
+            .path(["s"])
+            .read(JsonRead::String(Collation::Binary)))
+        .named("m"),
+    ]);
+    let mut cursor = totals.run(&read, &ExecuteOptions::default()).unwrap();
+    let values: Vec<String> = rows(&mut cursor)[0]
+        .iter()
+        .map(krummi_query::value_text)
+        .collect();
+    assert_eq!(values, [r#""5""#, r#""3""#, r#""ana""#]);
+    // A constant that, embedded, would pass the nesting ceiling fails when prepared, with `too_deep`.
+    // A value of 127 levels is a valid JSON value, and passes the ceiling inside `args`.
+    let deep = format!("{}1{}", "[".repeat(127), "]".repeat(127));
+    let error = table("j")
+        .filter(col("doc").eq(json_constant(&deep)))
+        .prepare(&read)
+        .err()
+        .unwrap();
+    assert_eq!(error.query().unwrap().code, Some(C::TooDeep));
+}
+
+#[test]
+fn tj14_the_comparison_of_plans_sorts_its_reference_by_extractions_it_does_not_project() {
+    let store = store();
+    let read = store.read().unwrap();
+    let keys = r#"[{"col":"doc","path":["s"],"read":{"type":"string","collation":"ci"},"nulls":"last"},{"col":"id"}]"#;
+    for root in [
+        format!(
+            r#"{{"op":"project","columns":["id"],"input":{{"op":"sort","keys":{keys},"input":{{"op":"scan"}}}}}}"#
+        ),
+        format!(r#"{{"op":"sort","keys":{keys},"input":{{"op":"scan"}}}}"#),
+    ] {
+        let doc = format!(r#"{{"krummi":"query/1.1","table":"d","params":[],"root":{root}}}"#);
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let explained =
+            krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues)
+                .unwrap();
+        let plan = member(&explained, "plan").unwrap();
+        let compared = krummi_query::compare(
+            &read,
+            execution(plan, "[]"),
+            execution(&doc, "[]"),
+            &ExecuteOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            member(&compared, "verdict"),
+            Some(r#""admissible""#),
+            "{compared}"
+        );
+        // A plan that sorts by the extraction the other way is not admissible.
+        let reversed = plan.replace(r#""nulls":"last""#, r#""desc":true,"nulls":"last""#);
+        let reversed = reversed.replace(r#""desc":false,"desc":true"#, r#""desc":true"#);
+        let compared = krummi_query::compare(
+            &read,
+            execution(&reversed, "[]"),
+            execution(&doc, "[]"),
+            &ExecuteOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            member(&compared, "verdict"),
+            Some(r#""not_admissible""#),
+            "{reversed} {compared}"
+        );
+    }
+}

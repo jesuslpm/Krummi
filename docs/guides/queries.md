@@ -161,14 +161,106 @@ the path of its `like` expression, the pattern in `found` and `\ followed by %, 
 empty table and without a cursor; also when explaining with values. It is checked with the null `count`, `offset` and
 `k`, in the order the document has them, and before the budgets.
 
-Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix` or `like` is
-`query/1.1` (a plan `plan/1.1`, an explanation `explain/1.1`, and an execution of either `execution/1.2`), and a query
+### JSON extractions: `path`, `read` and `exists`
+
+From `query/1.1` and `plan/1.1`, an operand on a `json` column can take a **path** into the document and a typed
+**read** of the value there (TJ5–TJ8):
+
+- `"path": [...]` is a list of 1 to 128 steps, each a property name (a string, compared after decoding its escapes) or
+  an array position from 0 to 4294967295 (an integer without sign, fraction or exponent: `-0`, `1.0` and `1e0` are not
+  positions). A step on something that is not an object or an array, a missing property or a position past the end
+  finds nothing, and so do the steps after it. `"path": []` is an invalid document: leave `path` out for the whole
+  value.
+- `"read": {"type": ...}` reads the value as `string` (with `"collation"` `binary`, `ci` or `ci_ai`, `binary` when left
+  out and always written), `bool`, `i64`, `u64`, `f64`, `decimal` (with `precision` and `scale`), `date` or
+  `timestamp`, with the rules of the typed reads of JSON values (see the JSON guide). Without `read` the extraction is
+  JSON. `read` also works without `path`, on the whole value.
+
+The extraction is **null** when the column is null, the path finds nothing, the value there is JSON's `null`, or, with
+`read`, the value is of another class or does not fit the type; it is never an error. With `read`, an extraction takes
+everything a column of its type takes: comparisons, `in`, `is_null`, `prefix` and `like` on a `string`, sort keys,
+`count`, `min`, `max`, and `sum` and `avg` on numbers. Without `read` it takes what a `json` column takes: `eq` and `in`
+with `json` parameters, `is_null`, the projection and `count`. `{"op": "exists", "col": ..., "path": [...]}` is true when
+the path is there, even when its value is JSON's `null`, and false otherwise, also on a null column: it is never
+unknown, so with `is_null` on the same path an application tells JSON's `null` from a missing property.
+
+A `json` parameter (`{"type": "json"}`, also as the element of a list for `in`) holds any JSON value, embedded in
+`args` as it is and written in its normalized text, without spaces; a `null` is the parameter's null, not JSON's
+`null`. `eq` and `in` on JSON compare **by meaning**: objects with the same properties in any order, arrays with equal
+elements in the same order, numbers by their exact value (`1`, `1.0`, `1e0` and `10e-1` are equal) and strings after
+decoding their escapes. So `eq` and `in` with a `json` parameter also work on a `json` column without a path.
+
+An item of `columns` can be `{"col", "path", "read", "as"}`, with `path` or `read` and the name `as` of its result
+column, of the type of its read or `json`, always nullable; a sort key can be `{"col", "path", "read", "desc", "nulls"}`
+with a `read`, and an aggregate `{"fn", "col", "path", "read", "as"}`. Two sort keys on the same operand, or a repeated
+`as`, are `duplicate_name`. The planner applies conditions on extractions as residual filters, with an `upper_bound`
+estimate. The fluent API has `col(..).path(..)`, `.read(..)`, `.exists()` and `.named(..)`, and a JSON value of the
+tables is a `json` constant:
+
+```rust
+use krummi::table::json::{Json, JsonRead};
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Collation, Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::fluent::{Constant, asc, col, table};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![Column::new("id", ColumnType::I64).not_null(), Column::new("doc", ColumnType::Json)],
+        &["id"],
+    );
+    let t = write.open_table_with("orders", TableMode::CreateNew(&schema))?;
+    for (id, doc) in [(1, r#"{"city":"Oslo","total":30}"#), (2, r#"{"city":"oslo","total":12.0,"note":null}"#),
+        (3, r#"{"city":"Lima"}"#)] {
+        write.insert_row(&t, &[("id", Value::I64(id)), ("doc", Value::Json(Json::new(doc)))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let rows = |query: krummi_query::fluent::QueryBuilder| -> Result<Vec<String>, krummi::Error> {
+        let mut cursor = query.run(&read, &Default::default())?;
+        let mut out = Vec::new();
+        while let Some(row) = cursor.next()? {
+            let values: Vec<String> = row.values().iter().map(krummi_query::value_text).collect();
+            out.push(values.join(","));
+        }
+        Ok(out)
+    };
+    let city = col("doc").path(["city"]).read(JsonRead::String(Collation::Ci));
+    let query = table("orders")
+        .filter(city.clone().eq("OSLO"))
+        .sort([asc(col("doc").path(["total"]).read(JsonRead::F64))])
+        .project([col("doc").path(["total"]).read(JsonRead::I64).named("total")]);
+    assert_eq!(rows(query.clone())?, [r#""12""#, r#""30""#]);
+    assert_eq!(
+        query.document(),
+        r#"{"krummi":"query/1.1","table":"orders","params":[{"type":"string"}],"root":{"op":"project","columns":[{"col":"doc","path":["total"],"read":{"type":"i64"},"as":"total"}],"input":{"op":"sort","keys":[{"col":"doc","path":["total"],"read":{"type":"f64"},"desc":false,"nulls":"first"}],"input":{"op":"filter","predicate":{"op":"eq","col":"doc","path":["city"],"read":{"type":"string","collation":"ci"},"value":{"param":0}},"input":{"op":"scan"}}}}}"#
+    );
+    // `exists` tells JSON's null from a missing property; a JSON constant compares by meaning.
+    assert_eq!(rows(table("orders").filter(col("doc").path(["note"]).exists()).project(["id"]))?, [r#""2""#]);
+    let same = Constant::try_from(Value::Json(Json::new(r#"{"total":30.0,"city":"Oslo"}"#)))?;
+    assert_eq!(rows(table("orders").filter(col("doc").eq(same)).project(["id"]))?, [r#""1""#]);
+    Ok(())
+}
+```
+
+A step that is not a name or a position, an empty path or one of more than 128 steps fails with `invalid_path`; a
+`path` that is not a list with `wrong_kind`; an item of `columns` without `path` and `read`, or without `as`, or an
+`exists` without `path`, with `missing_member`; a `read` of another type with `invalid_type`, and an unknown collation
+with `invalid_option`. `path` or `read` on a column that is not JSON, `exists` with `read`, an operation the
+extraction's type does not take, or a parameter that does not match it fails with `type_mismatch`.
+
+Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix`, `like` or an
+extraction is `query/1.1` (a plan `plan/1.1`, an explanation `explain/1.1`, and an execution of either `execution/1.2`), and a query
 without them stays `query/1`, byte for byte. A document that says an earlier version and uses them fails as a reader
-of that version would: a `query/1` or `plan/1` with `prefix` or `like` fails with `unknown_op`, and an `execution/1` or
-`execution/1.1` whose statement is `query/1.1` or `plan/1.1` fails with `unsupported_version` at `/statement/krummi`.
+of that version would: a `query/1` or `plan/1` with `prefix`, `like` or `exists` fails with `unknown_op`, with `path` or
+`read` with `unknown_member`, with an object in `columns` with `wrong_kind` and with a `json` parameter with
+`invalid_type`; and an `execution/1` or `execution/1.1` whose statement is `query/1.1` or `plan/1.1` fails with
+`unsupported_version` at `/statement/krummi`.
 
 A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
-`string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`) or a list of one for `in`. It matches a
+`string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`), `json` from `query/1.1`, or a list of one
+for `in`. It matches a
 column of its own type and, between numbers, any column of its family, comparing exact values: an integer parameter
 with any integer column, a float with any float column, a decimal with any decimal. `300` against a `u8` column is
 greater than every row's value.
@@ -777,7 +869,9 @@ for plans, invariants) and, within one, by the order in which the document is re
 `invalid_refs` (a `refs` not in the form or with other columns or indexes than the plan uses, or a name not in it),
 `too_many_ranges`, `invalid_range` (an interval with more `eq` values than its key has columns, or with bounds when
 `eq` fixes the whole key), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an
-input that does not give the primary key from the table); rewriting an explanation, `invalid_diagnostics` (a `node`
+input that does not give the primary key from the table). A `path` into a JSON column fails with `invalid_path` at
+the step that is not a name or a position from 0 to 4294967295, or at `path` when it has no steps or more than 128. When
+rewriting an explanation, `invalid_diagnostics` (a `node`
 that is not the pointer of the operator at its place, at that `node`, or not one entry per operator, at `nodes`). A
 call given a kind of document it does not take fails with `unsupported_version` at `/krummi`. An execution's failure
 has the path of the node whose work failed: the `scan` for the rows examined and a failure reading the store, the

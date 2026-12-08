@@ -521,6 +521,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The queries compare JSON by **meaning** instead (`eq` and `in` with a `json` parameter): objects with the same
+properties in any order, arrays with equal elements in the same order, numbers by their exact value and strings after
+decoding their escapes, so `{"a":1,"b":2}` equals `{"b":2,"a":1.0}` there. That equality does not change the one of
+the tables above ([queries](queries.md#json-extractions-path-read-and-exists)).
+
+## Queries on JSON columns
+
+A query reads the value at a **path** of a document and can read it as a Krummi type with the rules of
+[reading values as Krummi types](#reading-values-as-krummi-types): an operand `{"col": "doc", "path": ["a", 0], "read":
+{"type": "i64"}}` filters, sorts, projects and aggregates like an `i64` column, and is null where the path finds
+nothing, the value is JSON's `null` or does not read as that type. `exists` tells JSON's `null` from a missing
+property. The [queries guide](queries.md#json-extractions-path-read-and-exists) has the rules and an example.
+
 ## What JSON columns cannot do
 
 | Not allowed | Error |
