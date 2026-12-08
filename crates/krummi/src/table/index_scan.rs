@@ -105,7 +105,7 @@ use std::fmt;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
-use krummi_pager::{Error, Result, SchemaDifference, SizeSubject};
+use krummi_pager::{Error, Result, SchemaDifference, SchemaRule, SizeSubject};
 use krummi_tree::PageSource;
 
 use super::catalog::{ReadTable, WriteTable};
@@ -116,7 +116,7 @@ use super::projection::{ReadAs, from_value};
 use super::ranges::{Ahead, ReadIndexRows, Scan, Through, WriteIndexRows, interval};
 use super::row::Row;
 use super::rows::write_key;
-use super::schema::TableSchema;
+use super::schema::{Invalid, TableSchema};
 use super::usage::{Counted, Counters, Tree};
 use super::value::Value;
 use crate::{Folder, ReadTransaction, WriteTransaction};
@@ -414,8 +414,11 @@ impl Folder<'_> {
 
     /// The index `name` of `table`, whose schema is `schema`, and the interval of `prefix`, `lower` and `upper` on
     /// it (IX9), with the failures of IX10 after the name's size and the handle: a different schema for an index the
-    /// table does not have; then an invalid value, with the table and the column when a value breaks it, or the size
-    /// of a prefix, with the table and the index (B8).
+    /// table does not have; an invalid schema, with the rule [`SchemaRule::MultiEntryIndex`], for a multi-entry index
+    /// unless `multi_entry` (IX8, TJ16: the tables API does not read one); then an invalid value, with the table and the
+    /// column when a value breaks it, or the size of a prefix, with the table and the index (B8). The interval of a
+    /// multi-entry index bounds its ordinary columns, then the properties of its elements.
+    #[allow(clippy::too_many_arguments)]
     fn find_index<'v>(
         self,
         table: &str,
@@ -424,16 +427,31 @@ impl Folder<'_> {
         prefix: &[Value<'v>],
         lower: Bound<&Value<'v>>,
         upper: Bound<&Value<'v>>,
+        multi_entry: bool,
     ) -> Result<Found> {
         let at = (schema.index_position(name)).ok_or_else(|| self.missing_index(table, name))?;
         let index = &schema.indexes()[at];
+        if index.is_multi_entry() && !multi_entry {
+            return Err(self.invalid_schema(
+                table,
+                Invalid {
+                    rule: SchemaRule::MultiEntryIndex,
+                    column: None,
+                    index: Some(name.to_owned()),
+                },
+            ));
+        }
         let key = EntryLayout::key_columns(schema, index);
         let range = index_range(&key, prefix, lower, upper).map_err(|error| match error {
             KeyError::Value { column, rule } => Error::InvalidValue {
                 json: None,
                 folder: self.owned(),
                 table: Some(table.to_owned()),
-                column: column.map(|k| index.key[k].name.clone()),
+                // A property of the elements of a multi-entry index is no column of the table: the JSON column's.
+                column: column.map(|k| match index.key.get(k) {
+                    Some(key) => key.name.clone(),
+                    None => index.elements.as_ref().expect("a property").name.clone(),
+                }),
                 sequence: None,
                 rule,
             },
@@ -445,6 +463,7 @@ impl Folder<'_> {
                 max: MAX_KEY as u64,
                 table: Some(table.into()),
                 index: Some(name.into()),
+                element: None,
             },
         })?;
         Ok(Found { at, key, range })
@@ -596,6 +615,9 @@ impl Look {
 /// with [`ErrorKind::Misuse`](crate::ErrorKind::Misuse) for a table opened in another transaction; with
 /// [`Error::DifferentIndex`] ([`SchemaDifference::MissingIndex`], of the class
 /// [`ErrorKind::DifferentSchema`](crate::ErrorKind::DifferentSchema)) for an index the table does not have; with
+/// [`ErrorKind::InvalidSchema`](crate::ErrorKind::InvalidSchema) and the rule
+/// [`SchemaRule::MultiEntryIndex`](crate::SchemaRule::MultiEntryIndex) for a multi-entry index, which the queries read
+/// (TJ16 of the text and JSON conditions PRD); with
 /// [`ErrorKind::InvalidValue`](crate::ErrorKind::InvalidValue) for a malformed interval (a prefix longer than the key
 /// or a bound when the prefix gives every column, with [`ValueRule::InvalidRange`](crate::ValueRule::InvalidRange) and
 /// no column; then the first value that fails, the prefix in key order, the lower and the upper bound: a value of
@@ -626,6 +648,7 @@ impl ReadTransaction<'_> {
             prefix,
             bounds.start_bound(),
             bounds.end_bound(),
+            false,
         )?;
         let reader = &self
             .readers
@@ -676,6 +699,7 @@ impl ReadTransaction<'_> {
             prefix,
             bounds.start_bound(),
             bounds.end_bound(),
+            false,
         )?;
         let root = table.index_roots[found.at];
         look.take(&self.inner, root, table.rows_root, &found, reverse)
@@ -691,6 +715,21 @@ impl ReadTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<ReadIndexEntries<'_>> {
+        self.scan_index_entries(table, index, prefix, bounds, false)
+    }
+
+    /// The entries of an interval of an index, as [`index_entries`](Self::index_entries) gives them, also of a
+    /// multi-entry index when `multi_entry`, for the queries (TJ14): its interval bounds its ordinary columns, then the
+    /// properties of its elements, and each entry has its ordinary columns, its included columns and the primary key
+    /// columns, not the properties.
+    pub(crate) fn scan_index_entries<'v>(
+        &self,
+        table: &ReadTable<'_>,
+        index: &str,
+        prefix: &[Value<'v>],
+        bounds: impl RangeBounds<Value<'v>>,
+        multi_entry: bool,
+    ) -> Result<ReadIndexEntries<'_>> {
         self.folder.check_index_name(index)?;
         self.check_table(table)?;
         let found = self.folder.find_index(
@@ -700,6 +739,7 @@ impl ReadTransaction<'_> {
             prefix,
             bounds.start_bound(),
             bounds.end_bound(),
+            multi_entry,
         )?;
         let columns = EntryColumns::new(&table.schema, &table.schema.indexes()[found.at]);
         Ok(ReadIndexEntries(EntryScan::new(
@@ -735,6 +775,7 @@ impl WriteTransaction<'_> {
             prefix,
             bounds.start_bound(),
             bounds.end_bound(),
+            false,
         )?;
         let reader = &self
             .readers
@@ -784,6 +825,7 @@ impl WriteTransaction<'_> {
             prefix,
             bounds.start_bound(),
             bounds.end_bound(),
+            false,
         )?;
         let root = state.index_roots[found.at];
         look.take(&self.inner, root, state.rows_root, &found, reverse)
@@ -797,6 +839,18 @@ impl WriteTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<WriteIndexEntries<'_>> {
+        self.scan_index_entries(table, index, prefix, bounds, false)
+    }
+
+    /// The entries of an interval of an index, as [`ReadTransaction::scan_index_entries`] gives them.
+    pub(crate) fn scan_index_entries<'v>(
+        &self,
+        table: &WriteTable<'_>,
+        index: &str,
+        prefix: &[Value<'v>],
+        bounds: impl RangeBounds<Value<'v>>,
+        multi_entry: bool,
+    ) -> Result<WriteIndexEntries<'_>> {
         self.folder.check_index_name(index)?;
         let state = self.live_table(table)?;
         let found = self.folder.find_index(
@@ -806,6 +860,7 @@ impl WriteTransaction<'_> {
             prefix,
             bounds.start_bound(),
             bounds.end_bound(),
+            multi_entry,
         )?;
         let columns = EntryColumns::new(&state.schema, &state.schema.indexes()[found.at]);
         let counters = state.counters.index(state.schema.indexes()[found.at].id);

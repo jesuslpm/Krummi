@@ -279,6 +279,7 @@ fn prefix_too_large(error: Error, folder: Option<&Path>) -> (String, String, u64
             max: 2048,
             table: Some(table),
             index: Some(index),
+            element: None,
         } => {
             assert_eq!(f, folder_of(folder));
             (table.into(), index.into(), received)

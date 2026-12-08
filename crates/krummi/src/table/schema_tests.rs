@@ -195,6 +195,7 @@ fn with_indexes() -> TableSchema {
                 key(10, "id", Direction::Ascending, Nulls::First),
             ],
             included: vec![],
+            elements: None,
         },
         SchemaIndex {
             id: 21,
@@ -205,6 +206,7 @@ fn with_indexes() -> TableSchema {
                 id: 12,
                 name: "n".into(),
             }],
+            elements: None,
         },
     ];
     schema

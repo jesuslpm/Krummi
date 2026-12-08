@@ -61,7 +61,8 @@ pub(crate) use estimate::{
 };
 pub use filter::FilterCondition;
 pub use index::{
-    IndexDefinition, IndexKey, IndexMode, SchemaIndex, SchemaIndexColumn, SchemaIndexKey,
+    ElementKey, IndexDefinition, IndexElements, IndexKey, IndexMode, SchemaElements, SchemaIndex,
+    SchemaIndexColumn, SchemaIndexKey,
 };
 #[doc(hidden)]
 pub use index_scan::Look;

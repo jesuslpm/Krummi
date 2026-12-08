@@ -531,8 +531,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | changing a column's type to or from `json` | `Error::InvalidSchema`, `SchemaRule::UnsupportedChange` |
 
 A JSON column can be an included column of an index, whose entries then return the document without reading the row
-([indexes](indexes.md)). Krummi has no indexes on paths inside a document and no queries over them: read the
-documents and navigate them.
+([indexes](indexes.md)). A [multi-entry index](indexes.md#multi-entry-indexes) indexes the elements of an array
+inside a document, reading each element's properties as described in [reading values as Krummi types](#reading-values-as-krummi-types);
+the tables API does not traverse one (`SchemaRule::MultiEntryIndex`), and the queries do not read one yet.
 
 ```rust
 use krummi::table::value::ColumnType;

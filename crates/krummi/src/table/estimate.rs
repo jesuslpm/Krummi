@@ -1377,7 +1377,8 @@ fn estimate_columns(
     let mut groups: Vec<(Target, Vec<usize>)> = Vec::new();
     loop {
         let mut best: Option<(u64, u8, Vec<usize>)> = None;
-        for index in schema.indexes() {
+        // A multi-entry index has no statistics of its rows (TJ23).
+        for index in schema.indexes().iter().filter(|i| !i.is_multi_entry()) {
             for k in (2..=index.key.len()).rev() {
                 let at: Option<Vec<usize>> = (index.key[..k].iter())
                     .map(|key| {

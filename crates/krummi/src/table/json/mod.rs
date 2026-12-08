@@ -7,11 +7,14 @@ use std::borrow::Cow;
 mod nav;
 mod normalize;
 mod number;
+mod path;
 mod time;
 
 pub use nav::{Elements, JsonKind, JsonValue, Members};
 #[doc(hidden)]
 pub use normalize::normalize;
+pub(crate) use path::path_text;
+pub use path::{JsonRead, JsonStep, MAX_PATH_STEPS};
 
 /// The document whose normalized text is `text`, for the fuzz targets of the reader and the navigation (AC-JS11): the
 /// text is trusted as [`JsonValue`] trusts it, so it should come from [`normalize`].

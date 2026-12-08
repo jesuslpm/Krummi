@@ -88,15 +88,15 @@ pub mod query;
 pub mod table;
 
 pub use table::{
-    BulkLoadError, Collation, Column, ColumnStatistics, Condition, Direction, Estimate,
-    FilterCondition, HistogramBucket, IndexDefinition, IndexEntry, IndexKey, IndexMode, IndexUsage,
-    Nearest, Neighbour, Neighbours, Nulls, PrefixStatistics, ProjectedColumn, ProjectedRow,
-    Projection, ReadIndexEntries, ReadIndexRows, ReadRows, ReadSequence, ReadTable,
-    RebuildThresholds, RowUsage, Schema, SchemaColumn, SchemaIndex, SchemaIndexColumn,
-    SchemaIndexKey, SchemaVectorIndex, SequenceMode, TableMode, TableRow, TableSchema, TableUsage,
-    TreeUsage, Upserted, UsageCounters, VectorIndexDefinition, VectorIndexInfo, VectorIndexState,
-    VectorMetric, VectorPoint, WriteIndexEntries, WriteIndexRows, WriteRows, WriteSequence,
-    WriteTable,
+    BulkLoadError, Collation, Column, ColumnStatistics, Condition, Direction, ElementKey, Estimate,
+    FilterCondition, HistogramBucket, IndexDefinition, IndexElements, IndexEntry, IndexKey,
+    IndexMode, IndexUsage, Nearest, Neighbour, Neighbours, Nulls, PrefixStatistics,
+    ProjectedColumn, ProjectedRow, Projection, ReadIndexEntries, ReadIndexRows, ReadRows,
+    ReadSequence, ReadTable, RebuildThresholds, RowUsage, Schema, SchemaColumn, SchemaElements,
+    SchemaIndex, SchemaIndexColumn, SchemaIndexKey, SchemaVectorIndex, SequenceMode, TableMode,
+    TableRow, TableSchema, TableUsage, TreeUsage, Upserted, UsageCounters, VectorIndexDefinition,
+    VectorIndexInfo, VectorIndexState, VectorMetric, VectorPoint, WriteIndexEntries,
+    WriteIndexRows, WriteRows, WriteSequence, WriteTable,
 };
 
 /// Maximum bytes of a tree name in UTF-8 (B4).
@@ -1896,6 +1896,7 @@ impl Folder<'_> {
             max: max as u64,
             table: None,
             index: None,
+            element: None,
         })
     }
 

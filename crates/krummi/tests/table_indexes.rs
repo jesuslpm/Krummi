@@ -217,6 +217,7 @@ fn entry_too_large(error: Error, folder: Option<&Path>) -> (String, String, u64)
             max: 2048,
             table: Some(table),
             index: Some(index),
+            element: None,
         } => {
             assert_eq!(f, folder_of(folder));
             (table.into(), index.into(), received)
@@ -1954,6 +1955,7 @@ fn ac_ix11_describe_identities_and_the_index_state() {
                     id: column("b"),
                     name: "b".into(),
                 }],
+                elements: None,
             }
         );
         assert_eq!(
@@ -2528,7 +2530,7 @@ fn ac_ix15_a_store_of_format_11_is_of_a_previous_format() {
         temporary,
         free_pages: _,
     } = store.info();
-    assert_eq!((format_version, page_size, temporary), (16, 8192, false));
+    assert_eq!((format_version, page_size, temporary), (17, 8192, false));
     assert!(in_use(&store) > without, "the index's pages count");
     assert!(page_count >= in_use(&store));
     store.close().unwrap();
@@ -2546,7 +2548,7 @@ fn ac_ix15_a_store_of_format_11_is_of_a_previous_format() {
         let [Some(a), Some(b)] = header_copies(&bytes[..2 * PAGE_SIZE]) else {
             panic!("both header copies")
         };
-        assert_eq!((a.format_version, b.format_version), (16, 16));
+        assert_eq!((a.format_version, b.format_version), (17, 17));
         let current = if a.revision >= b.revision { a } else { b };
         write_header_pages(
             &mut bytes[..2 * PAGE_SIZE],
@@ -2559,13 +2561,13 @@ fn ac_ix15_a_store_of_format_11_is_of_a_previous_format() {
         match Store::open(folder, &krummi::StoreOptions::default()).err() {
             Some(Error::DifferentFormat {
                 found, expected, ..
-            }) => assert_eq!((found, expected), (11, 16)),
+            }) => assert_eq!((found, expected), (11, 17)),
             other => panic!("expected a different format, got {other:?}"),
         }
         assert_eq!(std::fs::read(&data).unwrap(), bytes, "left as it was");
     }
     let new = Store::open_temporary(&krummi::StoreOptions::default()).unwrap();
-    assert_eq!(new.info().format_version, 16);
+    assert_eq!(new.info().format_version, 17);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

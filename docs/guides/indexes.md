@@ -120,7 +120,7 @@ Rules of a definition:
 
 - The name has 1 to 1,024 bytes of UTF-8 and is unique within its table. It is not a catalog name: two tables may have
   indexes of the same name.
-- The key has 1 to 32 distinct columns, in the order the index sorts by.
+- The key has 1 to 32 distinct columns, in the order the index sorts by (0 to 31 in a [multi-entry index](#multi-entry-indexes)).
 - Included columns are distinct and not in the key. Any column type can be included, vectors and JSON too.
 - Primary key columns may be in the key. Among the included columns they are accepted and do nothing, because every
   entry already holds the whole primary key: the stored definition, and Describe, leave them out.
@@ -601,13 +601,105 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Multi-entry indexes
+
+A multi-entry index indexes the elements of an array inside a JSON column: each row gives one entry per distinct
+combination of the properties read from its elements. Add the elements to a definition with
+`IndexDefinition::with_elements`; its key may then have 0 to 31 ordinary key columns, which come first in every entry.
+
+| Call | Gives |
+|---|---|
+| `IndexElements::new(column, path, keys)` | The elements of the array at `path` (a `Vec<JsonStep>`; empty for a document that is the array itself) in the JSON column `column`, keyed by `keys`. |
+| `ElementKey::new(elem, read)` | A property of an element: the value at the path `elem` (empty for the element itself) read as `read` (a `JsonRead`), ascending, with its nulls first. |
+| `.descending()`, `.nulls_last()` | As for `IndexKey`. |
+
+`JsonRead` is the type a property is read as: `String(collation)`, `Bool`, `I64`, `U64`, `F64`,
+`Decimal { precision, scale }`, `Date` or `Timestamp`, with the rules of [reading values as Krummi types](json.md).
+A property that is missing, is JSON `null`, or holds another class of value is a null in the entry. A row whose array
+is empty, missing, `null` or not an array, or whose column is null, has no entries. Two elements that give the same
+values (`"Ana"` and `"ANA"` read as a `ci` string, or a repeated element) give one entry.
+
+Rules of a multi-entry index, besides those of every index:
+
+- The elements' column is a JSON column of the table (`ElementsNotJson`), and the index has 1 to 32 properties
+  (`NoElementKeys`) and at most 32 key columns counting the properties (`TooManyIndexKeyColumns`).
+- The path to the array and each property's path have at most 128 steps (`ElementPathTooLong`), and a `decimal` read
+  keeps the limits of the `decimal` type (`DecimalOutOfLimits`).
+- It is not unique (`UniqueMultiEntryIndex`), and it is never redundant with the primary key. Two indexes have the
+  same key (`SameIndexKey`) only when their ordinary columns and their elements are equal.
+- `CreateIfNotExists` on an index of that name compares the elements too: a difference fails with
+  `Error::DifferentIndex`, `SchemaDifference::IndexElements`.
+- Renaming the JSON column keeps the index, and dropping it fails with `DropKeyColumn`.
+
+An entry holds the ordinary key columns, then the properties of one element, then the row's primary key, then the
+included columns, and measures at most 2,048 bytes like any entry. A row with an element whose entry is larger fails
+without effect with `Error::InvalidSize`, `SizeSubject::IndexEntry`, and `element` gives that element's position in
+the array, from 0. A write of a row applies only the difference: the entries the old row had and the new one has not
+are removed, the new ones are added, and those of both are rewritten only when their included columns changed. The
+usage counters count only the entries written or removed.
+
+Describe gives the elements in `SchemaIndex::elements`, a `SchemaElements` with the JSON column's `id` and `name`, the
+`path` and the `keys`; `SchemaIndex::is_multi_entry()` says whether an index has them. The tables API does not traverse
+a multi-entry index: `index_rows` and `index_entries` on one fail with `Error::InvalidSchema`,
+`SchemaRule::MultiEntryIndex`. Analyze keeps no statistics of its entries.
+
+```rust
+use krummi::table::json::{Json, JsonRead, JsonStep};
+use krummi::table::value::{ColumnType, Value};
+use krummi::{
+    Collation, Column, ElementKey, Error, IndexDefinition, IndexElements, IndexKey, IndexMode, Schema, SchemaRule,
+    Store, StoreOptions, TableMode,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("customer", ColumnType::String),
+            Column::new("doc", ColumnType::Json),
+        ],
+        &["id"],
+    );
+    let table = write.open_table_with("orders", TableMode::CreateNew(&schema))?;
+
+    // One entry per customer, product and quantity of the order's lines.
+    let lines = IndexElements::new(
+        "doc",
+        vec![JsonStep::Name("lines".into())],
+        vec![
+            ElementKey::new(vec![JsonStep::Name("product".into())], JsonRead::String(Collation::Ci)),
+            ElementKey::new(vec![JsonStep::Name("quantity".into())], JsonRead::I64).descending(),
+        ],
+    );
+    let by_line = IndexDefinition::new("by_line", vec![IndexKey::new("customer")]).with_elements(lines);
+    write.create_index(&table, &by_line, IndexMode::CreateNew)?;
+
+    let doc = Json::new(r#"{"lines":[{"product":"pen","quantity":2},{"product":"PEN","quantity":2}]}"#);
+    write.insert_row(&table, &[("id", Value::I64(1)), ("customer", Value::String("Ana".into())), ("doc", Value::Json(doc))])?;
+
+    let schema = write.table_schema(&table)?;
+    let index = schema.index("by_line").unwrap();
+    assert!(index.is_multi_entry());
+    assert_eq!(index.elements.as_ref().unwrap().name, "doc");
+
+    match write.index_entries(&table, "by_line", &[], ..).err().unwrap() {
+        Error::InvalidSchema { rule, .. } => assert_eq!(rule, SchemaRule::MultiEntryIndex),
+        other => panic!("unexpected: {other}"),
+    }
+    write.commit()?;
+    Ok(())
+}
+```
+
 ## Which columns can be indexed
 
 | Column type | In the key | Included |
 |---|---|---|
 | `bool`, integers, floats, `decimal`, `string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid` (both byte orders), `ulid` | Yes, in the natural order of the type (see [data types](data-types.md)) | Yes |
 | Vector | No: `SchemaRule::VectorIndexKey` | Yes |
-| JSON | No: `SchemaRule::VectorIndexKey` | Yes |
+| JSON | No: `SchemaRule::VectorIndexKey`; the elements of an array inside it, through a [multi-entry index](#multi-entry-indexes) | Yes |
 
 A `string` column sorts in the index by its collation (see [collations](data-types.md#collations)), and its key is
 measured with its folded form. A `uuid` column declared with SQL Server's order sorts in that order in the index, and its values come back from an
@@ -633,7 +725,8 @@ entry in the byte order of RFC 9562, as from a row.
 |---|---|
 | Index name | 1 to 1,024 bytes of UTF-8 |
 | Indexes per table | 64 |
-| Key columns per index | 1 to 32 |
+| Key columns per index | 1 to 32; in a multi-entry index, 0 to 31 ordinary columns and 1 to 32 properties, 32 in all |
+| Steps of a path of a multi-entry index | 128 |
 | Entry size (key columns plus primary key, stored form) | 2,048 bytes |
 | Scan prefix with its bound, encoded as in an entry | 2,048 bytes |
 
@@ -645,6 +738,7 @@ Errors of the scans, in the order they are checked:
 | A table handle of another transaction | `ErrorKind::Misuse` |
 | A table handle of a table the write deleted (write only) | `Error::TreeNotFound` |
 | An index the table does not have | `Error::DifferentIndex` with `SchemaDifference::MissingIndex` (class `ErrorKind::DifferentSchema`) |
+| A multi-entry index | `Error::InvalidSchema`, `SchemaRule::MultiEntryIndex` |
 | A prefix longer than the key, or a bound when the prefix gives every column | `Error::InvalidValue`, rule `ValueRule::InvalidRange` |
 | A value of another type, out of its domain, a null in the prefix of a column without nulls, or a null as a bound | `Error::InvalidValue`, with its column and rule |
 | A prefix with its bound of more than 2,048 bytes encoded, even when the interval is empty | `Error::InvalidSize`, `SizeSubject::Prefix` |

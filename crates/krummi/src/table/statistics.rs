@@ -155,8 +155,9 @@ pub(crate) fn build<'r>(
     let prefixes: Vec<(u64, Vec<(usize, KeyColumn)>)> = if only.is_some() {
         Vec::new()
     } else {
+        // A multi-entry index's statistics are of its entries, not its rows (TJ23): not yet built.
         (schema.indexes().iter())
-            .filter(|index| index.key.len() >= 2)
+            .filter(|index| index.key.len() >= 2 && !index.is_multi_entry())
             .map(|index| {
                 let key = (index.key.iter())
                     .map(|k| {

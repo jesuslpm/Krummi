@@ -140,7 +140,9 @@ After an `Io` failure when writing, the store also refuses every write until it 
 ## Sizes: `SizeSubject`
 
 `Error::InvalidSize` says what is out of size (`what`), the size it received and the allowed range, `min` to `max`
-inclusive, in bytes. For an index entry or a prefix of an index scan, `table` and `index` name the index.
+inclusive, in bytes. For an index entry or a prefix of an index scan, `table` and `index` name the index. For an entry
+of a multi-entry index, `element` gives the position, from 0, of the array element whose entry is out of size; it is
+`None` for every other size.
 
 | `SizeSubject` | What it is | Allowed |
 |---|---|---|
@@ -152,7 +154,7 @@ inclusive, in bytes. For an index entry or a prefix of an index scan, `table` an
 | `PrimaryKey` | The primary key of a row, or a bound of a range of it, in its stored form | 1 to 2,048 |
 | `Row` | A row in its stored form, or the included columns of an index entry | up to 256 MiB |
 | `IndexName` | An index name, in bytes of UTF-8 | 1 to 1,024 |
-| `IndexEntry` | An entry of a secondary index: its key columns and the row's primary key, in their stored form | 1 to 2,048 |
+| `IndexEntry` | An entry of a secondary index: its key columns (with the properties of an element in a multi-entry index) and the row's primary key, in their stored form | 1 to 2,048 |
 
 ```rust
 use krummi::{Error, OpenMode, SizeSubject, Store, StoreOptions};
@@ -283,11 +285,16 @@ reported, and within it the first column in schema order.
 | `VectorIndexKey` | A vector or JSON column in the key of an index. |
 | `RepeatedIndexColumn` | A column given more than once in an index definition. |
 | `TooManyIndexKeyColumns` | An index key of more than 32 columns. |
-| `RedundantIndexKey` | An index key that is the whole primary key or, in an index that is not unique, a prefix of it, in the same order and all ascending. |
+| `RedundantIndexKey` | An index key that is the whole primary key or, in an index that is not unique, a prefix of it, in the same order and all ascending. A multi-entry index is never redundant. |
+| `NoElementKeys` | A multi-entry index without properties of its elements (`column` names the JSON column). |
+| `ElementsNotJson` | The elements of a multi-entry index in a column that is not JSON. |
+| `ElementPathTooLong` | A path to the array of a multi-entry index, or the path of a property, of more than 128 steps. |
+| `UniqueMultiEntryIndex` | A unique multi-entry index. |
 | `SameIndexKey` | An index key equal to another index's of the table. |
 | `TooManyIndexes` | More than 64 indexes in a table. |
 | `VectorColumn` | A vector column named by an estimate, a read of statistics or analyze: vectors have no statistics. |
 | `JsonColumn` | A JSON column named by an estimate, a read of statistics or analyze: JSON columns have no statistics. |
+| `MultiEntryIndex` | A multi-entry index traversed through the tables API (`index_rows`, `index_entries`), which does not read one. |
 | `SchemaTooLarge` | A schema whose stored form, with its names, defaults and index definitions, passes 256 MiB. |
 
 `Error::DifferentSchema` (for a table) and `Error::DifferentIndex` (for an index, same kind) give the `difference`,
@@ -305,6 +312,7 @@ with `expected` (what you gave) and `found` (what the table has) as text.
 | `IndexUniqueness` | Whether an index is unique. |
 | `IndexKey` | A key column of an index at a position (its column, direction and null order), or the number of key columns. |
 | `IndexIncluded` | An included column of an index at a position, or the number of included columns. |
+| `IndexElements` | The elements of a multi-entry index: whether it has them, their JSON column, the path to the array, or a property at a position (its path, read, direction and null order), or the number of properties. |
 | `MissingIndex` | An index that the table does not have, named by a scan of an index. |
 
 See [Tables](tables.md) and [Secondary indexes](indexes.md).

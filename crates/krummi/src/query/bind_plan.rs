@@ -721,17 +721,24 @@ impl Binder<'_> {
 
     fn index_scan(&mut self, scan: &Scan) -> (BoundNode, Vec<OutColumn>) {
         let name = &scan.source.name;
-        let Some(index) = self.schema.index(name) else {
+        // A multi-entry index, whose entries are not one per row (TJ16), is not read by a plan yet.
+        let multi_entry = self.schema.index(name).is_some_and(|i| i.is_multi_entry());
+        let Some(index) = self.schema.index(name).filter(|_| !multi_entry) else {
             // Only a hand-built plan reaches here: a document names an index of its `refs`, whose identity matched.
             let prefix = self.prefix;
             self.binding.note(scan.source.at.order, || {
+                let message = if multi_entry {
+                    format!("the index {name} is a multi-entry index, which a plan does not read")
+                } else {
+                    format!("the table has no index {name}")
+                };
                 invalid(
                     DocumentCode::InvalidRefs,
                     &scan.source.at,
                     prefix,
                     "an index of the table",
                     name.as_str(),
-                    format!("the table has no index {name}"),
+                    message,
                 )
             });
             let (scan, output) = self.scan(scan, Vec::new(), None);

@@ -19,8 +19,8 @@ use krummi_pager::{Error, Result};
 use krummi_tree::Interval;
 
 use super::catalog::WriteTable;
-use super::index::{EntryLayout, RowEntry, TooLarge};
-use super::key::KeyRange;
+use super::index::{EntryLayout, RowEntries, RowEntry, TooLarge};
+use super::key::{KeyRange, MAX_KEY};
 use super::ranges::interval;
 use super::rows::{Reader, RowCount, Versions};
 use super::schema::TableSchema;
@@ -97,6 +97,13 @@ pub(super) enum Step {
     Rewrite(RowEntry),
     /// Removes the entry of a deleted row.
     Remove(Vec<u8>),
+    /// Takes a multi-entry index from the entries `old` of the row, none for an inserted row, to `new`, none for a
+    /// deleted row: it removes the entries only `old` has, adds those only `new` has, and rewrites the value of those
+    /// both have when the value changed (TJ16).
+    Entries {
+        old: Option<RowEntries>,
+        new: Option<RowEntries>,
+    },
 }
 
 impl WriteTransaction<'_> {
@@ -138,9 +145,19 @@ impl WriteTransaction<'_> {
         let value = |i: usize| values[i].reborrow();
         let steps = (indexes.0.iter())
             .map(|index| {
+                let too_large = |fault| self.entry_too_large(table, &index.name, fault);
+                if index.layout.is_multi_entry() {
+                    let new = index.layout.entries(&self.inner, value, key)?;
+                    return new
+                        .map(|new| Step::Entries {
+                            old: None,
+                            new: Some(new),
+                        })
+                        .map_err(too_large);
+                }
                 (index.layout.entry(&self.inner, value, key)?)
                     .map(Step::Add)
-                    .map_err(|fault| self.entry_too_large(table, &index.name, fault))
+                    .map_err(too_large)
             })
             .collect::<Result<Vec<_>>>()?;
         if check_key
@@ -174,6 +191,21 @@ impl WriteTransaction<'_> {
     ) -> Result<Vec<Step>> {
         let steps = (indexes.0.iter())
             .map(|index| {
+                if index.layout.is_multi_entry() {
+                    let new = (index.layout.entries(&self.inner, &new, key)?)
+                        .map_err(|fault| self.entry_too_large(table, &index.name, fault))?;
+                    let Ok(old) = index.layout.entries(&self.inner, &old, key)? else {
+                        panic!("a stored row whose entries its index cannot hold");
+                    };
+                    return Ok(if old == new {
+                        Step::Keep
+                    } else {
+                        Step::Entries {
+                            old: Some(old),
+                            new: Some(new),
+                        }
+                    });
+                }
                 let new = (index.layout.entry(&self.inner, &new, key)?)
                     .map_err(|fault| self.entry_too_large(table, &index.name, fault))?;
                 // The row was checked (L3) and its entry was checked when it was written.
@@ -274,6 +306,15 @@ impl WriteTransaction<'_> {
         let value = |i| row.value(i).expect("a live column");
         (indexes.0.iter())
             .map(|index| {
+                if index.layout.is_multi_entry() {
+                    let Ok(old) = index.layout.entries(&self.inner, value, key)? else {
+                        panic!("a malformed row whose entries its index cannot hold");
+                    };
+                    return Ok(Step::Entries {
+                        old: Some(old),
+                        new: None,
+                    });
+                }
                 Ok(Step::Remove(index.layout.entry_key(
                     &self.inner,
                     value,
@@ -288,11 +329,16 @@ impl WriteTransaction<'_> {
     /// entry should, or should not, be (IX12, T11).
     pub(super) fn apply_steps(&mut self, table: &WriteTable<'_>, steps: Vec<Step>) -> Result<()> {
         for (at, step) in steps.into_iter().enumerate() {
+            if let Step::Entries { old, new } = step {
+                self.apply_entries(table, at, old, new)?;
+                continue;
+            }
             // Its entries written, which count once the transaction commits (PE18 of the plans and explain PRD).
             let written = match &step {
                 Step::Keep => 0,
                 Step::Add(_) | Step::Rewrite(_) | Step::Remove(_) => 1,
                 Step::Move { .. } => 2,
+                Step::Entries { .. } => unreachable!("applied above"),
             };
             if written > 0 {
                 let state = self.live_table_mut(table);
@@ -315,6 +361,60 @@ impl WriteTransaction<'_> {
                     }
                 }
                 Step::Remove(key) => self.remove_entry(table, at, &key)?,
+                Step::Entries { .. } => unreachable!("applied above"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the multi-entry index at `at` of `table` from the entries `old` of a row to `new` (TJ16): it removes the
+    /// entries only `old` has, adds those only `new` has and rewrites the value of those both have when it changed, and
+    /// counts as written only those entries (PE18 of the plans and explain PRD).
+    fn apply_entries(
+        &mut self,
+        table: &WriteTable<'_>,
+        at: usize,
+        old: Option<RowEntries>,
+        new: Option<RowEntries>,
+    ) -> Result<()> {
+        let none = Vec::new();
+        let (removed, added, both) = match (&old, &new) {
+            (Some(old), Some(new)) => RowEntries::difference(old, new),
+            (Some(old), None) => ((0..old.len()).collect(), none, Vec::new()),
+            (None, Some(new)) => (none, (0..new.len()).collect(), Vec::new()),
+            (None, None) => return Ok(()),
+        };
+        let rewrite = match (&old, &new) {
+            (Some(old), Some(new)) if old.value != new.value => both,
+            _ => Vec::new(),
+        };
+        let written = removed.len() + added.len() + rewrite.len();
+        if written > 0 {
+            let state = self.live_table_mut(table);
+            let id = state.schema.indexes()[at].id;
+            state.pending.index(id, written as u64);
+        }
+        let mut key = Vec::new();
+        krummi_tree::reserve(&self.inner, &mut key, MAX_KEY)?;
+        if let Some(old) = &old {
+            for i in removed {
+                old.key_into(i, &mut key);
+                self.remove_entry(table, at, &key)?;
+            }
+        }
+        if let Some(new) = &new {
+            for j in added {
+                new.key_into(j, &mut key);
+                self.add_entry_value(table, at, &key, &new.value)?;
+            }
+            for (_, j) in rewrite {
+                new.key_into(j, &mut key);
+                let root = self.index_root(table, at);
+                let update = krummi_tree::set(&mut self.inner, root, &key, &new.value)?;
+                self.set_index_root(table, at, update.root);
+                if update.count_changed {
+                    return Err(self.entry_damage(update.root, &key));
+                }
             }
         }
         Ok(())
@@ -347,11 +447,21 @@ impl WriteTransaction<'_> {
     }
 
     fn add_entry(&mut self, table: &WriteTable<'_>, at: usize, entry: &RowEntry) -> Result<()> {
+        self.add_entry_value(table, at, &entry.key, &entry.value)
+    }
+
+    fn add_entry_value(
+        &mut self,
+        table: &WriteTable<'_>,
+        at: usize,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
         let root = self.index_root(table, at);
-        let update = krummi_tree::try_add(&mut self.inner, root, &entry.key, &entry.value)?;
+        let update = krummi_tree::try_add(&mut self.inner, root, key, value)?;
         self.set_index_root(table, at, update.root);
         if !update.count_changed {
-            return Err(self.entry_damage(update.root, &entry.key));
+            return Err(self.entry_damage(update.root, key));
         }
         Ok(())
     }

@@ -721,6 +721,14 @@ fn fixed_columns(leaves: &[&Pred]) -> HashSet<usize> {
         .collect()
 }
 
+/// The positions of the indexes of `schema` that are not multi-entry ones, whose entries are not one per row (TJ16):
+/// the planner does not use those yet.
+fn ordinary_indexes(schema: &TableSchema) -> impl Iterator<Item = Option<usize>> + '_ {
+    (schema.indexes().iter().enumerate())
+        .filter(|(_, index)| !index.is_multi_entry())
+        .map(|(i, _)| Some(i))
+}
+
 /// The candidates of `bound` over `schema`.
 pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates {
     let leaves = conjunction(bound.predicate.as_ref());
@@ -742,7 +750,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         });
     }
     let mut keyed_paths = Vec::new();
-    for index in std::iter::once(None).chain((0..schema.indexes().len()).map(Some)) {
+    for index in std::iter::once(None).chain(ordinary_indexes(schema)) {
         let mut k = keyed(&leaves, bound, schema, index);
         if let Some(i) = index {
             k.covering = covering(bound, schema, i);
@@ -771,7 +779,7 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
         for branch in branches {
             let leaves = conjunction(Some(branch));
             let best = std::iter::once(None)
-                .chain((0..schema.indexes().len()).map(Some))
+                .chain(ordinary_indexes(schema))
                 .map(|index| keyed(&leaves, bound, schema, index))
                 .filter(|k| !k.consumed.is_empty())
                 .max_by_key(|k| (k.prefix.len(), k.consumed.len()));

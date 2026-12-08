@@ -1386,3 +1386,42 @@ fn rewriting_an_execution_with_a_malformed_version_fails_as_an_execution() {
         );
     }
 }
+
+/// A plan cannot read a multi-entry index (TJ16) until the plans read one (TJ14): its `index_scan` fails with
+/// `invalid_refs`, as one of an index the table does not have.
+#[test]
+fn a_plan_does_not_read_a_multi_entry_index_yet() {
+    use krummi::table::json::{JsonRead, JsonStep};
+    use krummi::{ElementKey, IndexElements};
+    let store = plans_fixture();
+    let mut write = store.write().unwrap();
+    let table = write.open_table("c").unwrap();
+    let elements = IndexElements::new(
+        "doc",
+        vec![JsonStep::Name("tags".into())],
+        vec![ElementKey::new(Vec::new(), JsonRead::I64)],
+    );
+    let multi = IndexDefinition::new("mx", vec![IndexKey::new("country")]).with_elements(elements);
+    write
+        .create_index(&table, &multi, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    let doc = plan_doc(
+        &store,
+        &["id"],
+        &["mx"],
+        "[]",
+        r#"{"op":"index_scan","index":"mx","ranges":[{}],"dir":"forward","cols":["id"]}"#,
+    );
+    let (class, code, path, expected, found) = fails(&store, &doc);
+    assert_eq!(
+        (class, code, path.as_deref(), expected, found),
+        (
+            ErrorKind::InvalidDocument,
+            Some(C::InvalidRefs),
+            Some("/root/index"),
+            t("an index of the table"),
+            t("mx"),
+        )
+    );
+}
