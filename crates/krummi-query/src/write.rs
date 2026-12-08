@@ -192,7 +192,14 @@ fn cols(out: &mut String, cols: &[ColumnRef]) {
 
 /// The members of an operand after `op` or `fn`: `"col"`, then `"path"` and `"read"` when it has them (TJ12).
 fn operand(out: &mut String, o: &Operand) {
-    out.push_str(",\"col\":");
+    out.push(',');
+    operand_members(out, o);
+}
+
+/// The members of an operand, `"col"` then `"path"` and `"read"` when it has them, without a separator before them:
+/// the first members of their object.
+fn operand_members(out: &mut String, o: &Operand) {
+    out.push_str("\"col\":");
     col(out, &o.col);
     if let Some(steps) = &o.path {
         let _ = write!(out, ",\"path\":{}", path(steps));
@@ -211,10 +218,9 @@ fn projected(out: &mut String, columns: &[Projected]) {
         }
         match &p.alias {
             Some((name, _)) => {
-                // `operand` writes `,"col":...`: the object opens with that member.
-                let mut members = String::new();
-                operand(&mut members, &p.col);
-                let _ = write!(out, "{{{},\"as\":{}}}", &members[1..], string(name));
+                out.push('{');
+                operand_members(out, &p.col);
+                let _ = write!(out, ",\"as\":{}}}", string(name));
             }
             None => col(out, &p.col.col),
         }
@@ -229,9 +235,8 @@ fn sort_keys(out: &mut String, keys: &[SortKey]) {
         if i > 0 {
             out.push(',');
         }
-        let mut members = String::new();
-        operand(&mut members, &k.col);
-        let _ = write!(out, "{{{}", &members[1..]);
+        out.push('{');
+        operand_members(out, &k.col);
         let nulls = match k.nulls {
             Nulls::First => "first",
             Nulls::Last => "last",

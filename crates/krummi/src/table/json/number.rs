@@ -512,6 +512,26 @@ mod tests {
     }
 
     /// AC-JS6: a number is read without expanding its exponent (JS7).
+    /// An exponent of more than 36 digits takes what moving the point adds on its last 36 digits, and carries into or
+    /// borrows from the digits before them, with either sign.
+    #[test]
+    fn tj9_canonical_exponents_past_36_digits_carry_and_borrow() {
+        let (nines, zeros) = ("9".repeat(36), "0".repeat(36));
+        for (text, form) in [
+            // Carries into the digit before the last 36, and through every digit.
+            (format!("10e1{nines}"), format!("1e2{zeros}")),
+            (format!("10e9{nines}"), format!("1e10{zeros}")),
+            // Borrows from the digit before the last 36.
+            (format!("0.1e1{zeros}"), format!("1e{nines}")),
+            // A negative exponent moves the other way: it borrows, and carries.
+            (format!("10e-1{zeros}"), format!("1e-{nines}")),
+            (format!("0.1e-9{nines}"), format!("1e-10{zeros}")),
+            (format!("-1.0e-1{zeros}"), format!("-1e-1{zeros}")),
+        ] {
+            assert_eq!(super::canonical(&text), Some(form), "{text}");
+        }
+    }
+
     #[test]
     fn ac_js6_huge_exponent_is_read_without_expanding_it() {
         let huge = JsonValue::new("1e999999999999");

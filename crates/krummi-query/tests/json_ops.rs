@@ -11,7 +11,9 @@ use krummi::table::value::{ColumnType, Value};
 use krummi::{
     Collation, Column, Detail, DocumentCode as C, ErrorKind, Schema, Store, StoreOptions, TableMode,
 };
-use krummi_query::fluent::{Column as Projected, Constant, asc, col, count, max, sum, table};
+use krummi_query::fluent::{
+    Column as Projected, Constant, asc, avg, col, count, count_rows, desc, max, min, sum, table,
+};
 use krummi_query::{DocumentKind, ExecuteOptions, JsonDocument, Text, json_schema};
 use support::{member, rows, schema::valid};
 
@@ -755,6 +757,30 @@ fn tj1_the_fluent_api_writes_extractions_exists_and_json_constants_as_their_json
     assert_eq!(error.query().unwrap().code, Some(C::TooDeep));
 }
 
+/// The verdict of comparing the plan that `doc` explains, and that plan with its first sort key descending, against
+/// `doc`.
+fn verdicts(read: &krummi::ReadTransaction<'_>, doc: &str) -> (String, String) {
+    let statement = krummi_query::prepare(read, doc).unwrap();
+    let explained =
+        krummi_query::explain(read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    let plan = member(&explained, "plan").unwrap();
+    let verdict = |plan: &str| {
+        let compared = krummi_query::compare(
+            read,
+            execution(plan, "[]"),
+            execution(doc, "[]"),
+            &ExecuteOptions::default(),
+        )
+        .unwrap();
+        member(&compared, "verdict")
+            .unwrap_or_else(|| panic!("{plan} {compared}"))
+            .to_owned()
+    };
+    let reversed = plan.replacen(r#""desc":false"#, r#""desc":true"#, 1);
+    assert_ne!(reversed, plan);
+    (verdict(plan), verdict(&reversed))
+}
+
 #[test]
 fn tj14_the_comparison_of_plans_sorts_its_reference_by_extractions_it_does_not_project() {
     let store = store();
@@ -767,37 +793,132 @@ fn tj14_the_comparison_of_plans_sorts_its_reference_by_extractions_it_does_not_p
         format!(r#"{{"op":"sort","keys":{keys},"input":{{"op":"scan"}}}}"#),
     ] {
         let doc = format!(r#"{{"krummi":"query/1.1","table":"d","params":[],"root":{root}}}"#);
-        let statement = krummi_query::prepare(&read, &doc).unwrap();
-        let explained =
-            krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues)
-                .unwrap();
-        let plan = member(&explained, "plan").unwrap();
-        let compared = krummi_query::compare(
-            &read,
-            execution(plan, "[]"),
-            execution(&doc, "[]"),
-            &ExecuteOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            member(&compared, "verdict"),
-            Some(r#""admissible""#),
-            "{compared}"
-        );
         // A plan that sorts by the extraction the other way is not admissible.
-        let reversed = plan.replace(r#""nulls":"last""#, r#""desc":true,"nulls":"last""#);
-        let reversed = reversed.replace(r#""desc":false,"desc":true"#, r#""desc":true"#);
-        let compared = krummi_query::compare(
-            &read,
-            execution(&reversed, "[]"),
-            execution(&doc, "[]"),
-            &ExecuteOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            member(&compared, "verdict"),
-            Some(r#""not_admissible""#),
-            "{reversed} {compared}"
+        let (same, reversed) = verdicts(&read, &doc);
+        assert_eq!(same, r#""admissible""#, "{doc}");
+        assert_eq!(reversed, r#""not_admissible""#, "{doc}");
+    }
+}
+
+/// The comparison finds the sort keys the query does not project where its reference plan puts them, whatever the
+/// names of the query's result columns: an alias may be the name the reference gives an unprojected extraction, or
+/// the name of an unprojected column it sorts by.
+#[test]
+fn tj14_the_comparison_finds_unprojected_sort_keys_whatever_the_aliases() {
+    let store = store();
+    let read = store.read().unwrap();
+    // The aliased extraction is null in every row: sorted by it, every order would be admissible.
+    for (alias, key) in [
+        ("n", r#"{"col":"n"}"#),
+        (
+            r#"\u0000sort key 0"#,
+            r#"{"col":"doc","path":["s"],"read":{"type":"string","collation":"binary"},"nulls":"last"}"#,
+        ),
+    ] {
+        let doc = format!(
+            r#"{{"krummi":"query/1.1","table":"d","params":[],"root":{{"op":"project","columns":[{{"col":"doc","path":["none"],"as":"{alias}"}},"id"],"input":{{"op":"sort","keys":[{key}],"input":{{"op":"scan"}}}}}}}}"#
+        );
+        let (same, reversed) = verdicts(&read, &doc);
+        assert_eq!(same, r#""admissible""#, "{doc}");
+        assert_eq!(reversed, r#""not_admissible""#, "{doc}");
+    }
+}
+
+/// On a whole JSON column, an operation other than `eq`, `in` and `is_null`, and a parameter that is not `json`, fail
+/// with `type_mismatch` and the data of TJ8.
+#[test]
+fn tj8_a_json_column_fails_lt_and_a_parameter_not_json_with_their_data() {
+    let at = "/root/input/predicate";
+    for (params, op, found) in [
+        (r#"{"type":"json"}"#, "lt", "lt with a json parameter"),
+        (r#"{"type":"i64"}"#, "lt", "lt with a i64 parameter"),
+    ] {
+        assert_invalid(
+            &filtered(
+                params,
+                &format!(r#"{{"op":"{op}","col":"doc","value":{{"param":0}}}}"#),
+            ),
+            C::TypeMismatch,
+            at,
+            "eq, in or is_null on a json value",
+            found,
         );
     }
+    assert_invalid(
+        &filtered(
+            r#"{"type":"i64"}"#,
+            r#"{"op":"eq","col":"doc","value":{"param":0}}"#,
+        ),
+        C::TypeMismatch,
+        at,
+        "a parameter that matches a json column",
+        "eq with a i64 parameter",
+    );
+}
+
+/// The default name of an aggregate of an extraction names its column, path and read as explain writes the operand,
+/// so that aggregates of other extractions of one column have other names; an aggregate of a column keeps the name
+/// `{fn}_{column}` (TJ13).
+#[test]
+fn tj13_fluent_aggregates_of_extractions_have_distinct_default_names() {
+    let store = store();
+    let read = store.read().unwrap();
+    let query = table("d").aggregate([
+        min(col("doc").path(["a"]).read(JsonRead::I64)),
+        min(col("doc").path(["s"]).read(JsonRead::String(Collation::Ci))),
+        min(col("doc").path(["a"]).read(JsonRead::F64)),
+        count(col("doc").path([JsonStep::from("arr"), JsonStep::from(0)])),
+        min("n"),
+        count("doc"),
+        count_rows(),
+    ]);
+    let document = query.document();
+    let names: Vec<&str> = document
+        .split(r#""as":"#)
+        .skip(1)
+        .map(|rest| &rest[..rest.find(['}']).unwrap()])
+        .collect();
+    assert_eq!(
+        names,
+        [
+            r#""min_doc[\"a\"]::i64""#,
+            r#""min_doc[\"s\"]::string(ci)""#,
+            r#""min_doc[\"a\"]::f64""#,
+            r#""count_doc[\"arr\"][0]""#,
+            r#""min_n""#,
+            r#""count_doc""#,
+            r#""count""#,
+        ],
+        "{document}"
+    );
+    let mut cursor = query.run(&read, &ExecuteOptions::default()).unwrap();
+    assert_eq!(rows(&mut cursor).len(), 1);
+}
+
+/// The column names of sort keys, aggregates and projections take every type of text they took before extractions:
+/// whatever a `String` is made from (TJ1 keeps the fluent API's sources compiling).
+#[test]
+fn tj1_the_fluent_api_takes_column_names_as_every_text_it_took_before() {
+    let name = String::from("n");
+    assert_eq!(asc(&name), asc("n"));
+    assert_eq!(desc(&name), desc("n"));
+    for (by_ref, by_str) in [
+        (count(&name), count("n")),
+        (min(&name), min("n")),
+        (max(&name), max("n")),
+        (sum(&name), sum("n")),
+        (avg(&name), avg("n")),
+    ] {
+        assert_eq!(by_ref, by_str);
+    }
+    assert_eq!(table("d").project([&name]), table("d").project(["n"]));
+    assert_eq!(
+        table("d").project([&name]).document(),
+        table("d").project(["n"]).document()
+    );
+    let mut owned = name.clone();
+    assert_eq!(asc(owned.as_mut_str()), asc("n"));
+    assert_eq!(asc(Box::<str>::from("n")), asc("n"));
+    assert_eq!(asc(std::borrow::Cow::Borrowed("n")), asc("n"));
+    assert_eq!(asc('n'), asc("n"));
 }

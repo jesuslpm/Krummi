@@ -112,6 +112,30 @@ mod tests {
         ));
     }
 
+    /// Numbers whose exponents of more than 36 digits are equal only after a carry or a borrow across their last 36
+    /// digits, and their neighbors, which are not.
+    #[test]
+    fn huge_exponents_are_equal_through_a_carry_or_a_borrow() {
+        let (nines, zeros) = ("9".repeat(36), "0".repeat(36));
+        for (a, b) in [
+            (format!("10e1{nines}"), format!("1e2{zeros}")),
+            (format!("10e9{nines}"), format!("1e10{zeros}")),
+            (format!("0.1e1{zeros}"), format!("1e{nines}")),
+            (format!("10e-1{zeros}"), format!("1e-{nines}")),
+            (format!("0.1e-9{nines}"), format!("1e-10{zeros}")),
+        ] {
+            assert!(same(&a, &b), "{a} = {b}");
+        }
+        for (a, b) in [
+            (format!("10e1{nines}"), format!("1e1{nines}")),
+            (format!("10e1{nines}"), format!("1e3{zeros}")),
+            (format!("0.1e1{zeros}"), format!("1e1{zeros}")),
+            (format!("10e-1{zeros}"), format!("1e-1{zeros}")),
+        ] {
+            assert!(!same(&a, &b), "{a} != {b}");
+        }
+    }
+
     #[test]
     fn values_that_differ_in_meaning() {
         for (a, b) in [

@@ -370,7 +370,7 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
 
 /// An operand as the text shows it: the column, then each step of its path in brackets, a name as a JSON string, and
 /// `::` and the type of its read, such as `doc["tags"][0]::string(ci)` (TJ14).
-fn operand(o: &Operand) -> String {
+pub(crate) fn operand(o: &Operand) -> String {
     let mut out = o.col.name.clone();
     for step in o.path.iter().flatten() {
         match step {

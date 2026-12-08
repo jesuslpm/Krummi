@@ -48,7 +48,7 @@ use krummi::table::json::{JsonRead, JsonStep};
 use krummi::table::value::{Decimal, Value};
 use krummi::{Result, ids};
 
-use crate::{Args, Cursor, ExecuteOptions, Statement};
+use crate::{Args, Cursor, ExecuteOptions, Statement, explain};
 
 /// A constant of a query: a value of a parameter type, or a list of them for `in`.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +90,7 @@ fn scalar_type(value: &Value<'_>) -> Option<ScalarType> {
         Value::Duration(_) => ScalarType::Duration,
         Value::Uuid(_) => ScalarType::Uuid,
         Value::Ulid(_) => ScalarType::Ulid,
-        // A JSON value of 7.5 is a `json` parameter (TJ1, TJ10).
+        // A JSON value (JSON columns, 7.5) is a `json` parameter (TJ1, TJ10).
         Value::Json(_) => ScalarType::Json,
         Value::Null | Value::Vector(_) => return None,
     })
@@ -205,14 +205,9 @@ pub fn col(name: impl Into<String>) -> Col {
     }
 }
 
-impl From<&str> for Col {
-    fn from(name: &str) -> Col {
-        col(name)
-    }
-}
-
-impl From<String> for Col {
-    fn from(name: String) -> Col {
+/// The column of a name of any type a `String` is made from (`&str`, `String`, `&String` and the others).
+impl<S: Into<String>> From<S> for Col {
+    fn from(name: S) -> Col {
         col(name)
     }
 }
@@ -310,17 +305,9 @@ pub struct Column {
     name: Option<String>,
 }
 
-impl From<&str> for Column {
-    fn from(name: &str) -> Column {
-        Column {
-            col: col(name),
-            name: None,
-        }
-    }
-}
-
-impl From<String> for Column {
-    fn from(name: String) -> Column {
+/// The projected column of a name of any type a `String` is made from (`&str`, `String`, `&String` and the others).
+impl<S: Into<String>> From<S> for Column {
+    fn from(name: S) -> Column {
         Column {
             col: col(name),
             name: None,
@@ -408,11 +395,13 @@ pub fn count_rows() -> Aggregate {
     }
 }
 
+/// An aggregate named `{fn}_{operand}`, the operand as explain writes it: the column's name, then for an extraction its
+/// path and read, such as `min_doc["a"]::i64`, so that the aggregates of other extractions of a column have other names.
 fn aggregate(func: AggregateFn, column: impl Into<Col>) -> Aggregate {
     let column = column.into();
     Aggregate {
         func,
-        name: format!("{}_{}", func.name(), column.name),
+        name: format!("{}_{}", func.name(), explain::operand(&column.operand())),
         col: Some(column),
     }
 }

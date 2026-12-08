@@ -863,7 +863,8 @@ pub(crate) fn result_column(name: &str, kind: ColumnKind, nullable: bool) -> Res
     }
 }
 
-/// The kind of the values of `operand` over the column at `at` of `columns`.
+/// The kind of the values of `operand`, at the position `at` of the bound operands: a column's kind at its place among
+/// `columns`, an extraction's (past them) from its `read`.
 fn kind_at(columns: &[BoundColumn], at: usize, operand: &Operand) -> ColumnKind {
     match operand.is_extraction() {
         true => kind_of(operand.read),
@@ -885,20 +886,22 @@ fn bind_output(
         } => {
             let (project, result): (std::sync::Arc<[usize]>, Vec<ResultColumn>) = match project {
                 Some(items) => {
-                    let result = (items.iter())
+                    let (at, result): (Vec<usize>, Vec<ResultColumn>) = (items.iter())
                         .map(|p| {
-                            let column = &columns[columns
-                                .iter()
-                                .position(|c| c.name == p.col.col.name)
-                                .unwrap_or(0)];
-                            match p.col.is_extraction() {
+                            let at = position(&p.col);
+                            let result = match p.col.is_extraction() {
                                 // An extraction may be null in any row (TJ13).
                                 true => result_column(p.name(), kind_of(p.col.read), true),
-                                false => result_column(p.name(), column.kind, column.nullable),
-                            }
+                                // A column's position is its place among the table's columns.
+                                false => {
+                                    let column = &columns[at];
+                                    result_column(p.name(), column.kind, column.nullable)
+                                }
+                            };
+                            (at, result)
                         })
-                        .collect();
-                    (items.iter().map(|p| position(&p.col)).collect(), result)
+                        .unzip();
+                    (at.into(), result)
                 }
                 None => (
                     (0..columns.len()).collect(),
@@ -938,13 +941,9 @@ fn bind_output(
                 .iter()
                 .map(|a| {
                     let col = a.col.as_ref().map(&mut *position);
-                    let kind = (a.col.as_ref()).map(|o| {
-                        let at = columns
-                            .iter()
-                            .position(|c| c.name == o.col.name)
-                            .unwrap_or(0);
-                        kind_at(columns, at, o)
-                    });
+                    let kind = (a.col.as_ref())
+                        .zip(col)
+                        .map(|(o, at)| kind_at(columns, at, o));
                     let out = aggregate_type(a.func, kind.map(|k| k.ty));
                     result.push(ResultColumn {
                         name: a.name.clone(),
