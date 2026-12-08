@@ -67,7 +67,7 @@ pub fn compare(
     let q = crate::prepare_execution(tx, reference, options).map_err(|e| under(e, "/reference"))?;
     // The check above found a query; a plan here, which it cannot have missed, fails the same way rather than panic.
     let Some(query) = q.statement.query().cloned() else {
-        return Err(plan_reference(&version::written(Kind::Plan, (1, 0))));
+        return Err(plan_reference(&version::written(Kind::Plan, 0)));
     };
     let shape = Shape::of(tx, &query)?;
     let r = Statement::prepare_plan(tx, shape.plan.clone(), "", &PrepareLimits::default())

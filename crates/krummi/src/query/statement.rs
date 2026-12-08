@@ -16,7 +16,10 @@ use crate::table::value::{
 use crate::{Error, Result};
 
 use super::access::{QueryTx, TableAccess};
-use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
+use super::bind::{
+    Bound, BoundOutput, Pred, ResultColumn, ValueCheck, bind, check_bind, check_values,
+    value_checks,
+};
 use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
 use super::explain::{
@@ -155,6 +158,9 @@ enum Kind {
         /// must still have to bind it again (CS5), whatever the catalogs it was bound to since added.
         pinned: (u64, Vec<(String, u64)>),
         compiled: Mutex<Arc<Compiled>>,
+        /// The values its executions admit before their budgets, in the order of its document (TJ18): its own, as the
+        /// compiled query is shared by the queries of its shape, whatever the order of their members.
+        checks: Vec<ValueCheck>,
     },
     Plan(PlanStatement),
 }
@@ -258,6 +264,7 @@ impl Statement {
             prefix: prefix.into(),
             kind: Kind::Query {
                 pinned: (compiled.bound.table_id, compiled.bound.used.clone()),
+                checks: value_checks(&query, prefix),
                 query: Arc::new(query),
                 compiled: Mutex::new(compiled),
             },
@@ -536,10 +543,11 @@ impl Statement {
                 query,
                 pinned,
                 compiled,
+                checks,
             } => {
                 let (table, compiled) = self.compiled_for(tx, query, pinned, compiled)?;
                 let admitted = match values {
-                    Some(values) => Some(admit(&compiled.bound, values, budgets)?),
+                    Some(values) => Some(admit(&compiled.bound, checks, values, budgets)?),
                     None => None,
                 };
                 if cancelled_now() {
@@ -551,7 +559,7 @@ impl Statement {
             Kind::Plan(statement) => {
                 let (table, compiled) = statement.compiled_for(tx)?;
                 if let Some(values) = values {
-                    statement.check_nulls(values)?;
+                    statement.check_values(values)?;
                     compiled.admit(values, Some(budgets.max_lookup_points))?;
                 }
                 if cancelled_now() {
@@ -608,12 +616,13 @@ impl Statement {
     ) -> Result<Cursor<'t>> {
         self.check_args(tx, args)?;
         let budgets = tx.queries().budgets(&options.limits)?;
-        let (query, pinned, slot) = match &self.kind {
+        let (query, pinned, slot, checks) = match &self.kind {
             Kind::Query {
                 query,
                 pinned,
                 compiled,
-            } => (query, pinned, compiled),
+                checks,
+            } => (query, pinned, compiled, checks),
             Kind::Plan(statement) => {
                 let values = &args.values;
                 let Some(recording) = recording else {
@@ -639,7 +648,7 @@ impl Statement {
         let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx, query, pinned, slot)?;
         let bound = &compiled.bound;
-        let (kept, in_values) = admit(bound, &args.values, budgets)?;
+        let (kept, in_values) = admit(bound, checks, &args.values, budgets)?;
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }
@@ -757,24 +766,17 @@ fn normalized_bound(query: &Query, pinned: &(u64, Vec<(String, u64)>)) -> Query 
     normalized
 }
 
-/// Admits the values of an execution of `bound` (CU14): fails a null `count` or `offset` (invalid value) and an `in`
-/// list longer than the budget (limit exceeded), and gives the scalars and each list normalized for its column (CU7)
-/// in its slot.
-fn admit(bound: &Bound, args: &[Option<Arg>], budgets: ExecutionBudgets) -> Result<Admitted> {
+/// Admits the values of an execution of `bound` (CU14): fails a null `count` or `offset` and an invalid `like` pattern
+/// (invalid value, in the order of the document, TJ18), then an `in` list longer than the budget (limit exceeded), and
+/// gives the scalars and each list normalized for its column (CU7) in its slot.
+fn admit(
+    bound: &Bound,
+    checks: &[ValueCheck],
+    args: &[Option<Arg>],
+    budgets: ExecutionBudgets,
+) -> Result<Admitted> {
     let values = |p: usize| args[p].as_ref().expect("set");
-    if let BoundOutput::Rows { count, offset, .. } = &bound.output {
-        for p in [count, offset].into_iter().flatten() {
-            if matches!(values(*p), Arg::Scalar(Value::Null)) {
-                return Err(QueryError::new(
-                    ErrorKind::InvalidValue,
-                    "count and offset cannot be null",
-                )
-                .at(bound.paths.limit.clone().unwrap_or_default())
-                .found(Detail::Null)
-                .into());
-            }
-        }
-    }
+    check_values(checks, args)?;
     let mut lists = Vec::new();
     if let Some(pred) = &bound.predicate {
         in_lists(pred, &mut lists);
@@ -1076,6 +1078,7 @@ fn clear_orders(query: &mut Query) {
     fn expr(e: &mut Expr) {
         match e {
             Expr::Cmp { col, value, at, .. }
+            | Expr::Text { col, value, at, .. }
             | Expr::In {
                 col,
                 values: value,
@@ -1198,7 +1201,7 @@ fn in_lists(pred: &Pred, out: &mut Vec<(usize, usize, usize, Box<str>)>) {
         } => out.push((*col, *param, *list, path.clone())),
         Pred::Not(arg) => in_lists(arg, out),
         Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_lists(a, out)),
-        Pred::Cmp { .. } | Pred::IsNull { .. } => {}
+        Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } => {}
     }
 }
 

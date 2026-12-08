@@ -93,6 +93,80 @@ Comparisons use the order of the column's type (N5): `-0` equals `+0`, every NaN
 of a `ci` or `ci_ai` column compares by its folded form, and a `uuid` column by its order. A null on either side makes a
 comparison unknown, and a filter keeps only the rows its predicate makes true (three-valued logic, as in SQL).
 
+### Text conditions: `prefix` and `like`
+
+Two more expressions compare a text with a parameter (from `query/1.1` and `plan/1.1`):
+
+- `{"op": "prefix", "col": ..., "value": {"param": i}}` is true when the column's value **starts with** the parameter:
+  on a `string` column with a `string` parameter, or on a `bytes` column, byte by byte, with a `bytes` parameter. The
+  empty prefix is true on every value that is not null, and a prefix longer than every value matches none, without an
+  error.
+- `{"op": "like", "col": ..., "value": {"param": i}}` is true when the column's value, a `string`, **matches the
+  pattern** of a `string` parameter from start to end: `%` matches any sequence of zero or more characters, `_`
+  exactly one, and any other character itself. `\` is the escape: `\%`, `\_` and `\\` are a literal `%`, `_` and `\`;
+  a `\` before any other character or at the end of the pattern makes it invalid, so that every pattern has one
+  meaning.
+
+Both compare with the **column's collation**, as `eq` does: the folded form of the value starts with, or matches, the
+folded form of the parameter. With the prefix `Jose`, a `binary` column matches `Jose` and `Josefa`; a `ci` column
+also `JOSE` and `josefa`; a `ci_ai` column also `José` and `JOSÉ`. A character is one Unicode scalar of the folded
+form: `like` folds the value whole and the pattern literal run by literal run (the text between two wildcards), so in a
+`ci` column `stra_e` does not match `Straße` (folded `strasse`) and `stra__e` does. A null on either side makes them
+unknown, and `not` of one stays as it is when Krummi normalizes the predicate. Comparing a value with a pattern costs
+at most in proportion to the product of their lengths, whatever the pattern. The fluent API has `col(..).prefix(..)`
+and `col(..).like(..)`:
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Collation, Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::fluent::{col, table};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("name", ColumnType::String).with_collation(Collation::Ci),
+        ],
+        &["id"],
+    );
+    let people = write.open_table_with("people", TableMode::CreateNew(&schema))?;
+    for (id, name) in [(1, "Josefa"), (2, "JOSE"), (3, "Straße"), (4, "Ana")] {
+        write.insert_row(&people, &[("id", Value::I64(id)), ("name", Value::String(name.into()))])?;
+    }
+    write.commit()?;
+    let ids = |query: krummi_query::fluent::QueryBuilder| -> Result<Vec<Value<'static>>, krummi::Error> {
+        let read = store.read()?;
+        let mut cursor = query.project(["id"]).run(&read, &Default::default())?;
+        let mut ids = Vec::new();
+        while let Some(row) = cursor.next()? {
+            ids.push(row.value(0).unwrap().into_owned());
+        }
+        Ok(ids)
+    };
+    assert_eq!(ids(table("people").filter(col("name").prefix("jose")))?, [Value::I64(1), Value::I64(2)]);
+    assert_eq!(ids(table("people").filter(col("name").like("stra__e")))?, [Value::I64(3)]);
+    assert_eq!(
+        table("people").filter(col("name").like("a%")).document(),
+        r#"{"krummi":"query/1.1","table":"people","params":[{"type":"string"}],"root":{"op":"filter","predicate":{"op":"like","col":"name","value":{"param":0}},"input":{"op":"scan"}}}"#
+    );
+    Ok(())
+}
+```
+
+`prefix` on another type, `like` on anything but `string`, or a parameter of another type fails with `type_mismatch`.
+An invalid pattern is a value, not part of the document: it fails when the execution is admitted, with invalid value,
+the path of its `like` expression, the pattern in `found` and `\ followed by %, _ or \` in `expected`, even over an
+empty table and without a cursor; also when explaining with values. It is checked with the null `count`, `offset` and
+`k`, in the order the document has them, and before the budgets.
+
+Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix` or `like` is
+`query/1.1` (a plan `plan/1.1`, an explanation `explain/1.1`, and an execution of either `execution/1.2`), and a query
+without them stays `query/1`, byte for byte. A document that says an earlier version and uses them fails as a reader
+of that version would: a `query/1` or `plan/1` with `prefix` or `like` fails with `unknown_op`, and an `execution/1` or
+`execution/1.1` whose statement is `query/1.1` or `plan/1.1` fails with `unsupported_version` at `/statement/krummi`.
+
 A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
 `string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`) or a list of one for `in`. It matches a
 column of its own type and, between numbers, any column of its family, comparing exact values: an integer parameter
@@ -709,7 +783,8 @@ call given a kind of document it does not take fails with `unsupported_version` 
 has the path of the node whose work failed: the `scan` for the rows examined and a failure reading the store, the
 `sort` for its memory and its spill, the `in` expression for its list. In a plan, the scan or the `key_lookup` for the
 rows examined, a damage or a failure reading the store; the `sort`, `top_k`, `key_union` or `key_intersect` for its
-memory and its spill; the scan for its points; the `limit` or `top_k` for a null `count`, `k` or `offset`.
+memory and its spill; the scan for its points; the `limit` or `top_k` for a null `count`, `k` or `offset`; the `like`
+expression for an invalid pattern.
 `krummi_query::error_object(&error)` writes the error as the JSON object of the queries:
 
 ```rust
@@ -817,11 +892,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 |---|---|
 | `krummi_query::describe_store(&tx)` | The `store/1` description: each table with its identity, schema version and state, columns, primary key, indexes and vector indexes. |
 | `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or a plan in Krummi's form, or its error, without executing it. |
-| `krummi_query::rewrite(document)` | A `query/1`, `plan/1`, `execution/1`, `execution/1.1` or `explain/1` document in Krummi's form, not normalized. |
-| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of `query/1`, `plan/1`, `execution/1.1` (which also describes `execution/1`), `explain/1`, `store/1`, `result/1` or `comparison/1`. |
+| `krummi_query::rewrite(document)` | A query, plan, execution or explanation document of any version in Krummi's form, not normalized, written with the lowest version that has its constructs. |
+| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of the current version of a kind: `query/1.1`, `plan/1.1`, `execution/1.2` (which also describes `execution/1` and `execution/1.1`), `explain/1.1`, `store/1`, `result/1` or `comparison/1`. |
 | `krummi_query::explain(&tx, &statement, how)` | The `explain/1` document of a statement, without values, with values or executed ([Explaining](#explaining)). |
 | `krummi_query::explain_text(document)` | An `explain/1` document as text for people. |
-| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, or of an `execution/1.1` one, whose statement may be a plan. |
+| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, of an `execution/1.1` one, whose statement may be a plan, or of an `execution/1.2` one, whose statement may be `query/1.1` or `plan/1.1`. |
 | `krummi_query::execute_bounded(&tx, document, max_rows, &options)` | The `result/1` document of an execution document, with at most `max_rows` rows, from 0 to 10,000 ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 | `krummi_query::compare(&tx, candidate, reference, &options)` | The `comparison/1` document of a candidate execution document against a reference query ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 

@@ -16,6 +16,35 @@ use krummi::table::Nulls;
 use crate::values::string;
 use crate::version::{self, Kind};
 
+/// The release whose versions have every construct of `e` (TJ19).
+fn expr_release(e: &Expr) -> usize {
+    let own = version::added(e.op());
+    match e {
+        Expr::And { args, .. } | Expr::Or { args, .. } => {
+            args.iter().map(expr_release).fold(own, usize::max)
+        }
+        Expr::Not { arg, .. } => own.max(expr_release(arg)),
+        _ => own,
+    }
+}
+
+/// The release whose versions have every construct of `query`: Krummi writes it with that release's version.
+pub(crate) fn query_release(query: &Query) -> usize {
+    (query.chain.filter.as_ref()).map_or(0, |f| expr_release(&f.predicate))
+}
+
+/// The release whose versions have every construct of `plan`.
+pub(crate) fn plan_release(plan: &Plan) -> usize {
+    fn operator(o: &Operator) -> usize {
+        let own = match &o.op {
+            Op::Filter { predicate, .. } => expr_release(predicate),
+            _ => 0,
+        };
+        o.op.inputs().iter().map(operator).fold(own, usize::max)
+    }
+    operator(&plan.root)
+}
+
 /// `query` in Krummi's form.
 pub(crate) fn query(query: &Query) -> String {
     let mut out = String::new();
@@ -27,7 +56,7 @@ pub(crate) fn write_query(out: &mut String, query: &Query) {
     let _ = write!(
         out,
         "{{\"krummi\":{},\"table\":{}",
-        string(&version::written(Kind::Query, (1, 0))),
+        string(&version::written(Kind::Query, query_release(query))),
         string(&query.table)
     );
     if let Some(bind) = &query.bind {
@@ -221,6 +250,12 @@ pub(crate) fn expr(out: &mut String, e: &Expr) {
             out.push_str(",\"values\":");
             param_ref(out, values);
         }
+        Expr::Text { col: c, value, .. } => {
+            out.push_str(",\"col\":");
+            col(out, c);
+            out.push_str(",\"value\":");
+            param_ref(out, value);
+        }
         Expr::IsNull { col: c, .. } => {
             out.push_str(",\"col\":");
             col(out, c);
@@ -254,7 +289,7 @@ pub(crate) fn write_plan(out: &mut String, plan: &Plan) {
     let _ = write!(
         out,
         "{{\"krummi\":{},\"refs\":[",
-        string(&version::written(Kind::Plan, (1, 0)))
+        string(&version::written(Kind::Plan, plan_release(plan)))
     );
     let id = |v: u64| string(&format!("{v:016x}"));
     for (i, r) in plan.refs.iter().enumerate() {

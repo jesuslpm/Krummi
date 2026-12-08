@@ -10,11 +10,14 @@ use crate::table::{Collation, Nulls, TableSchema};
 use crate::{Error, Result};
 
 use super::compare::{ColumnKind, matches};
+use super::exec::Arg;
 use super::model::{
     AggregateFn, Chain, CmpOp, ColumnRef, Expr, NodePaths, Output, Param, ParamRef, ParamType,
-    Place, Query, ScalarType,
+    Place, Query, ScalarType, TextOp,
 };
 use super::normalize::normalize;
+use super::text::valid_pattern;
+use crate::table::value::Value;
 
 /// A column of a bound query's table.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +43,12 @@ pub(crate) enum Pred {
         param: usize,
         list: usize,
         path: Box<str>,
+    },
+    /// A `prefix` or a `like` (TJ2, TJ3): the column's own collation compares them.
+    Text {
+        op: TextOp,
+        col: usize,
+        param: usize,
     },
     IsNull {
         col: usize,
@@ -111,6 +120,86 @@ pub(crate) struct Bound {
     pub scan_path: std::sync::Arc<str>,
 }
 
+/// A value of an execution that its admission checks before its budgets, in the order of the document (CU14, PE8,
+/// TJ18), with the path of its error.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ValueCheck {
+    /// A `count`, `offset` or `k`, which cannot be null; `message` says which.
+    NotNull {
+        param: usize,
+        path: Box<str>,
+        message: &'static str,
+    },
+    /// The pattern of a `like`, which must be valid (TJ3).
+    Pattern { param: usize, path: Box<str> },
+}
+
+/// What `expected` says of an invalid `like` pattern (TJ18).
+const VALID_PATTERN: &str = "\\ followed by %, _ or \\";
+
+/// The checks of the patterns of the `like` expressions of `predicate`, each with its place in the reading order, its
+/// path with `prefix` before it.
+pub(crate) fn pattern_checks(predicate: &Expr, prefix: &str, out: &mut Vec<(u32, ValueCheck)>) {
+    for leaf in leaves(predicate) {
+        if let Expr::Text {
+            op: TextOp::Like,
+            value,
+            at,
+            ..
+        } = leaf
+        {
+            let path = format!("{prefix}{}", at.path).into();
+            out.push((
+                at.order,
+                ValueCheck::Pattern {
+                    param: value.index,
+                    path,
+                },
+            ));
+        }
+    }
+}
+
+/// Fails with invalid value the first of `checks` whose value in `values`, every one set, is not admitted: a null
+/// `count`, `offset` or `k`, or an invalid pattern (CU14, PE8, TJ18).
+pub(crate) fn check_values(checks: &[ValueCheck], values: &[Option<Arg>]) -> Result<()> {
+    for check in checks {
+        match check {
+            ValueCheck::NotNull {
+                param,
+                path,
+                message,
+            } => {
+                if matches!(values[*param], Some(Arg::Scalar(Value::Null))) {
+                    return Err(
+                        QueryError::new(krummi_pager::ErrorKind::InvalidValue, *message)
+                            .at(path.to_string())
+                            .found(Detail::Null)
+                            .into(),
+                    );
+                }
+            }
+            ValueCheck::Pattern { param, path } => {
+                if let Some(Arg::Scalar(Value::String(pattern))) = &values[*param]
+                    && !valid_pattern(pattern)
+                {
+                    return Err(QueryError::new(
+                        krummi_pager::ErrorKind::InvalidValue,
+                        format!(
+                            "the like pattern {pattern:?} has a \\ that is not followed by %, _ or \\"
+                        ),
+                    )
+                    .at(path.to_string())
+                    .expected(Detail::text(VALID_PATTERN))
+                    .found(Detail::text(pattern.as_ref()))
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// An invalid document error of `code` at `at`.
 pub(crate) fn invalid(
     code: DocumentCode,
@@ -153,9 +242,10 @@ impl First {
 fn column_refs(chain: &Chain) -> Vec<&ColumnRef> {
     fn expr<'q>(e: &'q Expr, out: &mut Vec<&'q ColumnRef>) {
         match e {
-            Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. } => {
-                out.push(col)
-            }
+            Expr::Cmp { col, .. }
+            | Expr::In { col, .. }
+            | Expr::Text { col, .. }
+            | Expr::IsNull { col, .. } => out.push(col),
             Expr::And { args, .. } | Expr::Or { args, .. } => {
                 args.iter().for_each(|a| expr(a, out))
             }
@@ -297,6 +387,31 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     })
 }
 
+/// The values the admission of an execution of `query` checks, in the order of the document: its `count` and `offset`
+/// and its patterns (CU14, TJ18), with `prefix` before their paths.
+pub(crate) fn value_checks(query: &Query, prefix: &str) -> Vec<ValueCheck> {
+    let paths = query.chain.paths();
+    let mut out = Vec::new();
+    if let Output::Rows {
+        limit: Some(limit), ..
+    } = &query.chain.output
+    {
+        for r in [&limit.count, &limit.offset].into_iter().flatten() {
+            let check = ValueCheck::NotNull {
+                param: r.index,
+                path: format!("{prefix}{}", paths.limit.clone().unwrap_or_default()).into(),
+                message: "count and offset cannot be null",
+            };
+            out.push((r.at.order, check));
+        }
+    }
+    if let Some(filter) = &query.chain.filter {
+        pattern_checks(&filter.predicate, prefix, &mut out);
+    }
+    out.sort_by_key(|(order, _)| *order);
+    out.into_iter().map(|(_, check)| check).collect()
+}
+
 /// The columns of `schema`, in schema order, as a bound query or plan has them.
 pub(crate) fn bound_columns(schema: &TableSchema) -> Vec<BoundColumn> {
     schema
@@ -358,6 +473,9 @@ pub(crate) fn leaf_mismatch(
     let (value, list) = match leaf {
         Expr::Cmp { value, .. } => (value, false),
         Expr::In { values, .. } => (values, true),
+        Expr::Text { op, value, .. } => {
+            return text_mismatch(first, leaf, *op, value, name, kind, params, prefix);
+        }
         _ => return,
     };
     let ty = param(params, value).ty;
@@ -394,6 +512,62 @@ pub(crate) fn leaf_mismatch(
     });
 }
 
+/// Notes in `first` the type error of the `prefix` or `like` `leaf` on the column `name` of `kind`: `prefix` takes a
+/// `string` or `bytes` column and `like` a `string` one, each with a parameter of the column's type (TJ2, TJ3, TJ18).
+#[allow(clippy::too_many_arguments)]
+fn text_mismatch(
+    first: &mut First,
+    leaf: &Expr,
+    op: TextOp,
+    value: &ParamRef,
+    name: &str,
+    kind: &ColumnKind,
+    params: &[Param],
+    prefix: &str,
+) {
+    let (admitted, columns) = match op {
+        TextOp::Prefix => (
+            matches!(kind.ty, ColumnType::String | ColumnType::Bytes),
+            "a string or bytes column",
+        ),
+        TextOp::Like => (kind.ty == ColumnType::String, "a string column"),
+    };
+    let ty = param(params, value).ty;
+    let (expected, found, message) = if !admitted {
+        (
+            columns.to_owned(),
+            format!("{} on a {} column", op.name(), kind.ty),
+            format!(
+                "{} does not take column {name} of type {}",
+                op.name(),
+                kind.ty
+            ),
+        )
+    } else if matches!(ty, ParamType::Scalar(s) if matches(s, &kind.ty)) {
+        return;
+    } else {
+        (
+            format!("a parameter that matches a {} column", kind.ty),
+            format!("{} with a {ty} parameter", op.name()),
+            format!(
+                "{} on column {name} of type {} with a parameter of type {ty}",
+                op.name(),
+                kind.ty
+            ),
+        )
+    };
+    first.note(leaf.at().order, || {
+        invalid(
+            DocumentCode::TypeMismatch,
+            leaf.at(),
+            prefix,
+            expected,
+            found,
+            message,
+        )
+    });
+}
+
 /// Whether the aggregate `func` admits a column of `ty` (CU12).
 pub(crate) fn admits(func: AggregateFn, ty: &ColumnType) -> bool {
     match func {
@@ -424,7 +598,11 @@ fn check_types(
         )
     };
     for leaf in query.chain.filter.iter().flat_map(|f| leaves(&f.predicate)) {
-        let (Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. }) = leaf else {
+        let (Expr::Cmp { col, .. }
+        | Expr::In { col, .. }
+        | Expr::Text { col, .. }
+        | Expr::IsNull { col, .. }) = leaf
+        else {
             unreachable!("a leaf")
         };
         let c = column(col);
@@ -535,6 +713,11 @@ pub(crate) fn compile(
                 path: format!("{prefix}{}", at.path).into(),
             }
         }
+        Expr::Text { op, col, value, .. } => Pred::Text {
+            op: *op,
+            col: position(col),
+            param: value.index,
+        },
         Expr::IsNull { col, .. } => Pred::IsNull { col: position(col) },
         Expr::Not { arg, .. } => Pred::Not(Box::new(compile(arg, position, prefix, lists))),
         Expr::And { args, .. } => Pred::And(all(args, lists)),

@@ -501,7 +501,10 @@ pub(crate) fn key_columns(
 fn needed(bound: &BoundQuery) -> HashSet<usize> {
     fn walk(p: &Pred, out: &mut HashSet<usize>) {
         match p {
-            Pred::Cmp { col, .. } | Pred::In { col, .. } | Pred::IsNull { col } => {
+            Pred::Cmp { col, .. }
+            | Pred::In { col, .. }
+            | Pred::Text { col, .. }
+            | Pred::IsNull { col } => {
                 out.insert(*col);
             }
             Pred::Not(a) => walk(a, out),

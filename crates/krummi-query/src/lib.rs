@@ -54,7 +54,7 @@ pub use version::with_reader_version;
 
 use json::{Json, Node};
 use read::{Reader, StatementDoc};
-use version::{EXECUTION_OF_PLANS, Kind};
+use version::Kind;
 
 /// The budgets of a document for `tx`'s store and `limits`.
 fn budgets(tx: &dyn QueryTx, limits: &PrepareLimits) -> Result<DocumentBudgets> {
@@ -343,8 +343,8 @@ pub(crate) fn prepare_execution(
     })
 }
 
-/// Executes the `execution/1` or `execution/1.1` document `document` in `tx` (CU4, PE22): its statement, a query or a
-/// plan, is prepared with the paths of its errors under `/statement`, its `args` are read after the statement is valid
+/// Executes the `execution/1`, `execution/1.1` or `execution/1.2` document `document` in `tx` (CU4, PE22, TJ19): its
+/// statement, a query or a plan, is prepared with the paths of its errors under `/statement`, its `args` are read after the statement is valid
 /// (a value in another form fails with invalid value at `/args/i`), and each budget of its `limits` takes the place of
 /// the one `options` gives; a budget that neither gives takes the store's. `options` also gives the batch size and the cancellation token.
 pub fn execute<'t>(
@@ -455,8 +455,10 @@ fn read_explanation(node: &Node, budgets: &DocumentBudgets) -> Result<explain::E
 }
 
 /// Rewrites a `query/1`, `plan/1`, `execution/1` or `explain/1` document in Krummi's form, without normalizing it (CU20,
-/// PE22). An execution's values are written in the forms Krummi writes, and its limits as given; it is written as
-/// `execution/1.1` when its statement is a plan, the lowest version that has one, and as `execution/1` otherwise. An
+/// PE22, TJ19). Each document is written with the lowest version of its kind that has its constructs: a query or a plan
+/// with `prefix` or `like` as `query/1.1` or `plan/1.1`, an execution as `execution/1.2` when its statement is of those
+/// versions, else as `execution/1.1` when its statement is a plan, the lowest version that has one, and as
+/// `execution/1` otherwise. An execution's values are written in the forms Krummi writes, and its limits as given. An
 /// explanation's `nodes` must have one entry per operator of its plan, in preorder and with its pointer, with the
 /// members of the execution only when it has `execution` (`invalid_diagnostics` and the codes of the structure).
 pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
@@ -474,13 +476,13 @@ pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
         _ => return Ok(write::query(&read_query(&node, &budgets)?)),
     }
     let doc = read_execution(&node, &budgets)?;
-    let needed = match doc.statement {
-        StatementDoc::Plan(_) => EXECUTION_OF_PLANS,
-        StatementDoc::Query(_) => (1, 0),
+    let release = match &doc.statement {
+        StatementDoc::Plan(plan) => version::holding(Kind::Plan, write::plan_release(plan)),
+        StatementDoc::Query(query) => version::holding(Kind::Query, write::query_release(query)),
     };
     let mut out = format!(
         "{{\"krummi\":{},\"statement\":",
-        values::string(&version::written(Kind::Execution, needed))
+        values::string(&version::written(Kind::Execution, release))
     );
     match &doc.statement {
         StatementDoc::Query(query) => write::write_query(&mut out, query),

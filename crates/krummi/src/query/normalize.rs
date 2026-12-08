@@ -1,17 +1,18 @@
 //! The normalization of a predicate (CU7 of the single-table queries PRD, document 4 of the table design).
 //!
 //! Nested `and` and `or` are flattened; `not` goes inward by De Morgan's laws down to an order comparison, which it
-//! inverts, or to an `eq`, an `in` or an `is_null`, over which it stays; double negations go; repeated arguments of an
-//! `and` or `or` go, and one left with a single argument becomes it; and the arguments are sorted: first the
-//! comparisons, `in` and `is_null` (also under a `not`) by their column's name (its bytes), then by their operation in
-//! the order `eq`, `lt`, `le`, `gt`, `ge`, `in`, `is_null`, each followed by its `not`, then by the parameter's number;
+//! inverts, or to an `eq`, an `in`, a `prefix`, a `like` or an `is_null`, over which it stays (TJ12 of the text and JSON
+//! conditions PRD); double negations go; repeated arguments of an `and` or `or` go, and one left with a single argument
+//! becomes it; and the arguments are sorted: first the comparisons, `in`, `prefix`, `like` and `is_null` (also under a
+//! `not`) by their column's name (its bytes), then by their operation in the order `eq`, `lt`, `le`, `gt`, `ge`, `in`,
+//! `prefix`, `like`, `is_null`, each followed by its `not`, then by the parameter's number;
 //! then the nested `and` and `or`, `and` first, two of the same operation comparing their sorted arguments one by one
 //! by these same rules up to the first that differs, the shorter first when one is a prefix of the other. The
 //! predicate is never rewritten into a disjunctive or conjunctive normal form.
 
 use std::cmp::Ordering;
 
-use super::model::{CmpOp, Expr};
+use super::model::{CmpOp, Expr, TextOp};
 
 /// `expr` normalized.
 pub fn normalize(expr: &Expr) -> Expr {
@@ -54,7 +55,9 @@ fn norm(expr: &Expr, negate: bool) -> Expr {
             },
             None => not(expr.clone()),
         },
-        Expr::In { .. } | Expr::IsNull { .. } | Expr::Cmp { .. } if negate => not(expr.clone()),
+        Expr::In { .. } | Expr::Text { .. } | Expr::IsNull { .. } | Expr::Cmp { .. } if negate => {
+            not(expr.clone())
+        }
         leaf => leaf.clone(),
     }
 }
@@ -76,7 +79,9 @@ fn leaf_rank(op: CmpOrOther, negated: bool) -> u8 {
         CmpOrOther::Cmp(CmpOp::Gt) => 6,
         CmpOrOther::Cmp(CmpOp::Ge) => 8,
         CmpOrOther::In => 10,
-        CmpOrOther::IsNull => 12,
+        CmpOrOther::Text(TextOp::Prefix) => 12,
+        CmpOrOther::Text(TextOp::Like) => 14,
+        CmpOrOther::IsNull => 16,
     };
     base + u8::from(negated)
 }
@@ -85,6 +90,7 @@ fn leaf_rank(op: CmpOrOther, negated: bool) -> u8 {
 enum CmpOrOther {
     Cmp(CmpOp),
     In,
+    Text(TextOp),
     IsNull,
 }
 
@@ -104,6 +110,11 @@ fn leaf_key(expr: &Expr) -> Option<(&str, u8, usize)> {
             col.name.as_str(),
             leaf_rank(CmpOrOther::In, negated),
             values.index,
+        ),
+        Expr::Text { op, col, value, .. } => (
+            col.name.as_str(),
+            leaf_rank(CmpOrOther::Text(*op), negated),
+            value.index,
         ),
         Expr::IsNull { col, .. } => (col.name.as_str(), leaf_rank(CmpOrOther::IsNull, negated), 0),
         _ => return None,

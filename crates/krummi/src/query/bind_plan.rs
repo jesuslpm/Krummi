@@ -822,8 +822,10 @@ impl Binder<'_> {
             Op::Filter { predicate, input } => {
                 let bound = self.op(input);
                 for leaf in leaves(predicate) {
-                    let (Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. }) =
-                        leaf
+                    let (Expr::Cmp { col, .. }
+                    | Expr::In { col, .. }
+                    | Expr::Text { col, .. }
+                    | Expr::IsNull { col, .. }) = leaf
                     else {
                         unreachable!("a leaf")
                     };

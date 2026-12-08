@@ -1,10 +1,12 @@
-//! The JSON Schemas of the kinds of documents of 17.1 (CU20 of the single-table queries PRD; U6 of design document
-//! 11) and of `plan/1`, `execution/1.1`, `explain/1`, `result/1` and `comparison/1` (17.2), draft 2020-12, for
-//! generators and documentation. They describe the grammar and the members; Krummi's validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
+//! The JSON Schemas of the kinds of documents (CU20 of the single-table queries PRD; U6 of design document 11; PE17;
+//! TJ19 of the text and JSON conditions PRD), each of its current version: `query/1.1`, `plan/1.1`, `execution/1.2`,
+//! `explain/1.1`, `store/1`, `result/1` and `comparison/1`, draft 2020-12, for generators and documentation. A document
+//! of an earlier version is valid against the schema of its kind too, but for the constructs its version lacks. They describe the grammar and the members; Krummi's validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
 //! not in them. They are not distributed as files.
 
-/// The kinds that have a JSON Schema. `Execution` describes `execution/1.1`, whose statement is a query or a plan;
-/// a document of `execution/1` is valid against it too, with a query (PE22).
+/// The kinds that have a JSON Schema. `Execution` describes `execution/1.2`, whose statement is a query or a plan; a
+/// document of `execution/1` is valid against it too, with a query of 17.1, and one of `execution/1.1` with a query or
+/// a plan of 17.1 and 17.2 (PE22, TJ19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentKind {
     Query,
@@ -48,7 +50,8 @@ const QUERY_DEFS: &str = r##""param_type": {
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     "expr": {
       "oneOf": [
-        {"type": "object", "properties": {"op": {"enum": ["eq", "lt", "le", "gt", "ge"]}, "col": {"type": "string"},
+        {"type": "object", "properties": {"op": {"enum": ["eq", "lt", "le", "gt", "ge", "prefix", "like"]},
+          "col": {"type": "string"},
           "value": {"$ref": "#/$defs/ref"}}, "required": ["op", "col", "value"], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "in"}, "col": {"type": "string"},
           "values": {"$ref": "#/$defs/ref"}}, "required": ["op", "col", "values"], "additionalProperties": false},
@@ -269,12 +272,12 @@ pub fn json_schema(kind: DocumentKind) -> String {
     let defs = QUERY_DEFS.replace("@SCALARS@", SCALARS);
     match kind {
         DocumentKind::Plan => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/plan/1",
-  "title": "plan/1", "$ref": "#/$defs/plan", "$defs": {{{defs}, {PLAN_DEFS}}}}}"##
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/plan/1.1",
+  "title": "plan/1.1", "$ref": "#/$defs/plan", "$defs": {{{defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Explain => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/explain/1",
-  "title": "explain/1", "type": "object",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/explain/1.1",
+  "title": "explain/1.1", "type": "object",
   "properties": {{
     "krummi": {{"type": "string", "pattern": "^explain/1(\\.(0|[1-9][0-9]*))?$"}},
     "plan": {{"$ref": "#/$defs/plan"}},
@@ -286,12 +289,12 @@ pub fn json_schema(kind: DocumentKind) -> String {
   "$defs": {{{EXPLAIN_DEFS}, {defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Query => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/query/1",
-  "title": "query/1", "$ref": "#/$defs/query", "$defs": {{{defs}}}}}"##
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/query/1.1",
+  "title": "query/1.1", "$ref": "#/$defs/query", "$defs": {{{defs}}}}}"##
         ),
         DocumentKind::Execution => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/execution/1.1",
-  "title": "execution/1.1", "type": "object",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/execution/1.2",
+  "title": "execution/1.2", "type": "object",
   "properties": {{
     "krummi": {{"type": "string", "pattern": "^execution/1(\\.(0|[1-9][0-9]*))?$"}},
     "statement": {{"oneOf": [{{"$ref": "#/$defs/query"}}, {{"$ref": "#/$defs/plan"}}]}},
@@ -302,8 +305,10 @@ pub fn json_schema(kind: DocumentKind) -> String {
       "max_lookup_points": {{"$ref": "#/$defs/u64"}}}}, "additionalProperties": false}}
   }},
   "required": ["krummi", "statement", "args"], "additionalProperties": false,
-  "anyOf": [{{"properties": {{"statement": {{"$ref": "#/$defs/query"}}}}}},
-    {{"properties": {{"krummi": {{"pattern": "^execution/1\\.[1-9][0-9]*$"}}}}}}],
+  "allOf": [{{"anyOf": [{{"properties": {{"statement": {{"$ref": "#/$defs/query"}}}}}},
+      {{"properties": {{"krummi": {{"pattern": "^execution/1\\.[1-9][0-9]*$"}}}}}}]}},
+    {{"anyOf": [{{"properties": {{"statement": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}}}}}},
+      {{"properties": {{"krummi": {{"pattern": "^execution/1\\.([2-9]|[1-9][0-9]+)$"}}}}}}]}}],
   "$defs": {{"u64": {{"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}, {defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1",

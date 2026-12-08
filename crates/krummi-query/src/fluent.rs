@@ -1,5 +1,6 @@
-//! The fluent API (CU1 of the single-table queries PRD): a query built in Rust writes the `query/1` document Krummi
-//! writes for the same query in JSON, without `bind`, byte for byte. Each constant it receives is a parameter of its
+//! The fluent API (CU1 of the single-table queries PRD, TJ1 of the text and JSON conditions PRD): a query built in Rust
+//! writes the document Krummi writes for the same query in JSON, without `bind`, byte for byte, with the lowest version
+//! that has its constructs (`query/1`, or `query/1.1` with `prefix` or `like`). Each constant it receives is a parameter of its
 //! own, without a name, of the type of the Rust constant (an `i32` gives an `i32`, a text a `string`), numbered in the
 //! order in which they appear while it is built: each call's constants after those of the calls before it, a filter's
 //! from left to right. The document is the query as it was built, not normalized: `ne` is written as `not` of `eq` and
@@ -40,6 +41,7 @@ use std::borrow::Cow;
 
 use krummi::query::{
     self as model, AggregateFn, CmpOp, ColumnRef, ParamRef, ParamType, Place, QueryTx, ScalarType,
+    TextOp,
 };
 use krummi::table::Nulls;
 use krummi::table::value::{Decimal, Value};
@@ -172,6 +174,8 @@ impl From<&[u8]> for Constant {
 pub enum Condition {
     Cmp(CmpOp, String, Constant),
     In(String, Constant),
+    /// A `prefix` or a `like` (TJ2, TJ3 of the text and JSON conditions PRD).
+    Text(TextOp, String, Constant),
     IsNull(String),
     And(Vec<Condition>),
     Or(Vec<Condition>),
@@ -221,6 +225,16 @@ impl Col {
     }
     pub fn is_null(self) -> Condition {
         Condition::IsNull(self.0)
+    }
+    /// Whether the column's value starts with `value`, a text on a `string` column, compared by the folded forms of
+    /// the column's collation, or bytes on a `bytes` column (TJ2).
+    pub fn prefix(self, value: impl Into<Constant>) -> Condition {
+        Condition::Text(TextOp::Prefix, self.0, value.into())
+    }
+    /// Whether the column's value matches the `like` pattern `pattern` (TJ3): `%` any sequence of characters, `_` one
+    /// character, and `\` escapes `%`, `_` and `\`.
+    pub fn like(self, pattern: impl Into<Constant>) -> Condition {
+        Condition::Text(TextOp::Like, self.0, pattern.into())
     }
 }
 
@@ -394,7 +408,7 @@ pub fn table(name: impl Into<String>) -> QueryBuilder {
 /// How many constants `c` has: one for each comparison and each `in`, the parameters `build_with` gives it.
 fn constants_of(c: &Condition) -> usize {
     match c {
-        Condition::Cmp(..) | Condition::In(..) => 1,
+        Condition::Cmp(..) | Condition::In(..) | Condition::Text(..) => 1,
         Condition::IsNull(_) => 0,
         Condition::And(args) | Condition::Or(args) => args.iter().map(constants_of).sum(),
         Condition::Not(arg) => constants_of(arg),
@@ -539,6 +553,12 @@ impl QueryBuilder {
                 Condition::In(name, values) => model::Expr::In {
                     col: column(name),
                     values: param(values, constants),
+                    at,
+                },
+                Condition::Text(op, name, value) => model::Expr::Text {
+                    op: *op,
+                    col: column(name),
+                    value: param(value, constants),
                     at,
                 },
                 Condition::IsNull(name) => model::Expr::IsNull {

@@ -1,6 +1,6 @@
 //! A small JSON Schema validator for the tests, of the keywords Krummi's schemas use: `$ref` to `#/$defs/...`,
 //! `type`, `properties`, `required`, `additionalProperties` (a boolean or a schema), `items`, `minItems`, `enum`,
-//! `const`, `oneOf`, `anyOf`, `pattern` (only the anchored forms Krummi's schemas have), `minLength`, `maxItems`,
+//! `const`, `oneOf`, `anyOf`, `allOf`, `pattern` (only the anchored forms Krummi's schemas have), `minLength`, `maxItems`,
 //! `minimum` and `maximum`. It says whether a document is valid, not why.
 
 #![allow(dead_code)]
@@ -57,6 +57,11 @@ fn check(root: &Value, schema: &Value, v: &Value) -> bool {
     }
     if let Some(any) = s.get("anyOf").and_then(Value::as_array)
         && !any.iter().any(|o| check(root, o, v))
+    {
+        return false;
+    }
+    if let Some(all) = s.get("allOf").and_then(Value::as_array)
+        && !all.iter().all(|o| check(root, o, v))
     {
         return false;
     }
@@ -147,6 +152,14 @@ fn pattern(p: &str, text: &str) -> bool {
         "^execution/1\\.[1-9][0-9]*$" => text
             .strip_prefix("execution/1.")
             .is_some_and(|minor| digits(minor) && minor != "0"),
+        // An execution from 1.2 on, which may hold a statement of 17.3 (TJ19).
+        "^execution/1\\.([2-9]|[1-9][0-9]+)$" => text
+            .strip_prefix("execution/1.")
+            .is_some_and(|minor| digits(minor) && minor != "0" && minor != "1"),
+        // A statement of 1.0, which any execution holds.
+        "^(query|plan)/1(\\.0)?$" => {
+            matches!(text, "query/1" | "query/1.0" | "plan/1" | "plan/1.0")
+        }
         _ => {
             let kind = p
                 .strip_prefix('^')

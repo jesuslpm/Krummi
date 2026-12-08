@@ -201,6 +201,7 @@ pub(crate) mod places {
     fn expr(e: &mut Expr, f: Visit<'_>) {
         match e {
             Expr::Cmp { col, value, at, .. }
+            | Expr::Text { col, value, at, .. }
             | Expr::In {
                 col,
                 values: value,
@@ -256,20 +257,24 @@ impl Reader<'_> {
             Json::String(t) if version::kind_named(t) == Some(Kind::Plan.name()) => Some((t, k)),
             _ => None,
         });
+        let holder = version.map(|v| (Kind::Execution, v));
         let Some((t, k)) = plan_kind else {
-            return self.query(node, path).map(StatementDoc::Query);
+            let query = self.held(holder, |r| r.query(node, path));
+            return query.map(StatementDoc::Query);
         };
-        let plan = self.plan(node, path);
-        if version.is_some_and(|v| v < EXECUTION_OF_PLANS) {
-            let needed = version::written(Kind::Execution, EXECUTION_OF_PLANS);
+        let plan = self.held(holder, |r| r.plan(node, path));
+        if let Some(v) = version.filter(|v| *v < EXECUTION_OF_PLANS) {
+            let needed = version::written(Kind::Execution, version::holding(Kind::Plan, 0));
+            // What the reader of that execution's version expects there: a query of its release.
+            let query = match version::holds(Kind::Execution, v, Kind::Query) {
+                Some(most) => format!("{} at most", version::text(Kind::Query, most)),
+                None => version::expected(Kind::Query),
+            };
             self.fault(
                 k.order,
                 DocumentCode::UnsupportedVersion,
                 &format!("{path}/krummi"),
-                text(&format!(
-                    "{}; a plan from {needed} on",
-                    version::expected(Kind::Query)
-                )),
+                text(&format!("{query}; a plan from {needed} on")),
                 Some(Detail::Text(t.as_str().into())),
                 format!("a {t} statement needs {needed}"),
             );

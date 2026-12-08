@@ -1,10 +1,13 @@
 //! Kinds and versions of documents (CS3 of the queries PRD, CU19 and CU23 of the single-table queries PRD, PE22 of the
-//! plans and explain PRD): the member `krummi` names a kind and its `major.minor` version; the reader of each kind, the
-//! current version of that kind, accepts any earlier version, fails on a later one, and fails on a construct that a
-//! version removed. Krummi writes each document with the lowest version of its kind that has every construct it uses,
-//! so that `execution/1.1`, which added a plan as its statement, leaves the executions of queries as `execution/1`. A
-//! test hook sets the reader's version of every kind and its removed constructs, so that the tests can simulate
-//! versions that do not exist yet.
+//! plans and explain PRD, TJ19 of the text and JSON conditions PRD): the member `krummi` names a kind and its
+//! `major.minor` version; the reader of each kind, the current version of that kind, accepts any earlier version, fails
+//! on a later one, and fails on a construct that a version removed. A document of an earlier version fails on a
+//! construct that a later version added as the reader of its version would, and a document that holds others (an
+//! execution its statement, an explanation its plan and its query) holds those of its own release. Krummi writes each
+//! document with the lowest version of its kind that has every construct it uses, so that `execution/1.1`, which added a
+//! plan as its statement, leaves the executions of queries as `execution/1`, and the documents of 17.1 and 17.2 keep
+//! their versions and their bytes. A test hook sets the reader's version of every kind and its removed constructs, so
+//! that the tests can simulate versions that do not exist yet.
 
 use std::cell::RefCell;
 
@@ -21,6 +24,16 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// Its place in a [`Release`].
+    fn index(self) -> usize {
+        match self {
+            Kind::Query => 0,
+            Kind::Execution => 1,
+            Kind::Plan => 2,
+            Kind::Explain => 3,
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::Query => "query",
@@ -30,17 +43,79 @@ impl Kind {
         }
     }
 
-    /// The current version of the kind.
+    /// The current version of the kind: its version in the last release.
     fn current(self) -> Version {
-        match self {
-            Kind::Query | Kind::Plan | Kind::Explain => (1, 0),
-            Kind::Execution => (1, 1),
-        }
+        in_release(self, RELEASES.len() - 1)
     }
 }
 
+/// A release of the documents: the version of each kind in it, by [`Kind::index`], `None` for a kind not there yet.
+type Release = [Option<Version>; 4];
+
+/// The releases of the documents, oldest first: 17.1, with `query/1` and `execution/1`; 17.2, with `plan/1`, `explain/1`
+/// and `execution/1.1`, whose statement may be a plan; and 17.3, with `query/1.1`, `plan/1.1`, `explain/1.1` and
+/// `execution/1.2`, which add the text and JSON conditions (TJ19).
+const RELEASES: [Release; 3] = [
+    [Some((1, 0)), Some((1, 0)), None, None],
+    [Some((1, 0)), Some((1, 1)), Some((1, 0)), Some((1, 0))],
+    [Some((1, 1)), Some((1, 2)), Some((1, 1)), Some((1, 1))],
+];
+
+/// The release of 17.3, the text and JSON conditions.
+const TEXT_JSON: usize = 2;
+
+/// The constructs of `query`, `plan` and `explain` documents that a release after the first added, with that release:
+/// the one place that says which versions have them (TJ19). Every other construct is of the first release of its kind.
+const ADDED: &[(&str, usize)] = &[("prefix", TEXT_JSON), ("like", TEXT_JSON)];
+
 /// The version of `execution` that accepts a plan as its statement.
 pub(crate) const EXECUTION_OF_PLANS: Version = (1, 1);
+
+/// The version of `kind` in the release `release`, or in the first later one that has the kind.
+fn in_release(kind: Kind, release: usize) -> Version {
+    (RELEASES[release..].iter())
+        .find_map(|r| r[kind.index()])
+        .expect("every kind is in the last release")
+}
+
+/// The release of `version` of `kind`: the last whose version of the kind is not later.
+fn release_of(kind: Kind, version: Version) -> usize {
+    (RELEASES.iter())
+        .rposition(|r| r[kind.index()].is_some_and(|v| v <= version))
+        .unwrap_or(0)
+}
+
+/// The release that added `construct`: 0 for every construct of the first release of its kind.
+pub(crate) fn added(construct: &str) -> usize {
+    ADDED
+        .iter()
+        .find(|(c, _)| *c == construct)
+        .map_or(0, |(_, release)| *release)
+}
+
+/// Whether a document of `kind` and `version` may have `construct`.
+pub(crate) fn has(kind: Kind, version: Version, construct: &str) -> bool {
+    release_of(kind, version) >= added(construct)
+}
+
+/// The latest version of `inner` that a document of `outer` at `version` holds, when its release has that kind: what
+/// the reader of that version accepts there (TJ19). `None` for the test hook's reader too, whose versions are not
+/// releases.
+pub(crate) fn holds(outer: Kind, version: Version, inner: Kind) -> Option<Version> {
+    if HOOK.with(|r| r.borrow().is_some()) {
+        return None;
+    }
+    RELEASES[release_of(outer, version)][inner.index()]
+}
+
+/// The release a document that holds one of `inner` whose constructs are of `release` needs: also the first that has
+/// `inner`.
+pub(crate) fn holding(inner: Kind, release: usize) -> usize {
+    let first = (RELEASES.iter())
+        .position(|r| r[inner.index()].is_some())
+        .expect("every kind is in a release");
+    release.max(first)
+}
 
 /// The test hook's reader: the version of every kind, and the constructs a version removed.
 #[derive(Debug, Clone)]
@@ -84,13 +159,13 @@ pub fn with_reader_version<R>(
 }
 
 /// The reader's version of `kind`: the hook's, else the kind's current one.
-fn reader(kind: Kind) -> Version {
+pub(crate) fn reader(kind: Kind) -> Version {
     HOOK.with(|r| r.borrow().as_ref().map(|h| h.version))
         .unwrap_or_else(|| kind.current())
 }
 
 /// A kind and version as a document writes it: `query/1` for 1.0, `execution/1.1` otherwise.
-fn text(kind: Kind, (major, minor): Version) -> String {
+pub(crate) fn text(kind: Kind, (major, minor): Version) -> String {
     if minor == 0 {
         format!("{}/{major}", kind.name())
     } else {
@@ -98,12 +173,12 @@ fn text(kind: Kind, (major, minor): Version) -> String {
     }
 }
 
-/// The version text Krummi writes for a document of `kind` whose constructs need `needed`: that version, the lowest
-/// with them; the test hook's reader writes its own.
-pub(crate) fn written(kind: Kind, needed: Version) -> String {
+/// The version text Krummi writes for a document of `kind` whose constructs are of the release `release`: its version
+/// in that release, the lowest with them; the test hook's reader writes its own.
+pub(crate) fn written(kind: Kind, release: usize) -> String {
     let version = HOOK
         .with(|r| r.borrow().as_ref().map(|h| h.version))
-        .unwrap_or(needed);
+        .unwrap_or_else(|| in_release(kind, release));
     text(kind, version)
 }
 

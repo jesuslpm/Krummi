@@ -23,7 +23,8 @@ use super::compare::{ColumnKind, compare, float, integer};
 use super::exact::{DecimalSum, ExactSum};
 use super::limits::{CancelToken, ExecutionBudgets, exceeded, names};
 use super::metrics::Meter;
-use super::model::{AggregateFn, CmpOp};
+use super::model::{AggregateFn, CmpOp, TextOp};
+use super::text;
 
 /// The value of a parameter in an execution: a scalar, or the list of an `in` (`None` when the list is null), sorted
 /// and without repeated values (CU7).
@@ -453,6 +454,17 @@ impl Predicate<'_> {
                         .is_ok(),
                 )
             }
+            Pred::Text { op, col, param } => {
+                let Arg::Scalar(p) = &self.args[*param] else {
+                    unreachable!("a scalar parameter")
+                };
+                let v = columns.value(row, *col);
+                let collation = self.kinds[*col].collation;
+                match op {
+                    TextOp::Prefix => text::prefix(collation, &v, p),
+                    TextOp::Like => text::like(collation, &v, p),
+                }
+            }
             Pred::IsNull { col } => Some(columns.value(row, *col) == Value::Null),
             Pred::Not(arg) => self.eval(arg, columns, row).map(|b| !b),
             Pred::And(args) => {
@@ -659,6 +671,18 @@ pub mod testing {
         static SORTED: Cell<u64> = const { Cell::new(0) };
         static UNCHECKED: Cell<u64> = const { Cell::new(0) };
         static LONGEST: Cell<u64> = const { Cell::new(0) };
+        /// The steps of the last comparison of a value with a `like` pattern.
+        static LIKE_STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The steps of this thread's last comparison of a value with a `like` pattern (TJ22 and AC-TJ2 of the text and
+    /// JSON conditions PRD): each character of the value compared or skipped, and each `%` read.
+    pub fn like_steps() -> u64 {
+        LIKE_STEPS.get()
+    }
+
+    pub(crate) fn note_like_steps(steps: u64) {
+        LIKE_STEPS.set(steps);
     }
 
     /// The rows the sort of this thread's last execution moved.

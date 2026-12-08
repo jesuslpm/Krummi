@@ -241,7 +241,7 @@ fn cases(store: &Store) -> Vec<(&'static str, String, Shape)> {
             invalid(
                 C::UnsupportedVersion,
                 "/krummi",
-                t("plan/1 at most"),
+                t("plan/1.1 at most"),
                 t("plan/2"),
             ),
         ),
@@ -1372,10 +1372,10 @@ fn an_operator_without_op_reports_as_a_query_node_does() {
 fn rewriting_an_execution_with_a_malformed_version_fails_as_an_execution() {
     // A krummi text that starts with execution/ is read as an execution, as in 17.1; any other is read as a query.
     for (krummi, expected) in [
-        ("execution/x", "execution/1.1 at most"),
-        ("execution/1.", "execution/1.1 at most"),
-        ("execution/9.0", "execution/1.1 at most"),
-        ("execution", "query/1 at most"),
+        ("execution/x", "execution/1.2 at most"),
+        ("execution/1.", "execution/1.2 at most"),
+        ("execution/9.0", "execution/1.2 at most"),
+        ("execution", "query/1.1 at most"),
     ] {
         let doc = format!(r#"{{"krummi":"{krummi}","statement":{{}},"args":[]}}"#);
         let error = krummi_query::rewrite(&doc).err().unwrap();

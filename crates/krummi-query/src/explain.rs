@@ -102,11 +102,17 @@ pub(crate) fn list_text(list: Option<&[Value<'_>]>) -> String {
     }
 }
 
+/// The release whose versions have every construct of `doc`'s plan and query (TJ19).
+fn doc_release(doc: &ExplainDoc) -> usize {
+    let query = doc.query.as_ref().map_or(0, write::query_release);
+    write::plan_release(&doc.plan).max(query)
+}
+
 /// Writes `doc` in Krummi's form: the members in the order of PE9 and PE11, without spaces.
 pub(crate) fn document(doc: &ExplainDoc) -> String {
     let mut out = format!(
         "{{\"krummi\":{},\"plan\":",
-        string(&version::written(Kind::Explain, (1, 0)))
+        string(&version::written(Kind::Explain, doc_release(doc)))
     );
     write::write_plan(&mut out, &doc.plan);
     if let Some(query) = &doc.query {
@@ -335,6 +341,9 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
             format!("{} {sign} {}", col.name, param(doc, value))
         }
         Expr::In { col, values, .. } => format!("{} in {}", col.name, param(doc, values)),
+        Expr::Text { op, col, value, .. } => {
+            format!("{} {} {}", col.name, op.name(), param(doc, value))
+        }
         Expr::IsNull { col, .. } => format!("{} is null", col.name),
         Expr::And { args, .. } | Expr::Or { args, .. } => {
             let join = if matches!(e, Expr::And { .. }) {

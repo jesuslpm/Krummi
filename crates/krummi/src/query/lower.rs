@@ -53,7 +53,7 @@ pub(crate) fn filter_slots(plan: &BoundPlan) -> Vec<Slot> {
                     Pred::And(args) | Pred::Or(args) => {
                         args.iter().for_each(|a| ins(a, input, out))
                     }
-                    Pred::Cmp { .. } | Pred::IsNull { .. } => {}
+                    Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } => {}
                 }
             }
             ins(predicate, input, out);
@@ -324,6 +324,11 @@ pub(crate) fn remap(pred: &Pred, positions: &[usize]) -> Pred {
             param: *param,
             list: *list,
             path: path.clone(),
+        },
+        Pred::Text { op, col, param } => Pred::Text {
+            op: *op,
+            col: positions[*col],
+            param: *param,
         },
         Pred::IsNull { col } => Pred::IsNull {
             col: positions[*col],

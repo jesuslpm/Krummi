@@ -28,6 +28,7 @@ mod record;
 mod sort;
 mod spill;
 mod statement;
+mod text;
 mod tree;
 
 pub use access::{QueryTx, TableAccess};

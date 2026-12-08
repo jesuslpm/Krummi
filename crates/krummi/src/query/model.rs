@@ -310,6 +310,31 @@ impl CmpOp {
     }
 }
 
+/// A text operation of a column with a parameter (TJ2 and TJ3 of the text and JSON conditions PRD): whether the
+/// column's value starts with the parameter, or matches it as a `like` pattern, compared by their folded forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TextOp {
+    Prefix,
+    Like,
+}
+
+impl TextOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            TextOp::Prefix => "prefix",
+            TextOp::Like => "like",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<TextOp> {
+        Some(match name {
+            "prefix" => TextOp::Prefix,
+            "like" => TextOp::Like,
+            _ => return None,
+        })
+    }
+}
+
 /// An expression of a predicate (CU3). Each has where its node is in the document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -322,6 +347,13 @@ pub enum Expr {
     In {
         col: ColumnRef,
         values: ParamRef,
+        at: Place,
+    },
+    /// A `prefix` or a `like` (TJ2, TJ3).
+    Text {
+        op: TextOp,
+        col: ColumnRef,
+        value: ParamRef,
         at: Place,
     },
     IsNull {
@@ -348,6 +380,7 @@ impl Expr {
         match self {
             Expr::Cmp { at, .. }
             | Expr::In { at, .. }
+            | Expr::Text { at, .. }
             | Expr::IsNull { at, .. }
             | Expr::And { at, .. }
             | Expr::Or { at, .. }
@@ -360,6 +393,7 @@ impl Expr {
         match self {
             Expr::Cmp { op, .. } => op.name(),
             Expr::In { .. } => "in",
+            Expr::Text { op, .. } => op.name(),
             Expr::IsNull { .. } => "is_null",
             Expr::And { .. } => "and",
             Expr::Or { .. } => "or",

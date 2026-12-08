@@ -202,14 +202,17 @@ fn in_params(pred: &Pred, out: &mut HashMap<usize, usize>) {
         }
         Pred::Not(arg) => in_params(arg, out),
         Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_params(a, out)),
-        Pred::Cmp { .. } | Pred::IsNull { .. } => {}
+        Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } => {}
     }
 }
 
 /// The columns an expression reads, by name.
 fn expr_columns<'q>(e: &'q Expr, out: &mut BTreeSet<&'q str>) {
     match e {
-        Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. } => {
+        Expr::Cmp { col, .. }
+        | Expr::In { col, .. }
+        | Expr::Text { col, .. }
+        | Expr::IsNull { col, .. } => {
             out.insert(&col.name);
         }
         Expr::And { args, .. } | Expr::Or { args, .. } => {
@@ -432,6 +435,12 @@ impl<'a> Writer<'a> {
             Expr::In { col, values, .. } => Expr::In {
                 col: self.column(&col.name, format!("{path}/col")),
                 values: self.param(values.index, format!("{path}/values")),
+                at,
+            },
+            Expr::Text { op, col, value, .. } => Expr::Text {
+                op: *op,
+                col: self.column(&col.name, format!("{path}/col")),
+                value: self.param(value.index, format!("{path}/value")),
                 at,
             },
             Expr::IsNull { col, .. } => Expr::IsNull {

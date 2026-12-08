@@ -202,7 +202,9 @@ impl Plan {
     pub fn param_refs(&self) -> Vec<&ParamRef> {
         fn expr<'p>(e: &'p Expr, out: &mut Vec<&'p ParamRef>) {
             match e {
-                Expr::Cmp { value, .. } | Expr::In { values: value, .. } => out.push(value),
+                Expr::Cmp { value, .. }
+                | Expr::Text { value, .. }
+                | Expr::In { values: value, .. } => out.push(value),
                 Expr::IsNull { .. } => {}
                 Expr::And { args, .. } | Expr::Or { args, .. } => {
                     args.iter().for_each(|a| expr(a, out))
