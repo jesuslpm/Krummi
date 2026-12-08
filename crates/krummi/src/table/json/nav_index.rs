@@ -150,6 +150,9 @@ fn build_with(text: &str, width: usize, limit: usize) -> Result<Option<Vec<u8>>,
         };
         if let Some(item) = item {
             items.push(item);
+            // A lower bound of the bytes the index must still write: an open container with more than SMALL_ITEMS items
+            // spans more than SPAN bytes and gets an entry, so at most SMALL_ITEMS items of each open container can go
+            // unwritten, and every written item costs at least two words (an array element's).
             let pending = items.len().saturating_sub(SMALL_ITEMS * open.len());
             if index.len() + pending * 2 * width > limit {
                 return Err(Over);

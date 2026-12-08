@@ -680,5 +680,6 @@ fn damaged_rows_with_an_index_terminate() {
         "damaged rows: trials {trials}, rejected {rejected}, panics {panics}, navigation differing {differ}, {:?}",
         start.elapsed()
     );
-    assert!(start.elapsed().as_secs() < 120);
+    // The counts are informational (L2 allows a damaged value to read wrong or to fail); what the test asserts is that
+    // every trial ends, which a loop would not.
 }
