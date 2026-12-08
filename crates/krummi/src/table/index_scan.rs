@@ -139,6 +139,10 @@ const MALFORMED: &str = "a malformed index entry: a value that does not decode";
 /// A scan does not check an entry's content (IX12): a malformed entry, in a page whose integrity holds, comes without
 /// error, and reading one of its values gives a value that is not the written one or panics, as a malformed row does
 /// (L2 of the row reads PRD).
+///
+/// An entry of a multi-entry index, which only the queries read (TJ14 of the text and JSON conditions PRD), also holds
+/// the values of the properties of its element past its columns, in key order: the value at `len() + j` is the
+/// property `j`'s, decoded from the key, a `ci` or `ci_ai` text in its folded form.
 pub struct IndexEntry<'t> {
     columns: Arc<EntryColumns>,
     /// The entry's key: the elements of the index's key columns, then the row's primary key.
@@ -152,7 +156,8 @@ struct EntryColumns {
     layout: EntryLayout,
     /// The elements of an entry's key: the index's key columns, then the primary key columns.
     elements: Vec<KeyColumn>,
-    /// The name of each column of an entry, in its order, and where its value is.
+    /// The name of each column of an entry, in its order, and where its value is; past the named columns, where the
+    /// properties of a multi-entry index's element are.
     names: Vec<String>,
     places: Vec<Place>,
 }
@@ -188,6 +193,9 @@ impl EntryColumns {
                 places.push(Place::Primary(i));
             }
         }
+        // The properties of a multi-entry index's element follow its ordinary columns in its key (TJ14).
+        let properties = index.elements.as_ref().map_or(0, |e| e.keys.len());
+        places.extend((0..properties).map(|j| Place::Key(index.key.len() + j)));
         let layout = EntryLayout::new(schema, index);
         let primary = layout.primary.iter().map(|ty| KeyColumn::primary(*ty));
         EntryColumns {
@@ -638,23 +646,25 @@ impl ReadTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<ReadIndexRows<'_>> {
-        self.index_rows_in(table, index, prefix, Span::of(&bounds))
+        self.index_rows_in(table, index, prefix, Span::of(&bounds), false)
     }
 
     /// The rows of an interval of an index whose next column has `span` (TJ14), as [`index_rows`](Self::index_rows)
-    /// gives them.
+    /// gives them; also of a multi-entry index when `multi_entry`, for the queries, a row once for each of its entries
+    /// in the interval.
     pub(crate) fn index_rows_in<'v>(
         &self,
         table: &ReadTable<'_>,
         index: &str,
         prefix: &[Value<'v>],
         span: Span<'_, 'v>,
+        multi_entry: bool,
     ) -> Result<ReadIndexRows<'_>> {
         self.folder.check_index_name(index)?;
         self.check_table(table)?;
         let found =
             self.folder
-                .find_index(&table.name, &table.schema, index, prefix, span, false)?;
+                .find_index(&table.name, &table.schema, index, prefix, span, multi_entry)?;
         let reader = &self
             .readers
             .keep(table.history, || Arc::clone(&table.reader))
@@ -735,7 +745,7 @@ impl ReadTransaction<'_> {
     /// The entries of an interval of an index, as [`index_entries`](Self::index_entries) gives them, also of a
     /// multi-entry index when `multi_entry`, for the queries (TJ14): its interval bounds its ordinary columns, then the
     /// properties of its elements, and each entry has its ordinary columns, its included columns and the primary key
-    /// columns, not the properties.
+    /// columns, then, past them, the properties ([`IndexEntry`]).
     pub(crate) fn scan_index_entries<'v>(
         &self,
         table: &ReadTable<'_>,
@@ -774,23 +784,24 @@ impl WriteTransaction<'_> {
         prefix: &[Value<'v>],
         bounds: impl RangeBounds<Value<'v>>,
     ) -> Result<WriteIndexRows<'_>> {
-        self.index_rows_in(table, index, prefix, Span::of(&bounds))
+        self.index_rows_in(table, index, prefix, Span::of(&bounds), false)
     }
 
     /// The rows of an interval of an index whose next column has `span` (TJ14), as [`index_rows`](Self::index_rows)
-    /// gives them.
+    /// gives them; also of a multi-entry index when `multi_entry`, as [`ReadTransaction::index_rows_in`].
     pub(crate) fn index_rows_in<'v>(
         &self,
         table: &WriteTable<'_>,
         index: &str,
         prefix: &[Value<'v>],
         span: Span<'_, 'v>,
+        multi_entry: bool,
     ) -> Result<WriteIndexRows<'_>> {
         self.folder.check_index_name(index)?;
         let state = self.live_table(table)?;
         let found =
             self.folder
-                .find_index(&state.name, &state.schema, index, prefix, span, false)?;
+                .find_index(&state.name, &state.schema, index, prefix, span, multi_entry)?;
         let reader = &self
             .readers
             .keep(write_key(&state.reader), || Arc::clone(&state.reader))

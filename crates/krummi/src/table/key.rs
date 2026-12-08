@@ -108,6 +108,18 @@ impl KeyColumn {
         }
     }
 
+    /// A property of the elements of a multi-entry index (TJ14, TJ16 of the text and JSON conditions PRD): of the type
+    /// and the collation of its read, with nulls.
+    pub(crate) fn property(key: &super::index::ElementKey) -> KeyColumn {
+        KeyColumn {
+            ty: key.read.ty(),
+            direction: key.direction,
+            nulls: key.nulls,
+            nullable: true,
+            collation: key.read.collation(),
+        }
+    }
+
     fn descending(&self) -> bool {
         self.direction == Direction::Descending
     }

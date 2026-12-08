@@ -31,7 +31,9 @@ use super::exec::{Accumulator, Arg, Columns, Control, Held, Predicate, RawRow, e
 use super::extract::Extraction;
 use super::keyset::{Combine, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::limits::ExecutionBudgets;
-use super::lower::{Interval, Slot, filter_slots, intervals, remap, remap_keys};
+use super::lower::{
+    Interval, Slot, filter_slots, intervals, properties, remap, remap_keys, scan_key_columns,
+};
 use super::metrics::measured;
 use super::model::AggregateFn;
 use super::plan::{Source, key_columns, keyed_source, ranges};
@@ -255,7 +257,8 @@ impl Builder<'_> {
                     true,
                     &mut self.slots,
                 );
-                let mut order = key_columns(self.columns, self.schema, index);
+                let properties = properties(scan, index, self.schema);
+                let mut order = scan_key_columns(self.columns, self.schema, index, &properties);
                 if index.is_some() {
                     let rest: Vec<_> = (self.primary.iter())
                         .filter(|(at, _)| !order.iter().any(|(o, _)| o == at))
@@ -263,7 +266,8 @@ impl Builder<'_> {
                         .collect();
                     order.extend(rest);
                 }
-                let entries = index.map(|i| super::plan::entry_map(self.columns, self.schema, i));
+                let entries = index
+                    .map(|i| super::plan::entry_map(self.columns, self.schema, i, &properties));
                 let node = Node::Scan {
                     path,
                     intervals,

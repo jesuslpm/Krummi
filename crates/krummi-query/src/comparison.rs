@@ -355,6 +355,7 @@ impl Shape {
             }],
             params: query.params.clone(),
             root,
+            multi_entry: false,
         };
         Ok(Shape {
             plan,

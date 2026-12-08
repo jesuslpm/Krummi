@@ -102,6 +102,8 @@ const ADDED: &[(&str, usize)] = &[
     ("like_prefix", TEXT_JSON),
     // A `key_union` of one input (TJ14).
     ("key_union of one input", TEXT_JSON),
+    // An `index_scan` of a multi-entry index, which only the catalog tells (TJ14).
+    ("multi-entry index", TEXT_JSON),
 ];
 
 /// The version of `execution` that accepts a plan as its statement.

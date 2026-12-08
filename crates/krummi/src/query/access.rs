@@ -82,6 +82,8 @@ pub trait TableAccess<'t> {
     fn row_count(&self) -> Result<u64>;
     fn get(&self, key: &[Value<'_>]) -> Result<Option<TableRow<'t>>>;
     fn range(&self, prefix: &[Value<'_>], span: Span<'_, '_>, reverse: bool) -> Result<Rows<'t>>;
+    /// The rows of an interval of an index; of a multi-entry index too, which only the queries read (TJ14 of the text
+    /// and JSON conditions PRD), a row for each of its entries in the interval.
     fn index_rows(
         &self,
         index: &str,
@@ -89,6 +91,7 @@ pub trait TableAccess<'t> {
         span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Rows<'t>>;
+    /// The entries of an interval of an index, of a multi-entry index too, with its properties past its columns.
     fn index_entries(
         &self,
         index: &str,
@@ -156,7 +159,7 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
         span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Rows<'t>> {
-        let scan = self.tx.index_rows_in(&self.table, index, prefix, span)?;
+        let scan = (self.tx).index_rows_in(&self.table, index, prefix, span, true)?;
         Ok(rows(scan, reverse))
     }
     fn index_entries(
@@ -168,7 +171,7 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
     ) -> Result<Entries<'t>> {
         let scan = self
             .tx
-            .scan_index_entries(&self.table, index, prefix, span, false)?;
+            .scan_index_entries(&self.table, index, prefix, span, true)?;
         Ok(entries(scan, reverse))
     }
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
@@ -262,7 +265,7 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
         span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Rows<'t>> {
-        let scan = self.tx.index_rows_in(&self.table, index, prefix, span)?;
+        let scan = (self.tx).index_rows_in(&self.table, index, prefix, span, true)?;
         Ok(rows(scan, reverse))
     }
     fn index_entries(
@@ -274,7 +277,7 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
     ) -> Result<Entries<'t>> {
         let scan = self
             .tx
-            .scan_index_entries(&self.table, index, prefix, span, false)?;
+            .scan_index_entries(&self.table, index, prefix, span, true)?;
         Ok(entries(scan, reverse))
     }
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {

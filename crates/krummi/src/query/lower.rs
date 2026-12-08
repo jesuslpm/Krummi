@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use crate::table::TableSchema;
+use crate::table::key::KeyColumn;
 
 use super::bind::{
     Bound as BoundQuery, BoundAggregate, BoundColumn, BoundKey, BoundOutput, Pred, TextTest,
@@ -24,7 +25,7 @@ use super::bind::{
 use super::bind_plan::{BoundEq, BoundNode, BoundOp, BoundPlan, BoundRange, BoundScan};
 use super::compare::ColumnKind;
 use super::model::{CmpOp, NodePaths};
-use super::plan::{Access, Candidates, Keyed, Point, entry_map, key_columns};
+use super::plan::{Access, Candidates, Keyed, Point, entry_map, key_columns, property_columns};
 use super::tree::Template;
 
 /// A slot of an execution's lists: the parameter whose list it holds and the kind it is normalized for (CU7).
@@ -104,6 +105,38 @@ pub(crate) struct Interval {
     pub lists: Vec<usize>,
 }
 
+/// The positions in the rows of the properties of the elements of a multi-entry index that `scan`, over the index at
+/// `index`, reads, in key order: its key's columns after the index's ordinary ones (TJ14 of the text and JSON
+/// conditions PRD); none for another index or the primary key.
+pub(crate) fn properties(
+    scan: &BoundScan,
+    index: Option<usize>,
+    schema: &TableSchema,
+) -> Vec<usize> {
+    let Some(ix) = index.map(|i| &schema.indexes()[i]) else {
+        return Vec::new();
+    };
+    let count = ix.elements.as_ref().map_or(0, |e| e.keys.len());
+    (scan.key[ix.key.len()..ix.key.len() + count].iter())
+        .map(|k| k.column)
+        .collect()
+}
+
+/// The key columns of the primary key, or of the index at `index` with the properties of a multi-entry index's
+/// elements at `properties`, as [`key_columns`] and [`property_columns`] give them.
+pub(crate) fn scan_key_columns(
+    columns: &[BoundColumn],
+    schema: &TableSchema,
+    index: Option<usize>,
+    properties: &[usize],
+) -> Vec<(usize, KeyColumn)> {
+    let mut key = key_columns(columns, schema, index);
+    if let Some(i) = index {
+        key.extend(property_columns(schema, i, properties));
+    }
+    key
+}
+
 /// A scan of a plan: the index it reads and its intervals translated, their lists in slots from `slots`. `covering`
 /// says whether an index scan reads its entries (else the rows through them).
 pub(crate) fn intervals(
@@ -114,12 +147,14 @@ pub(crate) fn intervals(
     covering: bool,
     slots: &mut Vec<Slot>,
 ) -> Vec<Interval> {
-    let key = key_columns(columns, schema, index);
+    let properties = properties(scan, index, schema);
+    let key = scan_key_columns(columns, schema, index, &properties);
     let unique = index.is_none_or(|i| schema.indexes()[i].unique);
+    let multi_entry = !properties.is_empty();
     let name = index.map(|i| (i, schema.indexes()[i].name.as_str()));
     let covering = index
         .filter(|_| covering)
-        .map(|i| entry_map(columns, schema, i));
+        .map(|i| entry_map(columns, schema, i, &properties));
     scan.ranges
         .iter()
         .map(|range| {
@@ -128,7 +163,7 @@ pub(crate) fn intervals(
                 scan,
                 &key,
                 name,
-                unique,
+                (unique, multi_entry),
                 covering.clone(),
                 columns,
                 slots,
@@ -137,17 +172,31 @@ pub(crate) fn intervals(
         .collect()
 }
 
+/// An interval of `scan` over `key`, of a unique index or primary key, or of a multi-entry index, as the pair says.
 #[allow(clippy::too_many_arguments)]
 fn interval(
     range: &BoundRange,
     scan: &BoundScan,
-    key: &[(usize, crate::table::key::KeyColumn)],
+    key: &[(usize, KeyColumn)],
     index: Option<(usize, &str)>,
-    unique: bool,
+    (unique, multi_entry): (bool, bool),
     covering: Option<Vec<usize>>,
     columns: &[BoundColumn],
     slots: &mut Vec<Slot>,
 ) -> Interval {
+    // The kind and the nulls of the key column at `i`, at `col` of the rows: a table's column, or past them a property
+    // of the elements of a multi-entry index, which its key column describes.
+    let kind = |i: usize, col: usize| match columns.get(col) {
+        Some(c) => (c.kind, c.nullable),
+        None => {
+            let (_, k) = &key[i];
+            let kind = ColumnKind {
+                ty: k.ty,
+                collation: k.collation,
+            };
+            (kind, k.nullable)
+        }
+    };
     let mut leaves = Vec::new();
     let mut prefix = Vec::new();
     let mut consumed = Vec::new();
@@ -168,7 +217,7 @@ fn interval(
                 let slot = slots.len();
                 slots.push(Slot {
                     param,
-                    kind: columns[col].kind,
+                    kind: kind(i, col).0,
                 });
                 lists.push(slot);
                 let path = range.path.clone();
@@ -182,7 +231,7 @@ fn interval(
             }
             BoundEq::IsNull => {
                 // A column without nulls has no entry with one (PE6).
-                empty |= !columns[col].nullable;
+                empty |= !kind(i, col).1;
                 (Pred::IsNull { col }, Point::Null)
             }
         };
@@ -247,6 +296,7 @@ fn interval(
         Keyed::new(
             index,
             unique,
+            multi_entry,
             key.to_vec(),
             prefix,
             lower,

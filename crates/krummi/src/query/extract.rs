@@ -25,7 +25,27 @@ pub(crate) struct Extraction {
     pub elem: bool,
 }
 
+/// The `col` of a [`property`](Extraction::property): no position of the rows.
+const PROPERTY: usize = usize::MAX;
+
 impl Extraction {
+    /// The property at `path`, read with `read`, of the elements of a multi-entry index that a plan's `index_scan` reads
+    /// (TJ14): its value is no extraction of a JSON column but the one its entry holds, which the rows of the scan hold
+    /// at its position.
+    pub(crate) fn property(path: &[JsonStep], read: JsonRead) -> Extraction {
+        Extraction {
+            col: PROPERTY,
+            path: path.into(),
+            read: Some(read),
+            elem: false,
+        }
+    }
+
+    /// Whether it is a [`property`](Extraction::property).
+    pub(crate) fn is_property(&self) -> bool {
+        self.col == PROPERTY
+    }
+
     /// The kind of its values: its read's type and collation, or `json`.
     pub(crate) fn kind(&self) -> ColumnKind {
         kind_of(self.read)

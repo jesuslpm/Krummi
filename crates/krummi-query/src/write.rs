@@ -109,7 +109,12 @@ pub(crate) fn plan_release(plan: &Plan) -> usize {
         };
         o.op.inputs().iter().map(operator).fold(own, usize::max)
     }
-    operator(&plan.root).max(params_release(&plan.params))
+    let multi_entry = if plan.multi_entry {
+        version::added("multi-entry index")
+    } else {
+        0
+    };
+    (operator(&plan.root).max(params_release(&plan.params))).max(multi_entry)
 }
 
 /// `query` in Krummi's form.

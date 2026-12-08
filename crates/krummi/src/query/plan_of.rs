@@ -105,6 +105,8 @@ struct Writer<'a> {
     /// The columns the plan's scans and lookups read, and the indexes it scans.
     read: BTreeSet<String>,
     indexes: BTreeSet<String>,
+    /// Whether it scans a multi-entry index.
+    multi_entry: bool,
     order: u32,
 }
 
@@ -140,6 +142,7 @@ pub(crate) fn plan_and_paths(
         lists,
         read: BTreeSet::new(),
         indexes: BTreeSet::new(),
+        multi_entry: false,
         order: 0,
     };
     let refs_at = writer.place("/refs/0".to_owned());
@@ -191,6 +194,7 @@ pub(crate) fn plan_and_paths(
         }],
         params: query.params.clone(),
         root,
+        multi_entry: writer.multi_entry,
     };
     (plan, writer.paths)
 }
@@ -605,12 +609,22 @@ impl<'a> Writer<'a> {
             Some(index) => {
                 self.indexes.insert(index.to_owned());
                 let definition = self.schema.index(index).expect("an index of the table");
-                for key in &definition.key {
+                // A multi-entry index's JSON column and included columns are in `refs` too (TJ14).
+                let elements = definition.elements.as_ref();
+                let ids = (definition.key.iter().map(|k| k.id))
+                    .chain(elements.iter().map(|e| e.id))
+                    .chain(
+                        elements
+                            .iter()
+                            .flat_map(|_| definition.included.iter().map(|c| c.id)),
+                    );
+                for id in ids {
                     let column = (self.schema.columns().iter())
-                        .find(|c| c.id == key.id)
+                        .find(|c| c.id == id)
                         .expect("a column of the index");
                     self.read.insert(column.name.clone());
                 }
+                self.multi_entry |= elements.is_some();
                 index.to_owned()
             }
             None => self.query.table.clone(),

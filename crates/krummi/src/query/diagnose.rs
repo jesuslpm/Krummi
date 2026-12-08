@@ -106,7 +106,7 @@ struct Estimator<'a, 't> {
     scalars: Vec<Arg>,
     slots: Vec<Slot>,
     lists: Vec<Option<Vec<Value<'static>>>>,
-    /// The comparison kinds of the table's columns.
+    /// The comparison kinds of the table's columns, then those of the plan's extractions.
     kinds: Vec<ColumnKind>,
     rows: f64,
     control: &'a Control,
@@ -141,7 +141,9 @@ pub(crate) fn estimate_plan<'t>(
         scalars,
         lists: vec![None; slots.len()],
         slots,
-        kinds: plan.columns.iter().map(|c| c.kind).collect(),
+        kinds: (plan.columns.iter().map(|c| c.kind))
+            .chain(plan.extractions.iter().map(|x| x.kind()))
+            .collect(),
         rows: table.row_count()? as f64,
         control,
         max_points: max_points(control.budgets.max_lookup_points),
@@ -349,11 +351,17 @@ impl Estimator<'_, '_> {
             }
         }
         let per_row = if index.is_some() { ENTRY } else { ROW };
+        let multi_entry = index.is_some_and(|i| self.schema.indexes()[i].is_multi_entry());
         let mut total = Estimate::new(0.0, Confidence::Exact, 0.0);
         for (interval, range) in found.iter().zip(&scan.ranges) {
             let unbounded = range.is_whole();
             let one = if self.rows == 0.0 || interval.keyed.is_none() {
                 IntervalEstimate::new(0.0, Confidence::Exact, LOOKUP)
+            } else if multi_entry {
+                // The entries of a multi-entry index, without their statistics (TJ15, TJ23): the rows of the table, as
+                // an upper bound.
+                let start = if unbounded { 0.0 } else { LOOKUP };
+                IntervalEstimate::new(self.rows, Confidence::UpperBound, start)
             } else if unbounded {
                 IntervalEstimate::new(self.rows, Confidence::Exact, 0.0)
             } else if self.values.is_some() {

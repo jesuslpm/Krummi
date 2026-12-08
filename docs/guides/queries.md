@@ -274,7 +274,8 @@ element has to meet the whole condition: `any` of `p = 'A' and c > 5` does not m
 another line 9. When there is **no array** (a null column, a path that finds nothing, or a value that is not an array),
 both are unknown, like any null extraction; `exists` on the path asks for those rows. `not` of a quantifier is its
 negation in three-valued logic, never rewritten as the other quantifier. The planner applies a quantifier as a residual
-filter, with an `upper_bound` estimate, and reads the elements in place, without copying them.
+filter, with an `upper_bound` estimate, and reads the elements in place, without copying them. An `any` over the array
+of a [multi-entry index](indexes.md#multi-entry-indexes) can also read that index (see [the planner](#the-planner)).
 
 In the normalized form the quantifiers go after the leaves of an `and` or an `or`: the `any` first and then the `all`,
 each with its `not` right behind, ordered by their array operand and then by their normalized `where`; `elem` operands
@@ -341,14 +342,17 @@ that is not JSON with `type_mismatch`. The `nodes` and `depth` budgets count eac
 ### Versions
 
 Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix`, `like`, an
-extraction or a quantifier is `query/1.1` (a plan with them, a `prefix` or `like_prefix` interval or a `key_union` of
-one input `plan/1.1`, an explanation `explain/1.1`, and an execution of either `execution/1.2`), and a query
+extraction or a quantifier is `query/1.1` (a plan with them, a `prefix` or `like_prefix` interval, a `key_union` of
+one input or an `index_scan` of a multi-entry index `plan/1.1`, an explanation `explain/1.1`, and an execution of
+either `execution/1.2`), and a query
 without them stays `query/1`, byte for byte. A document that says an earlier version and uses them fails as a reader
 of that version would: a `query/1` or `plan/1` with `prefix`, `like`, `exists`, `any` or `all` fails with `unknown_op`, with
 `path`, `read` or `elem` (or, in a `plan/1` interval, `prefix` or `like_prefix`) with `unknown_member`, with an object in
 `columns` with `wrong_kind`, with a `json` parameter with `invalid_type` and with a `key_union` of one input with
-`invalid_arity`; and an `execution/1` or `execution/1.1` whose statement is `query/1.1` or `plan/1.1` fails with
-`unsupported_version` at `/statement/krummi`.
+`invalid_arity`; a `plan/1` that reads a multi-entry index, which only the catalog tells, fails when it is prepared or
+validated with `unsupported_version` at `/krummi` (`expected` `plan/1.1`); and an `execution/1` or `execution/1.1`
+whose statement is `query/1.1` or `plan/1.1` fails with `unsupported_version` at `/statement/krummi`. `rewrite` has no
+catalog: it writes a plan whose only `plan/1.1` construct is a multi-entry index as `plan/1`.
 
 A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
 `string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`), `json` from `query/1.1`, or a list of one
@@ -393,7 +397,7 @@ and exactly those indexes. Identities are 16 lowercase hexadecimal digits, as in
 | Operator | Members | Gives |
 |---|---|---|
 | `table_scan` | `table`, `ranges`, `dir`, `cols` | Its `cols`, reading the table by its primary key. |
-| `index_scan` | `index`, `ranges`, `dir`, `cols` | Its `cols`, from the index key, its included columns and the primary key. |
+| `index_scan` | `index`, `ranges`, `dir`, `cols` | Its `cols`, from the index key, its included columns and the primary key; of a multi-entry index, a row for each of its entries. |
 | `key_lookup` | `table`, `cols`, `input` | Its `cols`, the row of each primary key its input gives. |
 | `filter`, `sort`, `limit` | as in a query, and `input` | The columns of their input. |
 | `project` | `columns`, `input` | Its `columns`. |
@@ -417,6 +421,15 @@ parameter; another column or parameter fails with `type_mismatch` at the member.
 `"forward"` or `"backward"`. `cols` may be empty in a scan, not in a lookup. Each operator resolves the names it uses
 among the columns its input gives; the input of `key_lookup` and `top_k`, and each input of `key_union` and
 `key_intersect`, must give the whole primary key, read from the table.
+
+In `plan/1.1` an `index_scan` can read a [multi-entry index](indexes.md#multi-entry-indexes). Its key is its ordinary
+columns, then the properties of its elements, each of the type of its `read`, then the primary key: `eq` and the
+bounds take parameters of those types, and a `ci` property compares by its folded form. Its `cols` can only name its
+ordinary columns, its included columns and those of the primary key (another is `unavailable_column`), never a
+property, and it gives a row for each entry in its intervals, so a row of the table comes once for each of its
+entries; a `key_union` of that one scan gives each row once. Its `refs` have its ordinary columns, its JSON column and
+its included columns. The plan still needs a `filter` with the condition to be exact: Krummi does not check it. The
+explanation estimates its intervals at the table's rows, `upper_bound`, until its entries have statistics.
 
 Validating a plan checks its `refs` against the catalog, as a `bind`: a table, column or index that no longer has its
 identity, or a schema change, fails with different schema at the pinned value, with `expected` the pinned identity and
@@ -831,7 +844,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The planner chooses by cost, with the estimates of the statistics, between reading by the primary key, by an index
 (also by its entries alone, when they hold every column the query needs), the union of the paths of an `or`, the
 intersection of two indexes, or the whole table; it avoids the sort when a path already gives the order asked for. An
-equality on the whole primary key always reads by it. Every path gives the same result, as the query's semantics fix
+equality on the whole primary key always reads by it. For an `any` of the top-level `and` over the array of a
+[multi-entry index](indexes.md#multi-entry-indexes) (the same column and path; an `any` without `path` and an index
+without one are the same), whose `where`, or one branch of its `and`, bounds the index's first property by its order
+(`eq`, `in`, `is_null`, the order comparisons, `prefix` or a `like` with a literal part, with the same `read` and
+collation), and whose other leaves fix the index's ordinary columns, it considers reading the entries, each row once,
+and checks the whole condition again: the result is the full scan's. `all`, `not any` and an `any` that does not bound
+the first property do not read it. The rows examined count each entry read with its row. Until its entries have
+statistics, such a path costs as if it read every row, so the planner takes it only when its values leave it
+nothing to read. Every path gives the same result, as the query's semantics fix
 it. A table without statistics is sampled the first time an execution needs an estimate, and that execution waits for
 the sample.
 

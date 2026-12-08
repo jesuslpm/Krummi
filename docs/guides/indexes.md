@@ -641,7 +641,8 @@ usage counters count only the entries written or removed.
 Describe gives the elements in `SchemaIndex::elements`, a `SchemaElements` with the JSON column's `id` and `name`, the
 `path` and the `keys`; `SchemaIndex::is_multi_entry()` says whether an index has them. The tables API does not traverse
 a multi-entry index: `index_rows` and `index_entries` on one fail with `Error::InvalidSchema`,
-`SchemaRule::MultiEntryIndex`. Analyze keeps no statistics of its entries.
+`SchemaRule::MultiEntryIndex`. The queries read it: a `plan/1.1` through an `index_scan`, and the planner for an `any`
+over its array (see [queries](queries.md#the-planner)). Analyze keeps no statistics of its entries.
 
 ```rust
 use krummi::table::json::{Json, JsonRead, JsonStep};

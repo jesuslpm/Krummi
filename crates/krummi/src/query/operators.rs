@@ -17,6 +17,9 @@ pub struct Plan {
     pub params: Vec<Param>,
     /// The root operator.
     pub root: Operator,
+    /// Whether it reads a multi-entry index (TJ14 of the text and JSON conditions PRD), which Krummi learns when it
+    /// prepares it, or writes it from a query's path, and which makes it a `plan/1.1`: false as a reader reads it.
+    pub multi_entry: bool,
 }
 
 /// An entry of `refs` (PE2): a table with its identity, its schema state and version, and the identities of the

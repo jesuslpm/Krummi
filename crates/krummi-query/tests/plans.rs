@@ -1387,10 +1387,10 @@ fn rewriting_an_execution_with_a_malformed_version_fails_as_an_execution() {
     }
 }
 
-/// A plan cannot read a multi-entry index (TJ16) until the plans read one (TJ14): its `index_scan` fails with
-/// `invalid_refs`, as one of an index the table does not have.
+/// A `plan/1` cannot read a multi-entry index (TJ14): its `index_scan` fails with `unsupported_version` at `/krummi`,
+/// which only the catalog tells, once its `refs` have the index's ordinary columns, its JSON column and the primary key.
 #[test]
-fn a_plan_does_not_read_a_multi_entry_index_yet() {
+fn a_plan_1_does_not_read_a_multi_entry_index() {
     use krummi::table::json::{JsonRead, JsonStep};
     use krummi::{ElementKey, IndexElements};
     let store = plans_fixture();
@@ -1408,7 +1408,7 @@ fn a_plan_does_not_read_a_multi_entry_index_yet() {
     write.commit().unwrap();
     let doc = plan_doc(
         &store,
-        &["id"],
+        &["country", "doc", "id"],
         &["mx"],
         "[]",
         r#"{"op":"index_scan","index":"mx","ranges":[{}],"dir":"forward","cols":["id"]}"#,
@@ -1418,10 +1418,10 @@ fn a_plan_does_not_read_a_multi_entry_index_yet() {
         (class, code, path.as_deref(), expected, found),
         (
             ErrorKind::InvalidDocument,
-            Some(C::InvalidRefs),
-            Some("/root/index"),
-            t("an index of the table"),
-            t("mx"),
+            Some(C::UnsupportedVersion),
+            Some("/krummi"),
+            t("plan/1.1"),
+            t("plan/1"),
         )
     );
 }

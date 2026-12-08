@@ -98,14 +98,7 @@ fn only_kinds(node: &Node, kinds: &[Kind]) -> Result<()> {
         return Ok(());
     }
     let expected: Vec<String> = kinds.iter().map(|k| version::expected(*k)).collect();
-    let found = match &node.value {
-        Json::Object(members) => members.iter().find_map(|(n, v)| match &v.value {
-            Json::String(t) if n == "krummi" => Some(t.as_str()),
-            _ => None,
-        }),
-        _ => None,
-    }
-    .unwrap_or(named);
+    let found = krummi_member(node).unwrap_or(named);
     Err(QueryError::document(
         DocumentCode::UnsupportedVersion,
         "/krummi",
@@ -114,6 +107,46 @@ fn only_kinds(node: &Node, kinds: &[Kind]) -> Result<()> {
         format!("this call does not take {found} documents"),
     )
     .into())
+}
+
+/// The text of the `krummi` member of the document `node`, when it has one.
+fn krummi_member(node: &Node) -> Option<&str> {
+    let Json::Object(members) = &node.value else {
+        return None;
+    };
+    members.iter().find_map(|(n, v)| match &v.value {
+        Json::String(t) if n == "krummi" => Some(t.as_str()),
+        _ => None,
+    })
+}
+
+/// Prepares `plan`, read from the document `node`, with `prefix` before the paths of its errors (PE1, PE22): a plan that
+/// reads a multi-entry index, which only the catalog tells, fails with `unsupported_version` at its `krummi` when its
+/// version does not have them, as a reader of that version would (TJ14, TJ19).
+fn prepare_plan(
+    tx: &dyn QueryTx,
+    plan: Plan,
+    node: &Node,
+    prefix: &str,
+    limits: &PrepareLimits,
+) -> Result<Statement> {
+    const CONSTRUCT: &str = "multi-entry index";
+    let statement = Statement::prepare_plan(tx, plan, prefix, limits)?;
+    let found = krummi_member(node).unwrap_or_default();
+    let admitted =
+        version::check(found, Kind::Plan).is_ok_and(|v| version::has(Kind::Plan, v, CONSTRUCT));
+    if statement.plan().is_some_and(|p| p.multi_entry) && !admitted {
+        let expected = version::written(Kind::Plan, version::added(CONSTRUCT));
+        return Err(QueryError::document(
+            DocumentCode::UnsupportedVersion,
+            format!("{prefix}/krummi"),
+            Some(Detail::text(expected.as_str())),
+            Some(Detail::text(found)),
+            format!("a {found} document does not read multi-entry indexes, which {expected} added"),
+        )
+        .into());
+    }
+    Ok(statement)
 }
 
 /// Prepares the `query/1` or `plan/1` document `document` in `tx` with the store's budgets (CU13, CU19, CU21, PE1): it
@@ -133,7 +166,7 @@ pub fn prepare_with(
     let node = read::parse(document.as_ref(), &budgets)?;
     only_kinds(&node, &[Kind::Query, Kind::Plan])?;
     if kind_named(&node) == Some("plan") {
-        return Statement::prepare_plan(tx, read_plan(&node, &budgets)?, "", limits);
+        return prepare_plan(tx, read_plan(&node, &budgets)?, &node, "", limits);
     }
     let query = read_query(&node, &budgets)?;
     Statement::prepare(tx, query, "", limits)
@@ -317,11 +350,20 @@ pub(crate) fn prepare_execution(
     options: &ExecuteOptions,
 ) -> Result<Prepared> {
     let budgets = budgets(tx, &PrepareLimits::default())?;
-    let doc = read_execution(&read::parse(document, &budgets)?, &budgets)?;
+    let node = read::parse(document, &budgets)?;
+    let doc = read_execution(&node, &budgets)?;
     let limits = PrepareLimits::default();
     let statement = match doc.statement {
         StatementDoc::Query(query) => Statement::prepare(tx, query, STATEMENT, &limits)?,
-        StatementDoc::Plan(plan) => Statement::prepare_plan(tx, plan, STATEMENT, &limits)?,
+        StatementDoc::Plan(plan) => {
+            let Json::Object(members) = &node.value else {
+                unreachable!("an execution document is an object");
+            };
+            let (_, statement) = (members.iter())
+                .find(|(n, _)| n == "statement")
+                .expect("an execution document has its statement");
+            prepare_plan(tx, plan, statement, STATEMENT, &limits)?
+        }
     };
     let mut args = statement.args();
     for (at, node) in doc.args.iter().enumerate() {
@@ -532,8 +574,9 @@ pub fn validate(tx: &dyn QueryTx, document: impl AsRef<[u8]>) -> Result<String> 
     only_kinds(&node, &[Kind::Query, Kind::Plan])?;
     if kind_named(&node) == Some("plan") {
         let plan = read_plan(&node, &budgets)?;
-        krummi::query::validate_plan(tx, &plan, "")?;
-        return Ok(write::plan(&plan));
+        let limits = PrepareLimits::default();
+        let statement = prepare_plan(tx, plan, &node, "", &limits)?;
+        return Ok(write::plan(statement.plan().expect("a plan statement")));
     }
     let query = read_query(&node, &budgets)?;
     let statement = Statement::prepare(tx, query, "", &PrepareLimits::default())?;

@@ -305,7 +305,8 @@ impl Statement {
         }
     }
 
-    /// The plan it was prepared from, as given; `None` for a query.
+    /// The plan it was prepared from, as given but for [`Plan::multi_entry`], which preparing it learns; `None` for a
+    /// query.
     pub fn plan(&self) -> Option<&Plan> {
         match &self.kind {
             Kind::Query { .. } => None,

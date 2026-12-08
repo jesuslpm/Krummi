@@ -34,7 +34,7 @@ use super::compare::{ColumnKind, compare, integer};
 use super::exec::{Arg, Columns, Control, RawRow};
 use super::keyset::{Combine, GIVEN, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::metrics::measured_input;
-use super::model::{AggregateFn, CmpOp, ParamType, ScalarType};
+use super::model::{AggregateFn, CmpOp, ParamType, Quantifier, ScalarType};
 use super::sort::SpillPlace;
 use super::text::literal_prefix;
 
@@ -125,6 +125,9 @@ pub(crate) struct Keyed {
     pub(crate) covering: Option<Vec<usize>>,
     /// Whether the path is a unique index's: two of its entries without nulls never have the same key (N7).
     unique: bool,
+    /// Whether the path is a multi-entry index's (TJ14, TJ17 of the text and JSON conditions PRD): its key goes on with
+    /// the properties of its elements, at positions past the table's columns, and it gives a row for each of its entries.
+    pub(crate) multi_entry: bool,
     /// The leaves of the top-level conjunction that the path's prefix and bounds express.
     pub(crate) consumed: Vec<usize>,
 }
@@ -132,12 +135,14 @@ pub(crate) struct Keyed {
 impl Keyed {
     /// A keyed path as a plan's interval gives it (PE6 of the plans and explain PRD), not as the planner derives it
     /// from a predicate: `index` with its position and name, or `None` for the primary key; `key` its key columns
-    /// ([`key_columns`]); `prefix` and the bounds what the interval fixes and bounds on them; `consumed` the leaves of
-    /// the predicate's top-level conjunction that they express.
+    /// ([`key_columns`], then a multi-entry index's [`property_columns`] when `multi_entry`); `prefix` and the bounds
+    /// what the interval fixes and bounds on them; `consumed` the leaves of the predicate's top-level conjunction that
+    /// they express.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         index: Option<(usize, &str)>,
         unique: bool,
+        multi_entry: bool,
         key: Vec<(usize, KeyColumn)>,
         prefix: Vec<Point>,
         lower: Vec<(usize, bool)>,
@@ -158,6 +163,7 @@ impl Keyed {
             reverse,
             covering,
             unique,
+            multi_entry,
             consumed,
         }
     }
@@ -514,6 +520,23 @@ pub(crate) fn key_columns(
     }
 }
 
+/// The key columns of the properties of the elements of the index at `index`, after its ordinary columns, with the
+/// positions `at` of their values in the rows, past the table's columns; none for an index that is not multi-entry
+/// (TJ14 of the text and JSON conditions PRD).
+pub(crate) fn property_columns(
+    schema: &TableSchema,
+    index: usize,
+    at: &[usize],
+) -> Vec<(usize, KeyColumn)> {
+    let properties = schema.indexes()[index]
+        .elements
+        .iter()
+        .flat_map(|e| &e.keys);
+    (at.iter().zip(properties))
+        .map(|(&at, key)| (at, KeyColumn::property(key)))
+        .collect()
+}
+
 /// The schema positions of the columns that the query reads: its predicate's, its sort keys', and those of its result
 /// or its aggregates.
 fn needed(bound: &BoundQuery) -> HashSet<usize> {
@@ -594,9 +617,24 @@ fn entry_positions(order: &[usize], columns: usize) -> Vec<usize> {
 }
 
 /// The entry position of each position of `columns`, the table's, in an entry of the index at `index`; `usize::MAX`
-/// for a column the entry does not hold: how a scan of its entries reads them ([`Columns::Entry`]).
-pub(crate) fn entry_map(columns: &[BoundColumn], schema: &TableSchema, index: usize) -> Vec<usize> {
-    entry_positions(&entry_order(columns, schema, index), columns.len())
+/// for a column the entry does not hold: how a scan of its entries reads them ([`Columns::Entry`]). The values of the
+/// properties of a multi-entry index's elements, which its entries hold past their columns, are at the positions
+/// `properties` of the rows, in key order (TJ14).
+pub(crate) fn entry_map(
+    columns: &[BoundColumn],
+    schema: &TableSchema,
+    index: usize,
+    properties: &[usize],
+) -> Vec<usize> {
+    let order = entry_order(columns, schema, index);
+    let mut map = entry_positions(&order, columns.len());
+    for (j, &at) in properties.iter().enumerate() {
+        if map.len() <= at {
+            map.resize(at + 1, usize::MAX);
+        }
+        map[at] = order.len() + j;
+    }
+    map
 }
 
 /// What a union or an intersection keeps of a row when it spills: the primary key and the columns the query reads.
@@ -631,7 +669,21 @@ fn keyed(
     schema: &TableSchema,
     index: Option<usize>,
 ) -> Keyed {
-    let key = key_columns(&bound.columns, schema, index);
+    keyed_over(
+        leaves,
+        key_columns(&bound.columns, schema, index),
+        schema,
+        index,
+    )
+}
+
+/// [`keyed`] over `key`, the key columns of the path with their positions in the rows.
+fn keyed_over(
+    leaves: &[&Pred],
+    key: Vec<(usize, KeyColumn)>,
+    schema: &TableSchema,
+    index: Option<usize>,
+) -> Keyed {
     let mut prefix = Vec::new();
     let mut consumed = Vec::new();
     let (mut lower, mut upper) = (Vec::new(), Vec::new());
@@ -681,6 +733,7 @@ fn keyed(
         index,
         index_name: index.map(|i| schema.indexes()[i].name.as_str().into()),
         unique: index.is_some_and(|i| schema.indexes()[i].unique),
+        multi_entry: index.is_some_and(|i| schema.indexes()[i].is_multi_entry()),
         key,
         prefix,
         lower,
@@ -786,12 +839,77 @@ fn fixed_columns(leaves: &[&Pred]) -> HashSet<usize> {
         .collect()
 }
 
-/// The positions of the indexes of `schema` that are not multi-entry ones, whose entries are not one per row (TJ16):
-/// the planner does not use those yet.
+/// The positions of the indexes of `schema` that are not multi-entry ones, whose entries are not one per row (TJ16): a
+/// keyed path reads only those, and [`multi_entry_paths`] the others.
 fn ordinary_indexes(schema: &TableSchema) -> impl Iterator<Item = Option<usize>> + '_ {
     (schema.indexes().iter().enumerate())
         .filter(|(_, index)| !index.is_multi_entry())
         .map(|(i, _)| Some(i))
+}
+
+/// The paths through the multi-entry indexes of `schema` for each `any` of the top-level conjunction `leaves` over the
+/// array of an index (TJ17 of the text and JSON conditions PRD): the same column at the same path, the column itself for
+/// an index without a path. Its key is the index's ordinary columns, which the other leaves fix, then the properties of
+/// its elements that the elements of the condition read with the same `read`, up to the first one it does not read; its
+/// leaves, the other leaves and those of the condition's conjunction. A path that does not bound the first property is
+/// none. It gives a row for each of its entries, possibly without an element that makes the condition true: a union
+/// reads each row once and the filter checks it again.
+fn multi_entry_paths(leaves: &[&Pred], bound: &BoundQuery, schema: &TableSchema) -> Vec<Keyed> {
+    let width = bound.columns.len();
+    let mut out = Vec::new();
+    for (i, index) in schema.indexes().iter().enumerate() {
+        let Some(elements) = &index.elements else {
+            continue;
+        };
+        let Some(json) = bound.columns.iter().position(|c| c.id == elements.id) else {
+            continue;
+        };
+        // The array as a quantifier reads it: the column, or its extraction at the path as JSON.
+        let array = if elements.path.is_empty() {
+            Some(json)
+        } else {
+            (bound.extractions.iter())
+                .position(|x| {
+                    !x.elem && x.col == json && x.read.is_none() && *x.path == *elements.path
+                })
+                .map(|x| width + x)
+        };
+        for (q, leaf) in leaves.iter().enumerate() {
+            let Pred::Quantified {
+                quantifier: Quantifier::Any,
+                array: of,
+                condition,
+            } = leaf
+            else {
+                continue;
+            };
+            if Some(*of) != array {
+                continue;
+            }
+            let mut all: Vec<&Pred> = (leaves.iter().enumerate())
+                .filter(|(j, _)| *j != q)
+                .map(|(_, leaf)| *leaf)
+                .collect();
+            all.extend(conjunction(Some(condition)));
+            let mut key = key_columns(&bound.columns, schema, Some(i));
+            let ordinary = key.len();
+            for property in &elements.keys {
+                let read = (bound.extractions.iter()).position(|x| {
+                    x.elem && *x.path == *property.elem && x.read == Some(property.read)
+                });
+                let Some(x) = read else { break };
+                key.push((width + x, KeyColumn::property(property)));
+            }
+            let k = keyed_over(&all, key, schema, Some(i));
+            let bounded = !k.lower.is_empty() || !k.upper.is_empty() || k.text.is_some();
+            if k.prefix.len() > ordinary
+                || (k.prefix.len() == ordinary && k.key.len() > ordinary && bounded)
+            {
+                out.push(k);
+            }
+        }
+    }
+    out
 }
 
 /// The candidates of `bound` over `schema`.
@@ -877,6 +995,13 @@ pub(crate) fn candidates(bound: &BoundQuery, schema: &TableSchema) -> Candidates
                 });
             }
         }
+    }
+    // An `any` over the array of a multi-entry index: the union of its one path, which gives each row once.
+    for k in multi_entry_paths(&leaves, bound, schema) {
+        list.push(Candidate {
+            access: Access::Union(vec![k]),
+            ordered: !sorted,
+        });
     }
     let descriptions = list.iter().map(|c| c.access.describe(schema)).collect();
     let first_keyed = list
@@ -1447,8 +1572,9 @@ pub(crate) fn estimate_rows(
     rows: f64,
     planning: &mut Planning<'_>,
 ) -> Result<f64> {
-    if rows == 0.0 {
-        return Ok(0.0);
+    // The entries of a multi-entry index have no statistics yet: at most every row.
+    if rows == 0.0 || k.multi_entry {
+        return Ok(rows);
     }
     let mut fraction = 1.0;
     let used = ranges.prefixes.first().map_or(0, Vec::len);

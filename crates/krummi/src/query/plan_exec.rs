@@ -532,6 +532,10 @@ impl PlanStatement {
         let table = open_plan_table(tx, single_ref(&plan, prefix)?, prefix)?;
         let compiled = CompiledPlan::new(&plan, &*table.schema()?, prefix)?;
         drop(table);
+        let plan = Plan {
+            multi_entry: compiled.bound.multi_entry,
+            ..plan
+        };
         Ok(PlanStatement {
             checks: value_checks(&plan, prefix),
             plan: Arc::new(plan),

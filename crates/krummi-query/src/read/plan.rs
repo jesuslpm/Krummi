@@ -348,6 +348,7 @@ impl Reader<'_> {
             refs: table_refs?,
             params,
             root,
+            multi_entry: false,
         })
     }
 

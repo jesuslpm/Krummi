@@ -30,6 +30,7 @@ use super::model::{AggregateFn, ColumnRef, Operand, Param, ParamRef, ParamType, 
 use super::normalize::normalize;
 use super::operators::{EqValue, Op, Operator, Plan, Range, RangeBound, Scan, ScanDir, TableRef};
 use super::plan::TextBound;
+use crate::table::json::path_text;
 
 /// A plan bound to the catalog a transaction sees: what its executions and its explanations read.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,8 +53,11 @@ pub(crate) struct BoundPlan {
     pub result: Arc<[ResultColumn]>,
     /// Its extractions (TJ6), each of a JSON column by its position in the rows. An operator reads extraction `i` at
     /// the position `n + i` of its input's columns, where `n` is how many its input gives, and its rows hold it at the
-    /// position `columns.len() + i`, past the table's columns ([`extract`](super::extract)).
+    /// position `columns.len() + i`, past the table's columns ([`extract`](super::extract)). The properties of the
+    /// elements of a multi-entry index that a scan reads are among them ([`Extraction::property`]).
     pub extractions: Arc<[Extraction]>,
+    /// Whether it reads a multi-entry index (TJ14 of the text and JSON conditions PRD).
+    pub multi_entry: bool,
 }
 
 impl BoundPlan {
@@ -87,8 +91,9 @@ pub(crate) struct OutColumn {
     pub table: Option<usize>,
 }
 
-/// A column of the key a scan reads, in the order of its entries (N5): its position in the table's schema, its
-/// direction and the place of its nulls.
+/// A column of the key a scan reads, in the order of its entries (N5): its position in the table's schema, or past the
+/// table's columns that of a property of a multi-entry index's elements (TJ14), its direction and the place of its
+/// nulls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyColumn {
     pub column: usize,
@@ -370,6 +375,7 @@ pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Resu
         key,
         lists: 0,
         extractions: Vec::new(),
+        properties: Vec::new(),
         read: BTreeSet::new(),
         binding: First::default(),
         types: First::default(),
@@ -382,6 +388,7 @@ pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Resu
         key,
         lists,
         extractions,
+        properties,
         binding,
         types,
         invariants,
@@ -405,6 +412,7 @@ pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Resu
         root,
         result,
         extractions: extractions.into(),
+        multi_entry: !properties.is_empty(),
     })
 }
 
@@ -418,8 +426,10 @@ struct Binder<'a> {
     key: Vec<usize>,
     lists: usize,
     extractions: Vec<Extraction>,
+    /// The positions of the properties of the multi-entry indexes its scans read, with the names their errors give them.
+    properties: Vec<(usize, String)>,
     /// The columns `refs` must have (PE2): those its scans and lookups read, the primary key's and those of the keys of
-    /// the indexes it uses.
+    /// the indexes it uses, and those of a multi-entry index, its JSON column and its included columns (TJ14).
     read: BTreeSet<String>,
     binding: First,
     types: First,
@@ -646,12 +656,26 @@ impl Binder<'_> {
         out
     }
 
+    /// The name and the type of the key column at `column` of a scan: a table's column or a property of a multi-entry
+    /// index's elements, named by its JSON column and its path from the element.
+    fn key_column(&self, column: usize) -> (String, ColumnType) {
+        match self.columns.get(column) {
+            Some(c) => (c.name.clone(), c.kind.ty),
+            None => {
+                let (_, name) = (self.properties.iter())
+                    .find(|(at, _)| *at == column)
+                    .expect("a property of the scan");
+                let x = &self.extractions[column - self.columns.len()];
+                (name.clone(), x.kind().ty)
+            }
+        }
+    }
+
     /// The parameter `r` of an interval on the key column `column`: a value of its type or, in `eq` when `list`
     /// allows it, a list of them (PE6, CU5).
     fn range_param(&mut self, r: &ParamRef, column: usize, list: bool) {
         let ty = self.param(r);
-        let c = &self.columns[column];
-        let (name, cty) = (c.name.clone(), c.kind.ty);
+        let (name, cty) = self.key_column(column);
         let ok = match ty {
             ParamType::Scalar(s) => matches(s, &cty),
             ParamType::List(s) => list && matches(s, &cty),
@@ -673,11 +697,9 @@ impl Binder<'_> {
 
     /// The `prefix` (or, when `like`, `like_prefix`) `r` of an interval on the column `column` (TJ14, TJ18).
     fn text_param(&mut self, r: &ParamRef, column: usize, like: bool) {
-        let c = &self.columns[column];
+        let (name, cty) = self.key_column(column);
         let op = if like { "like_prefix" } else { "prefix" };
-        if let Some((expected, found, message)) =
-            text_types(op, like, &c.name, &c.kind.ty, self.param(r))
-        {
+        if let Some((expected, found, message)) = text_types(op, like, &name, &cty, self.param(r)) {
             self.mismatch(&r.at, expected, found, message);
         }
     }
@@ -834,24 +856,17 @@ impl Binder<'_> {
 
     fn index_scan(&mut self, scan: &Scan) -> (BoundNode, Vec<OutColumn>) {
         let name = &scan.source.name;
-        // A multi-entry index, whose entries are not one per row (TJ16), is not read by a plan yet.
-        let multi_entry = self.schema.index(name).is_some_and(|i| i.is_multi_entry());
-        let Some(index) = self.schema.index(name).filter(|_| !multi_entry) else {
+        let Some(index) = self.schema.index(name) else {
             // Only a hand-built plan reaches here: a document names an index of its `refs`, whose identity matched.
             let prefix = self.prefix;
             self.binding.note(scan.source.at.order, || {
-                let message = if multi_entry {
-                    format!("the index {name} is a multi-entry index, which a plan does not read")
-                } else {
-                    format!("the table has no index {name}")
-                };
                 invalid(
                     DocumentCode::InvalidRefs,
                     &scan.source.at,
                     prefix,
                     "an index of the table",
                     name.as_str(),
-                    message,
+                    format!("the table has no index {name}"),
                 )
             });
             let (scan, output) = self.scan(scan, Vec::new(), None);
@@ -881,6 +896,27 @@ impl Binder<'_> {
         gives.extend(index.included.iter().map(|c| by_id(c.id)));
         for k in &key {
             self.read.insert(self.columns[k.column].name.clone());
+        }
+        // A multi-entry index (TJ14): the properties of its elements follow its ordinary columns in its key, each read
+        // at a position past the table's columns; its JSON column and its included columns are in `refs`.
+        if let Some(elements) = &index.elements {
+            let json = self.columns[by_id(elements.id)].name.clone();
+            for property in &elements.keys {
+                let at = self.columns.len() + self.extractions.len();
+                let path = path_text(&property.elem);
+                self.properties.push((at, format!("{json} elem {path}")));
+                self.extractions
+                    .push(Extraction::property(&property.elem, property.read));
+                key.push(KeyColumn {
+                    column: at,
+                    desc: property.direction == Direction::Descending,
+                    nulls: property.nulls,
+                });
+            }
+            self.read.insert(json);
+            for c in &index.included {
+                self.read.insert(self.columns[by_id(c.id)].name.clone());
+            }
         }
         key.extend(self.key.iter().map(|&column| KeyColumn {
             column,
