@@ -1289,7 +1289,7 @@ impl Reader<'_> {
         depth: u64,
         refs: &mut Refs,
     ) -> Option<Expr> {
-        let col = match (self.in_where, o.get("col")) {
+        let array = match (self.in_where, o.get("col")) {
             (true, Some(c)) => {
                 self.misplaced(c.order, &o.at("col"), "elem", "col");
                 None
@@ -1302,7 +1302,7 @@ impl Reader<'_> {
         self.in_where = outer;
         Some(Expr::Quantified {
             quantifier,
-            array: col?,
+            array: array?,
             condition: Box::new(condition?),
             at,
         })

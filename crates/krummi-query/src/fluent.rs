@@ -713,9 +713,9 @@ impl QueryBuilder {
                     arg: Box::new(expr(arg, constants, param)),
                     at,
                 },
-                Condition::Quantified(quantifier, col, condition) => model::Expr::Quantified {
+                Condition::Quantified(quantifier, array, condition) => model::Expr::Quantified {
                     quantifier: *quantifier,
-                    array: col.operand(),
+                    array: array.operand(),
                     condition: Box::new(expr(condition, constants, param)),
                     at,
                 },
