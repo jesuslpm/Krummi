@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use krummi_pager::{Detail, ErrorKind, QueryError};
 
+use crate::table::json::JsonValue;
 use crate::table::projection::{ReadAs, RowColumns, from_value};
 use crate::table::value::{ColumnType, Decimal, Value};
 use crate::table::{IndexEntry, TableRow};
@@ -24,7 +25,7 @@ use super::exact::{DecimalSum, ExactSum};
 use super::extract::{Extraction, exists};
 use super::limits::{CancelToken, ExecutionBudgets, exceeded, names};
 use super::metrics::Meter;
-use super::model::{AggregateFn, CmpOp, TextOp};
+use super::model::{AggregateFn, CmpOp, Quantifier, TextOp};
 use super::text;
 
 /// The value of a parameter in an execution: a scalar, or the list of an `in` (`None` when the list is null), sorted
@@ -453,6 +454,26 @@ impl Columns {
         }
     }
 
+    /// The value at `at` in the `where` of a quantifier whose element is `element`: an element operand's from the
+    /// element (TJ11), without a copy; any other as [`value`](Self::value) gives it.
+    #[inline]
+    pub(crate) fn value_in<'r>(
+        &self,
+        row: &'r RawRow<'_>,
+        at: usize,
+        element: Option<JsonValue<'r>>,
+    ) -> Value<'r> {
+        if let Columns::Extended(extended) = self
+            && !matches!(row, RawRow::Aggregate(_))
+            && let Some(x) =
+                (at.checked_sub(extended.width)).and_then(|i| extended.extractions.get(i))
+            && x.elem
+        {
+            return x.of_element(element);
+        }
+        self.value(row, at)
+    }
+
     /// How these columns read the table's columns, without the extractions.
     pub(crate) fn unextended(&self) -> &Columns {
         match self {
@@ -474,16 +495,23 @@ impl Predicate<'_> {
     /// Whether the predicate is true for `row`; unknown is not true.
     #[inline]
     pub(crate) fn passes(&self, columns: &Columns, row: &RawRow<'_>) -> bool {
-        self.eval(self.pred, columns, row) == Some(true)
+        self.eval(self.pred, columns, row, None) == Some(true)
     }
 
-    fn eval(&self, pred: &Pred, columns: &Columns, row: &RawRow<'_>) -> Option<bool> {
+    /// The value of `pred` for `row`, inside the quantifier whose element is `element`, if any.
+    fn eval<'r>(
+        &self,
+        pred: &Pred,
+        columns: &Columns,
+        row: &'r RawRow<'_>,
+        element: Option<JsonValue<'r>>,
+    ) -> Option<bool> {
         match pred {
             Pred::Cmp { op, col, param } => {
                 let Arg::Scalar(p) = &self.args[*param] else {
                     unreachable!("a scalar parameter")
                 };
-                let v = columns.value(row, *col);
+                let v = columns.value_in(row, *col, element);
                 let ord = compare(&self.kinds[*col], &v, p)?;
                 Some(match op {
                     CmpOp::Eq => ord == Ordering::Equal,
@@ -500,7 +528,7 @@ impl Predicate<'_> {
                 if list.is_empty() {
                     return Some(false);
                 }
-                let v = columns.value(row, *col);
+                let v = columns.value_in(row, *col, element);
                 if v == Value::Null {
                     return None;
                 }
@@ -514,20 +542,47 @@ impl Predicate<'_> {
                 let Arg::Scalar(p) = &self.args[*param] else {
                     unreachable!("a scalar parameter")
                 };
-                let v = columns.value(row, *col);
+                let v = columns.value_in(row, *col, element);
                 let collation = self.kinds[*col].collation;
                 match op {
                     TextOp::Prefix => text::prefix(collation, &v, p),
                     TextOp::Like => text::like(collation, &v, p),
                 }
             }
-            Pred::IsNull { col } => Some(columns.value(row, *col) == Value::Null),
-            Pred::Exists { col, path } => Some(exists(columns.value(row, *col), path)),
-            Pred::Not(arg) => self.eval(arg, columns, row).map(|b| !b),
+            Pred::IsNull { col } => Some(columns.value_in(row, *col, element) == Value::Null),
+            Pred::Exists { col, path } => Some(exists(columns.value_in(row, *col, element), path)),
+            Pred::Quantified {
+                quantifier,
+                array,
+                condition,
+            } => {
+                // No array is unknown: a null column, a path that is not there or a value of another class (TJ11).
+                let value = columns.value_in(row, *array, element);
+                let Value::Json(json) = &value else {
+                    return None;
+                };
+                let elements = json.document()?.elements()?;
+                // `any` is true at the first element that makes `where` true, `all` false at the first that makes it
+                // false; an unknown one only makes `all` unknown.
+                let decisive = *quantifier == Quantifier::Any;
+                let mut unknown = false;
+                for e in elements {
+                    match self.eval(condition, columns, row, Some(e)) {
+                        Some(b) if b == decisive => return Some(decisive),
+                        Some(_) => {}
+                        None => unknown = true,
+                    }
+                }
+                match quantifier {
+                    Quantifier::Any => Some(false),
+                    Quantifier::All => (!unknown).then_some(true),
+                }
+            }
+            Pred::Not(arg) => self.eval(arg, columns, row, element).map(|b| !b),
             Pred::And(args) => {
                 let mut unknown = false;
                 for arg in args {
-                    match self.eval(arg, columns, row) {
+                    match self.eval(arg, columns, row, element) {
                         Some(false) => return Some(false),
                         None => unknown = true,
                         Some(true) => {}
@@ -538,7 +593,7 @@ impl Predicate<'_> {
             Pred::Or(args) => {
                 let mut unknown = false;
                 for arg in args {
-                    match self.eval(arg, columns, row) {
+                    match self.eval(arg, columns, row, element) {
                         Some(true) => return Some(true),
                         None => unknown = true,
                         Some(false) => {}

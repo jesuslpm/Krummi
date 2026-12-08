@@ -534,6 +534,13 @@ A query reads the value at a **path** of a document and can read it as a Krummi 
 nothing, the value is JSON's `null` or does not read as that type. `exists` tells JSON's `null` from a missing
 property. The [queries guide](queries.md#json-extractions-path-read-and-exists) has the rules and an example.
 
+To query **arrays**, the quantifiers `any` and `all` test a condition on each element of the array at a path: inside
+their `where`, an operand `{"elem": ["p"], "read": {"type": "string"}}` reads a path from the element, and `"elem": []`
+is the element itself. `{"op": "any", "col": "doc", "path": ["lines"], "where": ...}` is true when one element meets
+the whole condition, `all` when every element does (also on an empty array), and both are unknown when the path finds no
+array. A quantifier inside `where` takes an array of the element with `elem`. The
+[queries guide](queries.md#quantifiers-any-and-all) has the rules and an example.
+
 ## What JSON columns cannot do
 
 | Not allowed | Error |

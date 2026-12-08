@@ -210,6 +210,7 @@ impl Plan {
                     args.iter().for_each(|a| expr(a, out))
                 }
                 Expr::Not { arg, .. } => expr(arg, out),
+                Expr::Quantified { condition, .. } => expr(condition, out),
             }
         }
         fn walk<'p>(o: &'p Operator, out: &mut Vec<&'p ParamRef>) {

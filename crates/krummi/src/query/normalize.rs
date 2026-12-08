@@ -9,13 +9,16 @@
 //! then its read, none first and the others by the bytes of their written descriptors), then by their operation in the
 //! order `eq`, `lt`, `le`, `gt`, `ge`, `in`, `prefix`, `like`, `is_null`, `exists`, each followed by its `not`, then by
 //! the parameter's number;
+//! then the quantifiers (TJ12), `any` before `all`, by their operand (an element operand before a column's) and then by
+//! their normalized `where`, each followed by its `not`;
 //! then the nested `and` and `or`, `and` first, two of the same operation comparing their sorted arguments one by one
-//! by these same rules up to the first that differs, the shorter first when one is a prefix of the other. The
-//! predicate is never rewritten into a disjunctive or conjunctive normal form.
+//! by these same rules up to the first that differs, the shorter first when one is a prefix of the other. The `where`
+//! of a quantifier is normalized by these same rules, and `not` stays over a quantifier, never rewritten into the
+//! other one. The predicate is never rewritten into a disjunctive or conjunctive normal form.
 
 use std::cmp::Ordering;
 
-use super::model::{CmpOp, Expr, Operand, TextOp};
+use super::model::{CmpOp, Expr, Operand, Quantifier, TextOp};
 use crate::table::json::JsonStep;
 
 /// `expr` normalized.
@@ -59,6 +62,20 @@ fn norm(expr: &Expr, negate: bool) -> Expr {
             },
             None => not(expr.clone()),
         },
+        Expr::Quantified {
+            quantifier,
+            col,
+            condition,
+            at,
+        } => {
+            let quantified = Expr::Quantified {
+                quantifier: *quantifier,
+                col: col.clone(),
+                condition: Box::new(norm(condition, false)),
+                at: at.clone(),
+            };
+            if negate { not(quantified) } else { quantified }
+        }
         Expr::In { .. }
         | Expr::Text { .. }
         | Expr::IsNull { .. }
@@ -126,7 +143,24 @@ fn leaf_key(expr: &Expr) -> Option<(&Operand, u8, usize)> {
     })
 }
 
-/// The order of the operands of TJ12: by the column's name, then the path, then the read.
+/// A quantifier as the order of TJ12 compares it: `any` first, then its operand, its `where`, and whether it is negated.
+fn quantifier_key(expr: &Expr) -> Option<(Quantifier, &Operand, &Expr, bool)> {
+    let (inner, negated) = match expr {
+        Expr::Not { arg, .. } => (&**arg, true),
+        other => (other, false),
+    };
+    match inner {
+        Expr::Quantified {
+            quantifier,
+            col,
+            condition,
+            ..
+        } => Some((*quantifier, col, condition, negated)),
+        _ => None,
+    }
+}
+
+/// The order of the operands of TJ12: an element operand first, then by the column's name, the path and the read.
 pub(crate) fn compare_operands(a: &Operand, b: &Operand) -> Ordering {
     let steps = |o: &Operand| o.path.clone().unwrap_or_default();
     let step = |x: &JsonStep, y: &JsonStep| match (x, y) {
@@ -136,10 +170,8 @@ pub(crate) fn compare_operands(a: &Operand, b: &Operand) -> Ordering {
         (JsonStep::Name(x), JsonStep::Name(y)) => x.as_bytes().cmp(y.as_bytes()),
     };
     let (pa, pb) = (steps(a), steps(b));
-    a.col
-        .name
-        .as_bytes()
-        .cmp(b.col.name.as_bytes())
+    (b.elem.cmp(&a.elem))
+        .then_with(|| a.col.name.as_bytes().cmp(b.col.name.as_bytes()))
         .then_with(|| {
             (pa.iter().zip(&pb))
                 .map(|(x, y)| step(x, y))
@@ -154,29 +186,40 @@ pub(crate) fn compare_operands(a: &Operand, b: &Operand) -> Ordering {
         })
 }
 
-/// The order of the arguments of a normalized `and` or `or` (CU7); `Equal` only for the same expression.
+/// The order of the arguments of a normalized `and` or `or` (CU7, TJ12); `Equal` only for the same expression.
 pub fn compare(a: &Expr, b: &Expr) -> Ordering {
-    match (leaf_key(a), leaf_key(b)) {
-        (Some((ca, ra, pa)), Some((cb, rb, pb))) => {
-            compare_operands(ca, cb).then(ra.cmp(&rb)).then(pa.cmp(&pb))
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => {
-            let (and_a, args_a) = group(a);
-            let (and_b, args_b) = group(b);
-            // `and` before `or`, then argument by argument; a prefix first.
-            and_b.cmp(&and_a).then_with(|| {
-                for (x, y) in args_a.iter().zip(args_b) {
-                    match compare(x, y) {
-                        Ordering::Equal => continue,
-                        other => return other,
-                    }
-                }
-                args_a.len().cmp(&args_b.len())
-            })
-        }
+    if let (Some((ca, ra, pa)), Some((cb, rb, pb))) = (leaf_key(a), leaf_key(b)) {
+        return compare_operands(ca, cb).then(ra.cmp(&rb)).then(pa.cmp(&pb));
     }
+    if let (Some((qa, oa, wa, na)), Some((qb, ob, wb, nb))) = (quantifier_key(a), quantifier_key(b))
+    {
+        // `any` before `all`; the `where` of each compares as a list of one argument.
+        let all = |q: Quantifier| q == Quantifier::All;
+        return (all(qa).cmp(&all(qb)))
+            .then_with(|| compare_operands(oa, ob))
+            .then_with(|| compare(wa, wb))
+            .then(na.cmp(&nb));
+    }
+    // Leaves, then quantifiers, then groups.
+    let class = |e: &Expr| match (leaf_key(e), quantifier_key(e)) {
+        (Some(_), _) => 0,
+        (None, Some(_)) => 1,
+        (None, None) => 2,
+    };
+    class(a).cmp(&class(b)).then_with(|| {
+        let (and_a, args_a) = group(a);
+        let (and_b, args_b) = group(b);
+        // `and` before `or`, then argument by argument; a prefix first.
+        and_b.cmp(&and_a).then_with(|| {
+            for (x, y) in args_a.iter().zip(args_b) {
+                match compare(x, y) {
+                    Ordering::Equal => continue,
+                    other => return other,
+                }
+            }
+            args_a.len().cmp(&args_b.len())
+        })
+    })
 }
 
 /// Whether a group is an `and`, and its arguments.

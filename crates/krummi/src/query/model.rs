@@ -203,14 +203,18 @@ pub struct ColumnRef {
 
 /// The operand of an expression, a sort key, a projected column or an aggregate (TJ5, TJ6 of the text and JSON
 /// conditions PRD): a column, or an extraction of a JSON column, the value at its `path` read as JSON or with its
-/// `read`. Without both it is the column, as in 17.1.
+/// `read`. Without both it is the column, as in 17.1. Inside the `where` of a quantifier it may be an element operand
+/// (`elem`, TJ11): the value at its `path` from the element of the innermost quantifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operand {
+    /// Its column; for an element operand, an empty name where its `elem` member is.
     pub col: ColumnRef,
-    /// The steps of its path, 1 to 128 of them; `None` for the column's whole value.
+    /// The steps of its path, 1 to 128 of them, or of its `elem`, 0 to 128; `None` for the column's whole value.
     pub path: Option<Vec<JsonStep>>,
     /// The type its value is read as; `None` for JSON.
     pub read: Option<JsonRead>,
+    /// Whether it is an element operand, whose `path` starts at the element of the innermost quantifier.
+    pub elem: bool,
 }
 
 impl Operand {
@@ -220,6 +224,7 @@ impl Operand {
             col,
             path: None,
             read: None,
+            elem: false,
         }
     }
 
@@ -228,9 +233,12 @@ impl Operand {
         self.path.is_some() || self.read.is_some()
     }
 
-    /// Whether it is the same operand as `other`, wherever each is: the same column, path and read.
+    /// Whether it is the same operand as `other`, wherever each is: the same column or element, path and read.
     pub fn same(&self, other: &Operand) -> bool {
-        self.col.name == other.col.name && self.path == other.path && self.read == other.read
+        self.elem == other.elem
+            && self.col.name == other.col.name
+            && self.path == other.path
+            && self.read == other.read
     }
 }
 
@@ -397,6 +405,30 @@ impl TextOp {
     }
 }
 
+/// A quantifier over the elements of an array (TJ11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantifier {
+    Any,
+    All,
+}
+
+impl Quantifier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Quantifier::Any => "any",
+            Quantifier::All => "all",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Quantifier> {
+        Some(match name {
+            "any" => Quantifier::Any,
+            "all" => Quantifier::All,
+            _ => return None,
+        })
+    }
+}
+
 /// An expression of a predicate (CU3). Each has where its node is in the document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -427,6 +459,14 @@ pub enum Expr {
         col: Operand,
         at: Place,
     },
+    /// An `any` or an `all` (TJ11): `condition`, its `where`, over each element of the array that `col` gives, a
+    /// column with an optional path or, inside another quantifier's `where`, an element operand without a read.
+    Quantified {
+        quantifier: Quantifier,
+        col: Operand,
+        condition: Box<Expr>,
+        at: Place,
+    },
     And {
         args: Vec<Expr>,
         at: Place,
@@ -450,6 +490,7 @@ impl Expr {
             | Expr::Text { at, .. }
             | Expr::IsNull { at, .. }
             | Expr::Exists { at, .. }
+            | Expr::Quantified { at, .. }
             | Expr::And { at, .. }
             | Expr::Or { at, .. }
             | Expr::Not { at, .. } => at,
@@ -464,20 +505,23 @@ impl Expr {
             Expr::Text { op, .. } => op.name(),
             Expr::IsNull { .. } => "is_null",
             Expr::Exists { .. } => "exists",
+            Expr::Quantified { quantifier, .. } => quantifier.name(),
             Expr::And { .. } => "and",
             Expr::Or { .. } => "or",
             Expr::Not { .. } => "not",
         }
     }
 
-    /// The operand of a leaf: a comparison, `in`, `prefix`, `like`, `is_null` or `exists`.
+    /// The operand of a leaf (a comparison, `in`, `prefix`, `like`, `is_null` or `exists`), or the array of a
+    /// quantifier.
     pub fn operand(&self) -> Option<&Operand> {
         match self {
             Expr::Cmp { col, .. }
             | Expr::In { col, .. }
             | Expr::Text { col, .. }
             | Expr::IsNull { col, .. }
-            | Expr::Exists { col, .. } => Some(col),
+            | Expr::Exists { col, .. }
+            | Expr::Quantified { col, .. } => Some(col),
             Expr::And { .. } | Expr::Or { .. } | Expr::Not { .. } => None,
         }
     }

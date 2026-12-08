@@ -219,7 +219,7 @@ fn check_refs(query: &Query, prefix: &str) -> Result<()> {
             Expr::And { args, .. } | Expr::Or { args, .. } => {
                 args.iter().try_for_each(|a| walk(a, n, bad))
             }
-            Expr::Not { arg, .. } => walk(arg, n, bad),
+            Expr::Not { arg, .. } | Expr::Quantified { condition: arg, .. } => walk(arg, n, bad),
             _ => Ok(()),
         }
     }
@@ -801,7 +801,7 @@ fn admit(
     };
     for (col, param, slot, _) in &lists {
         if let Arg::List(Some(list)) = values(*param) {
-            in_values[*slot] = Some(normalize_list(&bound.columns[*col].kind, list.clone()));
+            in_values[*slot] = Some(normalize_list(&bound.kinds[*col], list.clone()));
         }
     }
     // The execution reads its lists in `in_values`.
@@ -1103,6 +1103,13 @@ fn clear_orders(query: &mut Query) {
                 at.order = 0;
                 expr(arg);
             }
+            Expr::Quantified {
+                col, condition, at, ..
+            } => {
+                col.col.at.order = 0;
+                at.order = 0;
+                expr(condition);
+            }
         }
     }
     if let Some(bind) = &mut query.bind {
@@ -1205,7 +1212,7 @@ fn in_lists(pred: &Pred, out: &mut Vec<(usize, usize, usize, Box<str>)>) {
             list,
             path,
         } => out.push((*col, *param, *list, path.clone())),
-        Pred::Not(arg) => in_lists(arg, out),
+        Pred::Not(arg) | Pred::Quantified { condition: arg, .. } => in_lists(arg, out),
         Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_lists(a, out)),
         Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } | Pred::Exists { .. } => {}
     }

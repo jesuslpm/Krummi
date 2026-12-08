@@ -12,8 +12,8 @@ pub(crate) use plan::places;
 
 use krummi::query::{
     Aggregate, AggregateFn, Bind, Chain, CmpOp, ColumnRef, DocumentBudgets, Expr, Filter, Limit,
-    NameRef, Operand, Output, Param, ParamRef, ParamType, Place, Projected, Query, ScalarType,
-    SortKey, TextOp,
+    NameRef, Operand, Output, Param, ParamRef, ParamType, Place, Projected, Quantifier, Query,
+    ScalarType, SortKey, TextOp,
 };
 use krummi::table::json::{JsonRead, JsonStep, MAX_PATH_STEPS};
 use krummi::table::{Collation, Nulls};
@@ -26,8 +26,9 @@ use crate::version::{self, Kind, Version};
 const MAX_NAME: usize = 1024;
 
 /// The operations of an expression, in the order `unknown_op` names those the document's version has.
-const OPERATIONS: [&str; 13] = [
-    "eq", "lt", "le", "gt", "ge", "in", "prefix", "like", "is_null", "exists", "and", "or", "not",
+const OPERATIONS: [&str; 15] = [
+    "eq", "lt", "le", "gt", "ge", "in", "prefix", "like", "is_null", "exists", "any", "all", "and",
+    "or", "not",
 ];
 
 /// An error of the document, with the place in the reading order of the value it is about, which decides which wins.
@@ -48,6 +49,8 @@ pub(crate) struct Reader<'b> {
     /// The kind and version of the document that holds the one about to be read, if any: an execution its statement,
     /// an explanation its plan and its query.
     holder: Option<(Kind, Version)>,
+    /// Whether the expression being read is inside the `where` of a quantifier, where element operands go (TJ11).
+    in_where: bool,
 }
 
 /// The syntax error of a document as an invalid document error.
@@ -133,6 +136,7 @@ impl<'b> Reader<'b> {
             too_many: false,
             declared: (Kind::Query, version::reader(Kind::Query)),
             holder: None,
+            in_where: false,
         }
     }
 
@@ -736,29 +740,84 @@ impl Reader<'_> {
         Some(col)
     }
 
-    /// The operand of `o`: its `col`, and its `path` and `read` when it has them (TJ5, TJ6).
-    fn operand(&mut self, o: &Members<'_>, refs: &mut Refs) -> Option<Operand> {
+    /// The operand of `o`: its `col`, and its `path` and `read` when it has them (TJ5, TJ6); or, where `elem` is
+    /// `Some` with its least number of steps, its `elem` and `read` (TJ11). Elsewhere an `elem` is an unknown member,
+    /// which `o`'s check of its members notes.
+    fn operand(
+        &mut self,
+        o: &Members<'_>,
+        refs: &mut Refs,
+        elem: Option<usize>,
+    ) -> Option<Operand> {
+        let read = o.get("read").map(|r| self.read(r, &o.at("read")));
+        if let (Some(min_elem), Some(elem)) = (elem, o.get("elem")) {
+            let operand = self.element(o, elem, min_elem);
+            return Some(Operand {
+                read: read.map_or(Some(None), |r| r.map(Some))?,
+                ..operand?
+            });
+        }
         let col = o
             .get("col")
             .and_then(|c| self.column(c, &o.at("col"), refs));
-        let path = o.get("path").map(|p| self.path(p, &o.at("path")));
-        let read = o.get("read").map(|r| self.read(r, &o.at("read")));
+        let path = o.get("path").map(|p| self.path(p, &o.at("path"), 1));
         Some(Operand {
             col: col?,
             path: path.map_or(Some(None), |p| p.map(Some))?,
             read: read.map_or(Some(None), |r| r.map(Some))?,
+            elem: false,
         })
     }
 
-    /// A `path`: a list of 1 to 128 steps, each a name or a position from 0 to 4294967295 (TJ5).
-    fn path(&mut self, node: &Node, path: &str) -> Option<Vec<JsonStep>> {
+    /// The element operand of `o`, whose `elem` is `node`, without its read: only inside a quantifier's `where`, and
+    /// without `col` and `path`, else `misplaced_elem` (TJ11, TJ18).
+    fn element(&mut self, o: &Members<'_>, node: &Node, min: usize) -> Option<Operand> {
+        let at = o.at("elem");
+        let mut placed = true;
+        if !self.in_where {
+            self.misplaced(node.order, &at, "col", "elem");
+            placed = false;
+        }
+        for member in ["col", "path"] {
+            if let Some(next) = o.get(member) {
+                self.misplaced(next.order, &o.at(member), "elem", member);
+                placed = false;
+            }
+        }
+        let steps = self.path(node, &at, min)?;
+        placed.then(|| Operand {
+            col: ColumnRef {
+                name: String::new(),
+                at: Place::new(at, node.order),
+            },
+            path: Some(steps),
+            read: None,
+            elem: true,
+        })
+    }
+
+    /// A `misplaced_elem` at `path`: the member `expected` belongs there, not `found` (TJ18).
+    fn misplaced(&mut self, order: u32, path: &str, expected: &str, found: &str) {
+        self.fault(
+            order,
+            DocumentCode::MisplacedElem,
+            path,
+            text(expected),
+            text(found),
+            format!("{found} is misplaced at {path}, where {expected} goes"),
+        );
+    }
+
+    /// A `path` or an `elem`: a list of `min` to 128 steps, each a name or a position from 0 to 4294967295 (TJ5,
+    /// TJ11).
+    fn path(&mut self, node: &Node, path: &str, min: usize) -> Option<Vec<JsonStep>> {
         let items = self.array(node, path)?;
-        if items.is_empty() || items.len() > MAX_PATH_STEPS {
+        if items.len() < min || items.len() > MAX_PATH_STEPS {
             self.fault(
                 node.order,
                 DocumentCode::InvalidPath,
                 path,
-                text(&format!("1 to {MAX_PATH_STEPS} steps")),
+                text(&format!("{min} to {MAX_PATH_STEPS} steps")),
                 text(&format!("{} steps", items.len())),
                 format!("the path at {path} has {} steps", items.len()),
             );
@@ -1085,25 +1144,46 @@ impl Reader<'_> {
         let cmp = CmpOp::from_name(op);
         let (kind, version) = self.declared;
         let text_op = TextOp::from_name(op).filter(|_| version::has(kind, version, op));
-        // The members `path` and `read` of an operand, and `exists`, are of the versions that have them (TJ19).
+        let quantifier = Quantifier::from_name(op).filter(|_| version::has(kind, version, op));
+        // The members `path` and `read` of an operand, `elem`, and `exists`, are of the versions that have them (TJ19).
         let extractions = version::has(kind, version, "path");
+        let elems = version::has(kind, version, "elem");
+        // An operand with `elem` has no `col` to require, nor a `path` for `exists` (TJ11); one with neither is
+        // missing `elem` inside a quantifier's `where` when it is a quantifier, else `col`.
+        let element = elems && members.iter().any(|(n, _)| n == "elem");
+        let col = match (element, self.in_where && quantifier.is_some()) {
+            (true, _) => None,
+            (false, true) => Some("elem"),
+            (false, false) => Some("col"),
+        };
         let leaf = |members: &[&'static str]| -> Vec<&'static str> {
             let mut out = vec!["op", "col"];
+            if elems {
+                out.push("elem");
+            }
             if extractions {
                 out.extend(["path", "read"]);
             }
             out.extend_from_slice(members);
             out
         };
-        let (allowed, required): (Vec<&str>, &[&str]) = match op {
-            _ if cmp.is_some() || text_op.is_some() => (leaf(&["value"]), &["op", "col", "value"]),
-            "in" => (leaf(&["values"]), &["op", "col", "values"]),
-            "is_null" => (leaf(&[]), &["op", "col"]),
-            "exists" if version::has(kind, version, "exists") => {
-                (leaf(&[]), &["op", "col", "path"])
-            }
-            "and" | "or" => (vec!["op", "args"], &["op", "args"]),
-            "not" => (vec!["op", "arg"], &["op", "arg"]),
+        let required = |members: &[&'static str]| -> Vec<&'static str> {
+            let mut out = vec!["op"];
+            out.extend(col);
+            out.extend(members.iter().filter(|m| !(element && **m == "path")));
+            out
+        };
+        let (allowed, required): (Vec<&str>, Vec<&str>) = match op {
+            _ if cmp.is_some() || text_op.is_some() => (leaf(&["value"]), required(&["value"])),
+            "in" => (leaf(&["values"]), required(&["values"])),
+            "is_null" => (leaf(&[]), required(&[])),
+            "exists" if version::has(kind, version, "exists") => (leaf(&[]), required(&["path"])),
+            _ if quantifier.is_some() => (
+                vec!["op", "col", "elem", "path", "where"],
+                required(&["where"]),
+            ),
+            "and" | "or" => (vec!["op", "args"], vec!["op", "args"]),
+            "not" => (vec!["op", "arg"], vec!["op", "arg"]),
             other => {
                 let operations = self.operations();
                 self.fault(
@@ -1118,7 +1198,10 @@ impl Reader<'_> {
             }
         };
         self.removed(op_node, &op_at, op);
-        let o = self.object(node, path, &allowed, required)?;
+        let o = self.object(node, path, &allowed, &required)?;
+        if let Some(quantifier) = quantifier {
+            return self.quantified(quantifier, &o, at, depth, refs);
+        }
         Some(match op {
             "and" | "or" => {
                 let args_at = o.at("args");
@@ -1159,7 +1242,9 @@ impl Reader<'_> {
                 }
             }
             _ => {
-                let col = self.operand(&o, refs);
+                // An `elem` of an `exists` has at least one step (TJ7).
+                let min_elem = usize::from(op == "exists");
+                let col = self.operand(&o, refs, elems.then_some(min_elem));
                 match op {
                     "is_null" => Expr::IsNull { col: col?, at },
                     "exists" => Expr::Exists { col: col?, at },
@@ -1193,6 +1278,35 @@ impl Reader<'_> {
         })
     }
 
+    /// An `any` or an `all` (TJ11): its array, a `col` with an optional `path` or, inside another quantifier's
+    /// `where`, an `elem`; and its `where`, inside which element operands go.
+    fn quantified(
+        &mut self,
+        quantifier: Quantifier,
+        o: &Members<'_>,
+        at: Place,
+        depth: u64,
+        refs: &mut Refs,
+    ) -> Option<Expr> {
+        let col = match (self.in_where, o.get("col")) {
+            (true, Some(c)) => {
+                self.misplaced(c.order, &o.at("col"), "elem", "col");
+                None
+            }
+            _ => self.operand(o, refs, Some(0)),
+        };
+        let outer = std::mem::replace(&mut self.in_where, true);
+        let condition =
+            (o.get("where")).and_then(|w| self.expr(w, &o.at("where"), depth + 1, refs));
+        self.in_where = outer;
+        Some(Expr::Quantified {
+            quantifier,
+            col: col?,
+            condition: Box::new(condition?),
+            at,
+        })
+    }
+
     fn keys(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<SortKey>> {
         let items = self.list(node, path, "sort key")?;
         let mut out = Vec::new();
@@ -1209,7 +1323,7 @@ impl Reader<'_> {
                 ok = false;
                 continue;
             };
-            let col = self.operand(&o, refs);
+            let col = self.operand(&o, refs, None);
             let desc = match o.get("desc") {
                 None => Some(false),
                 Some(Node {
@@ -1334,7 +1448,7 @@ impl Reader<'_> {
                 format!("the column at {at} has neither path nor read"),
             );
         }
-        let col = self.operand(&o, refs);
+        let col = self.operand(&o, refs, None);
         let alias = (o.get("as")).and_then(|n| self.result_name(n, &o.at("as"), "a result column"));
         let (col, alias) = (col?, alias?);
         col.is_extraction().then_some(Projected {
@@ -1429,7 +1543,7 @@ impl Reader<'_> {
                 }
                 func
             });
-            let col = (o.get("col")).and_then(|_| self.operand(&o, refs));
+            let col = (o.get("col")).and_then(|_| self.operand(&o, refs, None));
             let extraction = o.get("path").is_some() || o.get("read").is_some();
             if (extraction || func.is_some_and(|f| f != AggregateFn::Count))
                 && o.get("col").is_none()

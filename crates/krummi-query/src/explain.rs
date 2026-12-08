@@ -365,13 +365,28 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
             format!("({})", list.join(join))
         }
         Expr::Not { arg, .. } => format!("not {}", expr(doc, arg)),
+        Expr::Quantified {
+            quantifier,
+            col,
+            condition,
+            ..
+        } => format!(
+            "{}({}: {})",
+            quantifier.name(),
+            operand(col),
+            expr(doc, condition)
+        ),
     }
 }
 
-/// An operand as the text shows it: the column, then each step of its path in brackets, a name as a JSON string, and
-/// `::` and the type of its read, such as `doc["tags"][0]::string(ci)` (TJ14).
+/// An operand as the text shows it: the column, or `elem` for an element operand, then each step of its path in
+/// brackets, a name as a JSON string, and `::` and the type of its read, such as `doc["tags"][0]::string(ci)` (TJ14).
 pub(crate) fn operand(o: &Operand) -> String {
-    let mut out = o.col.name.clone();
+    let mut out = if o.elem {
+        "elem".to_owned()
+    } else {
+        o.col.name.clone()
+    };
     for step in o.path.iter().flatten() {
         match step {
             JsonStep::Name(name) => {

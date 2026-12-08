@@ -88,6 +88,10 @@ const ADDED: &[(&str, usize)] = &[
     ("prefix", TEXT_JSON),
     ("like", TEXT_JSON),
     ("exists", TEXT_JSON),
+    // The quantifiers and their element operands (TJ11).
+    ("any", TEXT_JSON),
+    ("all", TEXT_JSON),
+    ("elem", TEXT_JSON),
     // The members of an operand, which also make an object of a projection's `columns` (TJ13).
     ("path", TEXT_JSON),
     ("read", TEXT_JSON),

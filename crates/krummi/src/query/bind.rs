@@ -14,7 +14,7 @@ use super::exec::Arg;
 use super::extract::{Extraction, kind_of, number};
 use super::model::{
     AggregateFn, Chain, CmpOp, ColumnRef, Expr, NodePaths, Operand, Output, Param, ParamRef,
-    ParamType, Place, Query, ScalarType, TextOp,
+    ParamType, Place, Quantifier, Query, ScalarType, TextOp,
 };
 use super::normalize::normalize;
 use super::text::valid_pattern;
@@ -55,10 +55,16 @@ pub(crate) enum Pred {
     IsNull {
         col: usize,
     },
-    /// An `exists` (TJ7): whether `path` is there in the JSON column at `col`.
+    /// An `exists` (TJ7): whether `path` is there in the JSON value at `col`, a column or an element.
     Exists {
         col: usize,
         path: Box<[JsonStep]>,
+    },
+    /// An `any` or an `all` (TJ11): `condition` over each element of the array at `array`.
+    Quantified {
+        quantifier: Quantifier,
+        array: usize,
+        condition: Box<Pred>,
     },
     Not(Box<Pred>),
     And(Vec<Pred>),
@@ -324,7 +330,10 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     if let Some(pinned) = &query.bind {
         check_bind(&query.table, pinned.table, &pinned.columns, Some(schema))?;
     }
-    let refs: Vec<&ColumnRef> = operands(&query.chain).into_iter().map(|o| &o.col).collect();
+    let refs: Vec<&ColumnRef> = (operands(&query.chain).into_iter())
+        .filter(|o| !o.elem)
+        .map(|o| &o.col)
+        .collect();
     // The binding phase: every name resolves (CU13).
     let mut first = First(None);
     for col in &refs {
@@ -368,13 +377,14 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     let width = columns.len();
     let mut extractions = Vec::new();
     let mut place = |operand: &Operand| {
+        let path = operand.path.as_deref().unwrap_or_default();
+        if operand.elem {
+            return width + number(&mut extractions, 0, path, operand.read, true);
+        }
         let col = position(&operand.col);
-        match &operand.path {
-            None if operand.read.is_none() => col,
-            path => {
-                let path = path.as_deref().unwrap_or_default();
-                width + number(&mut extractions, col, path, operand.read)
-            }
+        match operand.is_extraction() {
+            false => col,
+            true => width + number(&mut extractions, col, path, operand.read, false),
         }
     };
     let predicate = query
@@ -461,7 +471,7 @@ fn param<'q>(params: &'q [Param], r: &ParamRef) -> &'q Param {
     &params[r.index]
 }
 
-/// The comparisons, `in` and `is_null` of a predicate, in the order of the document.
+/// The leaves of a predicate and its quantifiers, each before the leaves of its `where`, in the order of the document.
 pub(crate) fn leaves(predicate: &Expr) -> Vec<&Expr> {
     fn walk<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
         match e {
@@ -469,6 +479,10 @@ pub(crate) fn leaves(predicate: &Expr) -> Vec<&Expr> {
                 args.iter().for_each(|a| walk(a, out))
             }
             Expr::Not { arg, .. } => walk(arg, out),
+            Expr::Quantified { condition, .. } => {
+                out.push(e);
+                walk(condition, out);
+            }
             leaf => out.push(leaf),
         }
     }
@@ -529,6 +543,26 @@ pub(crate) fn leaf_mismatch(
     let Some(operand) = leaf.operand() else {
         return;
     };
+    // A quantifier's array is of a JSON column or an element (TJ11, TJ18).
+    if let Expr::Quantified { .. } = leaf {
+        if kind.ty != ColumnType::Json {
+            first.note(leaf.at().order, || {
+                invalid(
+                    DocumentCode::TypeMismatch,
+                    leaf.at(),
+                    prefix,
+                    "a json column",
+                    format!("{} on a {} column", leaf.op(), kind.ty),
+                    format!(
+                        "{} on column {name} of type {}, which is not json",
+                        leaf.op(),
+                        kind.ty
+                    ),
+                )
+            });
+        }
+        return;
+    }
     let Some(kind) = operand_kind(first, operand, name, kind, leaf.at(), prefix) else {
         return;
     };
@@ -684,9 +718,16 @@ fn check_types(
         )
     };
     for leaf in query.chain.filter.iter().flat_map(|f| leaves(&f.predicate)) {
-        let col = &leaf.operand().expect("a leaf").col;
-        let c = column(col);
-        leaf_mismatch(&mut first, leaf, &c.name, &c.kind, &query.params, prefix);
+        let operand = leaf.operand().expect("a leaf");
+        let (name, kind) = match operand.elem {
+            // An element operand starts from a JSON value, the element (TJ11).
+            true => ("elem", kind_of(None)),
+            false => {
+                let c = column(&operand.col);
+                (c.name.as_str(), c.kind)
+            }
+        };
+        leaf_mismatch(&mut first, leaf, name, &kind, &query.params, prefix);
     }
     match &query.chain.output {
         Output::Rows {
@@ -821,9 +862,24 @@ pub(crate) fn compile(
             param: value.index,
         },
         Expr::IsNull { col, .. } => Pred::IsNull { col: position(col) },
+        // The JSON value whose path it looks for: the column's, or the element itself.
         Expr::Exists { col, .. } => Pred::Exists {
-            col: position(&Operand::column(col.col.clone())),
+            col: position(&Operand {
+                path: col.elem.then(Vec::new),
+                read: None,
+                ..col.clone()
+            }),
             path: col.path.as_deref().unwrap_or_default().into(),
+        },
+        Expr::Quantified {
+            quantifier,
+            col,
+            condition,
+            ..
+        } => Pred::Quantified {
+            quantifier: *quantifier,
+            array: position(col),
+            condition: Box::new(compile(condition, position, prefix, lists)),
         },
         Expr::Not { arg, .. } => Pred::Not(Box::new(compile(arg, position, prefix, lists))),
         Expr::And { args, .. } => Pred::And(all(args, lists)),

@@ -509,6 +509,12 @@ fn needed(bound: &BoundQuery) -> HashSet<usize> {
                 out.insert(*col);
             }
             Pred::Not(a) => walk(a, out),
+            Pred::Quantified {
+                array, condition, ..
+            } => {
+                out.insert(*array);
+                walk(condition, out);
+            }
             Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| walk(a, out)),
         }
     }
@@ -523,14 +529,18 @@ fn needed(bound: &BoundQuery) -> HashSet<usize> {
         }
         BoundOutput::Aggregate(aggregates) => out.extend(aggregates.iter().filter_map(|a| a.col)),
     }
-    // An extraction reads its JSON column.
+    // An extraction reads its JSON column; an element operand, the array of its quantifier, which is there already.
     let width = bound.columns.len();
     out.into_iter()
-        .map(|mut at| {
+        .filter_map(|mut at| {
             while at >= width {
-                at = bound.extractions[at - width].col;
+                let x = &bound.extractions[at - width];
+                if x.elem {
+                    return None;
+                }
+                at = x.col;
             }
-            at
+            Some(at)
         })
         .collect()
 }

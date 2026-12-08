@@ -49,7 +49,9 @@ pub(crate) fn filter_slots(plan: &BoundPlan) -> Vec<Slot> {
                             kind: plan.kind(input, *col),
                         });
                     }
-                    Pred::Not(arg) => ins(arg, input, plan, out),
+                    Pred::Not(arg) | Pred::Quantified { condition: arg, .. } => {
+                        ins(arg, input, plan, out)
+                    }
                     Pred::And(args) | Pred::Or(args) => {
                         args.iter().for_each(|a| ins(a, input, plan, out))
                     }
@@ -341,6 +343,15 @@ pub(crate) fn remap(pred: &Pred, positions: &[usize]) -> Pred {
             path: path.clone(),
         },
         Pred::Not(arg) => Pred::Not(Box::new(remap(arg, positions))),
+        Pred::Quantified {
+            quantifier,
+            array,
+            condition,
+        } => Pred::Quantified {
+            quantifier: *quantifier,
+            array: positions[*array],
+            condition: Box::new(remap(condition, positions)),
+        },
         Pred::And(args) => Pred::And(args.iter().map(|a| remap(a, positions)).collect()),
         Pred::Or(args) => Pred::Or(args.iter().map(|a| remap(a, positions)).collect()),
     }

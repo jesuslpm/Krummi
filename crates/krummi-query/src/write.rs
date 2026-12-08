@@ -17,9 +17,13 @@ use crate::store::path;
 use crate::values::string;
 use crate::version::{self, Kind};
 
-/// The release whose versions have every construct of `o`: the first with `path` and `read` for an extraction.
+/// The release whose versions have every construct of `o`: the first with `path` and `read` for an extraction, and
+/// with `elem` for an element operand.
 fn operand_release(o: &Operand) -> usize {
-    let path = o.path.as_ref().map_or(0, |_| version::added("path"));
+    let path = match o.elem {
+        true => version::added("elem"),
+        false => o.path.as_ref().map_or(0, |_| version::added("path")),
+    };
     let read = o.read.as_ref().map_or(0, |_| version::added("read"));
     path.max(read)
 }
@@ -31,7 +35,9 @@ fn expr_release(e: &Expr) -> usize {
         Expr::And { args, .. } | Expr::Or { args, .. } => {
             args.iter().map(expr_release).fold(own, usize::max)
         }
-        Expr::Not { arg, .. } => own.max(expr_release(arg)),
+        Expr::Not { arg, .. } | Expr::Quantified { condition: arg, .. } => {
+            own.max(expr_release(arg))
+        }
         _ => own,
     }
 }
@@ -196,13 +202,24 @@ fn operand(out: &mut String, o: &Operand) {
     operand_members(out, o);
 }
 
-/// The members of an operand, `"col"` then `"path"` and `"read"` when it has them, without a separator before them:
-/// the first members of their object.
+/// The members of an operand, `"col"` then `"path"` and `"read"` when it has them, or `"elem"` and `"read"` (TJ12),
+/// without a separator before them: the first members of their object.
 fn operand_members(out: &mut String, o: &Operand) {
-    out.push_str("\"col\":");
-    col(out, &o.col);
-    if let Some(steps) = &o.path {
-        let _ = write!(out, ",\"path\":{}", path(steps));
+    match (o.elem, &o.path) {
+        (true, steps) => {
+            let _ = write!(
+                out,
+                "\"elem\":{}",
+                path(steps.as_deref().unwrap_or_default())
+            );
+        }
+        (false, steps) => {
+            out.push_str("\"col\":");
+            col(out, &o.col);
+            if let Some(steps) = steps {
+                let _ = write!(out, ",\"path\":{}", path(steps));
+            }
+        }
     }
     if let Some(read) = &o.read {
         let _ = write!(out, ",\"read\":{}", read.descriptor());
@@ -349,6 +366,11 @@ pub(crate) fn expr(out: &mut String, e: &Expr) {
         Expr::Not { arg, .. } => {
             out.push_str(",\"arg\":");
             expr(out, arg);
+        }
+        Expr::Quantified { col, condition, .. } => {
+            operand(out, col);
+            out.push_str(",\"where\":");
+            expr(out, condition);
         }
     }
     out.push('}');

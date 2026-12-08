@@ -140,7 +140,7 @@ fn checks(op: &BoundOp, next: &mut usize, out: &mut Vec<Check>) {
                         slot: *list,
                         path: path.clone(),
                     }),
-                    Pred::Not(arg) => ins(arg, out),
+                    Pred::Not(arg) | Pred::Quantified { condition: arg, .. } => ins(arg, out),
                     Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| ins(a, out)),
                     Pred::Cmp { .. }
                     | Pred::Text { .. }

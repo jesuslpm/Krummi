@@ -40,8 +40,8 @@
 use std::borrow::Cow;
 
 use krummi::query::{
-    self as model, AggregateFn, CmpOp, ColumnRef, ParamRef, ParamType, Place, QueryTx, ScalarType,
-    TextOp,
+    self as model, AggregateFn, CmpOp, ColumnRef, ParamRef, ParamType, Place, Quantifier, QueryTx,
+    ScalarType, TextOp,
 };
 use krummi::table::Nulls;
 use krummi::table::json::{JsonRead, JsonStep};
@@ -182,18 +182,22 @@ pub enum Condition {
     IsNull(Col),
     /// An `exists` (TJ7).
     Exists(Col),
+    /// An `any` or an `all` (TJ11): the condition over each element of the array.
+    Quantified(Quantifier, Col, Box<Condition>),
     And(Vec<Condition>),
     Or(Vec<Condition>),
     Not(Box<Condition>),
 }
 
 /// A column of the query's table, or an extraction of a JSON column with [`Col::path`] and [`Col::read`] (TJ5, TJ6):
-/// the operand of a condition, a sort key, a projected column or an aggregate.
+/// the operand of a condition, a sort key, a projected column or an aggregate. Inside the condition of [`any`] or
+/// [`all`], also an element operand from [`elem`] (TJ11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Col {
     name: String,
     path: Option<Vec<JsonStep>>,
     read: Option<JsonRead>,
+    elem: bool,
 }
 
 /// The column `name`.
@@ -202,7 +206,30 @@ pub fn col(name: impl Into<String>) -> Col {
         name: name.into(),
         path: None,
         read: None,
+        elem: false,
     }
+}
+
+/// The value at `steps`, 0 to 128 of them, from the element of the innermost [`any`] or [`all`] (TJ11): an element
+/// operand, which [`Col::read`] reads as a type; with no steps, the element itself.
+pub fn elem<S: Into<JsonStep>>(steps: impl IntoIterator<Item = S>) -> Col {
+    Col {
+        name: String::new(),
+        path: Some(steps.into_iter().map(Into::into).collect()),
+        read: None,
+        elem: true,
+    }
+}
+
+/// Whether `condition` is true for some element of the array `array` (TJ11): a JSON column, an extraction of one
+/// with [`Col::path`], or inside another quantifier an [`elem`]. Unknown without an array.
+pub fn any(array: impl Into<Col>, condition: Condition) -> Condition {
+    Condition::Quantified(Quantifier::Any, array.into(), Box::new(condition))
+}
+
+/// Whether `condition` is true for every element of the array `array`, as [`any`] takes it (TJ11).
+pub fn all(array: impl Into<Col>, condition: Condition) -> Condition {
+    Condition::Quantified(Quantifier::All, array.into(), Box::new(condition))
 }
 
 /// The column of a name of any type a `String` is made from (`&str`, `String`, `&String` and the others).
@@ -245,6 +272,7 @@ impl Col {
             },
             path: self.path.clone(),
             read: self.read,
+            elem: self.elem,
         }
     }
 
@@ -520,7 +548,7 @@ fn constants_of(c: &Condition) -> usize {
         Condition::Cmp(..) | Condition::In(..) | Condition::Text(..) => 1,
         Condition::IsNull(_) | Condition::Exists(_) => 0,
         Condition::And(args) | Condition::Or(args) => args.iter().map(constants_of).sum(),
-        Condition::Not(arg) => constants_of(arg),
+        Condition::Not(arg) | Condition::Quantified(_, _, arg) => constants_of(arg),
     }
 }
 
@@ -683,6 +711,12 @@ impl QueryBuilder {
                 },
                 Condition::Not(arg) => model::Expr::Not {
                     arg: Box::new(expr(arg, constants, param)),
+                    at,
+                },
+                Condition::Quantified(quantifier, col, condition) => model::Expr::Quantified {
+                    quantifier: *quantifier,
+                    col: col.operand(),
+                    condition: Box::new(expr(condition, constants, param)),
                     at,
                 },
             }

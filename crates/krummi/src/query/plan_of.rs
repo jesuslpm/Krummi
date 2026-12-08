@@ -201,7 +201,7 @@ fn in_params(pred: &Pred, out: &mut HashMap<usize, usize>) {
         Pred::In { param, list, .. } => {
             out.insert(*list, *param);
         }
-        Pred::Not(arg) => in_params(arg, out),
+        Pred::Not(arg) | Pred::Quantified { condition: arg, .. } => in_params(arg, out),
         Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_params(a, out)),
         Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } | Pred::Exists { .. } => {}
     }
@@ -215,7 +215,11 @@ fn expr_columns<'q>(e: &'q Expr, out: &mut BTreeSet<&'q str>) {
         }
         Expr::Not { arg, .. } => expr_columns(arg, out),
         leaf => {
-            out.extend(leaf.operand().map(|o| o.col.name.as_str()));
+            // An element operand reads the column of its quantifier's array, which is there already.
+            out.extend((leaf.operand().filter(|o| !o.elem)).map(|o| o.col.name.as_str()));
+            if let Expr::Quantified { condition, .. } = leaf {
+                expr_columns(condition, out);
+            }
         }
     }
 }
@@ -240,10 +244,11 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// `o` with its column at `{path}/col`.
+    /// `o` with its column at `{path}/col`, or its element at `{path}/elem`.
     fn operand(&mut self, o: &Operand, path: &str) -> Operand {
+        let member = if o.elem { "elem" } else { "col" };
         Operand {
-            col: self.column(&o.col.name, format!("{path}/col")),
+            col: self.column(&o.col.name, format!("{path}/{member}")),
             ..o.clone()
         }
     }
@@ -478,6 +483,17 @@ impl<'a> Writer<'a> {
             }
             Expr::Not { arg, .. } => Expr::Not {
                 arg: Box::new(self.placed(arg, format!("{path}/arg"))),
+                at,
+            },
+            Expr::Quantified {
+                quantifier,
+                col,
+                condition,
+                ..
+            } => Expr::Quantified {
+                quantifier: *quantifier,
+                col: self.operand(col, &path),
+                condition: Box::new(self.placed(condition, format!("{path}/where"))),
                 at,
             },
         }

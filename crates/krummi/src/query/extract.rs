@@ -14,12 +14,15 @@ use crate::table::value::{ColumnType, Value};
 use super::compare::ColumnKind;
 
 /// An extraction: the value at `path` of the JSON column at `col` (a position of the rows), read as JSON or with
-/// `read` (TJ6).
+/// `read` (TJ6); or, for an element operand (TJ11), the value at `path` of the element of the innermost quantifier,
+/// whatever `col` is.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Extraction {
     pub col: usize,
     pub path: Box<[JsonStep]>,
     pub read: Option<JsonRead>,
+    /// Whether it starts at the element of the innermost quantifier, not at the column at `col`.
+    pub elem: bool,
 }
 
 impl Extraction {
@@ -39,6 +42,11 @@ impl Extraction {
             Some(Cow::Owned(text)) => self.of(JsonValue::new(&text)).into_owned(),
             None => Value::Null,
         }
+    }
+
+    /// Its value in the element `element` of a quantifier (TJ11), borrowed from it; null without one.
+    pub(crate) fn of_element<'a>(&self, element: Option<JsonValue<'a>>) -> Value<'a> {
+        element.map_or(Value::Null, |e| self.of(e))
     }
 
     fn of<'a>(&self, document: JsonValue<'a>) -> Value<'a> {
@@ -79,16 +87,19 @@ pub(crate) fn exists(value: Value<'_>, path: &[JsonStep]) -> bool {
         .is_some_and(|document| document.at_path(path).is_some())
 }
 
-/// The number of the extraction of `col`, `path` and `read` in `list`, added when it is not there yet.
+/// The number of the extraction of `col`, `path` and `read` in `list`, added when it is not there yet; with `elem`,
+/// of the element operand of `path` and `read`, whatever `col` is.
 pub(crate) fn number(
     list: &mut Vec<Extraction>,
     col: usize,
     path: &[JsonStep],
     read: Option<JsonRead>,
+    elem: bool,
 ) -> usize {
+    let col = if elem { 0 } else { col };
     match list
         .iter()
-        .position(|x| x.col == col && *x.path == *path && x.read == read)
+        .position(|x| x.col == col && *x.path == *path && x.read == read && x.elem == elem)
     {
         Some(at) => at,
         None => {
@@ -96,6 +107,7 @@ pub(crate) fn number(
                 col,
                 path: path.into(),
                 read,
+                elem,
             });
             list.len() - 1
         }

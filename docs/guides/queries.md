@@ -250,11 +250,94 @@ A step that is not a name or a position, an empty path or one of more than 128 s
 with `invalid_option`. `path` or `read` on a column that is not JSON, `exists` with `read`, an operation the
 extraction's type does not take, or a parameter that does not match it fails with `type_mismatch`.
 
-Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix`, `like` or an
-extraction is `query/1.1` (a plan `plan/1.1`, an explanation `explain/1.1`, and an execution of either `execution/1.2`), and a query
+### Quantifiers: `any` and `all`
+
+From `query/1.1` and `plan/1.1`, `{"op": "any", "col": ..., "path": [...], "where": ...}` and the same with `"all"` test
+a condition on each element of an array in a JSON column (TJ11), with `path` optional up to the array. Inside `where`,
+an operand on the element is written with **`elem`**, a list of 0 to 128 steps from the element, instead of `col` and
+`path`: `"elem": []` is the element itself (each tag of an array of texts), and `read` works on it as on an extraction.
+`where` can also use the row's columns with `col` and `path`. A quantifier inside `where` takes its array with `elem`
+instead of `col` and `path`, and the `elem` operands of its own `where` are relative to its own element. `exists` takes
+`elem` with at least one step.
+
+The results follow three-valued logic. `any` is true when some element makes `where` true and false when none does;
+an element whose `where` is unknown does not count. `all` is false when some element makes `where` false; otherwise
+unknown when some element makes it unknown; otherwise true. On an empty array `any` is false and `all` true. One
+element has to meet the whole condition: `any` of `p = 'A' and c > 5` does not match a row whose `A` line has 2 and
+another line 9. When there is **no array** (a null column, a path that finds nothing, or a value that is not an array),
+both are unknown, like any null extraction; `exists` on the path asks for those rows. `not` of a quantifier is its
+negation in three-valued logic, never rewritten as the other quantifier. The planner applies a quantifier as a residual
+filter, with an `upper_bound` estimate, and reads the elements in place, without copying them.
+
+In the normalized form the quantifiers go after the leaves of an `and` or an `or`: the `any` first and then the `all`,
+each with its `not` right behind, ordered by their array operand and then by their normalized `where`; `elem` operands
+go before `col` ones. A quantifier writes its members as `op`, `col` or `elem`, `path`, then `where`, and a leaf on the
+element writes `elem` where a column's leaf writes `col`. The explanation shows `any(doc["lines"]: elem["c"]::i64 > $0)`.
+The fluent API has `any(array, condition)`, `all(array, condition)` and `elem(steps)`, an operand that takes `.read(..)`
+and the conditions of a column:
+
+```rust
+use krummi::table::json::{Json, JsonRead};
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Collation, Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::fluent::{all, any, col, elem, table};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![Column::new("id", ColumnType::I64).not_null(), Column::new("doc", ColumnType::Json)],
+        &["id"],
+    );
+    let t = write.open_table_with("orders", TableMode::CreateNew(&schema))?;
+    for (id, doc) in [
+        (1, r#"{"lines":[{"p":"A","c":2},{"p":"B","c":9}],"tags":["x"]}"#),
+        (2, r#"{"lines":[{"p":"A","c":9}],"tags":[]}"#),
+        (3, r#"{"lines":[]}"#),
+    ] {
+        write.insert_row(&t, &[("id", Value::I64(id)), ("doc", Value::Json(Json::new(doc)))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let ids = |query: krummi_query::fluent::QueryBuilder| -> Result<Vec<String>, krummi::Error> {
+        let mut cursor = query.run(&read, &Default::default())?;
+        let mut out = Vec::new();
+        while let Some(row) = cursor.next()? {
+            out.push(krummi_query::value_text(&row.values()[0]));
+        }
+        Ok(out)
+    };
+    // One line has to be an `A` with more than 5.
+    let big_a = any(
+        col("doc").path(["lines"]),
+        elem(["p"]).read(JsonRead::String(Collation::Binary)).eq("A").and(elem(["c"]).read(JsonRead::I64).gt(5i64)),
+    );
+    let query = table("orders").filter(big_a).project(["id"]);
+    assert_eq!(ids(query.clone())?, [r#""2""#]);
+    assert_eq!(
+        query.document(),
+        r#"{"krummi":"query/1.1","table":"orders","params":[{"type":"string"},{"type":"i64"}],"root":{"op":"project","columns":["id"],"input":{"op":"filter","predicate":{"op":"any","col":"doc","path":["lines"],"where":{"op":"and","args":[{"op":"eq","elem":["p"],"read":{"type":"string","collation":"binary"},"value":{"param":0}},{"op":"gt","elem":["c"],"read":{"type":"i64"},"value":{"param":1}}]}},"input":{"op":"scan"}}}}"#
+    );
+    // `all` is true on an empty array and unknown without one: row 3 has no `tags`.
+    let all_x = all(col("doc").path(["tags"]), elem::<&str>([]).read(JsonRead::String(Collation::Binary)).eq("x"));
+    assert_eq!(ids(table("orders").filter(all_x).project(["id"]))?, [r#""1""#, r#""2""#]);
+    Ok(())
+}
+```
+
+An `elem` outside a quantifier's `where`, an `elem` next to `col` or `path`, or a quantifier inside `where` with `col`
+fails with `misplaced_elem` at the operand, with the member that goes there in `expected` and the one that does not in
+`found`. An `elem` of more than 128 steps, or an empty one in an `exists`, fails with `invalid_path`; an `elem` that is
+not a list with `wrong_kind`; a quantifier without `col` or `where` with `missing_member`; and a quantifier on a column
+that is not JSON with `type_mismatch`. The `nodes` and `depth` budgets count each quantifier and its `where`.
+
+### Versions
+
+Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix`, `like`, an
+extraction or a quantifier is `query/1.1` (a plan `plan/1.1`, an explanation `explain/1.1`, and an execution of either `execution/1.2`), and a query
 without them stays `query/1`, byte for byte. A document that says an earlier version and uses them fails as a reader
-of that version would: a `query/1` or `plan/1` with `prefix`, `like` or `exists` fails with `unknown_op`, with `path` or
-`read` with `unknown_member`, with an object in `columns` with `wrong_kind` and with a `json` parameter with
+of that version would: a `query/1` or `plan/1` with `prefix`, `like`, `exists`, `any` or `all` fails with `unknown_op`, with
+`path`, `read` or `elem` with `unknown_member`, with an object in `columns` with `wrong_kind` and with a `json` parameter with
 `invalid_type`; and an `execution/1` or `execution/1.1` whose statement is `query/1.1` or `plan/1.1` fails with
 `unsupported_version` at `/statement/krummi`.
 
@@ -870,7 +953,8 @@ for plans, invariants) and, within one, by the order in which the document is re
 `too_many_ranges`, `invalid_range` (an interval with more `eq` values than its key has columns, or with bounds when
 `eq` fixes the whole key), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an
 input that does not give the primary key from the table). A `path` into a JSON column fails with `invalid_path` at
-the step that is not a name or a position from 0 to 4294967295, or at `path` when it has no steps or more than 128. When
+the step that is not a name or a position from 0 to 4294967295, or at `path` when it has no steps or more than 128 (at
+`elem` when it has more than 128, or none in an `exists`), and an `elem` out of its place with `misplaced_elem`. When
 rewriting an explanation, `invalid_diagnostics` (a `node`
 that is not the pointer of the operator at its place, at that `node`, or not one entry per operator, at `nodes`). A
 call given a kind of document it does not take fails with `unsupported_version` at `/krummi`. An execution's failure

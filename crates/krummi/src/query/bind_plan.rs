@@ -441,7 +441,14 @@ fn place(extractions: &mut Vec<Extraction>, input: &Bound, at: usize, operand: &
     // Only a column from the table, or an extraction projected from one, can be JSON; any other fails its type check.
     let base = input.op.output.get(at).and_then(|c| c.table);
     let path = operand.path.as_deref().unwrap_or_default();
-    input.op.output.len() + number(extractions, base.unwrap_or(usize::MAX), path, operand.read)
+    let number = number(
+        extractions,
+        base.unwrap_or(usize::MAX),
+        path,
+        operand.read,
+        operand.elem,
+    );
+    input.op.output.len() + number
 }
 
 /// A name looked up among the columns an input gives.
@@ -880,7 +887,21 @@ impl Binder<'_> {
             Op::Filter { predicate, input } => {
                 let bound = self.op(input);
                 for leaf in leaves(predicate) {
-                    let col = &leaf.operand().expect("a leaf").col;
+                    let operand = leaf.operand().expect("a leaf");
+                    let col = &operand.col;
+                    if operand.elem {
+                        // An element operand starts from a JSON value, the element (TJ11).
+                        let kind = kind_of(None);
+                        leaf_mismatch(
+                            &mut self.types,
+                            leaf,
+                            "elem",
+                            &kind,
+                            self.params,
+                            self.prefix,
+                        );
+                        continue;
+                    }
                     match resolve(&bound, &col.name) {
                         Resolved::Known(at) => {
                             let c = &bound.op.output[at];
