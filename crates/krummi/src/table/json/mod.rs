@@ -4,12 +4,14 @@
 
 use std::borrow::Cow;
 
+mod meaning;
 mod nav;
 mod normalize;
 mod number;
 mod path;
 mod time;
 
+pub(crate) use meaning::compare as compare_meaning;
 pub use nav::{Elements, JsonKind, JsonValue, Members};
 #[doc(hidden)]
 pub use normalize::normalize;
@@ -99,6 +101,22 @@ impl<'a> Json<'a> {
     /// the application and not yet written.
     pub fn document(&self) -> Option<JsonValue<'_>> {
         self.text().map(JsonValue::new)
+    }
+
+    /// The normalized text of a value read back, borrowed when its bytes are, without a copy; `None` for one given by
+    /// the application and not yet written.
+    pub(crate) fn into_text(self) -> Option<Cow<'a, str>> {
+        if !self.normalized {
+            return None;
+        }
+        Some(match self.bytes {
+            Cow::Borrowed(bytes) => {
+                Cow::Borrowed(std::str::from_utf8(bytes).expect("a normalized JSON text is UTF-8"))
+            }
+            Cow::Owned(bytes) => {
+                Cow::Owned(String::from_utf8(bytes).expect("a normalized JSON text is UTF-8"))
+            }
+        })
     }
 
     /// Whether this is a normalized text (read back), not a text given by the application.

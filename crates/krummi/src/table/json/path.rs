@@ -30,6 +30,26 @@ impl JsonStep {
     }
 }
 
+impl From<&str> for JsonStep {
+    /// The step of the property `name`.
+    fn from(name: &str) -> JsonStep {
+        JsonStep::Name(name.to_owned())
+    }
+}
+
+impl From<String> for JsonStep {
+    fn from(name: String) -> JsonStep {
+        JsonStep::Name(name)
+    }
+}
+
+impl From<u32> for JsonStep {
+    /// The step of the array position `position`.
+    fn from(position: u32) -> JsonStep {
+        JsonStep::Position(position)
+    }
+}
+
 /// The text of `path` as a list, for a message: `["a", 0]`.
 pub(crate) fn path_text(path: &[JsonStep]) -> String {
     let steps: Vec<String> = path.iter().map(JsonStep::text).collect();
@@ -118,6 +138,20 @@ impl JsonRead {
             JsonRead::Timestamp => value.as_timestamp().map(Value::Timestamp),
         };
         read.unwrap_or(Value::Null)
+    }
+
+    /// The read's descriptor as Krummi writes it in a document (TJ6, TJ12): `type`, then `collation`, `precision` and
+    /// `scale`, the ones it has, without spaces, such as `{"type":"string","collation":"ci"}`.
+    pub fn descriptor(&self) -> String {
+        match *self {
+            JsonRead::String(collation) => {
+                format!(r#"{{"type":"string","collation":"{collation}"}}"#)
+            }
+            JsonRead::Decimal { precision, scale } => {
+                format!(r#"{{"type":"decimal","precision":{precision},"scale":{scale}}}"#)
+            }
+            other => format!(r#"{{"type":"{}"}}"#, other.ty()),
+        }
     }
 
     /// The read as a message writes it: its type, with the collation of a text.

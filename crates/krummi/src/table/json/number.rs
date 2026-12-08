@@ -180,6 +180,86 @@ pub(super) fn as_decimal(text: &str, precision: u8, scale: u8) -> Option<Decimal
     fits_precision(mantissa, precision).then_some(Decimal { mantissa, scale })
 }
 
+/// The exact value of a number text in one form, for comparing numbers by their meaning (TJ9 of the text and JSON
+/// conditions PRD): `0` for zero, else its sign, its significant digits and the exact exponent of their last digit,
+/// such as `-15e-1` for `-1.50`. Two numbers have the same value exactly when their forms are the same; the exponent is
+/// computed on its digits, so that any exponent is exact. `None` for a text that is not a number.
+pub(super) fn canonical(text: &str) -> Option<String> {
+    let exact = Exact::parse(text)?;
+    if exact.len() == 0 {
+        return Some("0".to_owned());
+    }
+    let mut out = String::with_capacity(exact.end - exact.start + 8);
+    if exact.negative {
+        out.push('-');
+    }
+    out.extend((exact.start..exact.end).map(|i| char::from(b'0' + exact.at(i))));
+    out.push('e');
+    // The exponent of the text, exactly, plus what moving the point after the last significant digit adds.
+    let written = text.find(['e', 'E']).map_or("", |at| &text[at + 1..]);
+    let (negative, digits) = match written.as_bytes() {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        rest => (false, rest),
+    };
+    let trailing = exact.integer.len() + exact.fraction.len() - exact.end;
+    let shift = i128::from(len_i64(trailing)) - i128::from(len_i64(exact.fraction.len()));
+    let (negative, digits) = add_small(negative, digits, shift);
+    if negative {
+        out.push('-');
+    }
+    out.push_str(&digits);
+    Some(out)
+}
+
+/// The integer whose sign is `negative` and whose decimal digits are `digits` plus `delta`, exactly: its sign and its
+/// digits without leading zeros (`0` for zero, which is never negative). `delta` is far smaller than 10^36.
+fn add_small(negative: bool, digits: &[u8], delta: i128) -> (bool, String) {
+    const CHUNK: usize = 36;
+    let digits = &digits[digits.iter().take_while(|d| **d == b'0').count()..];
+    let parse = |d: &[u8]| d.iter().fold(0i128, |n, d| n * 10 + i128::from(d - b'0'));
+    if digits.len() <= CHUNK {
+        let value = if negative {
+            -parse(digits)
+        } else {
+            parse(digits)
+        } + delta;
+        return (value < 0, value.unsigned_abs().to_string());
+    }
+    // A magnitude of at least 10^36 keeps its sign: add `delta` to its last 36 digits and carry into the others.
+    let delta = if negative { -delta } else { delta };
+    let (high, low) = digits.split_at(digits.len() - CHUNK);
+    let modulus = 10i128.pow(CHUNK as u32);
+    let mut low = parse(low) + delta;
+    let mut high = high.to_vec();
+    let step = |high: &mut Vec<u8>, up: bool| {
+        for d in high.iter_mut().rev() {
+            match (up, *d) {
+                (true, b'9') => *d = b'0',
+                (false, b'0') => *d = b'9',
+                (true, _) => {
+                    *d += 1;
+                    return;
+                }
+                (false, _) => {
+                    *d -= 1;
+                    return;
+                }
+            }
+        }
+        high.insert(0, b'1');
+    };
+    if low >= modulus {
+        low -= modulus;
+        step(&mut high, true);
+    } else if low < 0 {
+        low += modulus;
+        step(&mut high, false);
+    }
+    let all = format!("{}{low:036}", String::from_utf8(high).expect("digits"));
+    (negative, all.trim_start_matches('0').to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::hint::black_box;
