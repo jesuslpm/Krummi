@@ -205,12 +205,28 @@ pub(super) fn run(cx: &Context) -> Result<()> {
             for (i, &load) in loads.iter().enumerate() {
                 let statement = &prepared.statements[i];
                 let name = json_data::property(load.number());
-                let (keys, time) = timed(|| query_keys(store, statement, Value::I64(PATH_VALUE)))?;
-                check_keys(expected[i], keys)?;
-                measured.push((load, n, time));
-                let (keys, time) = timed(|| direct(store, name, PATH_VALUE))?;
-                check_keys(expected[i], keys)?;
-                cx.side(repetition, load, Side::Direct, n, time)?;
+                let query = || -> Result<std::time::Duration> {
+                    let (keys, time) =
+                        timed(|| query_keys(store, statement, Value::I64(PATH_VALUE)))?;
+                    check_keys(expected[i], keys)?;
+                    Ok(time)
+                };
+                let reference = || -> Result<std::time::Duration> {
+                    let (keys, time) = timed(|| direct(store, name, PATH_VALUE))?;
+                    check_keys(expected[i], keys)?;
+                    Ok(time)
+                };
+                // The statement and its direct operation read the same pages: which goes first alternates with the
+                // repetition, so that a warmer cache does not favor the same side of the threshold every time.
+                let (query_time, direct_time) = if repetition % 2 == 0 {
+                    let query_time = query()?;
+                    (query_time, reference()?)
+                } else {
+                    let direct_time = reference()?;
+                    (query()?, direct_time)
+                };
+                measured.push((load, n, query_time));
+                cx.side(repetition, load, Side::Direct, n, direct_time)?;
             }
             let ((rows, bytes), time) = timed(|| floor(store))?;
             check_count(n, rows)?;

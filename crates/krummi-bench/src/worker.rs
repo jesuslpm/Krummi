@@ -147,6 +147,7 @@ enum Job {
 fn dispatch(engine: Engine, job: Job) -> Result<()> {
     match engine {
         Engine::Krummi => match job {
+            // W36 and W37 are table loads too: their guard goes first.
             Job::Run(context) if context.load.is_json_path() => json_paths::run(&context),
             Job::Run(context) if context.load.is_table() => tables::run(&context),
             job => execute::<engines::krummi::Store>(job),

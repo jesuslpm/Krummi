@@ -108,10 +108,12 @@ impl Data {
             })
             .collect();
         let (_, first) = json_data::path_documents(1).next().expect("one document");
-        let at = first.find(r#""sku":""#).expect("a line") + 7;
+        const SKU: &str = r#""sku":""#;
+        let at = first.find(SKU).expect("a line") + SKU.len();
+        let len = first[at..].find('"').expect("the sku's closing quote");
         Data {
             prefixes,
-            sku: first[at..at + 10].to_string(),
+            sku: first[at..at + len].to_string(),
             keys: ulid_keys(table_data::order(table_data::W26, n)),
             starts: ulid_keys(table_data::range_starts(n, ranges.ranges)),
             range_len: ranges.range_len,

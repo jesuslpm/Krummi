@@ -410,7 +410,8 @@ impl Load {
             Load::W36 => &[Load::W36, Load::W37],
             Load::W13 | Load::W37 => &[],
             load => {
-                static LOADS: [Load; 37] = Load::ALL;
+                // `Load::ALL` lists the loads in declaration order, so a load's discriminant is its position.
+                static LOADS: [Load; Load::ALL.len()] = Load::ALL;
                 std::slice::from_ref(&LOADS[load as usize])
             }
         }
@@ -1006,6 +1007,11 @@ mod tests {
         assert!(Load::W36.has_process() && !Load::W37.has_process());
         assert_eq!(Load::W12.printed(), [Load::W12, Load::W13]);
         assert_eq!(Load::W7.printed(), [Load::W7]);
+        for load in Load::ALL {
+            if !matches!(load, Load::W12 | Load::W13 | Load::W36 | Load::W37) {
+                assert_eq!(load.printed(), [load], "{load:?}");
+            }
+        }
         for load in paths {
             assert_eq!(load.start(), Start::Empty, "{load:?}");
             assert!(load.read_only() && load.is_query() && load.is_json_path());

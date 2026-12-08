@@ -47,12 +47,12 @@ pub fn document(first: (&str, &str), last: (&str, &str), target: usize, rng: &mu
         last.0,
         last.1
     );
-    let mut first = true;
+    let mut first_line = true;
     while text.len() + tail.len() + 1 < target {
-        if !first {
+        if !first_line {
             text.push(',');
         }
-        first = false;
+        first_line = false;
         text.push_str(&format!(
             r#"{{"sku":"SKU-{:06}","qty":{},"price":{}.{:02}}}"#,
             rng.below(1_000_000),
