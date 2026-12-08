@@ -108,6 +108,14 @@ ejecuciones de consultas pueden desbordar en ella a la vez.*
 las entradas leídas y escritas de cada índice cuentan en los contadores de uso del almacén; un intervalo de un plan
 puede fijar con `eq` también columnas de la clave primaria detrás de las del índice.*
 
+*Anotación del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3): IX1, IX2, IX3 (la columna JSON de `elements`
+puede estar entre las incluidas, y las claves repetidas y redundantes comparan la clave completa), IX6, IX7 (una entrada
+por combinación distinta), IX8 (no recorre un índice multientrada), IX9, IX10 e IX11 (los datos y el efecto de una
+entrada demasiado grande): una definición de índice puede tener una parte `elements` sobre una columna JSON (TJ16); una
+columna JSON sigue sin poder ser una columna ordinaria de la clave; un prefijo de un plan más largo que una clave no es
+un error (TJ14).*
+
 ### Estado de partida
 
 Verificado el 2026-11-16 en el código y en los documentos de diseño:

@@ -115,6 +115,11 @@ authoritative):*
 - *ST14 (extends): the hooks of EC8.*
 - *ST16: reads the shared ones and fails with its class if the read of the stored ones fails (EC1, EC5).*
 
+*Annotation of 2026-12-08 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3; Spanish original): ST1, ST3 and ST17:
+multi-entry indexes have statistics of their entries, also of a prefix of a column, built in the same sampling, which
+reads their JSON columns whole and checked (TJ23).*
+
 ### Starting state
 
 Verified on 2026-11-19 in the code and in the design documents:

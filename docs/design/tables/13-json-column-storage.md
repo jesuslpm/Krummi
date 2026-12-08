@@ -289,6 +289,10 @@ and said a Pointer "resolves against the document", which does not exist when a 
 Standard 2024) [V] adds wildcards, filters and descendants: a text query language, which the root PRD keeps out of
 scope.
 
+*Annotation of 2026-12-08 from the text and JSON conditions PRD
+([queries-text-json.prd.md](../../prd/krummi/queries/queries-text-json.prd.md), 17.3, TJ21):* array positions go from 0
+to 4,294,967,295, and a `-` step is a property name, not an error (JS6).
+
 **Extraction rules** (to fix in module 17, recommended now so 7.5's accessors agree): extracting a path gives a JSON
 value, *missing*, or a typed scalar on request. Typed extraction (`as i64`, `as f64`, `as string`, `as decimal(p, s)`,
 `as bool`) of missing, `null` or the wrong kind gives SQL `NULL`, so a filter is unknown for that row (doc 8's
@@ -720,6 +724,11 @@ rather than implied. Lookup: binary search the entry, then lex the value at `val
 string's escapes if any). The verifier (module 12) rebuilds the index from the text and compares: a mismatch is
 damage of the index, and the text is still the document.
 
+*Annotation of 2026-12-08 from the text and JSON conditions PRD
+([queries-text-json.prd.md](../../prd/krummi/queries/queries-text-json.prd.md), 17.3, TJ21):* the threshold of D1 stays
+at the 256 bytes that X4 measured, without a measurement of its own in 17.3 (TJ24). W37 asked for D1 on Windows (TJ20),
+and 17.3 built it (TJ24).
+
 ### Invariants
 
 - I1. Every stored JSON value starts with a known header; reserved bits are zero; an unknown form is damage.
@@ -781,6 +790,10 @@ and a writer. Two ways:
   the temporal extraction `JsonAs(date, ...)` and `JsonAs(timestamp, ...)` of *Dates and instants*.
 - **18**: text span in C and C#; the C# binding sets `MaxDepth` to 128 when it parses Krummi's documents.
 - **19**: JSON lines import writes the normalized text of each line.
+
+*Annotation of 2026-12-08 from the text and JSON conditions PRD
+([queries-text-json.prd.md](../../prd/krummi/queries/queries-text-json.prd.md), 17.3, TJ21):* JSON predicates have no
+default selectivity (TJ15).
 
 ## When the recommendation would change
 

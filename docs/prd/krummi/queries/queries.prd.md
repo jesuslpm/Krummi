@@ -122,6 +122,14 @@ PE18–PE21, y cuenta también la clave primaria. La celda *Fija* de 17.2 del re
 de un plan y los elementos de las listas de `in` se llama `max_lookup_points`, y no `in_list` (PE26). CS4: explicar falla con `too_deep` cuando la explicación pasaría el
 techo de anidación JSON, así que ninguna explicación que Krummi escribe pasa ese techo (PE27).*
 
+*Anotaciones del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](queries-text-json.prd.md), 17.3):*
+
+- *CS3 y CS4: hay parámetros `json` (TJ10); las versiones de TJ19. CS1: los operandos de 17.3 son rutas con `path`,
+  `read` y `elem`.*
+- *CS3 y la celda *Fija* de 17.3: los nombres de las operaciones de texto con y sin distinción de mayúsculas son los
+  mismos, `prefix` y `like`, con la intercalación del operando; no hay `cs_like` (TJ4).*
+
 ### Estado de partida
 
 Verificado el 2026-11-28 en el código, en los PRD de los ascendientes y en los documentos de diseño. *Anotación del

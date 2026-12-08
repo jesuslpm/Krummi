@@ -72,6 +72,17 @@ este PRD y las tablas dejan al módulo 17 (rutas, «alguno» y «todos», índic
 banco que filtra por una ruta) los cubre 17.3 de las consultas; los índices sobre expresiones y qué otras clases de
 índice sobre JSON entran, 17.6.*
 
+*Anotaciones del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3):*
+
+- *JS10: el muestreo lee las columnas JSON que usan índices multientrada, para sus estadísticas (TJ23); la columna JSON
+  sigue sin estadísticas propias.*
+- *JS4 y su bit reservado: W37 pidió D1 en Windows (TJ20), y D1 se construyó (TJ24): un valor JSON con algún contenedor
+  de más de 256 bytes se guarda con su texto normalizado seguido de su índice de navegación, marcado con el bit
+  reservado de la cabecera; si el texto con su índice no cabe en la fila, se guarda sin él.*
+- *Fuera de alcance: la igualdad por significado, las rutas, los cuantificadores y la lectura tipada en las consultas
+  los cubre 17.3; las estadísticas de rutas sin índice, 17.6.*
+
 ### Estado de partida
 
 Verificado el 2026-11-21 en el código, en los PRD de los ascendientes y hermanos y en los documentos de diseño:

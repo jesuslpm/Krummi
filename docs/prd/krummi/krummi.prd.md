@@ -175,6 +175,9 @@ no contiene un almacén de Krummi (D10, decisión R6).*
   `float_roundtrip`, sin `arbitrary_precision`, `raw_value` ni `unbounded_depth`, con `itoa` 1.0.18, `memchr` 2.8.3 y
   `zmij` 1.0.23. La comprueba `crates/krummi-query/tests/dependencies.rs` (AC-CS9). Lo añadió la ejecución de 17.1.*
 
+*Anotación del 2026-12-08 a D7 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](queries/queries-text-json.prd.md), 17.3): la versión de formato pasa a `17` (TJ19).*
+
 ### Estado de partida
 
 Verificado el 2026-10-22 sobre el repositorio y sobre el código público de Voron en el repositorio de RavenDB:

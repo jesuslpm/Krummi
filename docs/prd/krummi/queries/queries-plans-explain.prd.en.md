@@ -81,6 +81,12 @@ Of the codes of 17.1, these hold for plans, with their meaning and their path: `
 its column). `invalid_chain`, `invalid_bind` and `unknown_column` do not hold: in a plan, a `cols` name that is not in
 `refs` is `invalid_refs`, and one that the input of its operator does not give, `unavailable_column`.
 
+*Annotation of 2026-12-08 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](queries-text-json.prd.md), 17.3; Spanish original): PE2, PE3, PE4, PE5, PE6, PE8, PE12,
+PE14, PE16, PE17 (`json` parameters no longer remain out), PE18, PE22 and the table of codes: the `prefix` and
+`like_prefix` ranges, `index_scan` over a multi-entry index, a one-input `key_union`, the columns of `top_k` with
+extractions, the counters, the estimates and the versions (TJ14, TJ15, TJ18, TJ19, TJ23).*
+
 ### Starting state
 
 Verified on 2026-12-06 in the code and in the design documents:
