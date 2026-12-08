@@ -1,6 +1,6 @@
 # queries-text-json
 
-Objective: implement the text and JSON conditions PRD of the queries ([queries-text-json.prd.md](../../docs/prd/krummi/queries/queries-text-json.prd.md), v1.0, 17.3).
+Objective: implement the text and JSON conditions PRD of the queries ([queries-text-json.prd.md](../../../docs/prd/krummi/queries/queries-text-json.prd.md), v1.0, 17.3).
 Branch `feat/queries-text-json`, delivery `ask-on-risk`, runner `cargo test --workspace`; measurements on Linux
 (`scripts/runner/Invoke-Linux.ps1`, authorized by the user on 2026-12-08) and Windows. Estimate 18 to 30 h; start
 2026-12-08 06:29:12 UTC.
@@ -103,7 +103,7 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
 - **L3 (2026-12-08, user, verbatim):** "Sí, empieza, ya no me hagas más preguntas". From here on no question is asked:
   defaults are recorded in this log and listed in the closing report.
 - **L4 (2026-12-08):** Branch `feat/queries-text-json` from `main` at `bf84602d`; phase log
-  `odd/tasks/queries-text-json-phases.tsv` started at 06:29:18 UTC. Route: the run is far beyond the parent context
+  `odd/done/queries/queries-text-json-phases.tsv` started at 06:29:18 UTC. Route: the run is far beyond the parent context
   (24 decisions, 17 criteria, two crates), so every code task goes to a bounded writer (context backstop). T1 and T2
   were planned in parallel, but both compile in the `krummi` crate (query layer and table layer), so one writer's
   half-done edits would break the other's build: they run one after the other.
@@ -767,7 +767,7 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   content was flagged for possible cybersecurity risk…» after 33 commands; no report was saved
   (`docs/reviews/queries-text-json/2026-12-08-code.md` does not exist); log
   `%TEMP%\codex-review\20261208-215157-queries-text-json-code`. The `unexpectedChanges` (`HEAD`, `refs`,
-  `odd/tasks/queries-text-json.md`) are mine: the last slice's RDD fix `397bba7b` and these Log entries, written while
+  `odd/done/queries/queries-text-json.md`) are mine: the last slice's RDD fix `397bba7b` and these Log entries, written while
   Codex ran. Per the `codex-review` skill an `error` or a `violation` is never an approval: the loop stops and is
   reported, not retried. The cross review is **pending a user decision** (retry, possibly with the tree left untouched
   while it runs). The closing report records it.

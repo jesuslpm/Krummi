@@ -1,7 +1,7 @@
 # Condiciones de texto y JSON de las consultas: implementadas y verificadas, con la revisión cruzada de Codex pendiente
 
 Informe de cierre de `queries-text-json` (2026-12-08). Enfoque de ejecución: ODD.
-Origen: [queries-text-json.prd.md](../../docs/prd/krummi/queries/queries-text-json.prd.md) (17.3, v1.0).
+Origen: [queries-text-json.prd.md](../../../docs/prd/krummi/queries/queries-text-json.prd.md) (17.3, v1.0).
 Documento de ejecución: [queries-text-json.md](queries-text-json.md).
 
 En la rama `feat/queries-text-json`, desde `main` en `bf84602d`; último commit `397bba7b`. Sin fusionar y sin publicar
