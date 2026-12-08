@@ -1243,10 +1243,10 @@ impl Reader<'_> {
             match (col, desc, nulls) {
                 (Some(col), Some(desc), Some(nulls)) => {
                     if out.iter().any(|k: &SortKey| k.col.same(&col)) {
-                        let what = if col.is_extraction() {
-                            "an operand"
+                        let (what, key) = if col.is_extraction() {
+                            ("an operand", "sort key")
                         } else {
-                            "a column"
+                            ("a column", "sort key column")
                         };
                         let name = &col.col;
                         self.fault(
@@ -1255,7 +1255,7 @@ impl Reader<'_> {
                             &name.at.path,
                             text(&format!("{what} that no other sort key has")),
                             Some(Detail::Text(name.name.as_str().into())),
-                            format!("the sort key {} is repeated", name.name),
+                            format!("the {key} {} is repeated", name.name),
                         );
                     }
                     out.push(SortKey { col, desc, nulls });
@@ -1297,15 +1297,21 @@ impl Reader<'_> {
                     .alias
                     .as_ref()
                     .map_or(&projected.col.col.at, |(_, p)| p);
-                let what = match &projected.alias {
-                    Some(_) => format!("the result column {name} is repeated"),
-                    None => format!("the column {name} is projected twice"),
+                let (expected, what) = match &projected.alias {
+                    Some(_) => (
+                        "a name no other result column has",
+                        format!("the result column {name} is repeated"),
+                    ),
+                    None => (
+                        "a column not projected before",
+                        format!("the column {name} is projected twice"),
+                    ),
                 };
                 self.fault(
                     place.order,
                     DocumentCode::DuplicateName,
                     &place.path,
-                    text("a name no other result column has"),
+                    text(expected),
                     Some(Detail::Text(name.into())),
                     what,
                 );
