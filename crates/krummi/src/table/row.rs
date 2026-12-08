@@ -303,23 +303,30 @@ impl RowLayout {
 
     /// The stored length of the row of `values` (see [`RowLayout::encode`]), without encoding it: the size that
     /// [`MAX_ROW`] limits (E18). It counts the navigation index (D1) of each normalized JSON value that has one and
-    /// that the row fits with, in version order: one that would take the row over [`MAX_ROW`] is not stored (TJ24), so
-    /// a row over it is over it with the texts alone (JS2, JS4).
+    /// that the row fits with, taken in the order of the row's columns, first come first served: a value keeps its
+    /// index when the row, with the indexes kept before it, still fits with it; one that would take the row over
+    /// [`MAX_ROW`] is not stored (TJ24), so a row over it is over it with the texts alone (JS2, JS4).
+    ///
+    /// It builds those indexes to measure them, one pass over each JSON text longer than 256 bytes, stopped as soon as
+    /// the index cannot fit. A caller that then encodes the row uses [`RowLayout::prepare`] and
+    /// [`RowLayout::encode_prepared`] instead, which build them once.
     pub fn encoded_len(&self, values: &[Value<'_>]) -> usize {
         self.prepare(values).len
     }
 
     /// The navigation indexes the row of `values` stores, and its stored length with them (see
-    /// [`RowLayout::encoded_len`]), to check its size and then encode it without building them again.
+    /// [`RowLayout::encoded_len`]), to check its size and then encode it without building them again. Each index is
+    /// built within the room the row has left for it, so its cost is bounded by that room and its text.
     pub(crate) fn prepare(&self, values: &[Value<'_>]) -> Encoding {
         let mut variable = self.variable_len(values);
         let mut indexes = Vec::new();
         for (i, value) in values.iter().enumerate() {
             // Only a normalized text is written: a value given and not normalized is measured as it is.
-            let Some(index) = (match value {
-                Value::Json(json) => json.text().and_then(build_index),
-                _ => None,
-            }) else {
+            let Value::Json(json) = value else {
+                continue;
+            };
+            let room = MAX_ROW.saturating_sub(self.stored_len(variable) + INDEXED_EXTRA);
+            let Some(index) = json.text().and_then(|text| build_index(text, room)) else {
                 continue;
             };
             let with = variable + INDEXED_EXTRA + index.len();

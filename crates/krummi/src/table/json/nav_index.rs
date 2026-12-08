@@ -31,152 +31,147 @@ use super::normalize::escaped;
 pub(crate) const SPAN: usize = 256;
 
 /// The position of a value without a name: the `name` of an element of an array, which the index does not store.
-const NO_NAME: usize = usize::MAX;
+const NO_NAME: u32 = u32::MAX;
 
-/// A member or element of a container, while [`build`] reads it.
+/// A member or element of a container, while [`build`] reads it: the positions of its name and value in the text, and
+/// that of the value's entry in the index, 0 when it has none.
 #[derive(Clone, Copy)]
 struct Item {
-    name: usize,
-    value: usize,
-    /// The number of the value's entry, from 1, or 0 when it has none.
-    child: usize,
+    name: u32,
+    value: u32,
+    child: u32,
 }
 
-/// A container with an entry, while [`build`] reads the text: its end, its class and where its items are in the
-/// list of the items of the entries.
-struct Built {
-    end: usize,
-    object: bool,
-    items: std::ops::Range<usize>,
-}
+/// The most items a container can hold and still span at most [`SPAN`] bytes: `k` elements take at least `2k + 1`.
+const SMALL_ITEMS: usize = (SPAN - 1) / 2;
+
+/// The index cannot be built within its limit.
+struct Over;
 
 /// The navigation index of the normalized text `text`, or `None` when no container of it spans more than [`SPAN`]
-/// bytes. One pass over the text, without recursion: the items of the open containers are kept on one stack, and a
-/// container's are kept as its entry when it closes, if it spans more than [`SPAN`] bytes, or dropped.
-pub(crate) fn build(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    if bytes.len() <= SPAN {
-        return None;
+/// bytes, or when the index would take more than `max` bytes: the room it has beside the text in its row (TJ24). Its
+/// positions take 2 bytes when the text and the index are at most 65,535 bytes, else 4.
+///
+/// One pass over the text, without recursion, writing each entry when its container closes. The items of the open
+/// containers wait on one stack; those of a container with more than [`SMALL_ITEMS`] will be written, so the build
+/// stops as soon as they and the index written so far pass `max`: its memory is bounded by the text and `max`.
+pub(crate) fn build(text: &str, max: usize) -> Option<Vec<u8>> {
+    let narrow = usize::from(u16::MAX);
+    if text.len() <= narrow {
+        match build_with(text, 2, max.min(narrow)) {
+            Ok(index) => return index,
+            Err(Over) if max > narrow => {}
+            Err(Over) => return None,
+        }
     }
-    // The open containers: where each starts, whether it is an object and where its items start in `open_items`.
+    build_with(text, 4, max).ok().flatten()
+}
+
+/// [`build`] with positions of `width` bytes, failing when the index passes `limit` bytes.
+fn build_with(text: &str, width: usize, limit: usize) -> Result<Option<Vec<u8>>, Over> {
+    let bytes = text.as_bytes();
+    if bytes.len() <= SPAN || u32::try_from(bytes.len()).is_err() {
+        return Ok(None);
+    }
+    let put = |index: &mut Vec<u8>, n: u32| index.extend_from_slice(&n.to_le_bytes()[..width]);
+    // The open containers: where each starts, whether it is an object and where its items start in `items`.
     let mut open: Vec<(usize, bool, usize)> = Vec::new();
-    let mut open_items: Vec<Item> = Vec::new();
-    let mut entries: Vec<Built> = Vec::new();
-    let mut entry_items: Vec<Item> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    // The width, then room for the root's position, written last.
+    let mut index = vec![0; 1 + width];
+    index[0] = width as u8;
+    let mut root = 0;
     let mut name = NO_NAME;
     let mut i = 0;
     while let Some(&byte) = bytes.get(i) {
-        match byte {
+        let value = i as u32 + 1;
+        let item = match byte {
             b'"' => {
                 // A name is the string that opens a member: right after the `{` or the `,` of an object.
                 let in_object = open.last().is_some_and(|&(_, object, _)| object);
                 if in_object && matches!(bytes[i - 1], b'{' | b',') {
-                    name = i;
+                    name = i as u32;
                 }
                 i = string_end(bytes, i);
                 continue;
             }
-            b':' => open_items.push(Item {
+            b':' => Some(Item {
                 name,
-                value: i + 1,
+                value,
                 child: 0,
             }),
-            b',' if open.last().is_some_and(|&(_, object, _)| !object) => open_items.push(Item {
+            b',' if open.last().is_some_and(|&(_, object, _)| !object) => Some(Item {
                 name: NO_NAME,
-                value: i + 1,
+                value,
                 child: 0,
             }),
             b'{' | b'[' => {
-                open.push((i, byte == b'{', open_items.len()));
-                if byte == b'[' && bytes.get(i + 1) != Some(&b']') {
-                    open_items.push(Item {
-                        name: NO_NAME,
-                        value: i + 1,
-                        child: 0,
-                    });
-                }
+                open.push((i, byte == b'{', items.len()));
+                (byte == b'[' && bytes.get(i + 1) != Some(&b']')).then_some(Item {
+                    name: NO_NAME,
+                    value,
+                    child: 0,
+                })
             }
             b'}' | b']' => {
                 // A text that closes what it did not open is not normalized: it gets no index.
-                let (start, object, first) = open.pop()?;
+                let Some((start, object, first)) = open.pop() else {
+                    return Ok(None);
+                };
                 let end = i + 1;
                 if end - start > SPAN {
-                    let own = &mut open_items[first..];
+                    let own = &mut items[first..];
                     if object {
                         own.sort_unstable_by(|a, b| name_bytes(bytes, a).cmp(name_bytes(bytes, b)));
                     }
-                    let at = entry_items.len();
-                    entry_items.extend_from_slice(own);
-                    entries.push(Built {
-                        end,
-                        object,
-                        items: at..entry_items.len(),
-                    });
+                    let at = index.len() as u32;
+                    put(&mut index, end as u32);
+                    put(&mut index, own.len() as u32);
+                    for item in own.iter() {
+                        if object {
+                            put(&mut index, item.name);
+                        }
+                        put(&mut index, item.value);
+                        put(&mut index, item.child);
+                    }
+                    if index.len() > limit {
+                        return Err(Over);
+                    }
                     // The item that holds this container is its parent's last, pushed right before it opened.
-                    if let Some(parent) = first.checked_sub(1).and_then(|p| open_items.get_mut(p)) {
-                        parent.child = entries.len();
+                    match first.checked_sub(1).and_then(|p| items.get_mut(p)) {
+                        Some(parent) if !open.is_empty() => parent.child = at,
+                        _ => root = at,
                     }
                 }
-                open_items.truncate(first);
+                items.truncate(first);
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(item) = item {
+            items.push(item);
+            let pending = items.len().saturating_sub(SMALL_ITEMS * open.len());
+            if index.len() + pending * 2 * width > limit {
+                return Err(Over);
+            }
         }
         i += 1;
     }
-    if entries.is_empty() || !open.is_empty() {
-        return None;
+    if root == 0 || !open.is_empty() {
+        return Ok(None);
     }
-    Some(write(bytes.len(), &entries, &entry_items))
+    let mut position = Vec::with_capacity(width);
+    put(&mut position, root);
+    index[1..1 + width].copy_from_slice(&position);
+    Ok(Some(index))
 }
 
 /// The bytes of the name of `item` between its quotes, as the text writes them: the name ends 2 bytes before its value,
 /// at its closing quote and the colon.
 fn name_bytes<'t>(bytes: &'t [u8], item: &Item) -> &'t [u8] {
     // Empty for a text that is not normalized, whose index is then of no use but harmless.
-    let name = item.name.wrapping_add(1)..item.value.wrapping_sub(2);
+    let name = (item.name as usize).wrapping_add(1)..(item.value as usize).wrapping_sub(2);
     bytes.get(name).unwrap_or_default()
-}
-
-/// The index of the entries `entries`, the last the root's, with the width its positions need.
-fn write(text_len: usize, entries: &[Built], items: &[Item]) -> Vec<u8> {
-    let entry_len =
-        |e: &Built, width: usize| width * (2 + e.items.len() * if e.object { 3 } else { 2 });
-    let len = |width: usize| 1 + width + entries.iter().map(|e| entry_len(e, width)).sum::<usize>();
-    let narrow = u16::MAX as usize;
-    let width = if text_len <= narrow && len(2) <= narrow {
-        2
-    } else {
-        4
-    };
-    let mut positions = Vec::with_capacity(entries.len());
-    let mut at = 1 + width;
-    for entry in entries {
-        positions.push(at);
-        at += entry_len(entry, width);
-    }
-    let mut index = Vec::with_capacity(at);
-    let put = |index: &mut Vec<u8>, n: usize| {
-        index.extend_from_slice(&(n as u32).to_le_bytes()[..width]);
-    };
-    index.push(width as u8);
-    put(&mut index, *positions.last().expect("a root entry"));
-    for entry in entries {
-        put(&mut index, entry.end);
-        put(&mut index, entry.items.len());
-        for item in &items[entry.items.clone()] {
-            if entry.object {
-                put(&mut index, item.name);
-            }
-            put(&mut index, item.value);
-            put(
-                &mut index,
-                item.child.checked_sub(1).map_or(0, |c| positions[c]),
-            );
-        }
-    }
-    debug_assert_eq!(index.len(), at);
-    debug_assert!(text_len < (1 << 32));
-    index
 }
 
 /// The entry of a container of a document in its navigation index: where it is in the index, and where the container
@@ -313,74 +308,5 @@ fn word(index: &[u8], at: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An object of `members` members `"k<i>":<i>`, then `z`.
-    fn object(members: usize) -> String {
-        let body: Vec<String> = (0..members).map(|i| format!("\"k{i}\":{i}")).collect();
-        format!("{{{},\"z\":true}}", body.join(","))
-    }
-
-    #[test]
-    fn only_containers_over_the_span_get_an_entry() {
-        assert_eq!(build("[1,2]"), None);
-        let small = object(10);
-        assert!(small.len() <= SPAN);
-        assert_eq!(build(&small), None);
-        // A text over the span without a container over it: a long string.
-        assert_eq!(build(&format!("\"{}\"", "a".repeat(400))), None);
-        let large = object(60);
-        assert!(large.len() > SPAN);
-        let index = build(&large).unwrap();
-        // One entry, the root's: 61 members of 3 words, with its end and count.
-        assert_eq!(index.len(), 1 + 2 + 2 * (2 + 61 * 3));
-        let doc = JsonValue::stored(&large, Some(&index));
-        assert_eq!(doc.get("z").map(|v| v.text()), Some("true"));
-        assert_eq!(doc.get("k37").map(|v| v.text()), Some("37"));
-        assert_eq!(doc.get("k"), None);
-    }
-
-    #[test]
-    fn a_long_text_uses_four_byte_positions() {
-        let text = format!("[{}]", vec!["\"aaaaaaaaaa\""; 7_000].join(","));
-        assert!(text.len() > usize::from(u16::MAX));
-        let index = build(&text).unwrap();
-        assert_eq!(index[0], 4);
-        let doc = JsonValue::stored(&text, Some(&index));
-        assert_eq!(doc.element(6_999).map(|v| v.text()), Some("\"aaaaaaaaaa\""));
-        assert_eq!(doc.element(7_000), None);
-    }
-
-    /// A damaged index never panics and never loops: every byte of it changed, navigation terminates.
-    #[test]
-    fn navigation_with_a_damaged_index_terminates() {
-        let inner: Vec<String> = (0..30)
-            .map(|i| format!("{{\"a\":{i},\"b\":[{i},\"x\"]}}"))
-            .collect();
-        let text = format!(
-            "{{\"l\":[{}],\"m\":{},\"z\":1}}",
-            inner.join(","),
-            object(40)
-        );
-        let index = build(&text).unwrap();
-        for at in 0..index.len() {
-            for byte in [0u8, 1, 2, 4, 0x7f, 0xff] {
-                let mut damaged = index.clone();
-                damaged[at] = byte;
-                let doc = JsonValue::stored(&text, Some(&damaged));
-                for pointer in ["/z", "/l/29/b/1", "/m/k39", "/m/z", "/l/3", "/q", "/l/30"] {
-                    let _ = doc.pointer(pointer);
-                }
-            }
-        }
-        // An index cut short, or of another text, is not used.
-        for len in 0..index.len() {
-            let doc = JsonValue::stored(&text, Some(&index[..len]));
-            assert_eq!(doc.pointer("/m/k39").unwrap().map(|v| v.text()), Some("39"));
-        }
-        let other = build(&object(80));
-        let doc = JsonValue::stored(&text, other.as_deref());
-        assert_eq!(doc.pointer("/z").unwrap().map(|v| v.text()), Some("1"));
-    }
-}
+#[path = "nav_index_tests.rs"]
+mod tests;

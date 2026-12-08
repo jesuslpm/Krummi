@@ -73,6 +73,7 @@ impl std::fmt::Debug for Json<'_> {
         f.debug_struct("Json")
             .field("bytes", &self.as_bytes())
             .field("normalized", &self.normalized)
+            .field("index_len", &self.index_len)
             .finish()
     }
 }

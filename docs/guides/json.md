@@ -600,9 +600,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Writing** validates and normalizes the document in one pass over its text, plus sorting each object's property
   names to find repeats: O(n log n) at worst.
 - **Reading** the whole document costs no copy: `json.text()` borrows the page.
-- **Writing a large document** also builds its navigation index, in one more pass over its text. The index holds one
-  entry per object or array longer than 256 bytes, with three positions per property and two per element, of 2 bytes
-  each when the text and its index are under 64 KiB, else 4; the stored value grows by the index and 4 bytes.
+- **Writing a large document** also builds its navigation index, in one more pass over its text, which stops as soon
+  as the index can no longer fit in the row. The index holds one entry per object or array longer than 256 bytes, with
+  three positions per property and two per element, of 2 bytes each when the text and its index are under 64 KiB, else
+  4; the stored value grows by the index and 4 bytes.
 - **Navigating jumps through large containers and walks small ones.** In an object or array whose text is longer than
   256 bytes, `get` finds a property by a binary search of its sorted names and `element` an element by its position,
   without scanning the values before it; the value found is then read from its text. In smaller ones, and in a

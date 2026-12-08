@@ -420,7 +420,7 @@ impl Reader<'_> {
         loop {
             let run = self.pos;
             while let Some(b) = self.peek() {
-                if b == b'"' || b == b'\\' || b < 0x20 {
+                if needs_escape(b) {
                     break;
                 }
                 self.pos += 1;
@@ -477,6 +477,12 @@ impl Reader<'_> {
     }
 }
 
+/// Whether the byte `b` starts a character that the normalized text escapes (JS4 (4)): `"`, `\` and the controls U+0000
+/// to U+001F, each one byte in UTF-8; [`push_escaped`] escapes exactly those.
+fn needs_escape(b: u8) -> bool {
+    b == b'"' || b == b'\\' || b < 0x20
+}
+
 /// Writes a character of a string as the normalized text does (JS4 (4)): as it is in UTF-8, except `"`, `\` and the
 /// controls U+0000 to U+001F.
 fn push_escaped(out: &mut String, c: char) {
@@ -496,7 +502,7 @@ fn push_escaped(out: &mut String, c: char) {
 /// The text between the quotes of the normalized string of `text` (JS4 (4)): `text` itself when it has nothing to
 /// escape.
 pub(super) fn escaped(text: &str) -> Cow<'_, str> {
-    if !text.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+    if !text.bytes().any(needs_escape) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
@@ -547,6 +553,23 @@ mod tests {
             push_escaped(&mut normalized, c);
         }
         assert_eq!(decode(&normalized), all);
+    }
+
+    /// `escaped` borrows exactly the texts that `push_escaped` writes unchanged, for every class of character: the
+    /// controls, `"`, `\`, the rest of ASCII, U+007F, two-, three- and four-byte characters (U+2028 among them).
+    #[test]
+    fn escaped_agrees_with_push_escaped_for_every_class() {
+        let chars = (0..0x80u32).filter_map(char::from_u32).chain([
+            'é', '\u{301}', '\u{2028}', '\u{2029}', '€', '\u{fffe}', '😀',
+        ]);
+        for c in chars {
+            let text = format!("a{c}b");
+            let mut out = String::new();
+            text.chars().for_each(|c| push_escaped(&mut out, c));
+            let got = escaped(&text);
+            assert_eq!(got, out, "{c:?}");
+            assert_eq!(matches!(got, Cow::Borrowed(_)), out == text, "{c:?}");
+        }
     }
 
     #[test]

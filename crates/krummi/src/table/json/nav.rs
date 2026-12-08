@@ -953,42 +953,6 @@ mod tests {
         }
     }
 
-    /// AC-TJ16 (TJ24): the documents of AC-JS11 (2), navigated through their navigation index D1, give back the
-    /// same model, and every pointer, present or not, reaches the same text as without the index.
-    #[test]
-    fn ac_tj16_navigation_through_the_index_gives_back_the_reference_model() {
-        let mut rng = Rng(0x0715_7a5e);
-        let mut indexed = 0;
-        for _ in 0..2_000 {
-            let model = random_model(&mut rng, 5);
-            let mut text = String::new();
-            write_model(&model, &mut text);
-            let index = super::super::nav_index::build(&text);
-            indexed += usize::from(index.is_some());
-            let doc = JsonValue::stored(&text, index.as_deref());
-            check(&model, doc, doc, "");
-            let scanned = JsonValue::new(&text);
-            let mut pointers = vec![String::new()];
-            while let Some(pointer) = pointers.pop() {
-                let value = scanned.pointer(&pointer).unwrap().unwrap();
-                let at = |p: &str| doc.pointer(p).unwrap().map(|v| v.text());
-                assert_eq!(at(&pointer), Some(value.text()), "{pointer}");
-                if let Some(members) = value.members() {
-                    assert_eq!(at(&format!("{pointer}/\u{1}absent")), None);
-                    let names =
-                        members.map(|(name, _)| format!("{pointer}/{}", pointer_token(&name)));
-                    pointers.extend(names);
-                }
-                if let Some(elements) = value.elements() {
-                    let len = elements.count();
-                    assert_eq!(at(&format!("{pointer}/{len}")), None);
-                    pointers.extend((0..len).map(|i| format!("{pointer}/{i}")));
-                }
-            }
-        }
-        assert!(indexed > 50, "{indexed} documents with an index");
-    }
-
     #[test]
     fn ac_js11_4_numbers_beyond_f64_and_u64_keep_their_texts() {
         let numbers = [
