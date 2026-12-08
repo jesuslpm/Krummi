@@ -135,6 +135,26 @@ fn check_cells_of(rows: &[Vec<String>], loads: &[Load], engines: &[Engine]) {
     }
 }
 
+/// Whether `cell` is a ratio as the report writes it: two decimals with a comma and the integer part grouped.
+fn ratio(cell: &str) -> bool {
+    cell.split_once(',').is_some_and(|(units, hundredths)| {
+        grouped(units) && hundredths.len() == 2 && hundredths.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// AC-TJ15: the section of the JSON path loads has W36 and W37, each with its rate, its direct operation's and its
+/// floor's, and its ratios to both.
+fn check_json_paths(report: &str) {
+    let rows = table(report, "Consultas por rutas JSON");
+    let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(names, [Load::W36.name(), Load::W37.name()]);
+    for row in &rows {
+        assert_eq!(row.len(), 6, "{row:?}");
+        assert!(row[1..4].iter().all(|c| grouped(c)), "{row:?}");
+        assert!(row[4..].iter().all(|c| ratio(c)), "{row:?}");
+    }
+}
+
 #[test]
 #[ignore = "needs .NET 10 and KRUMMI_BENCH_RAVENDB"]
 fn a_reduced_run_writes_its_report_and_leaves_no_store() {
@@ -164,9 +184,9 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
     assert_eq!(names(bench.cwd.path()), [name]);
     assert_eq!(names(bench.work.path()), Vec::<String>::new(), "work");
 
-    // AC-K1's structure: the 35 loads and the 13 sizes, `no aplica` only for canopydb and fjall in W19–W22, for
+    // AC-K1's structure: the 37 loads and the 13 sizes, `no aplica` only for canopydb and fjall in W19–W22, for
     // every engine but Krummi and Voron in the table loads W23–W32 (AC16, AC-IX16) and for every engine but Krummi in
-    // the query loads W33–W35 (AC-CU16).
+    // the query loads W33–W37 (AC-CU16, AC-TJ15).
     let report = fs::read_to_string(bench.cwd.path().join(name)).unwrap();
     assert!(report.starts_with("# Banco comparativo de Krummi\n"));
     assert!(report.contains("\n- Ejecución: reducida\n"));
@@ -187,21 +207,16 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
         assert_eq!(row.len(), 9, "{row:?}");
         // Two decimals with a comma and the integer part grouped, or `∞` when Voron's metric is 0 and Krummi's is
         // not (W12 when no Voron read ends while its writer writes, R4 of the Codex code review).
-        let ratio = row[7].split_once(',');
-        let decimal = ratio.is_some_and(|(units, hundredths)| {
-            grouped(units)
-                && hundredths.len() == 2
-                && hundredths.bytes().all(|b| b.is_ascii_digit())
-        });
-        assert!(decimal || row[7] == "∞", "ratio {row:?}");
+        assert!(ratio(&row[7]) || row[7] == "∞", "ratio {row:?}");
         assert_eq!(row[8], "sin evaluar", "{row:?}");
     }
     let sizes = table(&report, "Tamaño del almacén (bytes)");
     check_engine_cells(&sizes, &Load::SIZED);
     assert_eq!(
         report.matches("no aplica").count(),
-        4 * 2 + 2 * 2 + 10 * 4 + 5 * 4 + 3 * 5
+        4 * 2 + 2 * 2 + 10 * 4 + 5 * 4 + 5 * 5
     );
+    check_json_paths(&report);
 
     // AC-K11: one progress line per process, engines in the order of K3 and loads in table order.
     let expected: Vec<(String, String)> = Engine::ALL
@@ -404,8 +419,9 @@ fn a_krummi_and_voron_only_run_measures_only_those_two() {
     let sizes = table(&report, "Tamaño del almacén (bytes)");
     check_cells_of(&sizes, &Load::SIZED, &Engine::KRUMMI_VORON);
     assert!(sizes.iter().all(|r| r.len() == 3));
-    // Only Voron in the query loads W33–W35 (AC-CU16).
-    assert_eq!(report.matches("no aplica").count(), 3);
+    // Only Voron in the query loads W33–W37 (AC-CU16, AC-TJ15).
+    assert_eq!(report.matches("no aplica").count(), 5);
+    check_json_paths(&report);
     assert!(report.ends_with(
         "
 ## Opciones cambiadas

@@ -17,12 +17,16 @@
 //! - `cores` (Voron program only): prints one `core <id> <class>` line per logical core, or none when the system gives
 //!   no class (`crate::orchestrator` limits the engine processes with them, B4 of the Krummi and Voron only PRD).
 //!
+//! A JSON path load's process (W36, which measures W37 too) also prints, for each repetition of each load, one `side`
+//! line per measurement taken beside it (`Load::sides`, TJ20 of queries-text-json.prd.md); only Krummi runs them, so the
+//! Voron program never prints one.
+//!
 //! On success it prints only protocol lines on standard output and exits with `0`. On failure it prints one line
 //! with the cause on standard error and exits with `1`; anything it printed before is ignored.
 
 use crate::data::Digest;
 use crate::measure::Repetition;
-use crate::workload::Load;
+use crate::workload::{Load, Side};
 
 /// One line of a worker's standard output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +35,13 @@ pub enum Line {
     Data { load: Load, digest: u64 },
     /// `rep <index> <load> <operations> <nanoseconds>`: a repetition. W12's process prints W12 and W13 lines.
     Rep { load: Load, repetition: Repetition },
+    /// `side <index> <load> <side> <operations> <nanoseconds>`: a repetition of a measurement beside a load: its
+    /// direct operation or its floor (TJ20).
+    Side {
+        load: Load,
+        side: Side,
+        repetition: Repetition,
+    },
     /// `versions <dotnet or lmdb> <version>`: a version for the report.
     Version { component: String, version: String },
 }
@@ -44,6 +55,14 @@ impl Line {
         format!("rep {index} {} {operations} {nanos}", load.id())
     }
 
+    pub fn side(load: Load, side: Side, index: u32, operations: u64, nanos: u64) -> String {
+        format!(
+            "side {index} {} {} {operations} {nanos}",
+            load.id(),
+            side.id()
+        )
+    }
+
     pub fn parse(line: &str) -> Option<Line> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.as_slice() {
@@ -53,6 +72,15 @@ impl Line {
             }),
             ["rep", index, load, operations, nanos] => Some(Line::Rep {
                 load: Load::from_id(load)?,
+                repetition: Repetition {
+                    index: index.parse().ok()?,
+                    operations: operations.parse().ok()?,
+                    nanos: nanos.parse().ok()?,
+                },
+            }),
+            ["side", index, load, side, operations, nanos] => Some(Line::Side {
+                load: Load::from_id(load)?,
+                side: Side::from_id(side)?,
                 repetition: Repetition {
                     index: index.parse().ok()?,
                     operations: operations.parse().ok()?,
@@ -102,6 +130,23 @@ mod tests {
                 version: "0.9.70".into()
             })
         );
+        assert_eq!(
+            Line::side(Load::W37, Side::Floor, 1, 10_000, 7),
+            "side 1 W37 floor 10000 7"
+        );
+        assert_eq!(
+            Line::parse("side 1 W37 floor 10000 7"),
+            Some(Line::Side {
+                load: Load::W37,
+                side: Side::Floor,
+                repetition: Repetition {
+                    index: 1,
+                    operations: 10_000,
+                    nanos: 7
+                }
+            })
+        );
+        assert_eq!(Line::parse("side 1 W37 suelo 10000 7"), None);
         assert_eq!(Line::parse("rep x W1 1 1"), None);
         assert_eq!(Line::parse("hello"), None);
     }

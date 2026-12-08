@@ -1,6 +1,7 @@
-//! The engines and the 35 loads of the benchmark (decisions K1, K5, K6 and K11 and the workload table of the PRD; the
+//! The engines and the 37 loads of the benchmark (decisions K1, K5, K6 and K11 and the workload table of the PRD; the
 //! table loads W23–W29 come from E21 and *Cargas del banco* of tables-schema.prd.md, W30–W32 from IX15 and *Cargas
-//! del banco* of tables-indexes.prd.md, and the query loads W33–W35 from CU22 of queries-single-table.prd.md).
+//! del banco* of tables-indexes.prd.md, the query loads W33–W35 from CU22 of queries-single-table.prd.md, and the JSON
+//! path loads W36 and W37 from TJ20 of queries-text-json.prd.md).
 
 /// The six engines, in the order of K3: the order of the runs, of the report's columns and of the options list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,7 +83,7 @@ impl Engine {
     }
 }
 
-/// The 35 loads, in the order of the workload table.
+/// The 37 loads, in the order of the workload table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Load {
     W1,
@@ -120,6 +121,33 @@ pub enum Load {
     W33,
     W34,
     W35,
+    W36,
+    W37,
+}
+
+/// A measurement the process of a JSON path load W36 or W37 takes besides the load itself, in the same repetitions and
+/// with the same rows (TJ20): its direct operation, the reference of its threshold, and the floor, a scan of the same
+/// rows reading the same text from a `string` column, shown without threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+    Direct,
+    Floor,
+}
+
+impl Side {
+    pub const ALL: [Side; 2] = [Side::Direct, Side::Floor];
+
+    /// The identifier of the worker protocol.
+    pub fn id(self) -> &'static str {
+        match self {
+            Side::Direct => "direct",
+            Side::Floor => "floor",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Side> {
+        Side::ALL.into_iter().find(|s| s.id() == id)
+    }
 }
 
 /// Where the store of a load starts (column *Empieza en*).
@@ -134,7 +162,7 @@ pub enum Start {
 }
 
 impl Load {
-    pub const ALL: [Load; 35] = [
+    pub const ALL: [Load; 37] = [
         Load::W1,
         Load::W2,
         Load::W3,
@@ -170,6 +198,8 @@ impl Load {
         Load::W33,
         Load::W34,
         Load::W35,
+        Load::W36,
+        Load::W37,
     ];
 
     /// The loads of K9, whose store size the report gives (W23, W24, W25 and W29 by E21; W30 by IX15).
@@ -241,6 +271,8 @@ impl Load {
             Load::W33 => "consulta-lecturas",
             Load::W34 => "consulta-intervalos",
             Load::W35 => "consulta-intervalos-de-indice",
+            Load::W36 => "consulta-ruta-json-temprana",
+            Load::W37 => "consulta-ruta-json-tardia",
         }
     }
 
@@ -255,7 +287,9 @@ impl Load {
             | Load::W23
             | Load::W24
             | Load::W25
-            | Load::W30 => Start::Empty,
+            | Load::W30
+            | Load::W36
+            | Load::W37 => Start::Empty,
             Load::W18 => Start::After(Load::W17),
             Load::W20 => Start::After(Load::W19),
             Load::W22 => Start::After(Load::W21),
@@ -289,6 +323,8 @@ impl Load {
                 | Load::W33
                 | Load::W34
                 | Load::W35
+                | Load::W36
+                | Load::W37
         )
     }
 
@@ -297,7 +333,7 @@ impl Load {
         matches!(self, Load::W19 | Load::W20 | Load::W21 | Load::W22)
     }
 
-    /// The table loads W23–W35 (E21, IX15, CU22): their Krummi side runs on Krummi's table API.
+    /// The table loads W23–W37 (E21, IX15, CU22, TJ20): their Krummi side runs on Krummi's table API.
     pub fn is_table(self) -> bool {
         matches!(
             self,
@@ -314,6 +350,8 @@ impl Load {
                 | Load::W33
                 | Load::W34
                 | Load::W35
+                | Load::W36
+                | Load::W37
         )
     }
 
@@ -328,13 +366,26 @@ impl Load {
         }
     }
 
-    /// The query loads W33–W35 (CU22): only Krummi runs them.
+    /// The query loads W33–W37 (CU22, TJ20): only Krummi runs them.
     pub fn is_query(self) -> bool {
-        self.reference().is_some()
+        self.reference().is_some() || self.is_json_path()
+    }
+
+    /// The JSON path loads W36 and W37 (TJ20): their direct operation is no load of the benchmark, so their process
+    /// measures it beside them, with the floor ([`Load::sides`]).
+    pub fn is_json_path(self) -> bool {
+        matches!(self, Load::W36 | Load::W37)
+    }
+
+    /// What the process of this load measures besides it: the direct operation and the floor of a JSON path load
+    /// (TJ20); nothing for the others.
+    pub fn sides(self) -> &'static [Side] {
+        if self.is_json_path() { &Side::ALL } else { &[] }
     }
 
     /// The measurement Krummi's metric in this load is compared with for its threshold (K7): Voron's in the same load,
-    /// or, in a query load, Krummi's in its reference (CU22).
+    /// or, in a query load W33–W35, Krummi's in its reference (CU22). A JSON path load is compared with its direct
+    /// operation instead ([`Side::Direct`], TJ20).
     pub fn threshold_reference(self) -> (Load, Engine) {
         match self.reference() {
             Some(reference) => (reference, Engine::Krummi),
@@ -342,9 +393,32 @@ impl Load {
         }
     }
 
-    /// Whether a worker process runs this load. W13 is measured in the same process as W12 (K3).
+    /// The load whose worker process measures this one: W13 is measured in W12's (K3), and W37 in W36's, which builds
+    /// the table both scan (TJ20); every other load in its own.
+    pub fn process(self) -> Load {
+        match self {
+            Load::W13 => Load::W12,
+            Load::W37 => Load::W36,
+            load => load,
+        }
+    }
+
+    /// The loads the process of this load measures and prints, in table order: itself and those of [`Load::process`].
+    pub fn printed(self) -> &'static [Load] {
+        match self {
+            Load::W12 => &[Load::W12, Load::W13],
+            Load::W36 => &[Load::W36, Load::W37],
+            Load::W13 | Load::W37 => &[],
+            load => {
+                static LOADS: [Load; 37] = Load::ALL;
+                std::slice::from_ref(&LOADS[load as usize])
+            }
+        }
+    }
+
+    /// Whether a worker process runs this load: not W13 nor W37 ([`Load::process`]).
     pub fn has_process(self) -> bool {
-        self != Load::W13
+        self.process() == self
     }
 }
 
@@ -559,6 +633,8 @@ pub fn params(load: Load, scale: Scale) -> Params {
         },
         // A query load has the quantities of its reference (K11 as annotated on 2026-11-28).
         Load::W33 | Load::W34 | Load::W35 => params(load.reference().expect("a query load"), scale),
+        // The JSON path loads scan every row of their table once per repetition (TJ20).
+        Load::W36 | Load::W37 => Params { entries: n, ..NONE },
     }
 }
 
@@ -588,7 +664,7 @@ mod tests {
 
     #[test]
     fn names_and_ids_follow_the_workload_table() {
-        assert_eq!(Load::ALL.len(), 35);
+        assert_eq!(Load::ALL.len(), 37);
         assert_eq!(Load::W1.id(), "W1");
         assert_eq!(Load::W22.id(), "W22");
         assert_eq!(Load::from_id("W13"), Some(Load::W13));
@@ -663,7 +739,9 @@ mod tests {
                 None,
                 m,
                 None,
-                None
+                None,
+                m,
+                m
             ]
         );
     }
@@ -787,7 +865,7 @@ mod tests {
         let ids: Vec<_> = indexes.iter().map(|l| l.id()).collect();
         assert_eq!(ids, ["W30", "W31", "W32"]);
         assert_eq!(Load::from_id("W32"), Some(Load::W32));
-        assert_eq!(Load::from_id("W36"), None);
+        assert_eq!(Load::from_id("W38"), None);
         let names: Vec<_> = indexes.iter().map(|l| l.name()).collect();
         assert_eq!(
             names,
@@ -845,7 +923,7 @@ mod tests {
     #[test]
     fn query_loads_follow_the_queries_prd() {
         let queries = [Load::W33, Load::W34, Load::W35];
-        assert_eq!(Load::ALL[32..], queries);
+        assert_eq!(Load::ALL[32..35], queries);
         let ids: Vec<_> = queries.iter().map(|l| l.id()).collect();
         assert_eq!(ids, ["W33", "W34", "W35"]);
         assert_eq!(Load::from_id("W35"), Some(Load::W35));
@@ -906,6 +984,56 @@ mod tests {
         }
     }
 
+    // TJ20 of queries-text-json.prd.md: the JSON path loads W36 and W37, last, with their direct operation and the
+    // floor of a `string` column measured beside them.
+    #[test]
+    fn json_path_loads_follow_tj20() {
+        let paths = [Load::W36, Load::W37];
+        assert_eq!(Load::ALL.len(), 37);
+        assert_eq!(Load::ALL[35..], paths);
+        let ids: Vec<_> = paths.iter().map(|l| l.id()).collect();
+        assert_eq!(ids, ["W36", "W37"]);
+        assert_eq!(Load::from_id("W37"), Some(Load::W37));
+        assert_eq!(Load::from_id("W38"), None);
+        let names: Vec<_> = paths.iter().map(|l| l.name()).collect();
+        assert_eq!(
+            names,
+            ["consulta-ruta-json-temprana", "consulta-ruta-json-tardia"]
+        );
+        // One process, W36's, builds the table and measures both, as W12's measures W13.
+        assert_eq!(Load::W36.printed(), [Load::W36, Load::W37]);
+        assert_eq!(Load::W37.process(), Load::W36);
+        assert!(Load::W36.has_process() && !Load::W37.has_process());
+        assert_eq!(Load::W12.printed(), [Load::W12, Load::W13]);
+        assert_eq!(Load::W7.printed(), [Load::W7]);
+        for load in paths {
+            assert_eq!(load.start(), Start::Empty, "{load:?}");
+            assert!(load.read_only() && load.is_query() && load.is_json_path());
+            assert!(!Load::SIZED.contains(&load) && !load.native_only());
+            assert_eq!(load.reference(), None);
+            assert_eq!(load.sides(), Side::ALL);
+            // Only Krummi runs them: Voron and the other engines say `no aplica`.
+            for engine in Engine::ALL {
+                assert_eq!(runs(engine, load), engine == Engine::Krummi);
+            }
+            // 1,000,000 rows, 10,000 in the reduced run; each repetition scans every row once.
+            for (scale, rows) in [(Scale::Full, 1_000_000), (Scale::Reduced, 10_000)] {
+                assert_eq!(params(load, scale).entries, rows);
+                assert_eq!(expected_operations(load, scale), Some(rows));
+            }
+        }
+        for load in &Load::ALL[..35] {
+            assert!(!load.is_json_path() && load.sides().is_empty(), "{load:?}");
+        }
+        assert_eq!(
+            Side::ALL.map(Side::id),
+            ["direct", "floor"],
+            "the protocol's names"
+        );
+        assert_eq!(Side::from_id("floor"), Some(Side::Floor));
+        assert_eq!(Side::from_id("suelo"), None);
+    }
+
     #[test]
     fn table_quantities_are_those_of_the_table_loads() {
         for (scale, rows, ranges) in [
@@ -961,6 +1089,8 @@ mod tests {
         assert_eq!(after(Load::W31), [Load::W31]);
         assert_eq!(after(Load::W32), [Load::W32]);
         assert_eq!(after(Load::W35), [Load::W35, Load::W30]);
+        // W36 builds its own store, which nothing else starts from.
+        assert_eq!(after(Load::W36), [Load::W36]);
         // Every store is released exactly once.
         let mut all: Vec<Load> = (0..krummi.len())
             .flat_map(|i| released(&krummi, i))

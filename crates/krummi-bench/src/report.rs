@@ -1,5 +1,7 @@
 //! The Markdown report and the summary line (PRD, *Salida*; K7, K13). The column *Krummi / Voron* of a query load
-//! W33–W35 holds the ratio to Krummi's direct operation, its threshold (CU22).
+//! W33–W37 holds the ratio to Krummi's direct operation, its threshold (CU22, TJ20); the section *Consultas por rutas
+//! JSON* shows W36 and W37 with their direct operation and their floor, a scan of the same text in a `string` column,
+//! without threshold (TJ20 of queries-text-json.prd.md).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -7,7 +9,7 @@ use std::fmt::Write as _;
 use chrono::{DateTime, FixedOffset};
 
 use crate::measure::{meets, ratio_text, thousands, whole};
-use crate::workload::{Engine, Load, Scale, runs};
+use crate::workload::{Engine, Load, Scale, Side, runs};
 
 /// What is known of the machine. `None` is shown as `desconocido`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -64,6 +66,8 @@ pub struct Run {
     pub metrics: BTreeMap<(Load, Engine), f64>,
     /// The size of the store after the loads of K9.
     pub sizes: BTreeMap<(Load, Engine), u64>,
+    /// Krummi's metric of every measurement beside a JSON path load (`Load::sides`, TJ20).
+    pub sides: BTreeMap<(Load, Side), f64>,
     /// The options the benchmark changed, per engine with any, in the order of K3 (*Opciones cambiadas*).
     pub changed_options: Vec<(Engine, Vec<String>)>,
 }
@@ -86,6 +90,9 @@ pub fn changed_options(engines: &[Engine]) -> Vec<(Engine, Vec<String>)> {
 /// The note under the table of operations: what the ratio of a query load compares (CU22).
 const QUERY_RATIO_NOTE: &str = "En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su operación directa en Krummi.";
 
+/// The note under the table of the JSON path loads: what its columns measure (TJ20).
+const JSON_PATH_NOTE: &str = "Filas recorridas por segundo en Krummi. La operación directa recorre la tabla y lee la propiedad navegando el documento; el suelo recorre las mismas filas leyendo el mismo texto de una columna `string`, sin umbral.";
+
 const UNKNOWN: &str = "desconocido";
 const NOT_APPLICABLE: &str = "no aplica";
 
@@ -106,10 +113,20 @@ impl Run {
     }
 
     /// The metric Krummi's in `load` is compared with (K7): Voron's in the same load, or Krummi's in the direct
-    /// operation of a query load (CU22).
+    /// operation of a query load (CU22), measured beside it in a JSON path load (TJ20).
     fn reference(&self, load: Load) -> f64 {
+        if load.is_json_path() {
+            return self.side(load, Side::Direct);
+        }
         let (load, engine) = load.threshold_reference();
         self.metric(load, engine)
+    }
+
+    fn side(&self, load: Load, side: Side) -> f64 {
+        *self
+            .sides
+            .get(&(load, side))
+            .unwrap_or_else(|| panic!("no {side:?} metric in {load:?}"))
     }
 
     fn metric(&self, load: Load, engine: Engine) -> f64 {
@@ -266,6 +283,37 @@ impl Run {
 {QUERY_RATIO_NOTE}"
         );
 
+        let _ = writeln!(
+            out,
+            "
+## Consultas por rutas JSON
+"
+        );
+        let _ = writeln!(
+            out,
+            "| Carga | Sentencia | Operación directa | Suelo | Sentencia / directa | Sentencia / suelo |"
+        );
+        let _ = writeln!(out, "|---|---|---|---|---|---|");
+        for load in Load::ALL.into_iter().filter(|l| l.is_json_path()) {
+            let k = self.metric(load, Engine::Krummi);
+            let (direct, floor) = (self.side(load, Side::Direct), self.side(load, Side::Floor));
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} |",
+                load.name(),
+                whole(k),
+                whole(direct),
+                whole(floor),
+                ratio_text(k, direct),
+                ratio_text(k, floor)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "
+{JSON_PATH_NOTE}"
+        );
+
         let _ = writeln!(out, "\n## Tamaño del almacén (bytes)\n");
         let _ = writeln!(out, "| Carga | {} |", engines.join(" | "));
         let _ = writeln!(out, "|---|{}", "---|".repeat(engines.len()));
@@ -312,7 +360,14 @@ mod tests {
     fn run(scale: Scale, krummi_factor: impl Fn(Load) -> f64) -> Run {
         let mut metrics = BTreeMap::new();
         let mut sizes = BTreeMap::new();
+        let mut sides = BTreeMap::new();
         for load in Load::ALL {
+            // A JSON path load's direct operation has the rate of Voron's column, and its floor twice that (TJ20).
+            if load.is_json_path() {
+                let direct = 1_000.0 * load.number() as f64;
+                sides.insert((load, Side::Direct), direct);
+                sides.insert((load, Side::Floor), 2.0 * direct);
+            }
             for (i, &e) in Engine::ALL.iter().enumerate() {
                 if !runs(e, load) {
                     continue;
@@ -358,6 +413,7 @@ mod tests {
             },
             metrics,
             sizes,
+            sides,
             changed_options: changed_options(&Engine::ALL),
         }
     }
@@ -394,7 +450,7 @@ mod tests {
         let text = r.render();
         assert!(text.starts_with(HEADER), "{text}");
         let rest = &text[HEADER.len()..];
-        let expected_start = "Krummi cumple 35 de 35 umbrales.
+        let expected_start = "Krummi cumple 37 de 37 umbrales.
 
 ## Operaciones por segundo
 
@@ -425,7 +481,7 @@ mod tests {
             row(&text, Load::W32),
             "| tabla-intervalos-de-indice | 32.640 | 32.000 | no aplica | no aplica | no aplica | no aplica | 1,02 | cumple |"
         );
-        // CU22: the query loads, after W32, only in Krummi, with the ratio to their direct operation.
+        // CU22 and TJ20: the query loads, after W32, only in Krummi, with the ratio to their direct operation.
         assert_eq!(
             row(&text, Load::W33),
             "| consulta-lecturas | 26.520 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,00 | cumple |"
@@ -438,6 +494,10 @@ mod tests {
             row(&text, Load::W35),
             "| consulta-intervalos-de-indice | 32.640 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,00 | cumple |"
         );
+        assert_eq!(
+            row(&text, Load::W37),
+            "| consulta-ruta-json-tardia | 37.740 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,02 | cumple |"
+        );
         let rates: Vec<&str> = text
             .lines()
             .skip_while(|l| !l.starts_with("| Carga | Krummi"))
@@ -449,6 +509,15 @@ mod tests {
         assert_eq!(rates, names);
         let tail = "
 En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su operación directa en Krummi.
+
+## Consultas por rutas JSON
+
+| Carga | Sentencia | Operación directa | Suelo | Sentencia / directa | Sentencia / suelo |
+|---|---|---|---|---|---|
+| consulta-ruta-json-temprana | 36.720 | 36.000 | 72.000 | 1,02 | 0,51 |
+| consulta-ruta-json-tardia | 37.740 | 37.000 | 74.000 | 1,02 | 0,51 |
+
+Filas recorridas por segundo en Krummi. La operación directa recorre la tabla y lee la propiedad navegando el documento; el suelo recorre las mismas filas leyendo el mismo texto de una columna `string`, sin umbral.
 
 ## Tamaño del almacén (bytes)
 
@@ -477,12 +546,12 @@ En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su
         assert!(text.ends_with(tail), "{text}");
         assert_eq!(
             text.lines().filter(|l| l.starts_with("| ")).count(),
-            1 + 35 + 1 + 13
+            1 + 37 + 1 + 2 + 1 + 13
         );
         assert_eq!(r.exit_code(), 0);
         assert_eq!(
             r.summary_line("banco-20261103-101500.md"),
-            "Krummi cumple 35 de 35 umbrales. Informe: banco-20261103-101500.md"
+            "Krummi cumple 37 de 37 umbrales. Informe: banco-20261103-101500.md"
         );
     }
 
@@ -514,7 +583,7 @@ En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su
                 "",
             );
         let mut expected = header
-            + "Krummi cumple 35 de 35 umbrales.
+            + "Krummi cumple 37 de 37 umbrales.
 
 ## Operaciones por segundo
 
@@ -523,9 +592,11 @@ En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su
 ";
         for load in Load::ALL {
             let voron = 1_000 * load.reference().unwrap_or(load).number();
-            // A query load: Voron says `no aplica`, and the ratio is to the same rate of the reference.
+            // A query load: Voron says `no aplica`, and the ratio is to the same rate of the reference; a JSON path
+            // load's direct operation has Voron's rate.
             let (voron_cell, ratio) = match load.reference() {
                 Some(_) => (NOT_APPLICABLE.to_string(), "1,00"),
+                None if load.is_json_path() => (NOT_APPLICABLE.to_string(), "1,02"),
                 None => (thousands(voron), "1,02"),
             };
             expected += &format!(
@@ -537,6 +608,15 @@ En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su
         }
         expected += "
 En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su operación directa en Krummi.
+
+## Consultas por rutas JSON
+
+| Carga | Sentencia | Operación directa | Suelo | Sentencia / directa | Sentencia / suelo |
+|---|---|---|---|---|---|
+| consulta-ruta-json-temprana | 36.720 | 36.000 | 72.000 | 1,02 | 0,51 |
+| consulta-ruta-json-tardia | 37.740 | 37.000 | 74.000 | 1,02 | 0,51 |
+
+Filas recorridas por segundo en Krummi. La operación directa recorre la tabla y lee la propiedad navegando el documento; el suelo recorre las mismas filas leyendo el mismo texto de una columna `string`, sin umbral.
 
 ## Tamaño del almacén (bytes)
 
@@ -559,11 +639,11 @@ En las cargas de consulta, *Krummi / Voron* es la razón entre la sentencia y su
 Ninguna.
 ";
         assert_eq!(text, expected);
-        assert_eq!(text.matches(NOT_APPLICABLE).count(), 3);
+        assert_eq!(text.matches(NOT_APPLICABLE).count(), 5);
         assert_eq!(r.exit_code(), 0);
         assert_eq!(
             r.summary_line("x.md"),
-            "Krummi cumple 35 de 35 umbrales. Informe: x.md"
+            "Krummi cumple 37 de 37 umbrales. Informe: x.md"
         );
     }
 
@@ -576,7 +656,7 @@ Ninguna.
             "
 ## Resultado
 
-Krummi cumple 34 de 35 umbrales. Incumple: `tabla-actualizacion`.
+Krummi cumple 36 de 37 umbrales. Incumple: `tabla-actualizacion`.
 "
         ));
         assert_eq!(
@@ -586,7 +666,7 @@ Krummi cumple 34 de 35 umbrales. Incumple: `tabla-actualizacion`.
         assert_eq!(missed.exit_code(), 1);
         assert_eq!(
             missed.summary_line("x.md"),
-            "Krummi cumple 34 de 35 umbrales. Informe: x.md"
+            "Krummi cumple 36 de 37 umbrales. Informe: x.md"
         );
 
         let reduced = only_krummi_voron(Scale::Reduced, |_| 0.1);
@@ -623,7 +703,7 @@ Ejecución reducida, sin umbrales.
         let one = run(Scale::Full, |l| if l == Load::W6 { 0.7996 } else { 0.8 });
         let text = one.render();
         assert!(text.contains(
-            "\n## Resultado\n\nKrummi cumple 34 de 35 umbrales. Incumple: `escrituras-concurrentes-16`.\n"
+            "\n## Resultado\n\nKrummi cumple 36 de 37 umbrales. Incumple: `escrituras-concurrentes-16`.\n"
         ));
         assert!(
             row(&text, Load::W6).ends_with("| 0,79 | incumple |"),
@@ -638,7 +718,7 @@ Ejecución reducida, sin umbrales.
         assert_eq!(one.exit_code(), 1);
         assert_eq!(
             one.summary_line("x.md"),
-            "Krummi cumple 34 de 35 umbrales. Informe: x.md"
+            "Krummi cumple 36 de 37 umbrales. Informe: x.md"
         );
 
         let several = run(Scale::Full, |l| match l {
@@ -646,7 +726,7 @@ Ejecución reducida, sin umbrales.
             _ => 1.0,
         });
         assert!(several.render().contains(
-            "Krummi cumple 32 de 35 umbrales. Incumple: `carga-en-orden`, `escritor-con-lectores`, `tamano-fijo-lectura`.\n"
+            "Krummi cumple 34 de 37 umbrales. Incumple: `carga-en-orden`, `escritor-con-lectores`, `tamano-fijo-lectura`.\n"
         ));
         assert_eq!(several.missed(), [Load::W1, Load::W13, Load::W22]);
 
@@ -654,7 +734,7 @@ Ejecución reducida, sin umbrales.
         let table = run(Scale::Full, |l| if l == Load::W28 { 0.79 } else { 1.0 });
         let text = table.render();
         assert!(text.contains(
-            "\n## Resultado\n\nKrummi cumple 34 de 35 umbrales. Incumple: `tabla-actualizacion`.\n"
+            "\n## Resultado\n\nKrummi cumple 36 de 37 umbrales. Incumple: `tabla-actualizacion`.\n"
         ));
         assert_eq!(
             row(&text, Load::W28),
@@ -668,7 +748,7 @@ Ejecución reducida, sin umbrales.
             "
 ## Resultado
 
-Krummi cumple 34 de 35 umbrales. Incumple: `tabla-busqueda-por-indice`.
+Krummi cumple 36 de 37 umbrales. Incumple: `tabla-busqueda-por-indice`.
 "
         ));
         assert_eq!(index.missed(), [Load::W31]);
@@ -683,7 +763,7 @@ Krummi cumple 34 de 35 umbrales. Incumple: `tabla-busqueda-por-indice`.
         });
         let text = query.render();
         assert!(text.contains(
-            "\n## Resultado\n\nKrummi cumple 33 de 35 umbrales. Incumple: `tabla-intervalos-de-indice`, `consulta-intervalos`.\n"
+            "\n## Resultado\n\nKrummi cumple 35 de 37 umbrales. Incumple: `tabla-intervalos-de-indice`, `consulta-intervalos`.\n"
         ));
         assert_eq!(
             row(&text, Load::W34),
@@ -695,6 +775,27 @@ Krummi cumple 34 de 35 umbrales. Incumple: `tabla-busqueda-por-indice`.
         );
         assert_eq!(query.missed(), [Load::W32, Load::W34]);
         assert_eq!(query.exit_code(), 1);
+
+        // And a JSON path load's, against the direct operation measured beside it (TJ20); its floor has no threshold.
+        let path = run(Scale::Full, |l| if l == Load::W37 { 0.79 } else { 1.0 });
+        let text = path.render();
+        assert!(text.contains(
+            "
+## Resultado
+
+Krummi cumple 36 de 37 umbrales. Incumple: `consulta-ruta-json-tardia`.
+"
+        ));
+        assert_eq!(
+            row(&text, Load::W37),
+            "| consulta-ruta-json-tardia | 29.230 | no aplica | no aplica | no aplica | no aplica | no aplica | 0,79 | incumple |"
+        );
+        assert!(text.contains(
+            "
+| consulta-ruta-json-tardia | 29.230 | 37.000 | 74.000 | 0,79 | 0,39 |
+"
+        ));
+        assert_eq!(path.missed(), [Load::W37]);
     }
 
     // AC-K2 and AC-K3: a Voron metric of 0 (W12 with no Voron read finished) shows `∞` when Krummi's is positive
@@ -716,11 +817,11 @@ Krummi cumple 34 de 35 umbrales. Incumple: `tabla-busqueda-por-indice`.
             r.metrics.insert((Load::W12, Engine::Krummi), krummi);
             let text = r.render();
             assert_eq!(row(&text, Load::W12), expected_row);
-            assert!(text.contains("\n## Resultado\n\nKrummi cumple 35 de 35 umbrales.\n"));
+            assert!(text.contains("\n## Resultado\n\nKrummi cumple 37 de 37 umbrales.\n"));
             assert_eq!(r.exit_code(), 0);
             assert_eq!(
                 r.summary_line("x.md"),
-                "Krummi cumple 35 de 35 umbrales. Informe: x.md"
+                "Krummi cumple 37 de 37 umbrales. Informe: x.md"
             );
         }
     }
@@ -767,7 +868,7 @@ Krummi cumple 34 de 35 umbrales. Incumple: `tabla-busqueda-por-indice`.
         assert!(text.starts_with(HEADER), "{text}");
         assert_eq!(
             r.summary_line("x.md"),
-            "Krummi cumple 34 de 35 umbrales. Informe: x.md"
+            "Krummi cumple 36 de 37 umbrales. Informe: x.md"
         );
     }
 

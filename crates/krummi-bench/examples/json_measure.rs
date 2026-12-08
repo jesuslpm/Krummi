@@ -15,6 +15,7 @@ use std::time::Instant;
 use krummi::table::json::Json;
 use krummi::table::value::{ColumnType, Value};
 use krummi::{Column, Schema, Store, StoreOptions, TableMode};
+use krummi_bench::json_data::{self, Rng};
 
 /// The column type of the document: the measured one or its floor.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,52 +33,10 @@ impl Kind {
     }
 }
 
-/// SplitMix64, the generator of the table tests.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
-
 /// A document of about `target` bytes in normalized text: an order whose root properties are `id` (first), a
 /// customer, a large `lines` array, a total and `note` (last).
 fn document(id: u64, target: usize, rng: &mut Rng) -> String {
-    let mut text = format!(
-        r#"{{"id":{id},"status":"open","created":"2026-11-21T10:23:00Z","customer":{{"name":"Customer {}","city":"Las Palmas"}},"lines":["#,
-        rng.below(100_000)
-    );
-    let tail = format!(
-        r#"],"total":{}.{:02},"note":"last""#,
-        rng.below(10_000),
-        rng.below(100)
-    );
-    let mut first = true;
-    while text.len() + tail.len() + 1 < target {
-        if !first {
-            text.push(',');
-        }
-        first = false;
-        text.push_str(&format!(
-            r#"{{"sku":"SKU-{:06}","qty":{},"price":{}.{:02}}}"#,
-            rng.below(1_000_000),
-            1 + rng.below(20),
-            rng.below(500),
-            rng.below(100)
-        ));
-    }
-    text.push_str(&tail);
-    text.push('}');
-    text
+    json_data::document(("id", &id.to_string()), ("note", r#""last""#), target, rng)
 }
 
 /// The documents of one size, from a seed of their own.

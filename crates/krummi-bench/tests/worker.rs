@@ -4,8 +4,9 @@
 //! Checks: exit code `0`; the operations of every repetition are those of the *Reducida* column (AC-K5); every engine
 //! receives the same data as Krummi, load by load (AC-K7); canopydb and fjall are never asked to run W19–W22 and
 //! refuse them (K6), and only Krummi runs the table loads W23–W32 (E21, IX15) and the query loads W33–W35 (CU22), with
-//! the data and the checksums of `table_data`, a query load with those of its reference; and every simulated failure
-//! ends the worker with its code (AC-K10).
+//! the data and the checksums of `table_data`, a query load with those of its reference, and the JSON path loads W36
+//! and W37 (TJ20), with their direct operation and floor beside them; and every simulated failure ends the worker with
+//! its code (AC-K10).
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -15,8 +16,8 @@ use std::sync::OnceLock;
 
 use krummi_bench::measure::Repetition;
 use krummi_bench::protocol::Line;
-use krummi_bench::table_data;
-use krummi_bench::workload::{self, Engine, Load, Scale, Start};
+use krummi_bench::workload::{self, Engine, Load, Scale, Side, Start};
+use krummi_bench::{json_data, table_data};
 
 const RUST_ENGINES: [Engine; 5] = [
     Engine::Krummi,
@@ -62,11 +63,13 @@ fn run_ok(args: &[&OsStr], what: &str) -> Vec<Line> {
         .collect()
 }
 
-/// What the engine's worker printed for every load: the data digests and the repetitions.
+/// What the engine's worker printed for every load: the data digests, the repetitions and those of the measurements
+/// beside a load (TJ20).
 #[derive(Default)]
 struct Results {
     digests: BTreeMap<Load, u64>,
     repetitions: BTreeMap<Load, Vec<Repetition>>,
+    sides: BTreeMap<(Load, Side), Vec<Repetition>>,
 }
 
 /// Prepares the base store of `engine` and runs every load it runs at the reduced scale.
@@ -120,6 +123,15 @@ fn run_engine(engine: Engine) -> Results {
                 Line::Rep { load, repetition } => results
                     .repetitions
                     .entry(load)
+                    .or_default()
+                    .push(repetition),
+                Line::Side {
+                    load,
+                    side,
+                    repetition,
+                } => results
+                    .sides
+                    .entry((load, side))
                     .or_default()
                     .push(repetition),
                 Line::Version { .. } => panic!("{engine:?} {load:?}: a versions line"),
@@ -224,7 +236,7 @@ fn krummi_runs_every_load() {
     // AC16: the table loads receive the data of `table_data`, whose reduced digests the Voron program's selftest
     // prints too; the digests of W26, W27, W31 and W32 carry the checksums both engines check. A query load W33–W35
     // receives the data of its reference and checks the same checksums (CU22), which it met, as its exit code says.
-    for load in &Load::ALL[22..] {
+    for load in &Load::ALL[22..35] {
         let p = workload::params(*load, Scale::Reduced);
         let data = load.reference().unwrap_or(*load);
         let expected = table_data::digest(data.number(), p.entries, p.ranges, p.range_len);
@@ -237,6 +249,34 @@ fn krummi_runs_every_load() {
             "{load:?}"
         );
     }
+}
+
+// TJ20: W36's process builds the table of JSON documents and measures W36 and W37, each scanning every row once with
+// its statement and with its direct operation, and the floor; its exit code says the checksums of the statement's keys
+// were those of the direct operation's and of `json_data`.
+#[test]
+fn krummi_runs_the_json_path_loads_with_their_direct_operation_and_floor() {
+    let results = krummi();
+    let rows = workload::params(Load::W36, Scale::Reduced).entries;
+    assert_eq!(rows, 10_000);
+    for load in [Load::W36, Load::W37] {
+        let expected = json_data::digest(load.number(), rows);
+        assert_eq!(results.digests[&load], expected.value(), "{load:?}");
+        for side in Side::ALL {
+            let reps = &results.sides[&(load, side)];
+            assert_eq!(reps.len(), 1, "{load:?} {side:?}");
+            assert_eq!(
+                (reps[0].index, reps[0].operations),
+                (0, rows),
+                "{load:?} {side:?}"
+            );
+            assert!(reps[0].nanos > 0, "{load:?} {side:?}");
+        }
+    }
+    assert_ne!(results.digests[&Load::W36], results.digests[&Load::W37]);
+    // Only the JSON path loads measure anything beside them.
+    let beside: Vec<Load> = results.sides.keys().map(|&(load, _)| load).collect();
+    assert_eq!(beside, [Load::W36, Load::W36, Load::W37, Load::W37]);
 }
 
 // E21: of the Rust engines only Krummi runs the table loads; the others are never asked, and refuse them.
@@ -381,6 +421,7 @@ fn bad_arguments_fail_with_one_line() {
         &["bogus"][..],
         &["run", "voron", "W1", "reduced", "x"],
         &["run", "krummi", "W13", "reduced", "x"],
+        &["run", "krummi", "W37", "reduced", "x"],
         &["run", "krummi", "W7", "reduced", "x"],
         &["run", "krummi", "W1", "big", "x"],
         &["prepare", "krummi", "reduced"],

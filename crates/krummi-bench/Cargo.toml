@@ -15,7 +15,7 @@ ctrlc = "3.5.2"
 fjall = "3.1.13"
 heed = "0.23.1"
 krummi = { version = "0.1.0", path = "../krummi" }
-# The query loads W33–W35 (CU22 of the single-table queries PRD).
+# The query loads W33–W35 (CU22 of the single-table queries PRD) and W36–W37 (TJ20 of the text and JSON queries PRD).
 krummi-query = { version = "0.1.0", path = "../krummi-query" }
 redb = "4.4.0"
 sysinfo = "0.38.4"
