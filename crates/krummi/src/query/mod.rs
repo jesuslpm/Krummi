@@ -14,6 +14,7 @@ mod diagnose;
 mod exact;
 mod exec;
 mod explain;
+mod extract;
 mod keyset;
 mod limits;
 mod lower;

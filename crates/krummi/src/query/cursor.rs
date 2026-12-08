@@ -155,11 +155,11 @@ pub(crate) struct Execution<'t> {
 fn sort_keys(keys: &[BoundKey], bound: &Bound) -> Vec<(usize, KeyColumn)> {
     keys.iter()
         .map(|key| {
-            let column = &bound.columns[key.col];
+            let kind = &bound.kinds[key.col];
             (
                 key.col,
                 KeyColumn {
-                    ty: column.kind.ty,
+                    ty: kind.ty,
                     direction: if key.desc {
                         Direction::Descending
                     } else {
@@ -167,7 +167,7 @@ fn sort_keys(keys: &[BoundKey], bound: &Bound) -> Vec<(usize, KeyColumn)> {
                     },
                     nulls: key.nulls,
                     nullable: true,
-                    collation: column.kind.collation,
+                    collation: kind.collation,
                 },
             )
         })

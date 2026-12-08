@@ -142,7 +142,10 @@ fn checks(op: &BoundOp, next: &mut usize, out: &mut Vec<Check>) {
                     }),
                     Pred::Not(arg) => ins(arg, out),
                     Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| ins(a, out)),
-                    Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } => {}
+                    Pred::Cmp { .. }
+                    | Pred::Text { .. }
+                    | Pred::IsNull { .. }
+                    | Pred::Exists { .. } => {}
                 }
             }
             ins(predicate, out);
@@ -224,7 +227,10 @@ impl CompiledPlan {
                     schema_state: bound.schema_state,
                     index_state: bound.index_state,
                     columns: bound.columns.clone(),
-                    kinds: bound.columns.iter().map(|c| c.kind).collect(),
+                    kinds: (bound.columns.iter().map(|c| c.kind))
+                        .chain(bound.extractions.iter().map(|x| x.kind()))
+                        .collect(),
+                    extractions: Arc::clone(&bound.extractions),
                     predicate: None,
                     lists: 0,
                     output: BoundOutput::Rows {
@@ -401,6 +407,7 @@ impl CompiledPlan {
             table: Rc::clone(&table),
             rows: Arc::clone(&self.rows),
             kinds: Arc::clone(&bound.kinds),
+            extractions: Arc::clone(&bound.extractions),
             values: Rc::new(Values { args: kept, lists }),
             budgets,
             spill: spill.clone(),

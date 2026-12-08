@@ -1,9 +1,9 @@
 //! The fluent API (CU1 of the single-table queries PRD, TJ1 of the text and JSON conditions PRD): a query built in Rust
 //! writes the document Krummi writes for the same query in JSON, without `bind`, byte for byte, with the lowest version
-//! that has its constructs (`query/1`, or `query/1.1` with `prefix` or `like`). Each constant it receives is a parameter of its
-//! own, without a name, of the type of the Rust constant (an `i32` gives an `i32`, a text a `string`), numbered in the
-//! order in which they appear while it is built: each call's constants after those of the calls before it, a filter's
-//! from left to right. The document is the query as it was built, not normalized: `ne` is written as `not` of `eq` and
+//! that has its constructs (`query/1`, or `query/1.1` with `prefix`, `like`, `exists`, a `path` or a `read`, or a JSON
+//! constant). Each constant it receives is a parameter of its own, without a name, of the type of the Rust constant (an
+//! `i32` gives an `i32`, a text a `string`, a JSON value a `json`), numbered in the order in which they appear while it
+//! is built: each call's constants after those of the calls before it, a filter's from left to right. The document is the query as it was built, not normalized: `ne` is written as `not` of `eq` and
 //! `between` as `and` of `ge` and `le`.
 //!
 //! ```
@@ -44,6 +44,7 @@ use krummi::query::{
     TextOp,
 };
 use krummi::table::Nulls;
+use krummi::table::json::{JsonRead, JsonStep};
 use krummi::table::value::{Decimal, Value};
 use krummi::{Result, ids};
 
@@ -62,7 +63,7 @@ enum ConstantValue {
     List(Vec<Value<'static>>),
 }
 
-/// The type of the parameter of a Rust value; `None` for a null, a vector or JSON, which have no parameter type.
+/// The type of the parameter of a Rust value; `None` for a null or a vector, which have no parameter type.
 fn scalar_type(value: &Value<'_>) -> Option<ScalarType> {
     Some(match value {
         Value::Bool(_) => ScalarType::Bool,
@@ -89,7 +90,9 @@ fn scalar_type(value: &Value<'_>) -> Option<ScalarType> {
         Value::Duration(_) => ScalarType::Duration,
         Value::Uuid(_) => ScalarType::Uuid,
         Value::Ulid(_) => ScalarType::Ulid,
-        Value::Null | Value::Vector(_) | Value::Json(_) => return None,
+        // A JSON value of 7.5 is a `json` parameter (TJ1, TJ10).
+        Value::Json(_) => ScalarType::Json,
+        Value::Null | Value::Vector(_) => return None,
     })
 }
 
@@ -124,14 +127,14 @@ impl Constant {
 impl TryFrom<Value<'_>> for Constant {
     type Error = krummi::Error;
 
-    /// A constant of the type of `value`'s variant. A null, a vector or JSON has no type of a parameter (CU5) and
-    /// fails with invalid value: a null takes its type with [`Constant::typed`].
+    /// A constant of the type of `value`'s variant, a JSON value a `json` one (TJ10). A null or a vector has no type of
+    /// a parameter (CU5) and fails with invalid value: a null takes its type with [`Constant::typed`].
     fn try_from(value: Value<'_>) -> Result<Constant> {
         match scalar_type(&value) {
             Some(ty) => Constant::typed(ty, value),
             None => Err(krummi::QueryError::new(
                 krummi::ErrorKind::InvalidValue,
-                "a null, a vector or a JSON value has no type of a parameter",
+                "a null or a vector has no type of a parameter",
             )
             .into()),
         }
@@ -169,31 +172,89 @@ impl From<&[u8]> for Constant {
     }
 }
 
-/// A condition on a column, built with [`col`].
+/// A condition on a column or an extraction, built with [`col`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Condition {
-    Cmp(CmpOp, String, Constant),
-    In(String, Constant),
+    Cmp(CmpOp, Col, Constant),
+    In(Col, Constant),
     /// A `prefix` or a `like` (TJ2, TJ3 of the text and JSON conditions PRD).
-    Text(TextOp, String, Constant),
-    IsNull(String),
+    Text(TextOp, Col, Constant),
+    IsNull(Col),
+    /// An `exists` (TJ7).
+    Exists(Col),
     And(Vec<Condition>),
     Or(Vec<Condition>),
     Not(Box<Condition>),
 }
 
-/// A column of the query's table, to compare.
+/// A column of the query's table, or an extraction of a JSON column with [`Col::path`] and [`Col::read`] (TJ5, TJ6):
+/// the operand of a condition, a sort key, a projected column or an aggregate.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Col(String);
+pub struct Col {
+    name: String,
+    path: Option<Vec<JsonStep>>,
+    read: Option<JsonRead>,
+}
 
 /// The column `name`.
 pub fn col(name: impl Into<String>) -> Col {
-    Col(name.into())
+    Col {
+        name: name.into(),
+        path: None,
+        read: None,
+    }
+}
+
+impl From<&str> for Col {
+    fn from(name: &str) -> Col {
+        col(name)
+    }
+}
+
+impl From<String> for Col {
+    fn from(name: String) -> Col {
+        col(name)
+    }
 }
 
 impl Col {
+    /// The value at `steps` of the JSON column, each a property name or an array position (TJ5).
+    pub fn path<S: Into<JsonStep>>(self, steps: impl IntoIterator<Item = S>) -> Col {
+        Col {
+            path: Some(steps.into_iter().map(Into::into).collect()),
+            ..self
+        }
+    }
+
+    /// The value read as the type `read` (TJ6) instead of as JSON.
+    pub fn read(self, read: JsonRead) -> Col {
+        Col {
+            read: Some(read),
+            ..self
+        }
+    }
+
+    /// The projected column of this extraction, with the result column `name` (TJ13).
+    pub fn named(self, name: impl Into<String>) -> Column {
+        Column {
+            col: self,
+            name: Some(name.into()),
+        }
+    }
+
+    fn operand(&self) -> model::Operand {
+        model::Operand {
+            col: ColumnRef {
+                name: self.name.clone(),
+                at: Place::default(),
+            },
+            path: self.path.clone(),
+            read: self.read,
+        }
+    }
+
     fn cmp(self, op: CmpOp, value: impl Into<Constant>) -> Condition {
-        Condition::Cmp(op, self.0, value.into())
+        Condition::Cmp(op, self, value.into())
     }
     pub fn eq(self, value: impl Into<Constant>) -> Condition {
         self.cmp(CmpOp::Eq, value)
@@ -216,25 +277,54 @@ impl Col {
     }
     /// `and` of `ge` and `le`: the document has no `between`.
     pub fn between(self, low: impl Into<Constant>, high: impl Into<Constant>) -> Condition {
-        let name = self.0;
-        Condition::And(vec![Col(name.clone()).ge(low), Col(name).le(high)])
+        Condition::And(vec![self.clone().ge(low), self.le(high)])
     }
     /// `in` the list `values`, a [`Constant::list`].
     pub fn is_in(self, values: Constant) -> Condition {
-        Condition::In(self.0, values)
+        Condition::In(self, values)
     }
     pub fn is_null(self) -> Condition {
-        Condition::IsNull(self.0)
+        Condition::IsNull(self)
+    }
+    /// Whether the path of this extraction is there, even when its value is JSON's `null` (TJ7).
+    pub fn exists(self) -> Condition {
+        Condition::Exists(self)
     }
     /// Whether the column's value starts with `value`, a text on a `string` column, compared by the folded forms of
     /// the column's collation, or bytes on a `bytes` column (TJ2).
     pub fn prefix(self, value: impl Into<Constant>) -> Condition {
-        Condition::Text(TextOp::Prefix, self.0, value.into())
+        Condition::Text(TextOp::Prefix, self, value.into())
     }
     /// Whether the column's value matches the `like` pattern `pattern` (TJ3): `%` any sequence of characters, `_` one
     /// character, and `\` escapes `%`, `_` and `\`.
     pub fn like(self, pattern: impl Into<Constant>) -> Condition {
-        Condition::Text(TextOp::Like, self.0, pattern.into())
+        Condition::Text(TextOp::Like, self, pattern.into())
+    }
+}
+
+/// A projected column: a column by its name, or an extraction with the name of its result column, from
+/// [`Col::named`] (TJ13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Column {
+    col: Col,
+    name: Option<String>,
+}
+
+impl From<&str> for Column {
+    fn from(name: &str) -> Column {
+        Column {
+            col: col(name),
+            name: None,
+        }
+    }
+}
+
+impl From<String> for Column {
+    fn from(name: String) -> Column {
+        Column {
+            col: col(name),
+            name: None,
+        }
     }
 }
 
@@ -268,15 +358,16 @@ impl Condition {
     }
 }
 
-/// A sort key: ascending with [`asc`], descending with [`desc`], nulls first unless [`SortKey::nulls_last`].
+/// A sort key: ascending with [`asc`], descending with [`desc`], nulls first unless [`SortKey::nulls_last`]; a column,
+/// or an extraction with a `read` (TJ13).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortKey {
-    col: String,
+    col: Col,
     desc: bool,
     nulls: Nulls,
 }
 
-pub fn asc(column: impl Into<String>) -> SortKey {
+pub fn asc(column: impl Into<Col>) -> SortKey {
     SortKey {
         col: column.into(),
         desc: false,
@@ -284,7 +375,7 @@ pub fn asc(column: impl Into<String>) -> SortKey {
     }
 }
 
-pub fn desc(column: impl Into<String>) -> SortKey {
+pub fn desc(column: impl Into<Col>) -> SortKey {
     SortKey {
         desc: true,
         ..asc(column)
@@ -300,11 +391,11 @@ impl SortKey {
     }
 }
 
-/// An aggregate, named with [`Aggregate::named`].
+/// An aggregate, named with [`Aggregate::named`]: of a column, or of an extraction (TJ13).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aggregate {
     func: AggregateFn,
-    col: Option<String>,
+    col: Option<Col>,
     name: String,
 }
 
@@ -317,28 +408,28 @@ pub fn count_rows() -> Aggregate {
     }
 }
 
-fn aggregate(func: AggregateFn, column: impl Into<String>) -> Aggregate {
+fn aggregate(func: AggregateFn, column: impl Into<Col>) -> Aggregate {
     let column = column.into();
     Aggregate {
         func,
-        name: format!("{}_{column}", func.name()),
+        name: format!("{}_{}", func.name(), column.name),
         col: Some(column),
     }
 }
 
-pub fn count(column: impl Into<String>) -> Aggregate {
+pub fn count(column: impl Into<Col>) -> Aggregate {
     aggregate(AggregateFn::Count, column)
 }
-pub fn min(column: impl Into<String>) -> Aggregate {
+pub fn min(column: impl Into<Col>) -> Aggregate {
     aggregate(AggregateFn::Min, column)
 }
-pub fn max(column: impl Into<String>) -> Aggregate {
+pub fn max(column: impl Into<Col>) -> Aggregate {
     aggregate(AggregateFn::Max, column)
 }
-pub fn sum(column: impl Into<String>) -> Aggregate {
+pub fn sum(column: impl Into<Col>) -> Aggregate {
     aggregate(AggregateFn::Sum, column)
 }
-pub fn avg(column: impl Into<String>) -> Aggregate {
+pub fn avg(column: impl Into<Col>) -> Aggregate {
     aggregate(AggregateFn::Avg, column)
 }
 
@@ -360,7 +451,7 @@ pub struct QueryBuilder {
     sort: Option<Vec<SortKey>>,
     count: Option<u64>,
     offset: Option<u64>,
-    project: Option<Vec<String>>,
+    project: Option<Vec<Column>>,
     aggregates: Option<Vec<Aggregate>>,
     /// The order of the calls that gave constants, for their numbers (CU1): each filter's call and its number of
     /// constants, and the calls of the latest `limit` and `offset`.
@@ -388,6 +479,35 @@ struct Numbering {
     total: usize,
 }
 
+/// Krummi writes no execution document it could not read back (TJ18, as PE27): a `json` constant embedded in the `args`
+/// of one may not pass the JSON nesting ceiling, or preparing fails with `too_deep` at its first value past it.
+fn within_the_nesting_ceiling(constants: &[Constant]) -> Result<()> {
+    let json = |v: &Value<'_>| matches!(v, Value::Json(_));
+    let any = constants.iter().any(|c| match &c.value {
+        ConstantValue::Scalar(v) => json(v),
+        ConstantValue::List(l) => l.iter().any(json),
+    });
+    if !any {
+        return Ok(());
+    }
+    let args: Vec<String> = (constants.iter())
+        .map(|c| match &c.value {
+            ConstantValue::Scalar(v) => crate::values::write(v),
+            ConstantValue::List(l) => {
+                let items: Vec<String> = l.iter().map(crate::values::write).collect();
+                format!("[{}]", items.join(","))
+            }
+        })
+        .collect();
+    let skeleton = format!(r#"{{"args":[{}]}}"#, args.join(","));
+    match crate::json::parse(skeleton.as_bytes()) {
+        Err(too_deep @ crate::json::SyntaxError::TooDeep { .. }) => {
+            Err(crate::read::syntax_error(too_deep))
+        }
+        Err(_) | Ok(_) => Ok(()),
+    }
+}
+
 /// A query of the table `name`.
 pub fn table(name: impl Into<String>) -> QueryBuilder {
     QueryBuilder {
@@ -409,7 +529,7 @@ pub fn table(name: impl Into<String>) -> QueryBuilder {
 fn constants_of(c: &Condition) -> usize {
     match c {
         Condition::Cmp(..) | Condition::In(..) | Condition::Text(..) => 1,
-        Condition::IsNull(_) => 0,
+        Condition::IsNull(_) | Condition::Exists(_) => 0,
         Condition::And(args) | Condition::Or(args) => args.iter().map(constants_of).sum(),
         Condition::Not(arg) => constants_of(arg),
     }
@@ -458,7 +578,8 @@ impl QueryBuilder {
         }
     }
 
-    pub fn project<S: Into<String>>(self, columns: impl IntoIterator<Item = S>) -> QueryBuilder {
+    /// Projects `columns`: names of columns, and extractions with the names of their result columns (TJ13).
+    pub fn project<S: Into<Column>>(self, columns: impl IntoIterator<Item = S>) -> QueryBuilder {
         QueryBuilder {
             project: Some(columns.into_iter().map(Into::into).collect()),
             ..self
@@ -531,12 +652,6 @@ impl QueryBuilder {
             constants[index] = Some(c.clone());
             ParamRef { index, at: place() }
         };
-        fn column(name: &str) -> ColumnRef {
-            ColumnRef {
-                name: name.to_owned(),
-                at: Place::default(),
-            }
-        }
         fn expr(
             c: &Condition,
             constants: &mut Vec<Option<Constant>>,
@@ -544,25 +659,29 @@ impl QueryBuilder {
         ) -> model::Expr {
             let at = Place::default();
             match c {
-                Condition::Cmp(op, name, value) => model::Expr::Cmp {
+                Condition::Cmp(op, col, value) => model::Expr::Cmp {
                     op: *op,
-                    col: column(name),
+                    col: col.operand(),
                     value: param(value, constants),
                     at,
                 },
-                Condition::In(name, values) => model::Expr::In {
-                    col: column(name),
+                Condition::In(col, values) => model::Expr::In {
+                    col: col.operand(),
                     values: param(values, constants),
                     at,
                 },
-                Condition::Text(op, name, value) => model::Expr::Text {
+                Condition::Text(op, col, value) => model::Expr::Text {
                     op: *op,
-                    col: column(name),
+                    col: col.operand(),
                     value: param(value, constants),
                     at,
                 },
-                Condition::IsNull(name) => model::Expr::IsNull {
-                    col: column(name),
+                Condition::IsNull(col) => model::Expr::IsNull {
+                    col: col.operand(),
+                    at,
+                },
+                Condition::Exists(col) => model::Expr::Exists {
+                    col: col.operand(),
                     at,
                 },
                 Condition::And(args) => model::Expr::And {
@@ -601,17 +720,21 @@ impl QueryBuilder {
             sort: self.sort.as_ref().map(|keys| {
                 keys.iter()
                     .map(|k| model::SortKey {
-                        col: column(&k.col),
+                        col: k.col.operand(),
                         desc: k.desc,
                         nulls: k.nulls,
                     })
                     .collect()
             }),
             limit: (count.is_some() || offset.is_some()).then_some(model::Limit { count, offset }),
-            project: self
-                .project
-                .as_ref()
-                .map(|cols| cols.iter().map(|c| column(c)).collect()),
+            project: self.project.as_ref().map(|cols| {
+                (cols.iter())
+                    .map(|c| model::Projected {
+                        col: c.col.operand(),
+                        alias: c.name.clone().map(|name| (name, place())),
+                    })
+                    .collect()
+            }),
         };
         let output = match &self.aggregates {
             Some(aggregates) => model::Output::Aggregate(
@@ -619,7 +742,7 @@ impl QueryBuilder {
                     .iter()
                     .map(|a| model::Aggregate {
                         func: a.func,
-                        col: a.col.as_deref().map(column),
+                        col: a.col.as_ref().map(Col::operand),
                         name: a.name.clone(),
                         at: place(),
                         name_at: place(),
@@ -696,6 +819,7 @@ impl QueryBuilder {
         // The document's parameters are numbered as `build` numbers the constants, which this takes again.
         let (_, constants) = self.build();
         let statement = crate::prepare(tx, self.document())?;
+        within_the_nesting_ceiling(&constants)?;
         let mut args = statement.args();
         for (at, c) in constants.into_iter().enumerate() {
             match c.value {

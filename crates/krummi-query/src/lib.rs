@@ -246,7 +246,7 @@ fn arg_value(args: &mut Args, at: usize, ty: ParamType, node: &Node) -> Result<(
 }
 
 /// A value of a document written back as JSON, for `found` in errors.
-fn json_text(node: &Node) -> String {
+pub(crate) fn json_text(node: &Node) -> String {
     match &node.value {
         Json::Null => "null".to_owned(),
         Json::Bool(b) => b.to_string(),

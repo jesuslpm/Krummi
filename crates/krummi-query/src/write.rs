@@ -8,17 +8,25 @@
 use std::fmt::Write as _;
 
 use krummi::query::{
-    Aggregate, Chain, ColumnRef, EqValue, Expr, Op, Operator, Output, Param, ParamRef, ParamType,
-    Plan, Query, Range, RangeBound, ScalarType, SortKey,
+    Aggregate, Chain, ColumnRef, EqValue, Expr, Op, Operand, Operator, Output, Param, ParamRef,
+    ParamType, Plan, Projected, Query, Range, RangeBound, ScalarType, SortKey,
 };
 use krummi::table::Nulls;
 
+use crate::store::path;
 use crate::values::string;
 use crate::version::{self, Kind};
 
+/// The release whose versions have every construct of `o`: the first with `path` and `read` for an extraction.
+fn operand_release(o: &Operand) -> usize {
+    let path = o.path.as_ref().map_or(0, |_| version::added("path"));
+    let read = o.read.as_ref().map_or(0, |_| version::added("read"));
+    path.max(read)
+}
+
 /// The release whose versions have every construct of `e` (TJ19).
 fn expr_release(e: &Expr) -> usize {
-    let own = version::added(e.op());
+    let own = version::added(e.op()).max(e.operand().map_or(0, operand_release));
     match e {
         Expr::And { args, .. } | Expr::Or { args, .. } => {
             args.iter().map(expr_release).fold(own, usize::max)
@@ -28,9 +36,48 @@ fn expr_release(e: &Expr) -> usize {
     }
 }
 
+/// The release of a projection, sort keys and aggregates: the first with extractions when one has them.
+fn columns_release(columns: &[Projected]) -> usize {
+    (columns.iter())
+        .map(|p| operand_release(&p.col))
+        .fold(0, usize::max)
+}
+
+fn keys_release(keys: &[SortKey]) -> usize {
+    (keys.iter())
+        .map(|k| operand_release(&k.col))
+        .fold(0, usize::max)
+}
+
+fn aggregates_release(list: &[Aggregate]) -> usize {
+    (list.iter().filter_map(|a| a.col.as_ref()))
+        .map(operand_release)
+        .fold(0, usize::max)
+}
+
+/// The release of declarations: the first with `json` parameters when one is.
+fn params_release(params: &[Param]) -> usize {
+    let json = |p: &Param| match p.ty {
+        ParamType::Scalar(ty) | ParamType::List(ty) => ty == ScalarType::Json,
+    };
+    if params.iter().any(json) {
+        version::added("json")
+    } else {
+        0
+    }
+}
+
 /// The release whose versions have every construct of `query`: Krummi writes it with that release's version.
 pub(crate) fn query_release(query: &Query) -> usize {
-    (query.chain.filter.as_ref()).map_or(0, |f| expr_release(&f.predicate))
+    let filter = (query.chain.filter.as_ref()).map_or(0, |f| expr_release(&f.predicate));
+    let output = match &query.chain.output {
+        Output::Rows { sort, project, .. } => {
+            let keys = sort.as_deref().map_or(0, keys_release);
+            keys.max(project.as_deref().map_or(0, columns_release))
+        }
+        Output::Aggregate(list) => aggregates_release(list),
+    };
+    filter.max(output).max(params_release(&query.params))
 }
 
 /// The release whose versions have every construct of `plan`.
@@ -38,11 +85,14 @@ pub(crate) fn plan_release(plan: &Plan) -> usize {
     fn operator(o: &Operator) -> usize {
         let own = match &o.op {
             Op::Filter { predicate, .. } => expr_release(predicate),
+            Op::Project { columns, .. } => columns_release(columns),
+            Op::Sort { keys, .. } | Op::TopK { keys, .. } => keys_release(keys),
+            Op::Aggregate { aggregates, .. } => aggregates_release(aggregates),
             _ => 0,
         };
         o.op.inputs().iter().map(operator).fold(own, usize::max)
     }
-    operator(&plan.root)
+    operator(&plan.root).max(params_release(&plan.params))
 }
 
 /// `query` in Krummi's form.
@@ -140,6 +190,38 @@ fn cols(out: &mut String, cols: &[ColumnRef]) {
     out.push(']');
 }
 
+/// The members of an operand after `op` or `fn`: `"col"`, then `"path"` and `"read"` when it has them (TJ12).
+fn operand(out: &mut String, o: &Operand) {
+    out.push_str(",\"col\":");
+    col(out, &o.col);
+    if let Some(steps) = &o.path {
+        let _ = write!(out, ",\"path\":{}", path(steps));
+    }
+    if let Some(read) = &o.read {
+        let _ = write!(out, ",\"read\":{}", read.descriptor());
+    }
+}
+
+/// The `columns` of a projection: names, and objects `{"col", "path", "read", "as"}` for extractions (TJ13).
+fn projected(out: &mut String, columns: &[Projected]) {
+    out.push('[');
+    for (i, p) in columns.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match &p.alias {
+            Some((name, _)) => {
+                // `operand` writes `,"col":...`: the object opens with that member.
+                let mut members = String::new();
+                operand(&mut members, &p.col);
+                let _ = write!(out, "{{{},\"as\":{}}}", &members[1..], string(name));
+            }
+            None => col(out, &p.col.col),
+        }
+    }
+    out.push(']');
+}
+
 /// A list of sort keys, each with `desc` and `nulls`.
 fn sort_keys(out: &mut String, keys: &[SortKey]) {
     out.push('[');
@@ -147,8 +229,9 @@ fn sort_keys(out: &mut String, keys: &[SortKey]) {
         if i > 0 {
             out.push(',');
         }
-        out.push_str("{\"col\":");
-        col(out, &k.col);
+        let mut members = String::new();
+        operand(&mut members, &k.col);
+        let _ = write!(out, "{{{}", &members[1..]);
         let nulls = match k.nulls {
             Nulls::First => "first",
             Nulls::Last => "last",
@@ -185,7 +268,7 @@ fn chain(out: &mut String, chain: &Chain) {
             if let Some(columns) = project {
                 open(out, "project");
                 out.push_str(",\"columns\":");
-                cols(out, columns);
+                projected(out, columns);
                 out.push_str(",\"input\":");
             }
             if let Some(limit) = limit {
@@ -229,8 +312,7 @@ fn chain(out: &mut String, chain: &Chain) {
 fn aggregate(out: &mut String, a: &Aggregate) {
     let _ = write!(out, "{{\"fn\":{}", string(a.func.name()));
     if let Some(c) = &a.col {
-        out.push_str(",\"col\":");
-        col(out, c);
+        operand(out, c);
     }
     let _ = write!(out, ",\"as\":{}}}", string(&a.name));
 }
@@ -238,28 +320,17 @@ fn aggregate(out: &mut String, a: &Aggregate) {
 pub(crate) fn expr(out: &mut String, e: &Expr) {
     let _ = write!(out, "{{\"op\":{}", string(e.op()));
     match e {
-        Expr::Cmp { col: c, value, .. } => {
-            out.push_str(",\"col\":");
-            col(out, c);
+        Expr::Cmp { col: c, value, .. } | Expr::Text { col: c, value, .. } => {
+            operand(out, c);
             out.push_str(",\"value\":");
             param_ref(out, value);
         }
         Expr::In { col: c, values, .. } => {
-            out.push_str(",\"col\":");
-            col(out, c);
+            operand(out, c);
             out.push_str(",\"values\":");
             param_ref(out, values);
         }
-        Expr::Text { col: c, value, .. } => {
-            out.push_str(",\"col\":");
-            col(out, c);
-            out.push_str(",\"value\":");
-            param_ref(out, value);
-        }
-        Expr::IsNull { col: c, .. } => {
-            out.push_str(",\"col\":");
-            col(out, c);
-        }
+        Expr::IsNull { col: c, .. } | Expr::Exists { col: c, .. } => operand(out, c),
         Expr::And { args, .. } | Expr::Or { args, .. } => {
             out.push_str(",\"args\":[");
             for (i, a) in args.iter().enumerate() {
@@ -356,7 +427,7 @@ fn operator(out: &mut String, o: &Operator) {
         }
         Op::Project { columns, .. } => {
             out.push_str(",\"columns\":");
-            cols(out, columns);
+            projected(out, columns);
         }
         Op::Sort { keys, .. } => {
             out.push_str(",\"keys\":");

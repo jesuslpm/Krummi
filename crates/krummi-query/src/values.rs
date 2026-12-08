@@ -65,6 +65,12 @@ pub(crate) fn read(ty: ScalarType, node: &Node) -> Option<Value<'static>> {
         }
         (Json::String(t), S::Uuid) => Value::Uuid(t.parse::<Uuid>().ok()?),
         (Json::String(t), S::Ulid) => Value::Ulid(t.parse::<Ulid>().ok()?),
+        // Any other JSON value, embedded as it is, in its normalized text (TJ10).
+        (_, S::Json) => {
+            let text = crate::json_text(node);
+            krummi::query::check_value(ty, Value::Json(krummi::table::json::Json::new(text)))
+                .ok()?
+        }
         _ => return None,
     })
 }
@@ -306,8 +312,8 @@ fn float_text(v: f64, single: bool) -> String {
     }
 }
 
-/// The text of `value` as Krummi writes it (the table of value forms); a value of a type that has no form in 17.1
-/// (vectors, JSON) is written as its type's name in a string, which no reader accepts.
+/// The text of `value` as Krummi writes it (the table of value forms); a vector, which has no form, is written as its
+/// type's name in a string, which no reader accepts, and so is a JSON text that is not valid.
 pub(crate) fn write(value: &Value<'_>) -> String {
     match value {
         Value::Null => "null".to_owned(),
@@ -339,7 +345,13 @@ pub(crate) fn write(value: &Value<'_>) -> String {
         Value::Uuid(u) => string(&u.to_string()),
         Value::Ulid(u) => string(&u.to_string()),
         Value::Vector(_) => string("vector"),
-        Value::Json(_) => string("json"),
+        // A JSON parameter's value in its normalized text, embedded as it is (TJ10).
+        Value::Json(json) => match json.text() {
+            Some(text) => text.to_owned(),
+            None => {
+                krummi::table::json::normalize(json.as_bytes()).unwrap_or_else(|_| string("json"))
+            }
+        },
     }
 }
 

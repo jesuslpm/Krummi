@@ -6,7 +6,7 @@
 //! As in a [`Query`](super::Query), every reference keeps the JSON Pointer of the document it came from and its place in
 //! the reading order, for the errors (CU19).
 
-use super::model::{Aggregate, ColumnRef, Expr, Limit, Param, ParamRef, Place, SortKey};
+use super::model::{Aggregate, ColumnRef, Expr, Limit, Param, ParamRef, Place, Projected, SortKey};
 
 /// A plan: `plan/1` without its kind and version.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,7 +75,7 @@ pub enum Op {
         input: Box<Operator>,
     },
     Project {
-        columns: Vec<ColumnRef>,
+        columns: Vec<Projected>,
         input: Box<Operator>,
     },
     Sort {
@@ -205,7 +205,7 @@ impl Plan {
                 Expr::Cmp { value, .. }
                 | Expr::Text { value, .. }
                 | Expr::In { values: value, .. } => out.push(value),
-                Expr::IsNull { .. } => {}
+                Expr::IsNull { .. } | Expr::Exists { .. } => {}
                 Expr::And { args, .. } | Expr::Or { args, .. } => {
                     args.iter().for_each(|a| expr(a, out))
                 }

@@ -21,6 +21,7 @@ use crate::{Error, Result};
 use super::bind::{BoundAggregate, Pred, ResultColumn};
 use super::compare::{ColumnKind, compare, float, integer};
 use super::exact::{DecimalSum, ExactSum};
+use super::extract::{Extraction, exists};
 use super::limits::{CancelToken, ExecutionBudgets, exceeded, names};
 use super::metrics::Meter;
 use super::model::{AggregateFn, CmpOp, TextOp};
@@ -353,6 +354,48 @@ pub(crate) enum Columns {
     Table(Arc<RowColumns>),
     /// Index entries: the entry's position of each schema position, `usize::MAX` for one the entry lacks.
     Entry(Vec<usize>),
+    /// Rows read as `base` reads them, whose positions past the table's columns are the statement's extractions
+    /// ([`extract`](super::extract)).
+    Extended(Arc<Extended>),
+}
+
+/// How rows with extractions hold them: at the positions from `width` on, computed from their JSON columns.
+#[derive(Debug)]
+pub(crate) struct Extended {
+    pub base: Columns,
+    pub width: usize,
+    pub extractions: Arc<[Extraction]>,
+}
+
+impl Extended {
+    #[inline]
+    fn value<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
+        // The row of the aggregates is read by the positions of the result, whatever their number.
+        if at < self.width || matches!(row, RawRow::Aggregate(_)) {
+            return self.base.value(row, at);
+        }
+        // A sort that spilled kept the extractions its projection reads; it kept null where it had none to keep, and
+        // a null extraction is null computed again.
+        if let RawRow::Owned(values) = row
+            && let Some(value) = values.get(at).filter(|v| **v != Value::Null)
+        {
+            return value.reborrow();
+        }
+        let x = &self.extractions[at - self.width];
+        x.apply(self.value(row, x.col))
+    }
+}
+
+/// `columns`, reading also the `extractions` past the table's `width` columns; as they are without extractions.
+pub(crate) fn extended(columns: Columns, width: usize, extractions: &Arc<[Extraction]>) -> Columns {
+    if extractions.is_empty() || matches!(columns, Columns::Extended(_)) {
+        return columns;
+    }
+    Columns::Extended(Arc::new(Extended {
+        base: columns,
+        width,
+        extractions: Arc::clone(extractions),
+    }))
 }
 
 /// How rows of owned values ([`RawRow::Owned`], [`RawRow::Aggregate`]) are read: [`Columns::value`] reads them by their
@@ -364,6 +407,7 @@ impl Columns {
     #[inline]
     pub(crate) fn value<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
         match (self, row) {
+            (Columns::Extended(extended), _) => extended.value(row, at),
             (Columns::Table(columns), RawRow::Table(row)) => columns.value(row, at),
             (Columns::Entry(_), RawRow::Table(row)) => row.value(at).expect("a live column"),
             (Columns::Entry(map), RawRow::Entry(entry)) => {
@@ -385,6 +429,9 @@ impl Columns {
         at: usize,
     ) -> Option<T::Output<'r>> {
         match (self, row) {
+            (Columns::Extended(extended), _) if at < extended.width => {
+                extended.base.read::<T>(row, at)
+            }
             (Columns::Table(columns), RawRow::Table(row)) => columns.read::<T>(row, at),
             (Columns::Entry(map), RawRow::Entry(entry)) => {
                 entry.read::<T>(map[at]).expect("a column of the entry")
@@ -398,10 +445,19 @@ impl Columns {
     #[inline]
     pub(crate) fn held<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
         match (self, row) {
+            (Columns::Extended(extended), _) if at < extended.width => extended.base.held(row, at),
             (Columns::Entry(map), RawRow::Entry(entry)) => {
                 entry.value_held(map[at]).expect("a column of the entry")
             }
             _ => self.value(row, at),
+        }
+    }
+
+    /// How these columns read the table's columns, without the extractions.
+    pub(crate) fn unextended(&self) -> &Columns {
+        match self {
+            Columns::Extended(extended) => &extended.base,
+            other => other,
         }
     }
 }
@@ -466,6 +522,7 @@ impl Predicate<'_> {
                 }
             }
             Pred::IsNull { col } => Some(columns.value(row, *col) == Value::Null),
+            Pred::Exists { col, path } => Some(exists(columns.value(row, *col), path)),
             Pred::Not(arg) => self.eval(arg, columns, row).map(|b| !b),
             Pred::And(args) => {
                 let mut unknown = false;

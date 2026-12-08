@@ -57,7 +57,7 @@ impl StatementDoc {
 pub(crate) mod places {
     use krummi::query::{
         Aggregate, ColumnRef, EqValue, Expr, Limit, Op, Operator, Output, Param, ParamRef, Place,
-        Plan, Query, SortKey,
+        Plan, Projected, Query, SortKey,
     };
 
     type Visit<'f> = &'f mut dyn FnMut(&mut Place);
@@ -80,7 +80,7 @@ pub(crate) mod places {
                 if let Some(l) = lim {
                     limit(l, f);
                 }
-                columns(project.iter_mut().flatten(), f);
+                projected(project.iter_mut().flatten(), f);
             }
             Output::Aggregate(list) => aggregates(list, f),
         }
@@ -129,7 +129,7 @@ pub(crate) mod places {
                 columns: list,
                 input,
             } => {
-                columns(list, f);
+                projected(list, f);
                 operator(input, f);
             }
             Op::Sort { keys: list, input } => {
@@ -178,8 +178,17 @@ pub(crate) mod places {
         list.into_iter().for_each(|c| f(&mut c.at));
     }
 
+    fn projected<'c>(list: impl IntoIterator<Item = &'c mut Projected>, f: Visit<'_>) {
+        for p in list {
+            f(&mut p.col.col.at);
+            if let Some((_, at)) = &mut p.alias {
+                f(at);
+            }
+        }
+    }
+
     fn keys<'k>(list: impl IntoIterator<Item = &'k mut SortKey>, f: Visit<'_>) {
-        list.into_iter().for_each(|k| f(&mut k.col.at));
+        list.into_iter().for_each(|k| f(&mut k.col.col.at));
     }
 
     fn limit(l: &mut Limit, f: Visit<'_>) {
@@ -193,7 +202,7 @@ pub(crate) mod places {
             f(&mut a.at);
             f(&mut a.name_at);
             if let Some(col) = &mut a.col {
-                f(&mut col.at);
+                f(&mut col.col.at);
             }
         }
     }
@@ -207,12 +216,12 @@ pub(crate) mod places {
                 values: value,
                 at,
             } => {
-                f(&mut col.at);
+                f(&mut col.col.at);
                 param_ref(value, f);
                 f(at);
             }
-            Expr::IsNull { col, at } => {
-                f(&mut col.at);
+            Expr::IsNull { col, at } | Expr::Exists { col, at } => {
+                f(&mut col.col.at);
                 f(at);
             }
             Expr::And { args, at } | Expr::Or { args, at } => {

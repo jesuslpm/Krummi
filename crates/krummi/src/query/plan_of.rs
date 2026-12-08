@@ -15,7 +15,8 @@ use crate::table::TableSchema;
 
 use super::bind::{Bound as BoundQuery, Pred};
 use super::model::{
-    Aggregate, ColumnRef, Expr, Limit, NodePaths, Output, ParamRef, Place, Query, SortKey,
+    Aggregate, ColumnRef, Expr, Limit, NodePaths, Operand, Output, ParamRef, Place, Projected,
+    Query, SortKey,
 };
 use super::operators::{
     EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
@@ -52,7 +53,7 @@ impl Way {
 
 /// What a plan writes over its access path, from its root down.
 enum Layer<'q> {
-    Project(&'q [ColumnRef]),
+    Project(&'q [Projected]),
     Limit(&'q Limit),
     Sort(&'q [SortKey]),
     Aggregate(&'q [Aggregate]),
@@ -202,23 +203,20 @@ fn in_params(pred: &Pred, out: &mut HashMap<usize, usize>) {
         }
         Pred::Not(arg) => in_params(arg, out),
         Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_params(a, out)),
-        Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } => {}
+        Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } | Pred::Exists { .. } => {}
     }
 }
 
 /// The columns an expression reads, by name.
 fn expr_columns<'q>(e: &'q Expr, out: &mut BTreeSet<&'q str>) {
     match e {
-        Expr::Cmp { col, .. }
-        | Expr::In { col, .. }
-        | Expr::Text { col, .. }
-        | Expr::IsNull { col, .. } => {
-            out.insert(&col.name);
-        }
         Expr::And { args, .. } | Expr::Or { args, .. } => {
             args.iter().for_each(|a| expr_columns(a, out))
         }
         Expr::Not { arg, .. } => expr_columns(arg, out),
+        leaf => {
+            out.extend(leaf.operand().map(|o| o.col.name.as_str()));
+        }
     }
 }
 
@@ -239,6 +237,14 @@ impl<'a> Writer<'a> {
         ColumnRef {
             name: name.to_owned(),
             at: self.place(path),
+        }
+    }
+
+    /// `o` with its column at `{path}/col`.
+    fn operand(&mut self, o: &Operand, path: &str) -> Operand {
+        Operand {
+            col: self.column(&o.col.name, format!("{path}/col")),
+            ..o.clone()
         }
     }
 
@@ -313,16 +319,16 @@ impl<'a> Writer<'a> {
             match layer {
                 Layer::Project(columns) => {
                     projected = true;
-                    names.extend(columns.iter().map(|c| c.name.as_str()));
+                    names.extend(columns.iter().map(|c| c.col.col.name.as_str()));
                 }
-                Layer::Sort(keys) => names.extend(keys.iter().map(|k| k.col.name.as_str())),
+                Layer::Sort(keys) => names.extend(keys.iter().map(|k| k.col.col.name.as_str())),
                 Layer::Aggregate(aggregates) => {
                     aggregated = true;
                     names.extend(
                         aggregates
                             .iter()
                             .filter_map(|a| a.col.as_ref())
-                            .map(|c| c.name.as_str()),
+                            .map(|c| c.col.name.as_str()),
                     );
                 }
                 Layer::Filter(e) => expr_columns(e, &mut names),
@@ -359,7 +365,18 @@ impl<'a> Writer<'a> {
         let op = match layer {
             Layer::Project(columns) => {
                 let columns = (columns.iter().enumerate())
-                    .map(|(i, c)| self.column(&c.name, format!("{path}/columns/{i}")))
+                    .map(|(i, c)| match &c.alias {
+                        None => Projected::column(
+                            self.column(&c.col.col.name, format!("{path}/columns/{i}")),
+                        ),
+                        Some((name, _)) => {
+                            let at = format!("{path}/columns/{i}");
+                            Projected {
+                                col: self.operand(&c.col, &at),
+                                alias: Some((name.clone(), self.place(format!("{at}/as")))),
+                            }
+                        }
+                    })
                     .collect();
                 Op::Project {
                     columns,
@@ -381,7 +398,7 @@ impl<'a> Writer<'a> {
             Layer::Sort(keys) => {
                 let keys = (keys.iter().enumerate())
                     .map(|(i, k)| SortKey {
-                        col: self.column(&k.col.name, format!("{path}/keys/{i}/col")),
+                        col: self.operand(&k.col, &format!("{path}/keys/{i}")),
                         ..k.clone()
                     })
                     .collect();
@@ -398,8 +415,7 @@ impl<'a> Writer<'a> {
                         Aggregate {
                             func: a.func,
                             at: self.place(base.clone()),
-                            col: (a.col.as_ref())
-                                .map(|c| self.column(&c.name, format!("{base}/col"))),
+                            col: (a.col.as_ref()).map(|c| self.operand(c, &base)),
                             name: a.name.clone(),
                             name_at: self.place(format!("{base}/as")),
                         }
@@ -428,23 +444,27 @@ impl<'a> Writer<'a> {
         match e {
             Expr::Cmp { op, col, value, .. } => Expr::Cmp {
                 op: *op,
-                col: self.column(&col.name, format!("{path}/col")),
+                col: self.operand(col, &path),
                 value: self.param(value.index, format!("{path}/value")),
                 at,
             },
             Expr::In { col, values, .. } => Expr::In {
-                col: self.column(&col.name, format!("{path}/col")),
+                col: self.operand(col, &path),
                 values: self.param(values.index, format!("{path}/values")),
                 at,
             },
             Expr::Text { op, col, value, .. } => Expr::Text {
                 op: *op,
-                col: self.column(&col.name, format!("{path}/col")),
+                col: self.operand(col, &path),
                 value: self.param(value.index, format!("{path}/value")),
                 at,
             },
             Expr::IsNull { col, .. } => Expr::IsNull {
-                col: self.column(&col.name, format!("{path}/col")),
+                col: self.operand(col, &path),
+                at,
+            },
+            Expr::Exists { col, .. } => Expr::Exists {
+                col: self.operand(col, &path),
                 at,
             },
             Expr::And { args, .. } | Expr::Or { args, .. } => {

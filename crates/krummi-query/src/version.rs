@@ -87,6 +87,12 @@ const TEXT_JSON: usize = 2;
 const ADDED: &[(&str, usize)] = &[
     ("prefix", TEXT_JSON),
     ("like", TEXT_JSON),
+    ("exists", TEXT_JSON),
+    // The members of an operand, which also make an object of a projection's `columns` (TJ13).
+    ("path", TEXT_JSON),
+    ("read", TEXT_JSON),
+    // The type of a parameter (TJ10).
+    ("json", TEXT_JSON),
     ("elements", TEXT_JSON),
 ];
 

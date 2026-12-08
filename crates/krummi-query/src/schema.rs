@@ -21,7 +21,7 @@ pub enum DocumentKind {
 }
 
 /// The names of the scalar types of parameters, in both the declarations and the elements of lists.
-const SCALARS: &str = r#"["bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "string", "bytes", "date", "time", "timestamp", "duration", "uuid", "ulid"]"#;
+const SCALARS: &str = r#"["bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "string", "bytes", "date", "time", "timestamp", "duration", "uuid", "ulid", "json"]"#;
 
 /// The shared definitions of the query documents, with `@SCALARS@` in place of the list of scalar types: parameters,
 /// references, expressions and nodes.
@@ -45,18 +45,35 @@ const QUERY_DEFS: &str = r##""param_type": {
           "required": ["type", "precision", "scale"], "additionalProperties": false}
       ]
     },
+    "path": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"oneOf": [{"type": "string"},
+      {"type": "integer", "minimum": 0, "maximum": 4294967295}]}},
+    "read": {
+      "oneOf": [
+        {"type": "object", "properties": {"type": {"const": "string"}, "collation": {"enum": ["binary", "ci", "ci_ai"]}},
+          "required": ["type"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"enum": ["bool", "i64", "u64", "f64", "date", "timestamp"]}},
+          "required": ["type"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"const": "decimal"}, "precision": {"type": "integer", "minimum": 1,
+          "maximum": 38}, "scale": {"type": "integer", "minimum": 0, "maximum": 38}},
+          "required": ["type", "precision", "scale"], "additionalProperties": false}
+      ]
+    },
     "ref": {"type": "object", "properties": {"param": {"type": "integer", "minimum": 0}}, "required": ["param"],
       "additionalProperties": false},
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     "expr": {
       "oneOf": [
         {"type": "object", "properties": {"op": {"enum": ["eq", "lt", "le", "gt", "ge", "prefix", "like"]},
-          "col": {"type": "string"},
+          "col": {"type": "string"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
           "value": {"$ref": "#/$defs/ref"}}, "required": ["op", "col", "value"], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "in"}, "col": {"type": "string"},
+          "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
           "values": {"$ref": "#/$defs/ref"}}, "required": ["op", "col", "values"], "additionalProperties": false},
-        {"type": "object", "properties": {"op": {"const": "is_null"}, "col": {"type": "string"}},
+        {"type": "object", "properties": {"op": {"const": "is_null"}, "col": {"type": "string"},
+          "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"}},
           "required": ["op", "col"], "additionalProperties": false},
+        {"type": "object", "properties": {"op": {"const": "exists"}, "col": {"type": "string"},
+          "path": {"$ref": "#/$defs/path"}}, "required": ["op", "col", "path"], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"enum": ["and", "or"]}, "args": {"type": "array",
           "items": {"$ref": "#/$defs/expr"}, "minItems": 2}}, "required": ["op", "args"], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "not"}, "arg": {"$ref": "#/$defs/expr"}},
@@ -64,11 +81,18 @@ const QUERY_DEFS: &str = r##""param_type": {
       ]
     },
     "sort_keys": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
-      "col": {"type": "string"}, "desc": {"type": "boolean"}, "nulls": {"enum": ["first", "last"]}},
+      "col": {"type": "string"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
+      "desc": {"type": "boolean"}, "nulls": {"enum": ["first", "last"]}},
       "required": ["col"], "additionalProperties": false}},
     "aggregates": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
       "fn": {"enum": ["count", "min", "max", "sum", "avg"]}, "col": {"type": "string"},
+      "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
       "as": {"type": "string", "minLength": 1}}, "required": ["fn", "as"], "additionalProperties": false}},
+    "columns": {"type": "array", "minItems": 1, "items": {"oneOf": [{"type": "string"},
+      {"type": "object", "properties": {"col": {"type": "string"}, "path": {"$ref": "#/$defs/path"},
+        "read": {"$ref": "#/$defs/read"}, "as": {"type": "string", "minLength": 1}},
+        "required": ["col", "as"], "anyOf": [{"required": ["path"]}, {"required": ["read"]}],
+        "additionalProperties": false}]}},
     "names": {"type": "array", "items": {"type": "string"}},
     "nonempty_names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
     "scan": {"type": "object", "properties": {"op": {"const": "scan"}}, "required": ["op"],
@@ -99,7 +123,7 @@ const QUERY_DEFS: &str = r##""param_type": {
     "root": {
       "oneOf": [
         {"$ref": "#/$defs/below_project"},
-        {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/nonempty_names"},
+        {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/columns"},
           "input": {"$ref": "#/$defs/below_project"}},
           "required": ["op", "columns", "input"], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "aggregate"}, "aggregates": {"$ref": "#/$defs/aggregates"}, "input": {"$ref": "#/$defs/below_output"}},
@@ -159,7 +183,7 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
         {"type": "object", "properties": {"op": {"const": "filter"}, "predicate": {"$ref": "#/$defs/expr"},
           "input": {"$ref": "#/$defs/operator"}}, "required": ["op", "predicate", "input"],
           "additionalProperties": false},
-        {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/nonempty_names"},
+        {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/columns"},
           "input": {"$ref": "#/$defs/operator"}}, "required": ["op", "columns", "input"],
           "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "sort"}, "keys": {"$ref": "#/$defs/sort_keys"},

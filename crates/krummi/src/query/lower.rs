@@ -34,9 +34,9 @@ pub(crate) struct Slot {
 
 /// The list slots of a bound plan's filters, in their numbering: the kind of each `in`'s column in its filter's input.
 pub(crate) fn filter_slots(plan: &BoundPlan) -> Vec<Slot> {
-    fn walk(op: &BoundOp, out: &mut Vec<Option<Slot>>) {
+    fn walk(op: &BoundOp, plan: &BoundPlan, out: &mut Vec<Option<Slot>>) {
         if let BoundNode::Filter { predicate, input } = &op.node {
-            fn ins(pred: &Pred, input: &BoundOp, out: &mut Vec<Option<Slot>>) {
+            fn ins(pred: &Pred, input: &BoundOp, plan: &BoundPlan, out: &mut Vec<Option<Slot>>) {
                 match pred {
                     Pred::In {
                         col, param, list, ..
@@ -46,24 +46,27 @@ pub(crate) fn filter_slots(plan: &BoundPlan) -> Vec<Slot> {
                         }
                         out[*list] = Some(Slot {
                             param: *param,
-                            kind: input.output[*col].kind,
+                            kind: plan.kind(input, *col),
                         });
                     }
-                    Pred::Not(arg) => ins(arg, input, out),
+                    Pred::Not(arg) => ins(arg, input, plan, out),
                     Pred::And(args) | Pred::Or(args) => {
-                        args.iter().for_each(|a| ins(a, input, out))
+                        args.iter().for_each(|a| ins(a, input, plan, out))
                     }
-                    Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } => {}
+                    Pred::Cmp { .. }
+                    | Pred::Text { .. }
+                    | Pred::IsNull { .. }
+                    | Pred::Exists { .. } => {}
                 }
             }
-            ins(predicate, input, out);
+            ins(predicate, input, plan, out);
         }
         for input in inputs(op) {
-            walk(input, out);
+            walk(input, plan, out);
         }
     }
     let mut out = vec![None; plan.lists];
-    walk(&plan.root, &mut out);
+    walk(&plan.root, plan, &mut out);
     out.into_iter()
         .map(|s| s.expect("a slot of each in"))
         .collect()
@@ -333,6 +336,10 @@ pub(crate) fn remap(pred: &Pred, positions: &[usize]) -> Pred {
         Pred::IsNull { col } => Pred::IsNull {
             col: positions[*col],
         },
+        Pred::Exists { col, path } => Pred::Exists {
+            col: positions[*col],
+            path: path.clone(),
+        },
         Pred::Not(arg) => Pred::Not(Box::new(remap(arg, positions))),
         Pred::And(args) => Pred::And(args.iter().map(|a| remap(a, positions)).collect()),
         Pred::Or(args) => Pred::Or(args.iter().map(|a| remap(a, positions)).collect()),
@@ -351,6 +358,10 @@ pub(crate) fn remap_keys(keys: &[BoundKey], positions: &[usize]) -> Vec<BoundKey
 
 /// `plan` lowered onto a query's stages over `schema`, when its shape is one of a query's (see the module).
 pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
+    // A plan with extractions runs in the general executor, which reads them past the table's columns.
+    if !plan.extractions.is_empty() {
+        return None;
+    }
     let mut paths = NodePaths {
         scan: String::new(),
         filter: None,
@@ -526,6 +537,7 @@ fn query(
         index_state: plan.index_state,
         columns: plan.columns.clone(),
         kinds: plan.columns.iter().map(|c| c.kind).collect(),
+        extractions: Arc::default(),
         predicate,
         lists,
         output,

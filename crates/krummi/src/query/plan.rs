@@ -504,7 +504,8 @@ fn needed(bound: &BoundQuery) -> HashSet<usize> {
             Pred::Cmp { col, .. }
             | Pred::In { col, .. }
             | Pred::Text { col, .. }
-            | Pred::IsNull { col } => {
+            | Pred::IsNull { col }
+            | Pred::Exists { col, .. } => {
                 out.insert(*col);
             }
             Pred::Not(a) => walk(a, out),
@@ -522,7 +523,16 @@ fn needed(bound: &BoundQuery) -> HashSet<usize> {
         }
         BoundOutput::Aggregate(aggregates) => out.extend(aggregates.iter().filter_map(|a| a.col)),
     }
-    out
+    // An extraction reads its JSON column.
+    let width = bound.columns.len();
+    out.into_iter()
+        .map(|mut at| {
+            while at >= width {
+                at = bound.extractions[at - width].col;
+            }
+            at
+        })
+        .collect()
 }
 
 /// The positions in `columns`, the table's, of the columns of an entry of the index at `index`, in the entry's order:
@@ -699,7 +709,11 @@ fn gives_order(order: &[(usize, bool, Nulls)], bound: &BoundQuery, fixed: &HashS
         let Some((col, desc, nulls)) = order.next() else {
             return false;
         };
-        let nullable = bound.columns[key.col].nullable;
+        // An extraction is in no index's order.
+        let Some(column) = bound.columns.get(key.col) else {
+            return false;
+        };
+        let nullable = column.nullable;
         if *col != key.col || *desc != key.desc || (nullable && *nulls != key.nulls) {
             return false;
         }

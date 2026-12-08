@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use krummi::query::{
     Aggregate, AggregateFn, ArgRef, Args, ColumnRef, Expr, NameRef, Op, Operator, Origin, Output,
-    Pinned, Place, Plan, PrepareLimits, Query, QueryTx, Range, ResultColumn, Role, Row, Scan,
-    ScanDir, SortKey, Statement, TableRef,
+    Pinned, Place, Plan, PrepareLimits, Projected, Query, QueryTx, Range, ResultColumn, Role, Row,
+    Scan, ScanDir, SortKey, Statement, TableRef,
 };
 use krummi::table::collation::fold;
 use krummi::table::value::Value;
@@ -235,12 +235,32 @@ impl Shape {
                 layers.push((aggregate(aggregates), nodes.aggregate.clone()));
             }
             Output::Rows { sort, project, .. } => {
-                if let Some(project) = project {
-                    width = project.len();
-                    let mut columns = project.clone();
-                    for key in sort.iter().flatten() {
-                        if !columns.iter().any(|c| c.name == key.col.name) {
-                            columns.push(key.col.clone());
+                let keys = sort.as_deref().unwrap_or_default();
+                // Rows without `project` project every column, and the extractions they sort by after them.
+                let every = || {
+                    let place = || Place::new("", 0);
+                    (schema.columns().iter())
+                        .map(|c| {
+                            Projected::column(ColumnRef {
+                                name: c.name.clone(),
+                                at: place(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let extracted = keys.iter().any(|k| k.col.is_extraction());
+                if project.is_some() || extracted {
+                    let mut columns = project.clone().unwrap_or_else(every);
+                    width = columns.len();
+                    for (i, key) in keys.iter().enumerate() {
+                        if key_position(&columns, key).is_none() {
+                            columns.push(match key.col.is_extraction() {
+                                true => Projected {
+                                    col: key.col.clone(),
+                                    alias: Some((sort_key_name(i), key.col.col.at.clone())),
+                                },
+                                false => Projected::column(key.col.col.clone()),
+                            });
                         }
                     }
                     let op = Op::Project {
@@ -433,6 +453,20 @@ struct Keys {
     width: usize,
 }
 
+/// The position among `columns` of the one `key` sorts by: the same column, or the same extraction.
+fn key_position(columns: &[Projected], key: &SortKey) -> Option<usize> {
+    columns.iter().position(|p| match &p.alias {
+        Some(_) => key.col.is_extraction() && p.col.same(&key.col),
+        None => !key.col.is_extraction() && p.col.col.name == key.col.col.name,
+    })
+}
+
+/// The name of the column the reference plan adds for its sort key `i`, an extraction that the query does not project:
+/// a name no column has, since column names are not empty and do not start with a NUL.
+fn sort_key_name(i: usize) -> String {
+    format!(" sort key {i}")
+}
+
 impl Keys {
     fn of(query: &Query, r_columns: &[ResultColumn], width: usize) -> Keys {
         let folded = match &query.chain.output {
@@ -444,8 +478,21 @@ impl Keys {
         let sort = match &query.chain.output {
             Output::Rows {
                 sort: Some(keys), ..
-            } => (keys.iter())
-                .filter_map(|k: &SortKey| r_columns.iter().position(|c| c.name == k.col.name))
+            } => (keys.iter().enumerate())
+                .filter_map(|(i, k): (usize, &SortKey)| {
+                    let project = match &query.chain.output {
+                        Output::Rows {
+                            project: Some(p), ..
+                        } => p.as_slice(),
+                        _ => &[],
+                    };
+                    let name = match key_position(project, k) {
+                        Some(at) => project[at].name().to_owned(),
+                        None if k.col.is_extraction() => sort_key_name(i),
+                        None => k.col.col.name.clone(),
+                    };
+                    r_columns.iter().position(|c| c.name == name)
+                })
                 .collect(),
             _ => Vec::new(),
         };

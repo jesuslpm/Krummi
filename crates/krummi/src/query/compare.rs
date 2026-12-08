@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::table::collation::fold;
+use crate::table::json::compare_meaning;
 use crate::table::value::{ColumnType, Decimal, UuidOrder, Value};
 use crate::table::{Collation, SchemaColumn};
 
@@ -26,7 +27,8 @@ impl ColumnKind {
 }
 
 /// Whether a parameter of type `param` matches a column of type `column` (CU5): its own type and, between numbers, any
-/// type of its family; a `string` any collation and a `uuid` any order. Vectors and JSON match nothing.
+/// type of its family; a `string` any collation and a `uuid` any order; a `json` a JSON column or extraction (TJ8).
+/// Vectors match nothing.
 pub(crate) fn matches(param: ScalarType, column: &ColumnType) -> bool {
     use ScalarType as S;
     match column {
@@ -52,7 +54,8 @@ pub(crate) fn matches(param: ScalarType, column: &ColumnType) -> bool {
         ColumnType::Duration => param == S::Duration,
         ColumnType::Uuid(_) => param == S::Uuid,
         ColumnType::Ulid => param == S::Ulid,
-        ColumnType::Vector(_) | ColumnType::Json => false,
+        ColumnType::Json => param == S::Json,
+        ColumnType::Vector(_) => false,
     }
 }
 
@@ -145,6 +148,11 @@ pub(crate) fn compare(kind: &ColumnKind, a: &Value<'_>, b: &Value<'_>) -> Option
             _ => x.0.cmp(&y.0),
         },
         (Value::Ulid(x), Value::Ulid(y)) => x.0.cmp(&y.0),
+        // JSON values by their meaning (TJ9), in the order of their canonical forms.
+        (Value::Json(x), Value::Json(y)) => match (x.document(), y.document()) {
+            (Some(x), Some(y)) => compare_meaning(x, y),
+            _ => x.as_bytes().cmp(y.as_bytes()),
+        },
         _ => integer(a)?.cmp(&integer(b)?),
     })
 }

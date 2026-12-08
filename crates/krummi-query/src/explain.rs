@@ -4,10 +4,11 @@
 use std::fmt::Write;
 
 use krummi::query::{
-    ArgRef, Args, CmpOp, EqValue, Explanation, Expr, NodeDiagnostics, Op, Operator, ParamRef, Plan,
-    Query, Range, SortKey,
+    ArgRef, Args, CmpOp, EqValue, Explanation, Expr, NodeDiagnostics, Op, Operand, Operator,
+    ParamRef, Plan, Query, Range, SortKey,
 };
 use krummi::table::Nulls;
+use krummi::table::json::{JsonRead, JsonStep};
 use krummi::table::value::Value;
 
 use crate::values::{self, string};
@@ -262,7 +263,15 @@ fn operator_lines(doc: &ExplainDoc, op: &Operator, depth: usize, out: &mut Vec<(
         Op::Filter { predicate, .. } => {
             let _ = write!(line, " {}", expr(doc, predicate));
         }
-        Op::Project { columns, .. } => line.push_str(&format!(" {}", names(columns))),
+        Op::Project { columns, .. } => {
+            let list: Vec<String> = (columns.iter())
+                .map(|c| match &c.alias {
+                    Some((name, _)) => format!("{} as {name}", operand(&c.col)),
+                    None => c.col.col.name.clone(),
+                })
+                .collect();
+            let _ = write!(line, " ({})", list.join(", "));
+        }
         Op::Sort { keys, .. } => line.push_str(&format!(" by {}", sort_keys(keys))),
         Op::Limit { limit, .. } => {
             if let Some(c) = &limit.count {
@@ -275,7 +284,7 @@ fn operator_lines(doc: &ExplainDoc, op: &Operator, depth: usize, out: &mut Vec<(
         Op::Aggregate { aggregates, .. } => {
             let list: Vec<String> = (aggregates.iter())
                 .map(|a| {
-                    let col = a.col.as_ref().map_or("*", |c| c.name.as_str());
+                    let col = a.col.as_ref().map_or("*".to_owned(), operand);
                     format!("{}({col}) as {}", a.func.name(), a.name)
                 })
                 .collect();
@@ -338,13 +347,14 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
                 CmpOp::Gt => ">",
                 CmpOp::Ge => ">=",
             };
-            format!("{} {sign} {}", col.name, param(doc, value))
+            format!("{} {sign} {}", operand(col), param(doc, value))
         }
-        Expr::In { col, values, .. } => format!("{} in {}", col.name, param(doc, values)),
+        Expr::In { col, values, .. } => format!("{} in {}", operand(col), param(doc, values)),
         Expr::Text { op, col, value, .. } => {
-            format!("{} {} {}", col.name, op.name(), param(doc, value))
+            format!("{} {} {}", operand(col), op.name(), param(doc, value))
         }
-        Expr::IsNull { col, .. } => format!("{} is null", col.name),
+        Expr::IsNull { col, .. } => format!("{} is null", operand(col)),
+        Expr::Exists { col, .. } => format!("exists {}", operand(col)),
         Expr::And { args, .. } | Expr::Or { args, .. } => {
             let join = if matches!(e, Expr::And { .. }) {
                 " and "
@@ -358,6 +368,35 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
     }
 }
 
+/// An operand as the text shows it: the column, then each step of its path in brackets, a name as a JSON string, and
+/// `::` and the type of its read, such as `doc["tags"][0]::string(ci)` (TJ14).
+fn operand(o: &Operand) -> String {
+    let mut out = o.col.name.clone();
+    for step in o.path.iter().flatten() {
+        match step {
+            JsonStep::Name(name) => {
+                let _ = write!(out, "[{}]", string(name));
+            }
+            JsonStep::Position(position) => {
+                let _ = write!(out, "[{position}]");
+            }
+        }
+    }
+    match o.read {
+        Some(JsonRead::String(collation)) => {
+            let _ = write!(out, "::string({collation})");
+        }
+        Some(JsonRead::Decimal { precision, scale }) => {
+            let _ = write!(out, "::decimal({precision},{scale})");
+        }
+        Some(read) => {
+            let _ = write!(out, "::{}", read.ty());
+        }
+        None => {}
+    }
+    out
+}
+
 fn sort_keys(keys: &[SortKey]) -> String {
     let list: Vec<String> = (keys.iter())
         .map(|k| {
@@ -367,7 +406,7 @@ fn sort_keys(keys: &[SortKey]) -> String {
             } else {
                 "last"
             };
-            format!("{} {dir} nulls {nulls}", k.col.name)
+            format!("{} {dir} nulls {nulls}", operand(&k.col))
         })
         .collect();
     list.join(", ")

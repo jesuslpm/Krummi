@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use krummi_pager::{Detail, DocumentCode, ErrorKind, QueryError};
 
 use crate::table::TableSchema;
+use crate::table::json::Json;
 use crate::table::projection::{ReadAs, RowColumns, other_type, out_of_range};
 use crate::table::value::{
     DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIME_MAX, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
@@ -21,7 +22,7 @@ use super::bind::{
     value_checks,
 };
 use super::cursor::{Cursor, Execution, RowsFrom};
-use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
+use super::exec::{Arg, Columns, Control, RawRow, cancelled, extended, normalize_list};
 use super::explain::{
     Admitted, Call, Chosen, Explain, ExplainCheck, Explanation, explain_plan, explain_query,
 };
@@ -946,6 +947,8 @@ impl Stages<'_> {
                 true,
             ),
         };
+        // The rows also hold the query's extractions, past the table's columns.
+        let columns = extended(columns, bound.columns.len(), &bound.extractions);
         let sorts =
             !ordered && matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
         let exec = Execution {
@@ -1084,12 +1087,12 @@ fn clear_orders(query: &mut Query) {
                 values: value,
                 at,
             } => {
-                col.at.order = 0;
+                col.col.at.order = 0;
                 value.at.order = 0;
                 at.order = 0;
             }
-            Expr::IsNull { col, at } => {
-                col.at.order = 0;
+            Expr::IsNull { col, at } | Expr::Exists { col, at } => {
+                col.col.at.order = 0;
                 at.order = 0;
             }
             Expr::And { args, at } | Expr::Or { args, at } => {
@@ -1119,7 +1122,7 @@ fn clear_orders(query: &mut Query) {
             project,
         } => {
             for k in sort.iter_mut().flatten() {
-                k.col.at.order = 0;
+                k.col.col.at.order = 0;
             }
             if let Some(limit) = limit {
                 for r in [&mut limit.count, &mut limit.offset].into_iter().flatten() {
@@ -1127,7 +1130,10 @@ fn clear_orders(query: &mut Query) {
                 }
             }
             for c in project.iter_mut().flatten() {
-                c.at.order = 0;
+                c.col.col.at.order = 0;
+                if let Some((_, at)) = &mut c.alias {
+                    at.order = 0;
+                }
             }
         }
         Output::Aggregate(aggregates) => {
@@ -1135,7 +1141,7 @@ fn clear_orders(query: &mut Query) {
                 a.at.order = 0;
                 a.name_at.order = 0;
                 if let Some(c) = &mut a.col {
-                    c.at.order = 0;
+                    c.col.at.order = 0;
                 }
             }
         }
@@ -1201,7 +1207,7 @@ fn in_lists(pred: &Pred, out: &mut Vec<(usize, usize, usize, Box<str>)>) {
         } => out.push((*col, *param, *list, path.clone())),
         Pred::Not(arg) => in_lists(arg, out),
         Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_lists(a, out)),
-        Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } => {}
+        Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } | Pred::Exists { .. } => {}
     }
 }
 
@@ -1338,6 +1344,21 @@ pub fn check_value(
         | (ScalarType::Bytes, v @ Value::Bytes(_))
         | (ScalarType::Uuid, v @ Value::Uuid(_))
         | (ScalarType::Ulid, v @ Value::Ulid(_)) => v.into_owned(),
+        // A JSON value in its normalized text (JS4), which compares by its meaning (TJ9, TJ10). JSON's `null` is the
+        // parameter's null: no parameter holds JSON's `null` (TJ10).
+        (ScalarType::Json, Value::Json(json)) => {
+            let text = match json.text() {
+                Some(text) => text.to_owned(),
+                None => crate::table::json::normalize(json.as_bytes()).map_err(|fault| {
+                    format!("a JSON text that is not valid at byte {}", fault.position)
+                })?,
+            };
+            if text == "null" {
+                Value::Null
+            } else {
+                Value::Json(Json::normalized(text.into()))
+            }
+        }
         (ScalarType::F32, Value::F32(v)) => Value::F32(if v.is_nan() { f32::NAN } else { v + 0.0 }),
         (ScalarType::F64, Value::F64(v)) => Value::F64(if v.is_nan() { f64::NAN } else { v + 0.0 }),
         (ScalarType::Date, Value::Date(d)) if (DATE_MIN..=DATE_MAX).contains(&d) => Value::Date(d),

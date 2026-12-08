@@ -70,7 +70,7 @@ fn order(direction: Direction, nulls: Nulls) -> String {
 }
 
 /// A path as a list of its steps: names as strings, positions as numbers (TJ5).
-fn path(steps: &[JsonStep]) -> String {
+pub(crate) fn path(steps: &[JsonStep]) -> String {
     let steps: Vec<String> = (steps.iter())
         .map(|step| match step {
             JsonStep::Name(name) => string(name),

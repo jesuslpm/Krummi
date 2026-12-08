@@ -40,6 +40,9 @@ pub enum DocumentCode {
     InvalidOption,
     /// A type descriptor that is not valid.
     InvalidType,
+    /// A step of a path that is neither a name nor a position from 0 to 4294967295, or a path with no steps or more
+    /// than 128 (TJ18 of the text and JSON conditions PRD).
+    InvalidPath,
     /// An `and` or `or` with fewer than two arguments, or an empty `columns`, `keys` or `aggregates`.
     InvalidArity,
     /// The chain of nodes breaks the order of CU2.
@@ -102,6 +105,7 @@ impl DocumentCode {
             DocumentCode::WrongKind => "wrong_kind",
             DocumentCode::InvalidOption => "invalid_option",
             DocumentCode::InvalidType => "invalid_type",
+            DocumentCode::InvalidPath => "invalid_path",
             DocumentCode::InvalidArity => "invalid_arity",
             DocumentCode::InvalidChain => "invalid_chain",
             DocumentCode::TooManyNodes => "too_many_nodes",

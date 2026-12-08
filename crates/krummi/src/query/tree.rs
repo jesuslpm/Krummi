@@ -27,7 +27,8 @@ use super::bind::{BoundAggregate, BoundColumn, BoundKey, Pred, ResultColumn};
 use super::bind_plan::{BoundNode, BoundOp, BoundPlan, OutColumn};
 use super::compare::ColumnKind;
 use super::cursor::SortedRows;
-use super::exec::{Accumulator, Arg, Columns, Control, Held, Predicate, RawRow};
+use super::exec::{Accumulator, Arg, Columns, Control, Held, Predicate, RawRow, extended};
+use super::extract::Extraction;
 use super::keyset::{Combine, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::limits::ExecutionBudgets;
 use super::lower::{Interval, Slot, filter_slots, intervals, remap, remap_keys};
@@ -137,7 +138,9 @@ fn result_column(c: &OutColumn) -> ResultColumn {
 struct Builder<'a> {
     columns: &'a [BoundColumn],
     schema: &'a TableSchema,
+    /// The kinds of the table's columns, then those of the plan's extractions.
     kinds: Arc<[ColumnKind]>,
+    extractions: &'a [Extraction],
     primary: Vec<(usize, KeyColumn)>,
     slots: Vec<Slot>,
 }
@@ -161,7 +164,10 @@ impl Template {
         let mut builder = Builder {
             columns: &plan.columns,
             schema,
-            kinds: plan.columns.iter().map(|c| c.kind).collect(),
+            kinds: (plan.columns.iter().map(|c| c.kind))
+                .chain(plan.extractions.iter().map(Extraction::kind))
+                .collect(),
+            extractions: &plan.extractions,
             primary: key_columns(&plan.columns, schema, None),
             slots: filter_slots(plan),
         };
@@ -213,6 +219,15 @@ impl<'t> Source<'t> for Guarded<'t> {
 }
 
 impl Builder<'_> {
+    /// The positions in the rows of an operator's input, whose columns are at `layout`, of the columns and then the
+    /// extractions an operator reads in it ([`BoundPlan::extractions`](super::bind_plan::BoundPlan)).
+    fn with_extractions(&self, layout: &[usize]) -> Vec<usize> {
+        let width = self.columns.len();
+        (layout.iter().copied())
+            .chain((0..self.extractions.len()).map(|i| width + i))
+            .collect()
+    }
+
     fn index(&self, name: &str) -> usize {
         (self.schema.indexes().iter())
             .position(|i| i.name == name)
@@ -277,7 +292,7 @@ impl Builder<'_> {
                 let built = self.build(input);
                 let node = Node::Filter {
                     path,
-                    pred: remap(predicate, &built.layout),
+                    pred: remap(predicate, &self.with_extractions(&built.layout)),
                     kinds: Arc::clone(&built.kinds),
                     input: Box::new(built.node),
                 };
@@ -285,12 +300,14 @@ impl Builder<'_> {
             }
             BoundNode::Project { columns, input } => {
                 let built = self.build(input);
-                let layout = columns.iter().map(|&c| built.layout[c]).collect();
+                let positions = self.with_extractions(&built.layout);
+                let layout = columns.iter().map(|&c| positions[c]).collect();
                 Built { layout, ..built }
             }
             BoundNode::Sort { keys, input } => {
                 let built = self.build(input);
-                let keys = self.sort_keys(&remap_keys(keys, &built.layout), &built.kinds);
+                let positions = self.with_extractions(&built.layout);
+                let keys = self.sort_keys(&remap_keys(keys, &positions), &built.kinds);
                 let node = Node::Sort {
                     path,
                     keys,
@@ -327,9 +344,10 @@ impl Builder<'_> {
             }
             BoundNode::Aggregate { aggregates, input } => {
                 let built = self.build(input);
+                let positions = self.with_extractions(&built.layout);
                 let aggregates: Vec<BoundAggregate> = (aggregates.iter())
                     .map(|a| BoundAggregate {
-                        col: a.col.map(|c| built.layout[c]),
+                        col: a.col.map(|c| positions[c]),
                         ..a.clone()
                     })
                     .collect();
@@ -368,7 +386,8 @@ impl Builder<'_> {
                 input,
             } => {
                 let built = self.build(input);
-                let mut columns = self.sort_keys(&remap_keys(keys, &built.layout), &built.kinds);
+                let positions = self.with_extractions(&built.layout);
+                let mut columns = self.sort_keys(&remap_keys(keys, &positions), &built.kinds);
                 // Ties broken by the primary key, ascending (PE3): its columns that are not keys, compared by their
                 // positions in the input as binding does, so that the rows hold the bound output (PE5).
                 for (&at, (_, primary)) in key.iter().zip(&self.primary) {
@@ -376,7 +395,18 @@ impl Builder<'_> {
                         columns.push((built.layout[at], *primary));
                     }
                 }
-                let layout: Vec<usize> = columns.iter().map(|(at, _)| *at).collect();
+                // The rows give the keys, with the column of an extraction in its place, once (TJ14), and the primary
+                // key's other columns, as binding lays them out.
+                let mut layout: Vec<usize> = Vec::with_capacity(columns.len());
+                for (at, _) in &columns {
+                    let at = match at.checked_sub(self.columns.len()) {
+                        Some(number) => self.extractions[number].col,
+                        None => *at,
+                    };
+                    if !layout.contains(&at) {
+                        layout.push(at);
+                    }
+                }
                 let node = Node::Sort {
                     path,
                     keys: columns,
@@ -434,8 +464,10 @@ pub(crate) struct Values {
 pub(crate) struct Context<'t> {
     pub table: Rc<dyn TableAccess<'t> + 't>,
     pub rows: Arc<RowColumns>,
-    /// The comparison kinds of the table's columns.
+    /// The comparison kinds of the table's columns, then those of the extractions.
     pub kinds: Arc<[ColumnKind]>,
+    /// The plan's extractions, which the rows of the table hold past its columns.
+    pub extractions: Arc<[Extraction]>,
     pub values: Rc<Values>,
     pub budgets: ExecutionBudgets,
     pub spill: Option<SpillPlace>,
@@ -511,6 +543,9 @@ impl Node {
         control: &mut Control,
     ) -> Result<(Box<dyn Source<'t> + 't>, Columns)> {
         let table_columns = || Columns::Table(Arc::clone(&context.rows));
+        // The rows of the table, which also hold the extractions past its columns.
+        let width = context.kinds.len() - context.extractions.len();
+        let rows = |columns: Columns| extended(columns, width, &context.extractions);
         match self {
             Node::Scan {
                 path,
@@ -519,10 +554,10 @@ impl Node {
                 entries,
                 backward,
             } => {
-                let columns = match entries {
+                let columns = rows(match entries {
                     Some(map) => Columns::Entry(map.clone()),
                     None => table_columns(),
-                };
+                });
                 let values = &context.values;
                 let mut streams = Vec::new();
                 let mut exact = true;
@@ -571,7 +606,7 @@ impl Node {
                     path: Arc::clone(path),
                     folder: context.folder.clone(),
                 };
-                Ok((Box::new(source), table_columns()))
+                Ok((Box::new(source), rows(table_columns())))
             }
             Node::Filter {
                 pred, kinds, input, ..
@@ -707,7 +742,7 @@ impl Node {
                     set: Some(set),
                     rows: None,
                 };
-                Ok((Box::new(source), table_columns()))
+                Ok((Box::new(source), rows(table_columns())))
             }
         }
     }
