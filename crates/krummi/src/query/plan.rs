@@ -26,7 +26,7 @@ use crate::Result;
 use crate::table::key::{KeyColumn, Span};
 use crate::table::projection::RowColumns;
 use crate::table::value::{ColumnType, Decimal, Value};
-use crate::table::{Condition, Direction, Look, Nulls, Order, TableSchema};
+use crate::table::{Condition, Direction, EntryCondition, Look, Nulls, Order, TableSchema};
 
 use super::access::{Entries, Rows, TableAccess};
 use super::bind::{Bound as BoundQuery, BoundColumn, BoundOutput, Pred, TextTest};
@@ -1573,9 +1573,11 @@ pub(crate) fn estimate_rows(
     rows: f64,
     planning: &mut Planning<'_>,
 ) -> Result<f64> {
-    // The entries of a multi-entry index have no statistics yet: at most every row.
-    if rows == 0.0 || k.multi_entry {
+    if rows == 0.0 {
         return Ok(rows);
+    }
+    if k.multi_entry {
+        return entries_read(k, ranges, table, rows, planning);
     }
     let mut fraction = 1.0;
     let used = ranges.prefixes.first().map_or(0, Vec::len);
@@ -1626,6 +1628,50 @@ pub(crate) fn estimate_rows(
         fraction *= (table.estimate_prefix(column, start)?.rows / rows).min(1.0);
     }
     Ok(fraction * rows)
+}
+
+/// The entries a keyed path through a multi-entry index reads (TJ23 of the text and JSON conditions PRD), from the
+/// statistics of its entries, as [`estimate_rows`] estimates the rows of another path: each prefix with the bounds or
+/// the start of the values of the key column after it, those not estimated past the planning budget counting as the
+/// average of those that were. Without any estimate, the planning budget spent, every row of the table.
+fn entries_read(
+    k: &Keyed,
+    ranges: &Ranges,
+    table: &dyn TableAccess<'_>,
+    rows: f64,
+    planning: &mut Planning<'_>,
+) -> Result<f64> {
+    let index = k.index_name.as_deref().expect("the path of an index");
+    let used = ranges.prefixes.first().map_or(0, Vec::len);
+    let (lower, upper, start) = if used < k.key.len() {
+        (
+            ranges.lower.clone(),
+            ranges.upper.clone(),
+            ranges.start.clone(),
+        )
+    } else {
+        (Bound::Unbounded, Bound::Unbounded, None)
+    };
+    let mut total = 0.0;
+    let mut estimated = 0usize;
+    for prefix in &ranges.prefixes {
+        if !planning.allow()? {
+            break;
+        }
+        estimated += 1;
+        let condition = EntryCondition::Values {
+            prefix,
+            lower: lower.clone(),
+            upper: upper.clone(),
+            start: start.clone(),
+        };
+        total += table.estimate_entries(index, &condition)?.rows;
+    }
+    Ok(match estimated {
+        0 if !ranges.prefixes.is_empty() => rows,
+        0 => 0.0,
+        _ => total / estimated as f64 * ranges.prefixes.len() as f64,
+    })
 }
 
 /// The chosen access path of an execution, with its values.

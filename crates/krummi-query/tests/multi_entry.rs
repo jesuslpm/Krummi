@@ -1,9 +1,9 @@
 //! The use of the multi-entry indexes by the plans and the planner (TJ14, TJ15, TJ17 and TJ19 of the text and JSON
 //! conditions PRD): AC-TJ11's `index_scan` over a multi-entry index (a row per entry, its intervals over its ordinary
 //! columns and its properties, `unavailable_column` and `unsupported_version`), the PE18 counters, its `refs` and its
-//! explanation, and AC-TJ10 without the statistics of TJ23: the planner's path through it for an `any`, which reads each
-//! row once and gives what a scan gives, and none for `all`, `not any` or an `any` that does not bound its first
-//! property.
+//! explanation with the estimates of TJ23, and AC-TJ10: the planner's path through it for an `any`, which reads each row
+//! once and gives what a scan gives, and none for `all`, `not any` or an `any` that does not bound its first property.
+//! The planner's choice by the statistics of its entries is in `multi_entry_statistics.rs`.
 
 mod support;
 
@@ -445,35 +445,127 @@ fn scan_estimate(explained: &str, node: &str) -> (f64, String) {
     )
 }
 
-#[test]
-fn ac_tj15_a_multi_entry_index_scan_is_explained_at_the_upper_bound_of_the_table_rows() {
-    let store = store();
+/// The explanation of `doc` over `store`, without values or with `args`.
+fn explained(store: &Store, doc: &str, args: Option<&str>) -> String {
     let read = store.read().unwrap();
-    let doc = by_line(&store, STRING, r#"[{"eq":[{"param":0}]}]"#, "forward");
-    let statement = krummi_query::prepare(&read, &doc).unwrap();
-    let without = krummi_query::explain(&read, &statement, Explain::WithoutValues).unwrap();
+    let statement = krummi_query::prepare(&read, doc).unwrap_or_else(|e| panic!("{doc}: {e}"));
+    match args {
+        None => krummi_query::explain(&read, &statement, Explain::WithoutValues).unwrap(),
+        Some(args) => {
+            let mut values = statement.args();
+            krummi_query::set_args(&mut values, args).unwrap();
+            krummi_query::explain(&read, &statement, Explain::WithValues(&values)).unwrap()
+        }
+    }
+}
+
+/// TJ23 and the multi-entry parts of AC-TJ12: the entries of `by_line` are 9, of which 5 are `a`, 2 `b`, 1 `c` and 1
+/// has a null `p`, all among the frequent values of its first column, since the table is read whole (ST1). With values
+/// an interval is estimated from those statistics; without them an equality by the average entries of a value,
+/// `(1 - 1/9) × 9 / 3`, and bounds by every entry; the whole index by every entry, with values or not.
+#[test]
+fn ac_tj12_a_multi_entry_index_scan_is_estimated_from_the_statistics_of_its_entries() {
+    let store = store();
+    let eq = by_line(&store, STRING, r#"[{"eq":[{"param":0}]}]"#, "forward");
+    let without = explained(&store, &eq, None);
     assert!(
         without.starts_with(r#"{"krummi":"explain/1.1","plan":{"krummi":"plan/1.1","#),
         "{without}"
     );
-    assert_eq!(
-        scan_estimate(&without, "/plan/root"),
-        (8.0, "upper_bound".to_owned())
+    let average = (1.0 - 1.0 / 9.0) * 9.0 / 3.0;
+    let (rows, confidence) = scan_estimate(&without, "/plan/root");
+    assert!((rows - average).abs() < 1e-9, "{without}");
+    assert_eq!(confidence, "average");
+    for (value, want) in [("a", 5.0), ("B", 2.0), ("c", 1.0), ("z", 0.0)] {
+        let with = explained(&store, &eq, Some(&format!(r#"["{value}"]"#)));
+        assert_eq!(
+            scan_estimate(&with, "/plan/root"),
+            (want, "estimated".to_owned()),
+            "{value}"
+        );
+    }
+    // Bounds: every entry without values, the entries from `b` with them.
+    let from = by_line(
+        &store,
+        STRING,
+        r#"[{"lower":[{"value":{"param":0},"inclusive":true}]}]"#,
+        "forward",
     );
-    let mut args = statement.args();
-    krummi_query::set_args(&mut args, r#"["a"]"#).unwrap();
-    let with = krummi_query::explain(&read, &statement, Explain::WithValues(&args)).unwrap();
     assert_eq!(
-        scan_estimate(&with, "/plan/root"),
-        (8.0, "upper_bound".to_owned())
+        scan_estimate(&explained(&store, &from, None), "/plan/root"),
+        (9.0, "upper_bound".to_owned())
     );
+    assert_eq!(
+        scan_estimate(&explained(&store, &from, Some(r#"["b"]"#)), "/plan/root"),
+        (3.0, "estimated".to_owned())
+    );
+    // The whole index: every entry, more than the table's 8 rows.
+    let whole = by_line(&store, "", "[{}]", "forward");
+    for args in [None, Some("[]")] {
+        assert_eq!(
+            scan_estimate(&explained(&store, &whole, args), "/plan/root"),
+            (9.0, "estimated".to_owned())
+        );
+    }
     let text = krummi_query::explain_text(&without).unwrap();
     assert!(
         text.contains("index_scan by_line [= $0] forward (id)"),
         "{text}"
     );
     // Validated against the catalog, the plan is written as plan/1.1.
-    assert_eq!(krummi_query::validate(&read, &doc).unwrap(), doc);
+    let read = store.read().unwrap();
+    assert_eq!(krummi_query::validate(&read, &eq).unwrap(), eq);
+}
+
+/// TJ23: the `key_union` that gives each row of a multi-entry index once has its input's confidence, and the rows of
+/// its entries up to the table's rows.
+#[test]
+fn ac_tj12_a_key_union_of_one_multi_entry_index_scan_has_its_input_s_confidence() {
+    let store = store();
+    let doc = plan(
+        &store,
+        &["doc", "id", "n"],
+        &["by_line"],
+        STRING,
+        &format!(
+            r#"{{"op":"key_union","inputs":[{}]}}"#,
+            ix(
+                "by_line",
+                r#"[{"eq":[{"param":0}]}]"#,
+                "forward",
+                r#"["id"]"#
+            )
+        ),
+    );
+    let average = (1.0 - 1.0 / 9.0) * 9.0 / 3.0;
+    let without = explained(&store, &doc, None);
+    let (rows, confidence) = scan_estimate(&without, "/plan/root");
+    assert!((rows - average).abs() < 1e-9, "{without}");
+    assert_eq!(confidence, "average");
+    let with = explained(&store, &doc, Some(r#"["a"]"#));
+    assert_eq!(
+        scan_estimate(&with, "/plan/root"),
+        (5.0, "estimated".to_owned())
+    );
+    assert_eq!(
+        scan_estimate(&with, "/plan/root/inputs/0"),
+        (5.0, "estimated".to_owned())
+    );
+    // Of the whole index, its 9 entries are at most the table's 8 rows.
+    let whole = plan(
+        &store,
+        &["doc", "id", "n"],
+        &["by_line"],
+        "",
+        &format!(
+            r#"{{"op":"key_union","inputs":[{}]}}"#,
+            ix("by_line", "[{}]", "forward", r#"["id"]"#)
+        ),
+    );
+    assert_eq!(
+        scan_estimate(&explained(&store, &whole, None), "/plan/root"),
+        (8.0, "estimated".to_owned())
+    );
 }
 
 #[test]

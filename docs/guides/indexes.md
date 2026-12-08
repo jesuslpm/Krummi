@@ -642,7 +642,9 @@ Describe gives the elements in `SchemaIndex::elements`, a `SchemaElements` with 
 `path` and the `keys`; `SchemaIndex::is_multi_entry()` says whether an index has them. The tables API does not traverse
 a multi-entry index: `index_rows` and `index_entries` on one fail with `Error::InvalidSchema`,
 `SchemaRule::MultiEntryIndex`. The queries read it: a `plan/1.1` through an `index_scan`, and the planner for an `any`
-over its array (see [queries](queries.md#the-planner)). Analyze keeps no statistics of its entries.
+over its array (see [queries](queries.md#the-planner)), choosing it by cost from the statistics of its entries, which
+sampling builds with the table's and `index_statistics` does not give (see
+[statistics](statistics.md#what-krummi-keeps)).
 
 ```rust
 use krummi::table::json::{Json, JsonRead, JsonStep};

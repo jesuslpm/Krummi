@@ -8,7 +8,8 @@ use std::sync::Arc;
 use crate::table::key::Span;
 use crate::table::value::Value;
 use crate::table::{
-    Condition, Estimate, IndexEntry, Look, ReadTable, RefillRows, TableRow, TableSchema, WriteTable,
+    Condition, EntryCondition, Estimate, IndexEntry, Look, ReadTable, RefillRows, TableRow,
+    TableSchema, WriteTable,
 };
 use crate::{ReadTransaction, Result, WriteTransaction};
 
@@ -104,6 +105,9 @@ pub trait TableAccess<'t> {
     fn estimate_prefix(&self, column: &str, start: &Value<'_>) -> Result<Estimate>;
     /// The rows an equality on `column` with an unknown value meets on average (PE12 of the plans and explain PRD).
     fn average_rows(&self, column: &str) -> Result<f64>;
+    /// The estimate of the entries of the multi-entry index `index` that meet `condition` (TJ23 of the text and JSON
+    /// conditions PRD).
+    fn estimate_entries(&self, index: &str, condition: &EntryCondition<'_>) -> Result<Estimate>;
     /// Goes on with `look` at an interval of an index.
     fn look_at_index(
         &self,
@@ -182,6 +186,9 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
     }
     fn average_rows(&self, column: &str) -> Result<f64> {
         self.tx.average_rows(&self.table, column)
+    }
+    fn estimate_entries(&self, index: &str, condition: &EntryCondition<'_>) -> Result<Estimate> {
+        self.tx.estimate_entries(&self.table, index, condition)
     }
     fn look_at_index(
         &self,
@@ -288,6 +295,9 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
     }
     fn average_rows(&self, column: &str) -> Result<f64> {
         self.tx.average_rows(&self.table, column)
+    }
+    fn estimate_entries(&self, index: &str, condition: &EntryCondition<'_>) -> Result<Estimate> {
+        self.tx.estimate_entries(&self.table, index, condition)
     }
     fn look_at_index(
         &self,

@@ -56,6 +56,15 @@ Every column of every table, with an index or not, can have statistics, except v
 with two or more key columns also has statistics of the prefixes of its key. There are no other statistics of several
 columns together.
 
+A [multi-entry index](indexes.md) has statistics of its **entries** instead: their estimated number and, for each prefix
+of its key, from its first column up to all, those of a column for the prefix of one column (null fraction, distinct
+values, most frequent values and histogram, on folded forms) and those of an index prefix for two or more. Every
+fraction is of the entries, not of the rows. They are built in the same sampling as the table's, from the same snapshot
+and with the same counter, by computing each sampled row's entries as a write computes them; creating the index asks
+for them as for any index, at the next estimate that needs them. Only the queries use them (see
+[Queries](queries.md)): reading the statistics does not give them, and the JSON column keeps no statistics of its own,
+so estimating, reading the statistics of or analyzing it still fails with `SchemaRule::JsonColumn`.
+
 The statistics and estimates of a `string` column with the `ci` or `ci_ai` collation work on folded forms: `Ana` and
 `ANA` are one distinct value, the frequent values and histogram bounds you read are folded forms, an estimate gives
 the same for any spelling, and a text is large when it or its folded form passes 2,048 bytes.
@@ -87,7 +96,9 @@ lists are empty. Values are returned in copies of their own, normalized as a row
 the byte order of RFC 9562).
 
 Large values are never read: sampling only counts them. To estimate equalities on long texts precisely, add a column
-with their hash and estimate on it.
+with their hash and estimate on it. The JSON columns of the multi-entry indexes are the exception: sampling reads them
+whole, and a row stored off its leaf with its whole run, checked, so sampling a table of large documents costs more and
+a damaged run fails it with `Error::Damaged`. Sampling never reads the other JSON columns.
 
 `PrefixStatistics`, the statistics of a prefix of an index's key:
 
@@ -380,7 +391,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Operation | Returns |
 |---|---|
 | `column_statistics(&table, column)` | `Option<ColumnStatistics>`: `None` when the transaction sees no statistics of the column. |
-| `index_statistics(&table, index)` | `Option<Vec<PrefixStatistics>>`, one per prefix from 2 key columns up to all, in that order: `None` when it sees none or the index has a single key column. |
+| `index_statistics(&table, index)` | `Option<Vec<PrefixStatistics>>`, one per prefix from 2 key columns up to all, in that order: `None` when it sees none, the index has a single key column or it is a multi-entry index. |
 
 Both exist on `ReadTransaction` and `WriteTransaction`. Reading the statistics never samples, never asks for work,
 reads no page of the rows or the indexes, is not a change and ends no references. It may read the stored statistics

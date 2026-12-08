@@ -39,6 +39,26 @@ pub enum Condition<'a> {
     EqualColumns(Vec<(&'a str, Value<'a>)>),
 }
 
+/// What an estimate of the entries of a multi-entry index counts (TJ23 of the text and JSON conditions PRD), by the
+/// columns of its key: its ordinary columns, then the properties of its elements. Not part of the interface.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum EntryCondition<'a> {
+    /// Every entry.
+    All,
+    /// The entries whose first `k` key columns equal values not known yet, on average (PE12 of the plans and explain
+    /// PRD).
+    Average(usize),
+    /// The entries whose first key columns equal `prefix`, each a value of its key column or a null, and whose next
+    /// key column is within `lower` and `upper` or starts with `start`.
+    Values {
+        prefix: &'a [Value<'a>],
+        lower: Bound<Value<'a>>,
+        upper: Bound<Value<'a>>,
+        start: Option<Value<'a>>,
+    },
+}
+
 /// What an estimate gives (ST2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Estimate {
@@ -62,9 +82,12 @@ pub(crate) struct OwnStatistics {
     room: usize,
 }
 
-/// The most statistics a sample of a table of `schema` builds: one per column and one per prefix of an index key.
+/// The most statistics a sample of a table of `schema` builds: one per column and one per prefix of an index key, the
+/// properties of a multi-entry index's included (TJ23 of the text and JSON conditions PRD).
 fn most_statistics(schema: &TableSchema) -> usize {
-    let prefixes: usize = (schema.indexes().iter()).map(|index| index.key.len()).sum();
+    let prefixes: usize = (schema.indexes().iter())
+        .map(|index| index.key.len() + index.elements.as_ref().map_or(0, |e| e.keys.len()))
+        .sum();
     schema.columns().len() + prefixes
 }
 
@@ -121,6 +144,9 @@ struct MemoryState {
     /// next read's injected failure.
     reads: HashMap<u64, u64>,
     waiting: usize,
+    /// The test hook of TJ22 of the text and JSON conditions PRD: the rows whose value of each column the samples read,
+    /// by table and column identity.
+    columns_read: HashMap<(u64, u64), u64>,
     fail_next: Option<crate::ErrorKind>,
     /// A test hook: the next sharing of a sample runs out of memory (EC6).
     #[cfg(test)]
@@ -244,6 +270,17 @@ impl StatsMemory {
     /// Counts the pages of value runs a sample read.
     pub(crate) fn read_pages(&self, pages: u64) {
         self.pages.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    /// Counts the values of each column that the build `built` read (TJ22).
+    pub(crate) fn read_columns(&self, built: &Built) {
+        let mut state = self.state();
+        for (column, count) in &built.columns_read {
+            *state
+                .columns_read
+                .entry((built.table, *column))
+                .or_default() += count;
+        }
     }
 
     /// How many samples the store read so far.
@@ -544,6 +581,7 @@ fn one_target(
         prefixes,
         epoch,
         pages: 0,
+        columns_read: Vec::new(),
     }
 }
 
@@ -867,6 +905,18 @@ impl crate::Store {
         state.reads.get(&table.id).copied().unwrap_or(0)
     }
 
+    /// A test hook, not part of the interface: how many values of the column `column` of `table` the store's samples
+    /// read since it opened, by the column's identity, 0 for a column the table does not have (TJ22 of the text and
+    /// JSON conditions PRD): a JSON column only when a multi-entry index uses it.
+    #[doc(hidden)]
+    pub fn statistics_columns_read(&self, table: &ReadTable<'_>, column: &str) -> u64 {
+        let Some(column) = table.schema.columns().iter().find(|c| c.name == column) else {
+            return 0;
+        };
+        let state = self.shared().statistics.state();
+        (state.columns_read.get(&(table.id, column.id)).copied()).unwrap_or(0)
+    }
+
     /// A test hook, not part of the interface: how many transactions wait for a read of saved statistics (EC8).
     #[doc(hidden)]
     pub fn statistics_waiting(&self) -> usize {
@@ -910,6 +960,7 @@ impl crate::Shared {
                     .collect(),
                 epoch: built.epoch,
                 pages: 0,
+                columns_read: Vec::new(),
             });
         }
         shared
@@ -1085,6 +1136,29 @@ impl ReadTransaction<'_> {
         average_rows(column, self.row_count(table)?, &source)
     }
 
+    /// An estimate of how many entries of the multi-entry index `index` of `table` meet `condition` (TJ23 of the text
+    /// and JSON conditions PRD), from the statistics of its entries, with the rules of [`estimate`](Self::estimate): it
+    /// samples when it has none. The estimated rows are entries, from zero to those the index has.
+    pub(crate) fn estimate_entries(
+        &self,
+        table: &ReadTable<'_>,
+        index: &str,
+        condition: &EntryCondition<'_>,
+    ) -> Result<Estimate> {
+        self.check_table(table)?;
+        let source = Source {
+            lookup: &|target| self.used_statistics(table, target, true),
+            sample: &|| self.sample(table),
+        };
+        let rows = self.row_count(table)?;
+        let estimate =
+            estimate_entries(&table.schema, index, rows, table.stats, condition, &source)?;
+        if estimate.stale {
+            self.store.request_renewal(table.id, &table.name);
+        }
+        Ok(estimate)
+    }
+
     /// The statistics of `target` of `table` that the transaction uses (EC1, EC3), and whether they are its own; the
     /// saved ones are read from its snapshot, which has those of the last commit that changed them since the store
     /// opened, as every commit that changes them sets them (EC4). For an estimate, a failure to read them gives none,
@@ -1239,6 +1313,35 @@ impl WriteTransaction<'_> {
             sample: &|| self.sample_built(table, id, &name, &schema, stats),
         };
         average_rows(&column, rows, &source)
+    }
+
+    /// An estimate of how many entries of the multi-entry index `index` of `table` meet `condition`, as
+    /// [`ReadTransaction::estimate_entries`] gives it, counting the rows this write sees.
+    pub(crate) fn estimate_entries(
+        &self,
+        table: &WriteTable<'_>,
+        index: &str,
+        condition: &EntryCondition<'_>,
+    ) -> Result<Estimate> {
+        self.check_write_table(table)?;
+        let state = self.live_table(table)?;
+        let (rows, stats, name, schema, id) = (
+            state.count,
+            state.stats,
+            state.name.clone(),
+            state.schema.clone(),
+            state.id(),
+        );
+        drop(state);
+        let source = Source {
+            lookup: &|target| self.used_statistics(table, target, true),
+            sample: &|| self.sample_built(table, id, &name, &schema, stats),
+        };
+        let estimate = estimate_entries(&schema, index, rows, stats, condition, &source)?;
+        if estimate.stale {
+            self.store.request_renewal(id, &name);
+        }
+        Ok(estimate)
     }
 
     /// The statistics of `target` of `table` that this write uses, and whether they are its own (EC1, EC3): those
@@ -1450,7 +1553,7 @@ fn estimate_columns(
     let mut groups: Vec<(Target, Vec<usize>)> = Vec::new();
     loop {
         let mut best: Option<(u64, u8, Vec<usize>)> = None;
-        // A multi-entry index has no statistics of its rows (TJ23).
+        // A multi-entry index's statistics are of its entries, not its rows (TJ23).
         for index in schema.indexes().iter().filter(|i| !i.is_multi_entry()) {
             for k in (2..=index.key.len()).rev() {
                 let at: Option<Vec<usize>> = (index.key[..k].iter())
@@ -1541,12 +1644,8 @@ fn estimate_columns(
                     .any(|a| matches!(columns[*a].1, Checked::Equal { large: true, .. }));
                 if large {
                     found.large
-                } else if let Some((_, f)) = found.frequent.iter().find(|(e, _)| *e == element) {
-                    *f
                 } else {
-                    let frequent: f64 = found.frequent.iter().map(|(_, f)| f).sum();
-                    (1.0 - found.large - frequent).max(0.0)
-                        / (found.distinct - found.frequent.len() as f64).max(1.0)
+                    combination_fraction(found, &element)
                 }
             }
         };
@@ -1585,5 +1684,146 @@ fn estimate_columns(
         rows: estimate,
         stale,
         joint: groups.len() == 1,
+    })
+}
+
+/// The estimate of the entries of the multi-entry index `index` of `schema` that meet `condition` (TJ23 of the text and
+/// JSON conditions PRD), for a transaction that sees `rows` rows and the statistics part `stats`, from the statistics
+/// of the index's prefixes that `source` gives, sampling once when one is missing or too small (ST2, ST3, EC3):
+///
+/// - every entry, those of the rows read in proportion to the table's rows;
+/// - an equality on the first column, or on a prefix of two or more, as an equality of ST2 or ST18 over the entries;
+///   with an unknown value, the entries over the distinct values or combinations (PE12);
+/// - bounds or the start of the values of the first column, as an interval of ST2 over its histogram; of a later
+///   column, which has no statistics of its own, they leave the prefix's entries.
+fn estimate_entries(
+    schema: &TableSchema,
+    index: &str,
+    rows: u64,
+    stats: TableStats,
+    condition: &EntryCondition<'_>,
+    source: &Source<'_>,
+) -> Result<Estimate> {
+    let zero = Estimate {
+        rows: 0.0,
+        stale: false,
+        joint: true,
+    };
+    let definition = (schema.indexes().iter())
+        .find(|i| i.name == index && i.is_multi_entry())
+        .expect("a multi-entry index of the schema");
+    if rows == 0 {
+        return Ok(zero);
+    }
+    let key = super::index::EntryLayout::key_columns(schema, definition);
+    let k = match condition {
+        EntryCondition::All => 1,
+        EntryCondition::Average(k) => *k,
+        EntryCondition::Values { prefix, .. } => prefix.len(),
+    }
+    .clamp(1, key.len());
+    let target = Target::Prefix(
+        definition.id,
+        u8::try_from(k).expect("at most 32 key columns"),
+    );
+    let found = match (source.lookup)(target)? {
+        (Some(found), own) if own || !too_small(&found, rows) => found,
+        _ => {
+            let built = (source.sample)()?;
+            let found =
+                (built.prefixes.into_iter()).find(|((i, n), _)| Target::Prefix(*i, *n) == target);
+            found
+                .expect("a sample builds every prefix of every index")
+                .1
+        }
+    };
+    let stale = super::stats::is_stale(found.rows, found.counter, stats.counter);
+    let entries = found.entry_count();
+    // The first column's values as its statistics keep them (IC8 of the collation PRD).
+    let first = KeyColumn {
+        collation: key[0].collation,
+        ..KeyColumn::primary(key[0].ty)
+    };
+    let fraction = match condition {
+        EntryCondition::All => 1.0,
+        EntryCondition::Average(1) => {
+            (1.0 - found.nulls - found.large).clamp(0.0, 1.0) / found.distinct.max(1.0)
+        }
+        EntryCondition::Average(_) => (1.0 - found.large).clamp(0.0, 1.0) / found.distinct.max(1.0),
+        EntryCondition::Values {
+            prefix,
+            lower,
+            upper,
+            start,
+        } => match prefix.len() {
+            0 => {
+                let range = match start {
+                    Some(start) => {
+                        starts_bounds(Vec::new(), &first, start).map(|r| (r.lower, r.upper))
+                    }
+                    None => element_bound(&first, lower)
+                        .and_then(|lower| Ok((lower, element_bound(&first, upper)?))),
+                };
+                match range {
+                    Ok((Bound::Unbounded, Bound::Unbounded)) => 1.0,
+                    Ok((lower, upper)) if empty_range(&lower, &upper) => 0.0,
+                    Ok((lower, upper)) => fraction(&found, &Checked::Range(lower, upper)),
+                    // A value no element of the column holds: no entry.
+                    Err(_) => 0.0,
+                }
+            }
+            1 => {
+                let checked = match &prefix[0] {
+                    Value::Null => Ok(Checked::Null),
+                    value => {
+                        let mut element = Vec::new();
+                        (first.encode(value, &mut element)).map(|()| Checked::Equal {
+                            large: is_large_folded(&first, value),
+                            element,
+                        })
+                    }
+                };
+                checked.map_or(0.0, |checked| fraction(&found, &checked))
+            }
+            _ => {
+                // The combination in the index's own encoding, as an equality of ST18 over the prefix's statistics.
+                let mut element = Vec::new();
+                let encoded = (prefix.iter().zip(&key))
+                    .try_for_each(|(value, column)| column.encode(value, &mut element));
+                encoded.map_or(0.0, |()| combination_fraction(&found, &element))
+            }
+        },
+    };
+    Ok(Estimate {
+        rows: (fraction * entries).clamp(0.0, entries),
+        stale,
+        joint: true,
+    })
+}
+
+/// The fraction of the combination `element` of an index prefix whose statistics are `found` (ST18): its own when it is
+/// frequent, else what the frequent ones and the large values leave, shared by the other combinations.
+fn combination_fraction(found: &ColumnStats, element: &[u8]) -> f64 {
+    if let Some((_, f)) = found.frequent.iter().find(|(e, _)| e == element) {
+        return *f;
+    }
+    let frequent: f64 = found.frequent.iter().map(|(_, f)| f).sum();
+    (1.0 - found.large - frequent).max(0.0)
+        / (found.distinct - found.frequent.len() as f64).max(1.0)
+}
+
+/// `bound` as a bound on the elements of `column`.
+fn element_bound(
+    column: &KeyColumn,
+    bound: &Bound<Value<'_>>,
+) -> std::result::Result<Bound<Vec<u8>>, ValueRule> {
+    let encode = |value: &Value<'_>| {
+        let mut element = Vec::new();
+        column.encode(value, &mut element).map(|()| element)
+    };
+    Ok(match bound {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(value) => Bound::Included(encode(value)?),
+        Bound::Excluded(value) => Bound::Excluded(encode(value)?),
     })
 }

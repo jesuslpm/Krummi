@@ -55,7 +55,7 @@ pub use bulk::BulkLoadError;
 pub use catalog::{ReadTable, TableMode, WriteTable};
 pub use collation::Collation;
 pub use distance::VectorMetric;
-pub use estimate::{Condition, Estimate};
+pub use estimate::{Condition, EntryCondition, Estimate};
 pub(crate) use estimate::{
     OwnStatistics, PrivateStatistics, Retired, StatsMemory, without_sampling,
 };

@@ -1136,6 +1136,17 @@ impl<'t> TableRow<'t> {
         }
     }
 
+    /// Every page of the row's value run, counted from the run's first page: `None` when the row is not in a run (a
+    /// sample that reads the run whole and checked counts them, TJ23 of the text and JSON conditions PRD).
+    pub(crate) fn run_all_pages(&self) -> Option<RangeInclusive<usize>> {
+        match &self.stored {
+            Stored::Row { bytes, .. } if self.in_run() => {
+                Some(0..=(PAGE_HEADER_SIZE + bytes.len() - 1) / PAGE_SIZE)
+            }
+            _ => None,
+        }
+    }
+
     /// The value of the live column `name`.
     pub fn get(&self, name: &str) -> Option<Value<'t>> {
         self.reader.position(name).and_then(|i| self.value(i))

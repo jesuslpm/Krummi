@@ -5,14 +5,15 @@
 //! With values, a scan's intervals are estimated as the planner estimates its paths, from the statistics of 7.3; without
 //! them, an equality on the whole primary key or on a unique index of one column gives at most one row, `is_null` the
 //! fraction of nulls, any other equality the average frequency of its columns, and an interval or an `in` list the whole
-//! table. A filter is estimated, with values, when the statistics estimate each condition of its predicate (TJ15 of the
-//! text and JSON conditions PRD), and otherwise counts the rows of its input. An operator's confidence is the weakest of
-//! its own and its inputs'.
+//! table. A scan of a multi-entry index estimates its entries from their statistics in the same way, and a `key_union`
+//! of one input gives at most the table's rows with its input's confidence (TJ23 of the text and JSON conditions PRD).
+//! A filter is estimated, with values, when the statistics estimate each condition of its predicate (TJ15), and
+//! otherwise counts the rows of its input. An operator's confidence is the weakest of its own and its inputs'.
 
 use crate::Result;
-use crate::table::Condition;
 use crate::table::TableSchema;
 use crate::table::value::Value;
+use crate::table::{Condition, EntryCondition};
 
 use super::access::TableAccess;
 use super::bind::{Pred, TextTest};
@@ -211,6 +212,13 @@ impl Estimator<'_, '_> {
                 Estimate::new(rows, weakest(own), costs + sorting(first.rows))
             }
             BoundNode::Aggregate { .. } => Estimate::new(1.0, weakest(Confidence::Exact), costs),
+            // One input gives its rows once each (TJ14 of the text and JSON conditions PRD): at most the table's rows,
+            // with its confidence (TJ23), the entries of a multi-entry index becoming its rows.
+            BoundNode::KeyUnion { .. } if ins.len() == 1 => Estimate::new(
+                first.rows.min(self.rows),
+                first.confidence,
+                costs + sorting(first.rows),
+            ),
             BoundNode::KeyUnion { .. } => {
                 let rows = ins.iter().map(|i| i.rows).sum::<f64>().min(self.rows);
                 Estimate::new(rows, weakest(Confidence::UpperBound), costs + sorting(rows))
@@ -362,10 +370,7 @@ impl Estimator<'_, '_> {
             let one = if self.rows == 0.0 || interval.keyed.is_none() {
                 IntervalEstimate::new(0.0, Confidence::Exact, LOOKUP)
             } else if multi_entry {
-                // The entries of a multi-entry index, without their statistics (TJ15, TJ23): the rows of the table, as
-                // an upper bound.
-                let start = if unbounded { 0.0 } else { LOOKUP };
-                IntervalEstimate::new(self.rows, Confidence::UpperBound, start)
+                self.entries(interval, range, index)?
             } else if unbounded {
                 IntervalEstimate::new(self.rows, Confidence::Exact, 0.0)
             } else if self.values.is_some() {
@@ -377,8 +382,50 @@ impl Estimator<'_, '_> {
             total.confidence = total.confidence.max(one.confidence);
             total.cost += one.start_cost + one.rows * per_row;
         }
-        total.rows = total.rows.min(self.rows);
+        // A multi-entry index gives a row for each of its entries, which may be more than the table's rows.
+        if !multi_entry {
+            total.rows = total.rows.min(self.rows);
+        }
         Ok(total)
+    }
+
+    /// The entries of an interval of the multi-entry index at `index` (TJ23 of the text and JSON conditions PRD), with
+    /// what starting it costs, from the statistics of its entries as a column's (PE12): every entry for the whole
+    /// index; with values, as the planner estimates them; without, an equality by the average entries of its prefix's
+    /// values, `is_null` alone by the entries of nulls, and bounds or an `in` list every entry, as an upper bound.
+    fn entries(
+        &mut self,
+        interval: &Interval,
+        range: &BoundRange,
+        index: Option<usize>,
+    ) -> Result<IntervalEstimate> {
+        let name = &self.schema.indexes()[index.expect("an index's scan")].name;
+        if range.is_whole() {
+            let all = self.table.estimate_entries(name, &EntryCondition::All)?;
+            return Ok(IntervalEstimate::new(all.rows, Confidence::Estimated, 0.0));
+        }
+        if self.values.is_some() {
+            return self.with_values(interval);
+        }
+        let lists = (range.eq.iter()).any(|e| matches!(e, BoundEq::Param { list: true, .. }));
+        let bounded = !range.lower.is_empty() || !range.upper.is_empty() || range.text.is_some();
+        let (condition, confidence) = if lists || bounded {
+            (EntryCondition::All, Confidence::UpperBound)
+        } else if (range.eq.iter()).any(|e| matches!(e, BoundEq::Param { .. })) {
+            (EntryCondition::Average(range.eq.len()), Confidence::Average)
+        } else {
+            let nulls = vec![Value::Null; range.eq.len()];
+            let condition = EntryCondition::Values {
+                prefix: &nulls,
+                lower: std::ops::Bound::Unbounded,
+                upper: std::ops::Bound::Unbounded,
+                start: None,
+            };
+            let rows = self.table.estimate_entries(name, &condition)?.rows;
+            return Ok(IntervalEstimate::new(rows, Confidence::Estimated, LOOKUP));
+        };
+        let rows = self.table.estimate_entries(name, &condition)?.rows;
+        Ok(IntervalEstimate::new(rows, confidence, LOOKUP))
     }
 
     /// The rows of an interval with the values, as the planner estimates a keyed path; and what starting its prefixes

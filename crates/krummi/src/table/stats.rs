@@ -46,6 +46,10 @@ pub(crate) struct ColumnStats {
     pub histogram: Vec<Bucket>,
     /// The id of the last commit its snapshot saw, while in memory; 0 once read from the tree, which does not keep it.
     pub snapshot: u64,
+    /// For a prefix of a multi-entry index's key, the entries of the rows read, whose fractions these are (TJ23 of the
+    /// text and JSON conditions PRD); `None` for a column or a prefix of an ordinary index, whose fractions are of the
+    /// rows.
+    pub entries: Option<u64>,
 }
 
 /// A bucket of a histogram: the values up to `upper`, after the previous bucket's.
@@ -135,8 +139,13 @@ pub(crate) struct Gather {
 
 impl Gather {
     pub(crate) fn new(column: &SchemaColumn) -> Gather {
+        Gather::of(element_column(column))
+    }
+
+    /// A gathering of the values that `column` encodes as elements.
+    pub(crate) fn of(column: KeyColumn) -> Gather {
         Gather {
-            column: element_column(column),
+            column,
             nulls: 0,
             large: 0,
             values: Vec::new(),
@@ -159,6 +168,35 @@ impl Gather {
     ) -> Option<ColumnStats> {
         let mut stats = self.finish(rows, read, counter, cancel)?;
         stats.histogram.clear();
+        Some(stats)
+    }
+
+    /// The statistics of a prefix of a multi-entry index's key (TJ23 of the text and JSON conditions PRD), whose
+    /// values or combinations are those of `entries` entries of `read` rows of a snapshot of `rows` rows: fractions of
+    /// the entries read, and the distinct values or combinations of the entries the table has, as if the entries were
+    /// its rows; with a histogram when `histogram`, for the prefix of one column.
+    pub(crate) fn finish_entries(
+        self,
+        rows: u64,
+        read: u64,
+        entries: u64,
+        counter: u64,
+        histogram: bool,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<ColumnStats> {
+        // The entries of the table, in proportion to the entries of the rows read; all of them when every row was.
+        let all = if read >= rows || read == 0 {
+            entries
+        } else {
+            (entries as f64 * rows as f64 / read as f64).round() as u64
+        };
+        let mut stats = self.finish(all.max(entries), entries, counter, cancel)?;
+        if !histogram {
+            stats.histogram.clear();
+        }
+        stats.rows = rows;
+        stats.read = read;
+        stats.entries = Some(entries);
         Some(stats)
     }
 
@@ -274,6 +312,7 @@ impl Gather {
             frequent,
             histogram,
             snapshot: 0,
+            entries: None,
         })
     }
 }
@@ -318,7 +357,18 @@ fn shorten(column: &KeyColumn, element: &[u8], previous: Option<&[u8]>) -> (Vec<
 }
 
 impl ColumnStats {
-    /// Its value in the statistics tree.
+    /// The entries a multi-entry index has according to these statistics of one of its prefixes (TJ23): those of the
+    /// rows read in proportion to the table's rows; the table's rows for the statistics of a column or of an ordinary
+    /// index's prefix.
+    pub(crate) fn entry_count(&self) -> f64 {
+        match self.entries {
+            Some(_) if self.read == 0 => 0.0,
+            Some(entries) => entries as f64 * self.rows.max(self.read) as f64 / self.read as f64,
+            None => self.rows as f64,
+        }
+    }
+
+    /// Its value in the statistics tree: that of a multi-entry index's prefix ends with its entries read (TJ23).
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for n in [self.rows, self.read, self.counter] {
@@ -345,6 +395,9 @@ impl ColumnStats {
             put_bytes(&mut out, &bucket.upper);
             out.extend(bucket.fraction.to_le_bytes());
             out.push(u8::from(bucket.shortened));
+        }
+        if let Some(entries) = self.entries {
+            out.extend(entries.to_le_bytes());
         }
         out
     }
@@ -378,6 +431,11 @@ impl ColumnStats {
                 shortened,
             });
         }
+        let entries = if r.is_empty() {
+            None
+        } else {
+            Some(take_u64(&mut r)?)
+        };
         r.is_empty().then_some(ColumnStats {
             rows,
             read,
@@ -388,6 +446,7 @@ impl ColumnStats {
             frequent,
             histogram,
             snapshot: 0,
+            entries,
         })
     }
 }

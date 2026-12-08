@@ -17,7 +17,7 @@ use krummi::{
     Store, StoreOptions, TableMode, WriteTable, WriteTransaction,
 };
 use krummi_pager::format::{Header, PAGE_SIZE, header_copies, write_header_pages};
-use support::{folder_of, open, stores};
+use support::{damage, folder_of, open, stores, value_run};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Helpers
@@ -1168,10 +1168,11 @@ fn tj16_ix8_the_tables_api_does_not_traverse_a_multi_entry_index() {
     });
 }
 
-/// TJ23, until the statistics of a multi-entry index's entries: analyzing a table builds no statistics of the prefixes
-/// of a multi-entry index, whose entries are not its rows, and keeps those of its columns and other indexes.
+/// TJ23 and ST16: the statistics of a multi-entry index's entries, which analyzing builds, are not read by the public
+/// read of an index's statistics, also with two ordinary key columns, which keeps those of its columns and other
+/// indexes.
 #[test]
-fn analyzing_builds_no_statistics_of_a_multi_entry_index_yet() {
+fn tj23_the_public_read_does_not_give_the_statistics_of_a_multi_entry_index() {
     stores(|store, _| {
         let mut write = store.write().unwrap();
         let table = create_table(&mut write);
@@ -1213,4 +1214,58 @@ fn analyzing_builds_no_statistics_of_a_multi_entry_index_yet() {
         assert!(write.column_statistics(&table, "n").unwrap().is_some());
         write.commit().unwrap();
     });
+}
+
+/// The JSON text of the row `id` of [`whole_runs`]: one element, `{"producto":"p"}`, and a padding of 30,000 bytes, so
+/// that the row is stored in a value run of several pages.
+fn padded_doc(id: i64) -> String {
+    format!(
+        r#"{{"lineas":[{{"producto":"p{}"}}],"pad":"{}"}}"#,
+        id % 2,
+        "x".repeat(30_000)
+    )
+}
+
+/// TJ23, G6: a sample of a table with a multi-entry index reads each row in a value run whole and checks its run, so
+/// that damage of a page of a run fails analyze with damage; without the index, the JSON column is not read (JS10) and
+/// the run's checksum is not checked (ST1), so the same damage does not.
+#[test]
+fn tj23_sampling_reads_the_rows_of_a_multi_entry_index_whole_and_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open(tmp.path());
+    let mut write = store.write().unwrap();
+    let table = create_table(&mut write);
+    for id in 0..5 {
+        insert(&mut write, &table, id, Some(&padded_doc(id)));
+    }
+    write.commit().unwrap();
+    let before = store.statistics_pages_read();
+    store.analyze("t", None).unwrap();
+    let without_index = store.statistics_pages_read() - before;
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    write
+        .create_index(&table, &by_line(), IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    let before = store.statistics_pages_read();
+    store.analyze("t", None).unwrap();
+    let with_index = store.statistics_pages_read() - before;
+    // Every page of each run, at least the 30,000 bytes of its padding, against its first page alone.
+    let run = 30_000_usize.div_ceil(PAGE_SIZE) as u64;
+    assert!(with_index >= 5 * run, "{with_index}");
+    assert!(without_index < with_index, "{without_index} {with_index}");
+    store.close().unwrap();
+    let key = krummi::table::key::encode_key(&[ColumnType::I64], &[Value::I64(2)]).unwrap();
+    let (first, count) = value_run(tmp.path(), "t", &key).expect("a row in a run");
+    assert!(count > 2);
+    damage(tmp.path(), first + count / 2);
+    let store = open(tmp.path());
+    let error = store.analyze("t", None).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Damaged, "{error}");
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    write.drop_index(&table, "by_line").unwrap();
+    write.commit().unwrap();
+    store.analyze("t", None).unwrap();
 }

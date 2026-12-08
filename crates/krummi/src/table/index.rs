@@ -1032,10 +1032,49 @@ impl MultiEntry<'_> {
         value: impl Fn(usize) -> Value<'v>,
         primary: &[u8],
     ) -> Result<std::result::Result<RowEntries, TooLarge>> {
+        let (prefix, parts) = match self.key_parts(tx, &value, primary.len())? {
+            Ok(keys) => keys,
+            Err(fault) => return Ok(Err(fault)),
+        };
+        let value = match self.layout.included_value(tx, &value)? {
+            Ok(included) => included,
+            Err(fault) => return Ok(Err(fault)),
+        };
+        let mut row_primary = Vec::new();
+        krummi_tree::reserve(tx, &mut row_primary, primary.len())?;
+        row_primary.extend_from_slice(primary);
+        Ok(Ok(RowEntries {
+            prefix,
+            parts,
+            primary: row_primary,
+            value,
+        }))
+    }
+
+    /// The key columns of the index's entries: its ordinary columns, then the properties of its elements.
+    pub(super) fn key(&self) -> &[KeyColumn] {
+        &self.layout.key
+    }
+
+    /// The keys of the entries of the row as [`entries`](Self::entries) gives them, without their primary key, which
+    /// takes `primary` bytes: the elements of the ordinary columns, the same in every entry, and those of the properties
+    /// of each entry, in the index's order and without repeats. Reads only the row's ordinary key columns and its JSON
+    /// column, so that a sample computes the entries as a write does (TJ23). Gives [`TooLarge::Element`] as
+    /// [`entries`](Self::entries).
+    ///
+    /// # Panics
+    ///
+    /// For a value its key column cannot hold, which only a malformed row gives (IX12, L2).
+    pub(super) fn key_parts<'v, S: PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        value: &impl Fn(usize) -> Value<'v>,
+        primary: usize,
+    ) -> Result<std::result::Result<EntryKeys, TooLarge>> {
         let (layout, elements) = (self.layout, self.elements);
         let malformed =
             || -> ! { panic!("a malformed row gives a value its index column cannot hold") };
-        let ordinary = layout.key_values(&value);
+        let ordinary = layout.key_values(value);
         let k = ordinary.len();
         let mut prefix = Vec::new();
         krummi_tree::reserve(tx, &mut prefix, index_key_len(&layout.key[..k], &ordinary))?;
@@ -1057,7 +1096,7 @@ impl MultiEntry<'_> {
                     (elements.properties.iter()).map(|(elem, read)| read.read(item.at_path(elem))),
                 );
                 let len = index_key_len(columns, &values);
-                let entry = prefix.len() + len + primary.len();
+                let entry = prefix.len() + len + primary;
                 if entry > MAX_KEY {
                     let position = u32::try_from(position).unwrap_or(u32::MAX);
                     return Ok(Err(TooLarge::Element(entry, position)));
@@ -1075,21 +1114,13 @@ impl MultiEntry<'_> {
         }
         parts.sort_unstable();
         parts.dedup();
-        let value = match layout.included_value(tx, &value)? {
-            Ok(included) => included,
-            Err(fault) => return Ok(Err(fault)),
-        };
-        let mut row_primary = Vec::new();
-        krummi_tree::reserve(tx, &mut row_primary, primary.len())?;
-        row_primary.extend_from_slice(primary);
-        Ok(Ok(RowEntries {
-            prefix,
-            parts,
-            primary: row_primary,
-            value,
-        }))
+        Ok(Ok((prefix, parts)))
     }
 }
+
+/// The keys of a row's entries in a multi-entry index without their primary key ([`MultiEntry::key_parts`]): the
+/// elements of its ordinary columns, the same in every entry, and those of each entry's properties.
+pub(super) type EntryKeys = (Vec<u8>, Vec<Vec<u8>>);
 
 /// The entry of a row in an index: its key, the length of its uniqueness prefix (the key columns; `None` when one of
 /// them is null, since such an entry never collides, N7) and its value.

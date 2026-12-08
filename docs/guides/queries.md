@@ -431,7 +431,11 @@ ordinary columns, its included columns and those of the primary key (another is 
 property, and it gives a row for each entry in its intervals, so a row of the table comes once for each of its
 entries; a `key_union` of that one scan gives each row once. Its `refs` have its ordinary columns, its JSON column and
 its included columns. The plan still needs a `filter` with the condition to be exact: Krummi does not check it. The
-explanation estimates its intervals at the table's rows, `upper_bound`, until its entries have statistics.
+explanation estimates its intervals from the [statistics of its entries](statistics.md#what-krummi-keeps), in entries,
+which may be more than the table's rows: with values, `estimated`; without them, an equality by the average entries of
+a value, `average`, `is_null` alone by the entries of nulls, `estimated`, and bounds or an `in` list every entry,
+`upper_bound`; the whole index, every entry, `estimated`. A `key_union` of one input gives at most the table's rows,
+with its input's confidence.
 
 Validating a plan checks its `refs` against the catalog, as a `bind`: a table, column or index that no longer has its
 identity, or a schema change, fails with different schema at the pinned value, with `expected` the pinned identity and
@@ -852,10 +856,11 @@ without one are the same), whose `where`, or one branch of its `and`, bounds the
 (`eq`, `in`, `is_null`, the order comparisons, `prefix` or a `like` with a literal part, with the same `read` and
 collation), and whose other leaves fix the index's ordinary columns, it considers reading the entries, each row once,
 and checks the whole condition again: the result is the full scan's. `all`, `not any` and an `any` that does not bound
-the first property do not read it. The rows examined count each entry read with its row. Until its entries have
-statistics, such a path costs as if it read every row, so the planner takes it only when its values leave it
-nothing to read. Every path gives the same result, as the query's semantics fix
-it. A table without statistics is sampled the first time an execution needs an estimate, and that execution waits for
+the first property do not read it. The rows examined count each entry read with its row. Such a path costs its
+entries and their rows, estimated from the statistics of the index's entries with the values, as an equality, an
+interval or a prefix of its first column, or an equality on a prefix of two or more; a bound on a later key column,
+which has no statistics of its own, leaves its prefix's entries. So the planner reads the index for a value in few rows
+and the table for one in many. Every path gives the same result, as the query's semantics fix it. A table without statistics is sampled the first time an execution needs an estimate, and that execution waits for
 the sample.
 
 ## Budgets and cancellation
