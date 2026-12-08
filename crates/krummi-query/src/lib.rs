@@ -495,10 +495,10 @@ fn read_explanation(node: &Node, budgets: &DocumentBudgets) -> Result<explain::E
 /// PE22, TJ19). Each document is written with the lowest version of its kind that has its constructs: a query or a plan
 /// with `prefix` or `like` as `query/1.1` or `plan/1.1`, an execution as `execution/1.2` when its statement is of those
 /// versions, else as `execution/1.1` when its statement is a plan, the lowest version that has one, and as
-/// `execution/1` otherwise. A plan with an `index_scan`, alone or as an execution's statement, keeps its declared
-/// version when its constructs need no later one: `rewrite` has no catalog to tell whether it reads a multi-entry
-/// index, which needs `plan/1.1` (TJ14). An execution's values are written in the forms Krummi writes, and its limits
-/// as given. An explanation's `nodes` must have one entry per operator of its plan, in preorder and with its pointer,
+/// `execution/1` otherwise. A plan with an `index_scan`, alone, as an execution's statement or in an explanation,
+/// keeps its declared version when its constructs need no later one: `rewrite` has no catalog to tell whether it reads
+/// a multi-entry index, which needs `plan/1.1` (TJ14). An execution's values are written in the forms Krummi writes,
+/// and its limits as given. An explanation's `nodes` must have one entry per operator of its plan, in preorder and with its pointer,
 /// with the members of the execution only when it has `execution` (`invalid_diagnostics` and the codes of the
 /// structure).
 pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
@@ -511,7 +511,17 @@ pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
     )?;
     match kind_named(&node) {
         Some("execution") => {}
-        Some("explain") => return Ok(explain::document(&read_explanation(&node, &budgets)?)),
+        Some("explain") => {
+            let doc = read_explanation(&node, &budgets)?;
+            let Json::Object(members) = &node.value else {
+                unreachable!("an explanation that was read is an object")
+            };
+            let declared = (members.iter().find(|(n, _)| n == "plan"))
+                .and_then(|(_, plan)| krummi_member(plan))
+                .unwrap_or_default();
+            let release = write::rewrite_release(&doc.plan, declared);
+            return Ok(explain::document_at(&doc, release));
+        }
         Some("plan") => {
             let plan = read_plan(&node, &budgets)?;
             let release = write::rewrite_release(&plan, krummi_member(&node).unwrap_or_default());

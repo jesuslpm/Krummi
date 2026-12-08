@@ -103,19 +103,20 @@ pub(crate) fn list_text(list: Option<&[Value<'_>]>) -> String {
     }
 }
 
-/// The release whose versions have every construct of `doc`'s plan and query (TJ19).
-fn doc_release(doc: &ExplainDoc) -> usize {
-    let query = doc.query.as_ref().map_or(0, write::query_release);
-    write::plan_release(&doc.plan).max(query)
-}
-
 /// Writes `doc` in Krummi's form: the members in the order of PE9 and PE11, without spaces.
 pub(crate) fn document(doc: &ExplainDoc) -> String {
+    document_at(doc, write::plan_release(&doc.plan))
+}
+
+/// Writes `doc` with its plan at the release `plan_release`, and itself at the lowest release that has its plan's and
+/// its query's (TJ19).
+pub(crate) fn document_at(doc: &ExplainDoc, plan_release: usize) -> String {
+    let query = doc.query.as_ref().map_or(0, write::query_release);
     let mut out = format!(
         "{{\"krummi\":{},\"plan\":",
-        string(&version::written(Kind::Explain, doc_release(doc)))
+        string(&version::written(Kind::Explain, plan_release.max(query)))
     );
-    write::write_plan(&mut out, &doc.plan, write::plan_release(&doc.plan));
+    write::write_plan(&mut out, &doc.plan, plan_release);
     if let Some(query) = &doc.query {
         out.push_str(",\"query\":");
         write::write_query(&mut out, query);

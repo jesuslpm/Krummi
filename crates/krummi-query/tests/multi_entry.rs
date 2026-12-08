@@ -918,3 +918,19 @@ fn ac_tj11_a_sort_and_a_filter_over_a_multi_entry_index_scan_give_its_rows_also_
         assert_eq!(&padded_ids(&got), want, "{doc}");
     }
 }
+
+#[test]
+fn ac_tj19_rewrite_keeps_the_version_of_an_explanation_whose_plan_reads_a_multi_entry_index() {
+    let store = store();
+    let read = store.read().unwrap();
+    let doc = by_line(&store, STRING, r#"[{"eq":[{"param":0}]}]"#, "forward");
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    assert!(
+        explained.starts_with(r#"{"krummi":"explain/1.1","plan":{"krummi":"plan/1.1""#),
+        "{explained}"
+    );
+    // `rewrite` has no catalog: the plan keeps its declared version, and so the explanation.
+    assert_eq!(krummi_query::rewrite(&explained).unwrap(), explained);
+}

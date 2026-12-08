@@ -352,9 +352,9 @@ of that version would: a `query/1` or `plan/1` with `prefix`, `like`, `exists`, 
 `invalid_arity`; a `plan/1` that reads a multi-entry index, which only the catalog tells, fails when it is prepared or
 validated with `unsupported_version` at `/krummi` (`expected` `plan/1.1`); and an `execution/1` or `execution/1.1`
 whose statement is `query/1.1` or `plan/1.1` fails with `unsupported_version` at `/statement/krummi`. `rewrite` has no
-catalog to tell a multi-entry index from another: a plan with an `index_scan`, alone or as an execution's statement,
-keeps its declared version unless its constructs need a later one, so a `plan/1.1` that reads a multi-entry index stays
-`plan/1.1` and a `plan/1` stays `plan/1`.
+catalog to tell a multi-entry index from another: a plan with an `index_scan`, alone, as an execution's statement or
+in an explanation, keeps its declared version unless its constructs need a later one, so a `plan/1.1` that reads a
+multi-entry index stays `plan/1.1` and a `plan/1` stays `plan/1`.
 
 A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
 `string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`), `json` from `query/1.1`, or a list of one
