@@ -575,8 +575,10 @@ the rows of the input, or the whole table). An operator's is the weakest of its 
 an equality that is not exact takes the average frequency, and a range, a `prefix` or `like_prefix` interval or an `in`
 list is an upper bound. A filter estimates its predicate with the values when the statistics estimate each condition
 in it (a `prefix`, and a `like` as in [Text conditions](#text-conditions-prefix-and-like)), the fewest rows of an
-`and`, the sum of an `or` and the rest of the table for a `not`, with `estimated`; otherwise, also with a condition on
-an extraction, `exists`, `all` or `any`, it counts the rows of its input with `upper_bound`.
+`and`, the sum of an `or`, and for a `not` the rows its argument makes false, with `estimated`: those whose column is
+neither null nor true, none with a null value, which makes a condition unknown, and `not (a and b)` as `not a or not b`;
+otherwise, also with a condition on an extraction, `exists`, `all` or `any`, it counts the rows of its input with
+`upper_bound`.
 
 With execution, each entry also has the `rows` the operator gave, `completed`, its `time_us` with its inputs,
 `memory_bytes`, the most its own structures kept, and `spill_bytes`, what it wrote to disk; `execution` has its

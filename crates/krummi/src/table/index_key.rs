@@ -10,7 +10,7 @@ use krummi_pager::ValueRule;
 
 use super::key::{
     KeyColumn, KeyError, KeyRange, MAX_KEY, Span, bound_map, decode_key, range_bounds,
-    starts_bounds,
+    starts_within,
 };
 use super::value::{ColumnType, Value, normalize};
 
@@ -149,11 +149,7 @@ pub(crate) fn index_span<'v>(
         column: None,
         rule: ValueRule::InvalidRange,
     })?;
-    let p = match whole.lower {
-        Bound::Included(p) => p,
-        _ => Vec::new(),
-    };
-    starts_bounds(p, next, start).map_err(|rule| KeyError::Value {
+    starts_within(whole, next, start).map_err(|rule| KeyError::Value {
         column: Some(k),
         rule,
     })

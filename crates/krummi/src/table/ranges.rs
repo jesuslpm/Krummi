@@ -57,7 +57,7 @@
 //! ```
 
 use std::borrow::Cow;
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeBounds;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,7 +67,7 @@ use krummi_tree::{Interval, PageSource};
 
 use super::catalog::{ReadTable, WriteTable};
 use super::index_key::split_entry;
-use super::key::{KeyColumn, KeyRange, Span, starts_bounds};
+use super::key::{KeyColumn, KeyRange, Span, starts_within};
 use super::rows::{At, Reader, RowCount, TableRow, Versions, write_key};
 use super::schema::TableSchema;
 use super::stats::element_column;
@@ -702,11 +702,7 @@ fn key_span<'v>(
     let Some(column) = key.and_then(|&id| schema.column_by_id(id)) else {
         return Err(invalid(None, ValueRule::InvalidRange));
     };
-    let p = match whole.lower {
-        Included(p) => p,
-        _ => Vec::new(),
-    };
-    starts_bounds(p, &element_column(column), start)
+    starts_within(whole, &element_column(column), start)
         .map_err(|rule| invalid(Some(&column.name), rule))
 }
 

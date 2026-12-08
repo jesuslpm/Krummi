@@ -193,7 +193,15 @@ fn interval(
         }
         leaves.push(leaf);
     }
+    // The column the bounds and the text member test. Binding rejects them when `eq` fixes the whole scan key, its
+    // index's columns and the primary key's after them (PE6), so `scan.key[next]` exists whenever they do; only a
+    // column of the index's own key (`next < key.len()`) bounds the interval, a later one stays a leaf.
     let next = range.eq.len();
+    debug_assert!(
+        next < scan.key.len()
+            || (range.lower.is_empty() && range.upper.is_empty() && range.text.is_none()),
+        "binding leaves a column for the bounds"
+    );
     let (mut lower, mut upper) = (Vec::new(), Vec::new());
     for (bounds, is_lower) in [(&range.lower, true), (&range.upper, false)] {
         for b in bounds {

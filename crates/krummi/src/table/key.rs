@@ -492,6 +492,20 @@ impl<'a, 'v> Span<'a, 'v> {
     }
 }
 
+/// [`starts_bounds`] within `whole`, the interval of every key that starts with a prefix's values: from those values'
+/// encoded bytes, its lower bound (none for an empty prefix).
+pub(crate) fn starts_within(
+    whole: KeyRange,
+    next: &KeyColumn,
+    start: &Value<'_>,
+) -> Result<KeyRange, ValueRule> {
+    let p = match whole.lower {
+        Included(p) => p,
+        _ => Vec::new(),
+    };
+    starts_bounds(p, next, start)
+}
+
 /// The byte bounds of the entries that start with the encoded prefix `p` and whose next element, of `next`, is a value
 /// that starts with `start` (TJ14): from `P ‖ E`, E the element of `start` without its terminator, up to the first
 /// bytes after every key that starts with `P ‖ E`; a column whose null element starts with E (a descending `bytes`

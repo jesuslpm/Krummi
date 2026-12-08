@@ -5,8 +5,10 @@
 mod support;
 
 use std::borrow::Cow;
+use std::ops::Bound;
 
-use krummi::query::Explain;
+use krummi::query::{Explain, QueryTx};
+use krummi::table::Condition;
 use krummi::table::collation::fold;
 use krummi::table::json::Json;
 use krummi::table::value::{ColumnType, Value};
@@ -993,4 +995,205 @@ fn the_planner_bounds_an_index_by_a_prefix_or_the_literal_part_of_a_like() {
 
 fn member_of<'j>(json: &'j str, name: &str) -> &'j str {
     member(json, name).unwrap_or_else(|| panic!("{name}: {json}"))
+}
+
+/// A `plan/1.1` that filters a scan of `t` by `predicate`, with `params` string parameters.
+fn filter_plan(store: &Store, params: usize, predicate: &str) -> String {
+    let params = vec![STRING; params].join(",");
+    plan(
+        store,
+        "t",
+        &["b", "id"],
+        &[],
+        &params,
+        &format!(
+            r#"{{"op":"filter","predicate":{predicate},"input":{{"op":"table_scan","table":"t","ranges":[{{}}],"dir":"forward","cols":["id","b"]}}}}"#
+        ),
+    )
+}
+
+/// The confidence and rows of the filter of the explanation of `doc` with `values` in `tx`, and the rows it gives.
+fn filter_estimate(tx: &dyn QueryTx, doc: &str, values: &str) -> (String, f64, usize) {
+    let statement = krummi_query::prepare(tx, doc).unwrap();
+    let mut args = statement.args();
+    krummi_query::set_args(&mut args, values).unwrap();
+    let explained = krummi_query::explain(tx, &statement, Explain::WithValues(&args))
+        .unwrap_or_else(|e| panic!("{values}: {e}"));
+    let nodes = nodes(&explained);
+    let (_, _, filter) = (nodes.iter())
+        .find(|(_, op, _)| op == "filter")
+        .unwrap_or_else(|| panic!("{explained}"));
+    let mut cursor = statement
+        .execute(tx, &args, &ExecuteOptions::default())
+        .unwrap();
+    (
+        filter["confidence"].as_str().unwrap().to_owned(),
+        filter["est_rows"].as_f64().unwrap(),
+        rows(&mut cursor).len(),
+    )
+}
+
+fn prefix_of(param: usize) -> String {
+    format!(r#"{{"op":"prefix","col":"b","value":{{"param":{param}}}}}"#)
+}
+
+#[test]
+fn ac_tj12_a_not_or_an_or_of_text_conditions_is_estimated_with_three_valued_logic() {
+    let store = store();
+    store.analyze("t", None).unwrap();
+    let read = store.read().unwrap();
+    let (p0, p1) = (prefix_of(0), prefix_of(1));
+    let not = |p: &str| format!(r#"{{"op":"not","arg":{p}}}"#);
+    let or = format!(r#"{{"op":"or","args":[{p0},{p1}]}}"#);
+    let and = format!(r#"{{"op":"and","args":[{p0},{p1}]}}"#);
+    // The estimates of 7.3 the filter combines: the values of `b` that start with a prefix, its nulls, and the rows.
+    let t = read.open_table("t").unwrap();
+    let starting = |lower: &str, upper: &str| {
+        let interval = Condition::Range {
+            column: "b",
+            lower: Bound::Included(s(lower)),
+            upper: Bound::Excluded(s(upper)),
+        };
+        read.estimate(&t, &interval).unwrap().rows
+    };
+    let null = Condition::Equal {
+        column: "b",
+        value: Value::Null,
+    };
+    let (zz01, zz02, zz0) = (
+        starting("zz01", "zz02"),
+        starting("zz02", "zz03"),
+        starting("zz0", "zz1"),
+    );
+    let (all, nulls) = (
+        ids_of_t().count() as f64,
+        read.estimate(&t, &null).unwrap().rows,
+    );
+    let not_of = |rows: f64| all - nulls - rows;
+    // Each predicate, its values, the rows its filter is estimated to give, and those it gives; `b` has one null.
+    let cases = [
+        // A null makes the prefix unknown on every row, and so its `not`.
+        (not(&p0), r#"[null]"#, 0.0, 0),
+        // The rows whose `b` is neither null nor starts with `zz01`.
+        (not(&p0), r#"["zz01"]"#, not_of(zz01), 213),
+        (or.clone(), r#"["zz01","zz02"]"#, zz01 + zz02, 200),
+        // `not (a or b)` as `not a and not b`: the `zz01` rows are false in it, the rest unknown.
+        (not(&or), r#"["zz01",null]"#, 0.0, 0),
+        // The fewer, which bounds the rows it gives.
+        (
+            not(&or),
+            r#"["zz01","zz02"]"#,
+            not_of(zz01).min(not_of(zz02)),
+            113,
+        ),
+        // `not (a and b)` as `not a or not b`: the sum, which bounds the rows it gives.
+        (
+            not(&and),
+            r#"["zz01","zz0"]"#,
+            (not_of(zz01) + not_of(zz0)).min(all),
+            213,
+        ),
+        (not(&not(&p0)), r#"["zz01"]"#, zz01, 100),
+    ];
+    assert_eq!(nulls, 1.0);
+    for (predicate, values, want, gives) in cases {
+        let doc = filter_plan(&store, values.matches(',').count() + 1, &predicate);
+        let (confidence, rows, given) = filter_estimate(&read, &doc, values);
+        assert_eq!(
+            (confidence.as_str(), rows, given),
+            ("estimated", want, gives),
+            "{predicate} {values}"
+        );
+    }
+}
+
+#[test]
+fn ac_tj12_a_filter_estimate_without_statistics_samples_them_and_is_estimated() {
+    // The store has no statistics: the estimate builds them (ST3) and is `estimated`, as an interval's.
+    let store = store();
+    let read = store.read().unwrap();
+    let doc = filter_plan(&store, 1, &prefix_of(0));
+    assert_eq!(
+        filter_estimate(&read, &doc, r#"["zz01"]"#),
+        ("estimated".to_owned(), 100.0, 100)
+    );
+}
+
+#[test]
+fn ac_tj12_an_explain_with_a_like_literal_the_statistics_cannot_check_still_succeeds() {
+    let store = store();
+    store.analyze("t", None).unwrap();
+    let read = store.read().unwrap();
+    let like = r#"{"op":"like","col":"b","value":{"param":0}}"#;
+    let doc = filter_plan(&store, 1, like);
+    for literal in ["x".repeat(3_000), "x".repeat(100_000)] {
+        let (confidence, rows, given) = filter_estimate(&read, &doc, &arg(&literal));
+        assert_eq!(
+            (confidence.as_str(), given),
+            ("estimated", 0),
+            "{}",
+            literal.len()
+        );
+        assert!(rows <= 1.0, "{rows}");
+    }
+}
+
+#[test]
+fn a_write_transaction_scans_and_estimates_the_prefix_of_its_own_rows() {
+    let store = store();
+    let mut write = store.write().unwrap();
+    let t = write.open_table("t").unwrap();
+    let k = write.open_table("k").unwrap();
+    for id in 1_000..1_050 {
+        let text = s(&format!("wq{id}"));
+        write
+            .insert_row(
+                &t,
+                &[("id", Value::I64(id)), ("b", text.clone()), ("ci", text)],
+            )
+            .unwrap();
+        write
+            .insert_row(
+                &k,
+                &[("name", s(&format!("WQ{id}"))), ("v", Value::I64(id))],
+            )
+            .unwrap();
+    }
+    let want: Vec<i64> = (1_000..1_050).collect();
+    let ids_in = |doc: &str| -> Vec<i64> {
+        let mut cursor = krummi_query::execute(&write, doc, &ExecuteOptions::default())
+            .unwrap_or_else(|e| panic!("{doc}: {e}"));
+        let mut ids: Vec<i64> = (rows(&mut cursor).into_iter())
+            .map(|r| match r[0] {
+                Value::I64(id) => id,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    // An index's prefix interval, and the primary key's, see the transaction's own rows.
+    let indexed = ix_plan(&store, "ix_b", "b", STRING, PREFIX, "forward");
+    assert_eq!(ids_in(&execution(&indexed, &arg("wq"))), want);
+    let keyed = plan(
+        &store,
+        "k",
+        &["v", "name"],
+        &[],
+        STRING,
+        r#"{"op":"table_scan","table":"k","ranges":[{"prefix":{"param":0}}],"dir":"forward","cols":["v"]}"#,
+    );
+    assert_eq!(ids_in(&execution(&keyed, &arg("wq"))), want);
+    // The estimate of a prefix is that of the interval of the values that start with it, as the transaction sees them.
+    let doc = filter_plan(&store, 1, &prefix_of(0));
+    let interval = Condition::Range {
+        column: "b",
+        lower: Bound::Included(s("wq")),
+        upper: Bound::Excluded(s("wr")),
+    };
+    let rows = write.estimate(&t, &interval).unwrap().rows;
+    assert_eq!(
+        filter_estimate(&write, &doc, &arg("wq")),
+        ("estimated".to_owned(), rows, 50)
+    );
 }

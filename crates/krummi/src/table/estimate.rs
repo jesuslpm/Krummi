@@ -573,8 +573,6 @@ impl Condition<'_> {
     }
 }
 
-/// The values of `condition` on `column` of `table`, with the failures of ST12: a value of another type or out of
-/// its domain, a null as a bound; the first value that fails, equality, then the lower bound and the upper one.
 /// The failure of a value of `column` of `table` that breaks `rule`.
 fn value_fault(folder: Folder<'_>, table: &str, column: &SchemaColumn, rule: ValueRule) -> Error {
     Error::InvalidValue {
@@ -600,6 +598,8 @@ fn check_prefix(
     Ok(Checked::Range(range.lower, range.upper))
 }
 
+/// The values of `condition` on `column` of `table`, with the failures of ST12: a value of another type or out of
+/// its domain, a null as a bound; the first value that fails, equality, then the lower bound and the upper one.
 fn check(
     folder: Folder<'_>,
     table: &str,

@@ -188,7 +188,7 @@ impl Estimator<'_, '_> {
                 ..first
             },
             BoundNode::Filter { predicate, input } => {
-                match self.condition_rows(predicate, input)? {
+                match self.condition_rows(predicate, input, false)? {
                     Some(rows) => {
                         Estimate::new(rows.min(first.rows), weakest(Confidence::Estimated), costs)
                     }
@@ -226,12 +226,15 @@ impl Estimator<'_, '_> {
         Ok(estimate)
     }
 
-    /// The rows of the table that `pred` makes true, with the values, when the statistics estimate each of its conditions
-    /// (TJ15 of the text and JSON conditions PRD): a `prefix` on a column, as the interval of the values that start with
-    /// it, and a `like` without unescaped wildcards, as an equality, or whose only one is a final `%`, as a prefix; in an
-    /// `and` the fewest, in an `or` their sum, and in a `not` the rest of the table. `None` without values or with any
-    /// other condition, whose selectivity is not estimated, or a condition on an extraction. `input` is the filter's.
-    fn condition_rows(&self, pred: &Pred, input: &BoundOp) -> Result<Option<f64>> {
+    /// The rows of the table that `pred` makes true, or false if `negated`, with the values, when the statistics
+    /// estimate each of its conditions (TJ15 of the text and JSON conditions PRD): a `prefix` on a column, as the
+    /// interval of the values that start with it, and a `like` without unescaped wildcards, as an equality, or whose only
+    /// one is a final `%`, as a prefix; false, the rest of the column's values that are not null, and neither with a null
+    /// value, which makes the condition unknown. In an `and` the fewest, in an `or` their sum, and a `not` gives the
+    /// rows its argument makes false: three-valued logic keeps `not (a and b)` as `not a or not b`. `None` without values
+    /// or with any other condition, whose selectivity is not estimated, or a condition on an extraction. `input` is the
+    /// filter's.
+    fn condition_rows(&self, pred: &Pred, input: &BoundOp, negated: bool) -> Result<Option<f64>> {
         let Some(values) = self.values else {
             return Ok(None);
         };
@@ -245,9 +248,9 @@ impl Estimator<'_, '_> {
                 let prefix = |start: &Value<'_>| -> Result<Option<f64>> {
                     Ok(Some(self.table.estimate_prefix(column, start)?.rows))
                 };
-                match (op, value) {
-                    // A null makes the condition unknown on every row.
-                    (_, Value::Null) => Some(0.0),
+                let rows = match (op, value) {
+                    // A null makes the condition unknown on every row, and so its `not`.
+                    (_, Value::Null) => return Ok(Some(0.0)),
                     (TextTest::Prefix, start) => prefix(start)?,
                     (_, Value::String(pattern)) => match literal_prefix(pattern) {
                         (literal, Rest::None) if *op == TextTest::Like => {
@@ -265,25 +268,36 @@ impl Estimator<'_, '_> {
                         _ => None,
                     },
                     _ => None,
+                };
+                match rows {
+                    // The rows whose value is neither null nor one that makes it true.
+                    Some(rows) if negated => {
+                        let null = Condition::Equal {
+                            column,
+                            value: Value::Null,
+                        };
+                        let nulls = self.table.estimate(&null)?.rows;
+                        Some((self.rows - nulls - rows).max(0.0))
+                    }
+                    rows => rows,
                 }
             }
             Pred::And(args) | Pred::Or(args) => {
                 let mut all = Vec::with_capacity(args.len());
                 for arg in args {
-                    match self.condition_rows(arg, input)? {
+                    match self.condition_rows(arg, input, negated)? {
                         Some(rows) => all.push(rows),
                         None => return Ok(None),
                     }
                 }
-                Some(if matches!(pred, Pred::And(_)) {
+                // Negated, an `and` is an `or` of the negated arguments, and an `or` an `and`.
+                Some(if matches!(pred, Pred::And(_)) != negated {
                     all.into_iter().fold(self.rows, f64::min)
                 } else {
                     all.into_iter().sum::<f64>().min(self.rows)
                 })
             }
-            Pred::Not(arg) => {
-                (self.condition_rows(arg, input)?).map(|rows| (self.rows - rows).max(0.0))
-            }
+            Pred::Not(arg) => self.condition_rows(arg, input, !negated)?,
             _ => None,
         })
     }
