@@ -1273,9 +1273,10 @@ impl Args {
             Some(values) => Some(
                 values
                     .into_iter()
-                    .map(|v| match v {
+                    // JSON's `null` is the parameter's null (TJ10), which an element never is.
+                    .map(|v| match check_value(ty, v)? {
                         Value::Null => Err("null".to_owned()),
-                        v => check_value(ty, v),
+                        v => Ok(v),
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|found| invalid_arg(at, ty, found))?,

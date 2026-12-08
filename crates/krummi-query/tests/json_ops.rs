@@ -1,10 +1,13 @@
 //! The extractions of JSON columns in the queries (TJ5–TJ10, TJ12, TJ13, TJ14, TJ18 and TJ19 of the text and JSON
 //! conditions PRD): AC-TJ3 (each `read`, filtered, projected, sorted and aggregated, and read typed from the cursor),
 //! AC-TJ4 (`exists` and `is_null`), AC-TJ5 (`json` parameters and equality by meaning), AC-TJ7 (their normalized form),
-//! AC-TJ8 (their errors) and AC-TJ14 (the versions of the documents that have them), and the fluent API that writes
-//! them (TJ1).
+//! AC-TJ8 (their errors) and AC-TJ14 (the versions of the documents that have them), the fluent API that writes them
+//! (TJ1), and the queries PRD's AC-CS10 (values that borrow the stored document) and AC-CS14 (validation and bounded
+//! execution) repeated with extractions.
 
 mod support;
+
+use std::borrow::Cow;
 
 use krummi::table::json::{Json, JsonRead, JsonStep};
 use krummi::table::value::{ColumnType, Value};
@@ -270,6 +273,33 @@ fn ac_tj5_json_parameters_match_by_meaning_and_not_by_text() {
     );
     let rewritten = krummi_query::rewrite(&spaced).unwrap();
     assert_eq!(member(&rewritten, "args"), Some(r#"[{"b":2,"a":1.0}]"#));
+}
+
+/// TJ10 and CU5: JSON's `null` is the parameter's null, and the elements of a list are never null, so a list of `json`
+/// with JSON's `null` fails with invalid value when it is set, as one with a null does, and never reaches an execution.
+/// (Found by AC-CS1 with the constructs of 17.3: such a list panicked when the execution sorted it.)
+#[test]
+fn tj10_a_json_null_in_a_list_fails_as_a_null_element() {
+    let store = store();
+    let read = store.read().unwrap();
+    let list = r#"{"type":"list","element":{"type":"json"}}"#;
+    let is_in = r#"{"op":"in","col":"doc","values":{"param":0}}"#;
+    let doc = query("j", list, is_in, r#"["id"]"#);
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    for null in [Value::Null, Value::Json(Json::new("null"))] {
+        let mut args = statement.args();
+        let error = args
+            .set_list(0, Some(vec![Value::Json(Json::new("1")), null]))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
+        assert_eq!(error.query().unwrap().found, Some(Detail::text("null")));
+    }
+    // An execution document fails the same way.
+    let execution = execution(&doc, "[[1,null]]");
+    let error = krummi_query::execute(&read, &execution, &ExecuteOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
 }
 
 /// The error of preparing `doc` over [`store`].
@@ -921,4 +951,138 @@ fn tj1_the_fluent_api_takes_column_names_as_every_text_it_took_before() {
     assert_eq!(asc(Box::<str>::from("n")), asc("n"));
     assert_eq!(asc(std::borrow::Cow::Borrowed("n")), asc("n"));
     assert_eq!(asc('n'), asc("n"));
+}
+
+/// AC-CS14 with extractions (PE7, PE15, PE17): validating a query without executing it gives the normalized query its
+/// explanation carries; and its bounded execution gives at most its maximum with the mark of the cut, an extraction
+/// without `read` as a `json` column, one with a `read` of its type, both admitting nulls, and a null extraction as
+/// `null` (*Salida* of the text and JSON conditions PRD).
+#[test]
+fn ac_cs14_a_query_of_extractions_validates_as_its_explanation_and_runs_bounded() {
+    let store = store();
+    let read = store.read().unwrap();
+    let doc = query(
+        "d",
+        "",
+        r#"{"op":"or","args":[{"op":"is_null","col":"doc","path":["z"]},{"op":"exists","col":"doc","path":["s"]}]}"#,
+        r#"["id",{"col":"doc","path":["arr"],"as":"arr"},{"col":"doc","path":["s"],"read":{"type":"string","collation":"ci"},"as":"s"}]"#,
+    );
+    let validated = krummi_query::validate(&read, &doc).unwrap();
+    // The arguments of the `or` sorted by their operation: `is_null` before `exists` (TJ12) on another path, `s` before
+    // `z`.
+    assert!(
+        validated.contains(r#"{"op":"or","args":[{"op":"exists","col":"doc","path":["s"]},{"op":"is_null","col":"doc","path":["z"]}]}"#),
+        "{validated}"
+    );
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    assert_eq!(member(&explained, "query"), Some(validated.as_str()));
+    let columns = r#"[{"name":"id","type":{"type":"i64"},"nullable":false},{"name":"arr","type":{"type":"json"},"nullable":true},{"name":"s","type":{"type":"string","collation":"ci"},"nullable":true}]"#;
+    let execution = execution(&doc, "[]");
+    let all = texts(&store, &execution);
+    // The rows with `s` or without `z`: all of them, since the only `z` that is not null, row 1's, comes with `s`.
+    assert_eq!(
+        all,
+        [
+            r#"["0",[10,{"x":"y"}],"Ana"]"#,
+            r#"["1",[],"ana"]"#,
+            r#"["2","no","Bob"]"#,
+            r#"["3",null,null]"#,
+            r#"["4",null,null]"#,
+            r#"["5",null,null]"#,
+            r#"["6",null,null]"#,
+            r#"["7",null,"ANA"]"#,
+            r#"["8",null,null]"#,
+        ]
+    );
+    for (max, truncated) in [(2, true), (9, false)] {
+        let result =
+            krummi_query::execute_bounded(&read, &execution, max, &ExecuteOptions::default())
+                .unwrap();
+        let expected = format!(
+            r#"{{"krummi":"result/1","columns":{columns},"rows":[{}],"truncated":{truncated}}}"#,
+            all[..max as usize].join(",")
+        );
+        assert_eq!(result, expected);
+    }
+}
+
+/// Whether `inner` lies within `outer`, by address.
+fn within(inner: &[u8], outer: &[u8]) -> bool {
+    let range = outer.as_ptr_range();
+    range.contains(&inner.as_ptr()) && inner.as_ptr_range().end <= range.end
+}
+
+/// AC-CS10 with the extractions of *Salida* (D11): an extraction without `read` and a `string` read of a text without
+/// escapes hand out values that borrow the document the table's row holds, without a copy, and a text with escapes, a
+/// copy of it decoded. As in the sorts' AC-CS10, a scan of a temporary store hands out copies of some of its first
+/// leaves when other tests run at once, so most rows, not all, must point into the stored document.
+#[test]
+fn ac_cs10_extractions_hand_out_values_that_borrow_the_stored_document() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("doc", ColumnType::Json),
+        ],
+        &["id"],
+    );
+    let t = write
+        .open_table_with("e", TableMode::CreateNew(&schema))
+        .unwrap();
+    const ROWS: i64 = 500;
+    for id in 0..ROWS {
+        let doc = format!(r#"{{"s":"plain {id}","e":"line\nbreak {id}","o":{{"k":[{id},"x"]}}}}"#);
+        let row = [
+            ("id", Value::I64(id)),
+            ("doc", Value::Json(Json::new(&doc))),
+        ];
+        write.insert_row(&t, &row).unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let table = read.open_table("e").unwrap();
+    let doc = query(
+        "e",
+        "",
+        r#"{"op":"exists","col":"doc","path":["s"]}"#,
+        r#"["id",{"col":"doc","path":["o"],"as":"o"},{"col":"doc","path":["s"],"read":{"type":"string"},"as":"s"},{"col":"doc","path":["e"],"read":{"type":"string"},"as":"e"}]"#,
+    );
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let mut cursor = statement
+        .execute(&read, &statement.args(), &ExecuteOptions::default())
+        .unwrap();
+    let (mut rows, mut borrowed) = (0, 0);
+    while let Some(row) = cursor.next().unwrap() {
+        let Value::I64(id) = row.value(0).unwrap() else {
+            panic!("an id")
+        };
+        let stored = read.get_row(&table, &[Value::I64(id)]).unwrap().unwrap();
+        let Some(Value::Json(stored)) = stored.get("doc") else {
+            panic!("row {id} has no document")
+        };
+        let stored = stored.as_bytes();
+        let Value::Json(o) = row.value(1).unwrap() else {
+            panic!("row {id}: o is not JSON")
+        };
+        assert_eq!(o.text(), Some(format!(r#"{{"k":[{id},"x"]}}"#).as_str()));
+        let Value::String(Cow::Borrowed(s)) = row.value(2).unwrap() else {
+            panic!("row {id}: s is not a borrowed text")
+        };
+        assert_eq!(s, format!("plain {id}"));
+        // A text with escapes is decoded into a copy, never borrowed.
+        let Value::String(Cow::Owned(e)) = row.value(3).unwrap() else {
+            panic!("row {id}: e is not a copy")
+        };
+        assert_eq!(e, format!("line\nbreak {id}"));
+        rows += 1;
+        borrowed += usize::from(within(o.as_bytes(), stored) && within(s.as_bytes(), stored));
+    }
+    assert_eq!(rows, ROWS);
+    assert!(
+        borrowed * 2 > rows as usize,
+        "{borrowed} of {rows} rows borrow the stored document"
+    );
 }
