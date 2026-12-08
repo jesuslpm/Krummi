@@ -135,6 +135,13 @@ impl<'a> Json<'a> {
         self.index_len > 0
     }
 
+    /// A measurement hook, not part of the interface (TJ20): the bytes of the navigation index D1 this value, read back,
+    /// was stored with, 0 without one.
+    #[doc(hidden)]
+    pub fn navigation_index_len(&self) -> usize {
+        self.index_len as usize
+    }
+
     /// The length of the document's bytes, before the index.
     fn text_len(&self) -> usize {
         self.bytes.len() - self.index_len as usize

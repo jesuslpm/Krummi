@@ -7,7 +7,8 @@
 //!
 //! Usage: `cargo run --release -p krummi-bench --example json_measure -- <work folder> [rounds] [scale]`, where the
 //! scale divides the row counts (1 for the measurement, larger for a quick check). Prints one line per round and
-//! measure, and the medians at the end.
+//! measure, the medians, and the stored bytes per row of each column's documents (their text and the navigation index
+//! of D1, with how many carry one) at the end.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -147,6 +148,40 @@ fn read(folder: &Path, kind: Kind, rows: usize, what: Read) -> Res<f64> {
     Ok(ns)
 }
 
+/// The stored bytes of the documents of the store at `folder`: their text, their navigation indexes of D1 (none in a
+/// `string` column), and how many carry an index.
+fn stored(folder: &Path, kind: Kind) -> Res<Stored> {
+    let store = Store::open(folder, &StoreOptions::default())?;
+    let read = store.read()?;
+    let table = read.open_table("t")?;
+    let mut rows = read.range_rows(&table, &[], ..)?;
+    let mut sizes = Stored::default();
+    while let Some(row) = rows.next_row()? {
+        match kind {
+            Kind::String => sizes.text += row.text(1).ok_or("null")?.len() as u64,
+            Kind::Json => {
+                let json = row.json(1).ok_or("null")?;
+                sizes.text += json.as_bytes().len() as u64;
+                sizes.index += json.navigation_index_len() as u64;
+                sizes.indexed += u64::from(json.has_navigation_index());
+            }
+        }
+    }
+    drop(rows);
+    drop(table);
+    drop(read);
+    store.close()?;
+    Ok(sizes)
+}
+
+/// The stored bytes of [`stored`].
+#[derive(Default)]
+struct Stored {
+    text: u64,
+    index: u64,
+    indexed: u64,
+}
+
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
     let n = values.len();
@@ -168,6 +203,7 @@ fn main() -> Res<()> {
     std::fs::create_dir_all(&work)?;
     println!("size\trows\tround\tmeasure\tns_per_op");
     let mut summary = Vec::new();
+    let mut sizes = Vec::new();
     for (label, target, rows) in [
         ("200B", 200, 100_000),
         ("4KB", 4_096, 100_000),
@@ -213,6 +249,10 @@ fn main() -> Res<()> {
         for (name, values) in &mut measures {
             summary.push((label, rows, name.clone(), median(values)));
         }
+        for kind in [Kind::String, Kind::Json] {
+            let folder = work.join(format!("{label}-{}", kind.name()));
+            sizes.push((label, rows, kind.name(), stored(&folder, kind)?));
+        }
     }
     println!("\nmedians\nsize\trows\tmeasure\tns_per_op\tratio_to_string_floor");
     for (label, rows, name, ns) in &summary {
@@ -226,6 +266,17 @@ fn main() -> Res<()> {
             .find(|(l, _, n, _)| l == label && n == floor_name)
             .map_or(f64::NAN, |s| s.3);
         println!("{label}\t{rows}\t{name}\t{ns:.0}\t{:.2}", ns / floor);
+    }
+    println!(
+        "\nstored\nsize\trows\tcolumn\ttext_bytes_per_row\tindex_bytes_per_row\trows_with_index"
+    );
+    for (label, rows, kind, sizes) in &sizes {
+        let per_row = |bytes: u64| bytes as f64 / *rows as f64;
+        let (text, index) = (per_row(sizes.text), per_row(sizes.index));
+        println!(
+            "{label}\t{rows}\t{kind}\t{text:.1}\t{index:.1}\t{}",
+            sizes.indexed
+        );
     }
     Ok(())
 }
