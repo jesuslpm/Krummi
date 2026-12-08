@@ -1732,9 +1732,17 @@ fn estimate_entries(
             let built = (source.sample)()?;
             let found =
                 (built.prefixes.into_iter()).find(|((i, n), _)| Target::Prefix(*i, *n) == target);
-            found
-                .expect("a sample builds every prefix of every index")
-                .1
+            // A sample builds every prefix of every index; were one missing, as in a cancelled build, which no
+            // estimate's sample is, the estimate would be the table's rows, as with the planning budget spent.
+            match found {
+                Some((_, found)) => found,
+                None => {
+                    return Ok(Estimate {
+                        rows: rows as f64,
+                        ..zero
+                    });
+                }
+            }
         }
     };
     let stale = super::stats::is_stale(found.rows, found.counter, stats.counter);

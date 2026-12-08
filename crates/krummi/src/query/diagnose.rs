@@ -391,8 +391,10 @@ impl Estimator<'_, '_> {
 
     /// The entries of an interval of the multi-entry index at `index` (TJ23 of the text and JSON conditions PRD), with
     /// what starting it costs, from the statistics of its entries as a column's (PE12): every entry for the whole
-    /// index; with values, as the planner estimates them; without, an equality by the average entries of its prefix's
-    /// values, `is_null` alone by the entries of nulls, and bounds or an `in` list every entry, as an upper bound.
+    /// index; with values, as the planner estimates them, an upper bound when a bound or start is on a key column after
+    /// the first, which leaves every entry of the prefix before it; without, an equality by the average entries of its
+    /// prefix's values, `is_null` alone by the entries of nulls, and bounds or an `in` list every entry, as an upper
+    /// bound.
     fn entries(
         &mut self,
         interval: &Interval,
@@ -404,16 +406,28 @@ impl Estimator<'_, '_> {
             let all = self.table.estimate_entries(name, &EntryCondition::All)?;
             return Ok(IntervalEstimate::new(all.rows, Confidence::Estimated, 0.0));
         }
-        if self.values.is_some() {
-            return self.with_values(interval);
-        }
-        let lists = (range.eq.iter()).any(|e| matches!(e, BoundEq::Param { list: true, .. }));
         let bounded = !range.lower.is_empty() || !range.upper.is_empty() || range.text.is_some();
+        if self.values.is_some() {
+            let mut estimate = self.with_values(interval)?;
+            if bounded && !range.eq.is_empty() && estimate.confidence == Confidence::Estimated {
+                estimate.confidence = Confidence::UpperBound;
+            }
+            return Ok(estimate);
+        }
+        // A range's `eq` holds parameters and `is_null`, never a literal value: a plan writes none in a range.
+        let (mut params, mut lists) = (false, false);
+        for eq in &range.eq {
+            match eq {
+                BoundEq::Param { list, .. } => (params, lists) = (true, lists || *list),
+                BoundEq::IsNull => {}
+            }
+        }
         let (condition, confidence) = if lists || bounded {
             (EntryCondition::All, Confidence::UpperBound)
-        } else if (range.eq.iter()).any(|e| matches!(e, BoundEq::Param { .. })) {
+        } else if params {
             (EntryCondition::Average(range.eq.len()), Confidence::Average)
         } else {
+            // Every `eq` is `is_null`: the entries of nulls.
             let nulls = vec![Value::Null; range.eq.len()];
             let condition = EntryCondition::Values {
                 prefix: &nulls,

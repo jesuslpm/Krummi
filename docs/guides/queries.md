@@ -432,7 +432,9 @@ property, and it gives a row for each entry in its intervals, so a row of the ta
 entries; a `key_union` of that one scan gives each row once. Its `refs` have its ordinary columns, its JSON column and
 its included columns. The plan still needs a `filter` with the condition to be exact: Krummi does not check it. The
 explanation estimates its intervals from the [statistics of its entries](statistics.md#what-krummi-keeps), in entries,
-which may be more than the table's rows: with values, `estimated`; without them, an equality by the average entries of
+which may be more than the table's rows: with values, `estimated`, but `upper_bound` when a bound, `prefix` or
+`like_prefix` is on a key column after the first, which leaves every entry of the equalities before it; without them,
+an equality by the average entries of
 a value, `average`, `is_null` alone by the entries of nulls, `estimated`, and bounds or an `in` list every entry,
 `upper_bound`; the whole index, every entry, `estimated`. A `key_union` of one input gives at most the table's rows,
 with its input's confidence.

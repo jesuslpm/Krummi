@@ -60,7 +60,9 @@ A [multi-entry index](indexes.md) has statistics of its **entries** instead: the
 of its key, from its first column up to all, those of a column for the prefix of one column (null fraction, distinct
 values, most frequent values and histogram, on folded forms) and those of an index prefix for two or more. Every
 fraction is of the entries, not of the rows. They are built in the same sampling as the table's, from the same snapshot
-and with the same counter, by computing each sampled row's entries as a write computes them; creating the index asks
+and with the same counter, by computing each sampled row's entries as a write computes them, of which they keep a
+uniform sample of at most 100,000 entries while counting them all, so that long arrays do not grow the memory of the
+sampling; creating the index asks
 for them as for any index, at the next estimate that needs them. Only the queries use them (see
 [Queries](queries.md)): reading the statistics does not give them, and the JSON column keeps no statistics of its own,
 so estimating, reading the statistics of or analyzing it still fails with `SchemaRule::JsonColumn`.

@@ -17,6 +17,10 @@ use super::value::{ColumnType, Value};
 pub(crate) const WHOLE: u64 = 30_000;
 /// A `string` or `bytes` value of more than this many bytes is large: never read nor kept (ST1).
 pub(crate) const LARGE: usize = 2_048;
+/// The entries of a multi-entry index that a build keeps at most, a uniform sample of those of the rows it reads, so
+/// that its memory is bounded by the rows read and not by the lengths of their arrays (TJ23 of the text and JSON
+/// conditions PRD): about three per row of a table read whole, at most some 10 MB for entries of 100 bytes.
+pub(crate) const ENTRIES: usize = 100_000;
 /// The most frequent values a column keeps.
 const FREQUENT: usize = 10;
 /// The buckets of a column's histogram.
@@ -172,14 +176,15 @@ impl Gather {
     }
 
     /// The statistics of a prefix of a multi-entry index's key (TJ23 of the text and JSON conditions PRD), whose
-    /// values or combinations are those of `entries` entries of `read` rows of a snapshot of `rows` rows: fractions of
-    /// the entries read, and the distinct values or combinations of the entries the table has, as if the entries were
-    /// its rows; with a histogram when `histogram`, for the prefix of one column.
+    /// values or combinations are those of `kept` entries, a uniform sample of the `entries` entries of `read` rows of
+    /// a snapshot of `rows` rows: fractions of the entries kept, and the distinct values or combinations of the
+    /// entries the table has, as if the entries were its rows; with a histogram when `histogram`, for the prefix of one
+    /// column.
     pub(crate) fn finish_entries(
         self,
         rows: u64,
         read: u64,
-        entries: u64,
+        (entries, kept): (u64, u64),
         counter: u64,
         histogram: bool,
         cancel: &dyn Fn() -> bool,
@@ -190,7 +195,7 @@ impl Gather {
         } else {
             (entries as f64 * rows as f64 / read as f64).round() as u64
         };
-        let mut stats = self.finish(all.max(entries), entries, counter, cancel)?;
+        let mut stats = self.finish(all.max(entries), kept, counter, cancel)?;
         if !histogram {
             stats.histogram.clear();
         }

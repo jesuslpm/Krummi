@@ -13,6 +13,7 @@ use std::time::Duration;
 use super::catalog::{ReadTable, WriteTable};
 use super::estimate::Target;
 use super::index::{EntryLayout, Kind};
+use super::ivf::Rng;
 use super::key::KeyColumn;
 use super::rows::{StoredLen, TableRow, Versions};
 use super::schema::{SchemaColumn, TableSchema, TableStats};
@@ -23,6 +24,11 @@ use super::value::{ColumnType, Value};
 use crate::{
     Error, Folder, ReadTransaction, Result, SchemaDifference, SchemaRule, Store, WriteTransaction,
 };
+use krummi_tx::try_reserve;
+
+#[cfg(test)]
+#[path = "statistics_tests.rs"]
+mod tests;
 
 /// The statistics of a column as a transaction sees them (ST16), in a copy of the application's.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,18 +142,70 @@ pub(crate) fn stats_column<'c>(
     Ok(column)
 }
 
-/// What a build gathers for a multi-entry index (TJ23 of the text and JSON conditions PRD): the statistics of the first
-/// column of its key and of its prefixes of two or more, over the entries of the rows read, computed as a write
-/// computes them.
+/// A uniform sample of at most `cap` of the items offered, with the count of all of them (reservoir sampling, Vitter's
+/// algorithm R), from a deterministic generator.
+struct Reservoir {
+    cap: usize,
+    kept: Vec<Vec<u8>>,
+    seen: u64,
+    rng: Rng,
+}
+
+impl Reservoir {
+    fn new(cap: usize, seed: u64) -> Reservoir {
+        Reservoir {
+            cap,
+            kept: Vec::new(),
+            seen: 0,
+            rng: Rng::new(seed),
+        }
+    }
+
+    /// Counts an item of `len` bytes and keeps it, written by `write`, when the sample takes it; it fails with out of
+    /// memory when the system does not give the memory of keeping it (P13).
+    fn offer(&mut self, len: usize, write: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        self.seen += 1;
+        let at = if self.kept.len() < self.cap {
+            self.kept.len()
+        } else {
+            // The item replaces one kept with probability cap / seen.
+            match usize::try_from(self.rng.below(self.seen)) {
+                Ok(at) if at < self.cap => at,
+                _ => return Ok(()),
+            }
+        };
+        let mut item = Vec::new();
+        try_reserve(&mut item, len)?;
+        write(&mut item);
+        if at == self.kept.len() {
+            try_reserve(&mut self.kept, 1)?;
+            self.kept.push(item);
+        } else {
+            self.kept[at] = item;
+        }
+        Ok(())
+    }
+
+    /// The items offered.
+    fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    /// The items kept.
+    fn into_kept(self) -> Vec<Vec<u8>> {
+        self.kept
+    }
+}
+
+/// What a build gathers for a multi-entry index (TJ23 of the text and JSON conditions PRD): the entries of the rows
+/// read, computed as a write computes them, a uniform sample of at most [`stats::ENTRIES`] of them, and their count.
 struct EntryGathers {
     index: u64,
     layout: EntryLayout,
     /// The places in schema order of the columns its entries are computed from: its ordinary key columns and its JSON
     /// column.
     places: Vec<usize>,
-    first: Gather,
-    combinations: Vec<Gather>,
-    entries: u64,
+    entries: Reservoir,
 }
 
 /// The multi-entry indexes of `schema`, each with what a build gathers for it.
@@ -161,17 +219,6 @@ fn entry_gathers(schema: &TableSchema) -> Vec<EntryGathers> {
         .filter_map(|index| {
             let elements = index.elements.as_ref()?;
             let layout = EntryLayout::new(schema, index);
-            let Kind::MultiEntry(multi) = layout.kind() else {
-                unreachable!("an index with elements")
-            };
-            let key = multi.key();
-            // The first column's values as the statistics of a column keep them, folded by its collation (IC8).
-            let element = KeyColumn {
-                collation: key[0].collation,
-                ..KeyColumn::primary(key[0].ty)
-            };
-            let combinations = (2..=key.len()).map(|_| Gather::of(element)).collect();
-            let first = Gather::of(element);
             let places = (index.key.iter().map(|k| place(k.id)))
                 .chain(std::iter::once(place(elements.id)))
                 .collect();
@@ -179,9 +226,7 @@ fn entry_gathers(schema: &TableSchema) -> Vec<EntryGathers> {
                 index: index.id,
                 layout,
                 places,
-                first,
-                combinations,
-                entries: 0,
+                entries: Reservoir::new(stats::ENTRIES, index.id),
             })
         })
         .collect()
@@ -197,7 +242,6 @@ impl EntryGathers {
         let Kind::MultiEntry(multi) = self.layout.kind() else {
             unreachable!("a multi-entry index")
         };
-        let key = multi.key();
         let parts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The primary key adds nothing to the entries' properties; a stored row's entries fit with it (IX10).
             let value = |i| row.value(i).unwrap_or(Value::Null);
@@ -211,26 +255,53 @@ impl EntryGathers {
         let Ok((prefix, parts)) = parts else {
             return Ok(());
         };
-        let mut entry = Vec::new();
         for part in &parts {
-            entry.clear();
-            entry.extend_from_slice(&prefix);
-            entry.extend_from_slice(part);
+            self.entries.offer(prefix.len() + part.len(), |entry| {
+                entry.extend_from_slice(&prefix);
+                entry.extend_from_slice(part);
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The statistics of the index's prefixes of 1 key column up to all, in that order, from the entries kept, of
+    /// `read` rows of a snapshot of `rows` rows and counter `counter`, or `None` once `cancel` says so.
+    fn finish(
+        self,
+        rows: u64,
+        read: u64,
+        counter: u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<Vec<ColumnStats>> {
+        let Kind::MultiEntry(multi) = self.layout.kind() else {
+            unreachable!("a multi-entry index")
+        };
+        let key = multi.key();
+        // The first column's values as the statistics of a column keep them, folded by its collation (IC8).
+        let element = KeyColumn {
+            collation: key[0].collation,
+            ..KeyColumn::primary(key[0].ty)
+        };
+        let mut first = Gather::of(element);
+        let mut combinations: Vec<Gather> = (2..=key.len()).map(|_| Gather::of(element)).collect();
+        let counts = (self.entries.seen(), self.entries.kept.len() as u64);
+        for entry in self.entries.into_kept() {
             let mut rest = &entry[..];
             for (at, column) in key.iter().enumerate() {
                 let Some(value) = column.decode(&mut rest) else {
                     break;
                 };
                 if at == 0 {
-                    self.first.add(&value);
+                    first.add(&value);
                 } else {
                     let len = entry.len() - rest.len();
-                    self.combinations[at - 1].add_element(entry[..len].to_vec());
+                    combinations[at - 1].add_element(entry[..len].to_vec());
                 }
             }
         }
-        self.entries += parts.len() as u64;
-        Ok(())
+        (std::iter::once(first).chain(combinations).enumerate())
+            .map(|(at, gather)| gather.finish_entries(rows, read, counts, counter, at == 0, cancel))
+            .collect()
     }
 }
 
@@ -452,13 +523,13 @@ pub(crate) fn build<'r, S: krummi_tree::PageSource + ?Sized>(
     }
     // A multi-entry index's prefixes of 1 column up to all, of its entries (TJ23).
     for gathers in entry_indexes {
-        let prefixes = std::iter::once(gathers.first).chain(gathers.combinations);
-        for (at, gather) in prefixes.enumerate() {
+        let index = gathers.index;
+        let Some(prefixes) = gathers.finish(count, read, counter, cancel) else {
+            return Ok(cancelled());
+        };
+        for (at, stats) in prefixes.into_iter().enumerate() {
             let k = u8::try_from(at + 1).expect("at most 32 key columns");
-            match gather.finish_entries(count, read, gathers.entries, counter, at == 0, cancel) {
-                Some(stats) => finished.push(((gathers.index, k), Arc::new(stats))),
-                None => return Ok(cancelled()),
-            }
+            finished.push(((index, k), Arc::new(stats)));
         }
     }
     let columns_read = (schema.columns().iter().zip(columns_read))

@@ -568,6 +568,46 @@ fn ac_tj12_a_key_union_of_one_multi_entry_index_scan_has_its_input_s_confidence(
     );
 }
 
+/// TJ15 and TJ23: a bound on a key column of a multi-entry index after the first does not narrow the estimate, which is
+/// every entry of the prefix before it: with values an upper bound, not an estimate. `by_region` has 5 entries of `N`
+/// (row 0 `A`, `b` and `a`; row 6 `C` and a null) and 9 in all; an equality alone, every bound used, stays estimated.
+#[test]
+fn ac_tj12_a_bound_after_the_first_key_column_of_a_multi_entry_index_is_an_upper_bound() {
+    let store = store();
+    let by_region = |params: &str, ranges: &str| {
+        plan(
+            &store,
+            &["doc", "id", "region"],
+            &["by_region"],
+            params,
+            &ix("by_region", ranges, "forward", r#"["id"]"#),
+        )
+    };
+    let two = format!("{STRING},{STRING}");
+    for ranges in [
+        r#"[{"eq":[{"param":0}],"upper":[{"value":{"param":1},"inclusive":false}]}]"#,
+        r#"[{"eq":[{"param":0}],"lower":[{"value":{"param":1},"inclusive":true}]}]"#,
+        r#"[{"eq":[{"param":0}],"prefix":{"param":1}}]"#,
+    ] {
+        let doc = by_region(&two, ranges);
+        assert_eq!(
+            scan_estimate(&explained(&store, &doc, Some(r#"["N","b"]"#)), "/plan/root"),
+            (5.0, "upper_bound".to_owned()),
+            "{ranges}"
+        );
+        assert_eq!(
+            scan_estimate(&explained(&store, &doc, None), "/plan/root"),
+            (9.0, "upper_bound".to_owned()),
+            "{ranges}"
+        );
+    }
+    let eq = by_region(STRING, r#"[{"eq":[{"param":0}]}]"#);
+    assert_eq!(
+        scan_estimate(&explained(&store, &eq, Some(r#"["N"]"#)), "/plan/root"),
+        (5.0, "estimated".to_owned())
+    );
+}
+
 #[test]
 fn ac_tj19_rewrite_keeps_the_declared_version_of_a_plan_with_an_index_scan() {
     let store = store();

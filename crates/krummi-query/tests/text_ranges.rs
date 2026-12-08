@@ -613,6 +613,71 @@ fn ac_tj11_a_key_union_of_one_input_gives_each_primary_key_once_ascending() {
     assert_eq!(krummi_query::rewrite(&doc).unwrap(), doc);
 }
 
+/// The rows and confidence of the node at `node` of the explanation `explained`.
+fn node_estimate(explained: &str, node: &str) -> (f64, String) {
+    let doc: serde_json::Value = serde_json::from_str(explained).unwrap();
+    let found = (doc["diagnostics"]["nodes"].as_array().unwrap().iter())
+        .find(|n| n["node"] == node)
+        .unwrap_or_else(|| panic!("{node}: {explained}"));
+    (
+        found["est_rows"].as_f64().unwrap(),
+        found["confidence"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// TJ14 and TJ23 (RDD T7 `R3-keyunion-single-input-confidence`): a `key_union` of one input over an ordinary index
+/// gives each row once, so it has its input's rows, at most the table's, and its input's confidence: `average` without
+/// values, `estimated` with them and `exact` for the whole index.
+#[test]
+fn ac_tj12_a_key_union_of_one_ordinary_index_scan_has_its_input_s_rows_and_confidence() {
+    let store = store();
+    store.analyze("t", None).unwrap();
+    let union = |params: &str, ranges: &str| {
+        plan(
+            &store,
+            "t",
+            &["id", "b"],
+            &["ix_b"],
+            params,
+            &format!(
+                r#"{{"op":"key_union","inputs":[{}]}}"#,
+                ix("ix_b", ranges, "forward")
+            ),
+        )
+    };
+    let read = store.read().unwrap();
+    let explain = |doc: &str, values: Option<&str>| {
+        let statement = krummi_query::prepare(&read, doc).unwrap_or_else(|e| panic!("{doc}: {e}"));
+        match values {
+            None => krummi_query::explain(&read, &statement, Explain::WithoutValues).unwrap(),
+            Some(values) => {
+                let mut args = statement.args();
+                krummi_query::set_args(&mut args, values).unwrap();
+                krummi_query::explain(&read, &statement, Explain::WithValues(&args)).unwrap()
+            }
+        }
+    };
+    let eq = union(STRING, r#"[{"eq":[{"param":0}]}]"#);
+    let whole = union("", "[{}]");
+    let all = ids_of_t().count() as f64;
+    for (doc, values, confidence) in [
+        (&eq, None, "average"),
+        (&eq, Some(r#"["zz0001"]"#), "estimated"),
+        (&whole, None, "exact"),
+        (&whole, Some("[]"), "exact"),
+    ] {
+        let explained = explain(doc, values);
+        let input = node_estimate(&explained, "/plan/root/inputs/0");
+        assert_eq!(input.1, confidence, "{values:?}: {explained}");
+        assert!(input.0 > 0.0 && input.0 <= all, "{values:?}: {explained}");
+        assert_eq!(
+            node_estimate(&explained, "/plan/root"),
+            input,
+            "{values:?}: {explained}"
+        );
+    }
+}
+
 #[test]
 fn ac_tj19_the_plans_with_prefix_intervals_are_written_as_plan_1_1_with_their_members_in_order() {
     let store = store();
