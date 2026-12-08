@@ -681,9 +681,10 @@ fn damaged_rows_with_an_index_terminate() {
         start.elapsed()
     );
     // The counts are informational (L2 allows a damaged value to read wrong or to fail); what the test asserts is that
-    // every trial ends in bounded work: ten times the old bound, loose enough for a loaded runner.
+    // every trial ends in bounded work: the whole run has taken about 0.2 s; 60 s leaves room for a loaded runner and
+    // turns a hang or a pathological slowdown into a failure.
     assert!(
-        start.elapsed().as_secs() < 1_200,
+        start.elapsed().as_secs() < 60,
         "damaged rows took {:?}",
         start.elapsed()
     );

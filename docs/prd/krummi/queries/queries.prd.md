@@ -127,7 +127,7 @@ techo de anidación JSON, así que ninguna explicación que Krummi escribe pasa 
 
 - *CS3 y CS4: hay parámetros `json` (TJ10); las versiones de TJ19. CS1: los operandos de 17.3 son rutas con `path`,
   `read` y `elem`.*
-- *CS3 y la celda *Fija* de 17.3: los nombres de las operaciones de texto con y sin distinción de mayúsculas son los
+- *CS3 y la celda «Fija» de 17.3: los nombres de las operaciones de texto con y sin distinción de mayúsculas son los
   mismos, `prefix` y `like`, con la intercalación del operando; no hay `cs_like` (TJ4).*
 
 ### Estado de partida
