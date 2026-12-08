@@ -64,13 +64,13 @@ fn norm(expr: &Expr, negate: bool) -> Expr {
         },
         Expr::Quantified {
             quantifier,
-            col,
+            array,
             condition,
             at,
         } => {
             let quantified = Expr::Quantified {
                 quantifier: *quantifier,
-                col: col.clone(),
+                array: array.clone(),
                 condition: Box::new(norm(condition, false)),
                 at: at.clone(),
             };
@@ -152,10 +152,10 @@ fn quantifier_key(expr: &Expr) -> Option<(Quantifier, &Operand, &Expr, bool)> {
     match inner {
         Expr::Quantified {
             quantifier,
-            col,
+            array,
             condition,
             ..
-        } => Some((*quantifier, col, condition, negated)),
+        } => Some((*quantifier, array, condition, negated)),
         _ => None,
     }
 }

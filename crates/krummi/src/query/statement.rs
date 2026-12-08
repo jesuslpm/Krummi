@@ -801,6 +801,8 @@ fn admit(
     };
     for (col, param, slot, _) in &lists {
         if let Arg::List(Some(list)) = values(*param) {
+            // `col` is a position of the bound query, which can be an extraction or an element operand past the
+            // table's columns: its kind is in `bound.kinds`, never in `bound.columns`.
             in_values[*slot] = Some(normalize_list(&bound.kinds[*col], list.clone()));
         }
     }
@@ -1104,9 +1106,12 @@ fn clear_orders(query: &mut Query) {
                 expr(arg);
             }
             Expr::Quantified {
-                col, condition, at, ..
+                array,
+                condition,
+                at,
+                ..
             } => {
-                col.col.at.order = 0;
+                array.col.at.order = 0;
                 at.order = 0;
                 expr(condition);
             }

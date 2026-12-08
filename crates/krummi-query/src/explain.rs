@@ -368,13 +368,13 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
         Expr::Not { arg, .. } => format!("not {}", expr(doc, arg)),
         Expr::Quantified {
             quantifier,
-            col,
+            array,
             condition,
             ..
         } => format!(
             "{}({}: {})",
             quantifier.name(),
-            operand(col),
+            operand(array),
             expr(doc, condition)
         ),
     }

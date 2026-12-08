@@ -378,8 +378,10 @@ pub(crate) fn expr(out: &mut String, e: &Expr) {
             out.push_str(",\"arg\":");
             expr(out, arg);
         }
-        Expr::Quantified { col, condition, .. } => {
-            operand(out, col);
+        Expr::Quantified {
+            array, condition, ..
+        } => {
+            operand(out, array);
             out.push_str(",\"where\":");
             expr(out, condition);
         }

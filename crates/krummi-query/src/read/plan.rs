@@ -236,9 +236,12 @@ pub(crate) mod places {
                 f(at);
             }
             Expr::Quantified {
-                col, condition, at, ..
+                array,
+                condition,
+                at,
+                ..
             } => {
-                f(&mut col.col.at);
+                f(&mut array.col.at);
                 expr(condition, f);
                 f(at);
             }

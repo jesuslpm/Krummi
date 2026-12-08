@@ -901,12 +901,12 @@ pub(crate) fn compile(
         },
         Expr::Quantified {
             quantifier,
-            col,
+            array,
             condition,
             ..
         } => Pred::Quantified {
             quantifier: *quantifier,
-            array: position(col),
+            array: position(array),
             condition: Box::new(compile(condition, position, prefix, lists)),
         },
         Expr::Not { arg, .. } => Pred::Not(Box::new(compile(arg, position, prefix, lists))),

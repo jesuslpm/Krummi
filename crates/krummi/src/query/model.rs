@@ -459,11 +459,11 @@ pub enum Expr {
         col: Operand,
         at: Place,
     },
-    /// An `any` or an `all` (TJ11): `condition`, its `where`, over each element of the array that `col` gives, a
+    /// An `any` or an `all` (TJ11): `condition`, its `where`, over each element of the array that `array` gives, a
     /// column with an optional path or, inside another quantifier's `where`, an element operand without a read.
     Quantified {
         quantifier: Quantifier,
-        col: Operand,
+        array: Operand,
         condition: Box<Expr>,
         at: Place,
     },
@@ -521,7 +521,7 @@ impl Expr {
             | Expr::Text { col, .. }
             | Expr::IsNull { col, .. }
             | Expr::Exists { col, .. }
-            | Expr::Quantified { col, .. } => Some(col),
+            | Expr::Quantified { array: col, .. } => Some(col),
             Expr::And { .. } | Expr::Or { .. } | Expr::Not { .. } => None,
         }
     }

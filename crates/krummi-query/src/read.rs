@@ -740,17 +740,18 @@ impl Reader<'_> {
         Some(col)
     }
 
-    /// The operand of `o`: its `col`, and its `path` and `read` when it has them (TJ5, TJ6); or, where `elem` is
-    /// `Some` with its least number of steps, its `elem` and `read` (TJ11). Elsewhere an `elem` is an unknown member,
-    /// which `o`'s check of its members notes.
+    /// The operand of `o`: its `col`, and its `path` and `read` when it has them (TJ5, TJ6); or, where
+    /// `min_elem_steps` is `Some` (inside a quantifier's `where`, with the least number of steps an `elem` may have
+    /// there), its `elem` and `read` (TJ11). Where it is `None`, an `elem` is an unknown member, which `o`'s check of
+    /// its members notes.
     fn operand(
         &mut self,
         o: &Members<'_>,
         refs: &mut Refs,
-        elem: Option<usize>,
+        min_elem_steps: Option<usize>,
     ) -> Option<Operand> {
         let read = o.get("read").map(|r| self.read(r, &o.at("read")));
-        if let (Some(min_elem), Some(elem)) = (elem, o.get("elem")) {
+        if let (Some(min_elem), Some(elem)) = (min_elem_steps, o.get("elem")) {
             let operand = self.element(o, elem, min_elem);
             return Some(Operand {
                 read: read.map_or(Some(None), |r| r.map(Some))?,
@@ -1301,7 +1302,7 @@ impl Reader<'_> {
         self.in_where = outer;
         Some(Expr::Quantified {
             quantifier,
-            col: col?,
+            array: col?,
             condition: Box::new(condition?),
             at,
         })

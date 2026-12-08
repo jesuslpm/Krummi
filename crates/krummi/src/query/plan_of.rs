@@ -487,12 +487,12 @@ impl<'a> Writer<'a> {
             },
             Expr::Quantified {
                 quantifier,
-                col,
+                array,
                 condition,
                 ..
             } => Expr::Quantified {
                 quantifier: *quantifier,
-                col: self.operand(col, &path),
+                array: self.operand(array, &path),
                 condition: Box::new(self.placed(condition, format!("{path}/where"))),
                 at,
             },

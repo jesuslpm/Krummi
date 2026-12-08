@@ -49,7 +49,8 @@ const QUERY_DEFS: &str = r##""param_type": {
       {"type": "integer", "minimum": 0, "maximum": 4294967295}]}},
     "elem": {"type": "array", "maxItems": 128, "items": {"oneOf": [{"type": "string"},
       {"type": "integer", "minimum": 0, "maximum": 4294967295}]}},
-    "operand": {"oneOf": [{"required": ["col"]}, {"required": ["elem"], "not": {"required": ["path"]}}]},
+    "operand": {"oneOf": [{"required": ["col"], "not": {"required": ["elem"]}}, {"required": ["elem"],
+      "not": {"anyOf": [{"required": ["col"]}, {"required": ["path"]}]}}]},
     "read": {
       "oneOf": [
         {"type": "object", "properties": {"type": {"const": "string"}, "collation": {"enum": ["binary", "ci", "ci_ai"]}},
@@ -79,7 +80,8 @@ const QUERY_DEFS: &str = r##""param_type": {
           "required": ["op"], "allOf": [{"$ref": "#/$defs/operand"}], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "exists"}, "col": {"type": "string"},
           "elem": {"$ref": "#/$defs/elem", "minItems": 1}, "path": {"$ref": "#/$defs/path"}}, "required": ["op"],
-          "oneOf": [{"required": ["col", "path"]}, {"required": ["elem"], "not": {"required": ["path"]}}],
+          "oneOf": [{"required": ["col", "path"], "not": {"required": ["elem"]}}, {"required": ["elem"],
+            "not": {"anyOf": [{"required": ["col"]}, {"required": ["path"]}]}}],
           "additionalProperties": false},
         {"type": "object", "properties": {"op": {"enum": ["any", "all"]}, "col": {"type": "string"},
           "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"}, "where": {"$ref": "#/$defs/expr"}},

@@ -538,3 +538,111 @@ fn member_of(doc: &str) -> String {
     let input = member(root, "input").unwrap();
     member(input, "predicate").unwrap().to_owned()
 }
+
+#[test]
+fn ac_tj14_the_query_schema_rejects_an_elem_next_to_col_or_path_as_the_reader_does() {
+    let schema: serde_json::Value =
+        serde_json::from_str(&json_schema(DocumentKind::Query)).unwrap();
+    let doc = |predicate: &str| -> serde_json::Value {
+        serde_json::from_str(&filtered("", &quantifier("any", r#"["lines"]"#, predicate))).unwrap()
+    };
+    for operand in [
+        r#""elem":["c"],"col":"doc""#,
+        r#""elem":["c"],"path":["c"]"#,
+        r#""elem":["c"],"col":"doc","path":["c"]"#,
+    ] {
+        for predicate in [
+            format!(r#"{{"op":"is_null",{operand}}}"#),
+            format!(r#"{{"op":"exists",{operand}}}"#),
+            format!(r#"{{"op":"any",{operand},"where":{{"op":"is_null","elem":[]}}}}"#),
+        ] {
+            assert!(!valid(&schema, &doc(&predicate)), "{predicate}");
+        }
+    }
+    for predicate in [
+        r#"{"op":"is_null","elem":["c"]}"#,
+        r#"{"op":"exists","elem":["c"]}"#,
+        r#"{"op":"exists","col":"doc","path":["c"]}"#,
+        r#"{"op":"is_null","col":"doc","path":["c"]}"#,
+    ] {
+        assert!(valid(&schema, &doc(predicate)), "{predicate}");
+    }
+}
+
+#[test]
+fn ac_tj6_in_over_an_element_nested_element_arrays_and_mixed_operands_run_as_plans() {
+    let store = store();
+    let read = store.read().unwrap();
+    let list = r#"{"type":"list","element":{"type":"i64"}}"#;
+    let mixed_params = format!("{STRING},{I64}");
+    let cases: [(&str, String, &str, &[i64]); 3] = [
+        (
+            list,
+            quantifier(
+                "any",
+                r#"["lines"]"#,
+                r#"{"op":"in","elem":["c"],"read":{"type":"i64"},"values":{"param":0}}"#,
+            ),
+            r#"[["2","1"]]"#,
+            &[0, 3, 8],
+        ),
+        (
+            I64,
+            quantifier(
+                "any",
+                r#"["lines"]"#,
+                r#"{"op":"any","elem":["sub"],"where":{"op":"eq","elem":[],"read":{"type":"i64"},"value":{"param":0}}}"#,
+            ),
+            r#"["3"]"#,
+            &[8],
+        ),
+        (
+            &mixed_params,
+            quantifier(
+                "any",
+                r#"["lines"]"#,
+                r#"{"op":"and","args":[{"op":"eq","elem":["p"],"read":{"type":"string"},"value":{"param":0}},{"op":"gt","col":"id","value":{"param":1}}]}"#,
+            ),
+            r#"["A","0"]"#,
+            &[1, 3, 8],
+        ),
+    ];
+    for (params, predicate, args, expected) in cases {
+        assert_eq!(
+            ids(&store, params, &predicate, args),
+            expected,
+            "{predicate}"
+        );
+        let doc = filtered(params, &predicate);
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let explained =
+            krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues)
+                .unwrap();
+        let plan = member(&explained, "plan").unwrap();
+        let execution = |statement: &str| {
+            format!(r#"{{"krummi":"execution/1.2","statement":{statement},"args":{args}}}"#)
+        };
+        let mut cursor =
+            krummi_query::execute(&read, execution(plan), &ExecuteOptions::default()).unwrap();
+        let mut got: Vec<i64> = (rows(&mut cursor).iter())
+            .map(|r| match r[0] {
+                Value::I64(id) => id,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, expected, "{plan}");
+        let compared = krummi_query::compare(
+            &read,
+            execution(plan),
+            execution(&doc),
+            &ExecuteOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            member(&compared, "verdict"),
+            Some(r#""admissible""#),
+            "{compared}"
+        );
+    }
+}
