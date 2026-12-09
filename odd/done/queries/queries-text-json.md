@@ -778,3 +778,12 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   bounds could fail under heavy instrumentation; a deterministic work counter would not): accepted as a known limit, in
   the closing report. Every commit of the run has been through RDD. Closing report written
   (`queries-text-json-report.md`).
+- **L63 (2026-12-09):** User: "Sí, reintentá la revisión de Codex". Codex cross review retried over
+  `bf84602d..7b47a274` with the tree untouched (07:17:35–07:28:11 UTC, from `date`; the phase log was left alone so the
+  guard would not see a change): status `error`, Codex exit 1, "This content was flagged for possible cybersecurity
+  risk…", after 38 commands (the last ones read `crates/krummi/tests/table_json/navigation_index.rs`,
+  `crates/krummi/src/query/diagnose.rs`, `crates/krummi-query/src/write.rs` and `crates/krummi/src/query/plan.rs`). No
+  report was saved, no unexpected changes; thread `01a259aa-5cdb-74f2-90e4-b4622a702646`, coordinator gpt-6.1-sol/high,
+  reviewer krummi-review-critical gpt-6-astra/xhigh; log
+  `%TEMP%\codex-review\20261209-071744-queries-text-json-code`. The block comes from OpenAI's content filter, not from
+  concurrent writes. Stopped per the skill; pending a user decision.

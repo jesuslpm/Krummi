@@ -5,8 +5,8 @@ Origen: [queries-text-json.prd.md](../../../docs/prd/krummi/queries/queries-text
 Documento de ejecución: [queries-text-json.md](queries-text-json.md).
 
 En la rama `feat/queries-text-json`, desde `main` en `bf84602d`; último commit `397bba7b`. Sin fusionar y sin publicar
-(la rama no tiene rama remota). La revisión cruzada de Codex no terminó (L61): queda pendiente de una decisión del
-usuario.
+(la rama no tiene rama remota). La revisión cruzada de Codex no terminó (L61, L63): OpenAI cortó las dos rondas por
+riesgo de ciberseguridad; queda pendiente de una decisión del usuario.
 
 ## Resultado
 
@@ -56,7 +56,9 @@ usuario.
   (L50, D1, «S14 PASS»). **Codex: no hecha.** La ronda 1 sobre `bf84602d..77cec79d` terminó con estado `violation`:
   Codex salió con código 1 y «This content was flagged for possible cybersecurity risk…» tras 33 órdenes, y no guardó
   informe (`docs/reviews/queries-text-json/2026-12-08-code.md` no existe; L61). Según la habilidad `codex-review`, una
-  `violation` nunca es una aprobación: el bucle se detuvo sin reintentar.
+  `violation` nunca es una aprobación: el bucle se detuvo. Un reintento a pedido del usuario sobre `bf84602d..7b47a274`,
+con el árbol sin tocar, terminó en `error` por el mismo aviso tras 38 órdenes y 10 min 36 s, sin informe ni cambios
+inesperados (L63).
 - **Hallazgos corregidos por el camino:**
   - `From<Json>` entraba en pánico con un texto JSON no válido: las constantes JSON pasan por `Constant::try_from`; el
     fuzz encontró además un pánico en `bind_plan::top_k_column` con una columna clave sin resolver (T3, L13).
@@ -342,8 +344,8 @@ ejecución.
 
 - **Revisión cruzada de Codex (L61), pendiente de una decisión del usuario.** La ronda 1 terminó en `violation` sin
   informe; CLAUDE.md la pide al final de cada ejecución. Durante esa ronda se escribieron `397bba7b` y las entradas del
-  registro, que Codex informó como cambios inesperados; un reintento podría hacerse con el árbol sin tocar mientras
-  corre. No se reintentó.
+  registro, que Codex informó como cambios inesperados. El reintento con el árbol sin tocar (L63) terminó en `error`
+  por el mismo aviso de ciberseguridad de OpenAI: el bloqueo está en el contenido revisado, no en la concurrencia.
 - **Cotas de tiempo de los tests de daño de D1** (`R3-001` de L62): 5 s por navegación y 60 s por corrida, con su
   razón medida; bajo instrumentación pesada podrían fallar, y un contador de trabajo determinista sería la alternativa.
 - **L22, `R1-001`:** el coste de los cuantificadores anidados (unas N^k evaluaciones por fila) no tiene presupuesto por
@@ -389,7 +391,7 @@ estimaciones de la explicación.
 
 ## Siguientes pasos para el usuario
 
-- Decidir si se reintenta la revisión cruzada de Codex sobre `bf84602d..397bba7b`.
+- Decidir cómo seguir con la revisión cruzada de Codex, que OpenAI corta por riesgo de ciberseguridad (L63).
 - La revisión independiente antes de fusionar.
 - Fusionar en `main` y publicar son decisiones del usuario; este informe no las autoriza.
 
