@@ -42,13 +42,14 @@ the cargo checks and to save its report.
 
 **Splitting a code review.** Review the run's whole range in one pass: Codex's value next to RDD, which already
 reviews each slice, is a second model's view of how the whole change fits together. Split only when one pass does
-not go through (an `error` from OpenAI's content filter, as in `queries-text-json` L61–L64, or a range too large to
-read). Then split by **area of the code at the run's head**, never by commits: every area uses the same
-`-Range <base>..<head>` with its own `-Paths` (for example `crates/krummi-query`, then `crates/krummi`, then
-`docs,odd`), so each review reads the final code and finds no defect a later commit already fixed. Together the
-areas must cover every path the range changes (`git diff --name-only <base>..<head>`). Each area opens its own
-report and chain, with its own follow-ups; the closing report says the review was split and lists the areas, since
-no single pass checked how they fit together.
+not go through (an `error` from OpenAI's content filter, as in L61–L64 of `odd/done/queries/queries-text-json.md`,
+or a range too large to read). Then split by **area of the code at the run's head**, never by commits: every area
+uses the same `-Range <base>..<head>` with its own `-Paths` (for example `crates/krummi-query`, then
+`crates/krummi`, then `docs,odd`), so each review reads the final code and finds no defect a later commit already
+fixed. Together the areas must cover every path the range changes (`git diff --name-only <base>..<head>`). Each
+area opens its own report and chain, with its own follow-ups. A follow-up takes no `-Paths`: it verifies its
+chain's open findings, which are already in the area, and the regressions their fixes cause wherever those are. The
+closing report says the review was split and lists the areas, since no single pass checked how they fit together.
 
 Read the printed JSON:
 

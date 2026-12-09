@@ -136,6 +136,7 @@ function Resolve-Range([string]$Text) {
 # Each must lie inside the repository and match a change in the range, so a misspelt path fails before Codex runs.
 function Resolve-ReviewPaths([string[]]$Given, [string]$RangeText, [string]$Base, [string]$Head) {
     $list = @($Given | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not $list) { throw '-Paths names no path.' }
     foreach ($path in $list) {
         $relative = [IO.Path]::GetRelativePath($Repo, [IO.Path]::GetFullPath($path, $Repo))
         if ([IO.Path]::IsPathRooted($path) -or $relative -match '^\.\.([\\/]|$)') {

@@ -87,6 +87,17 @@ Describe 'Invoke-CodexReview' {
         $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', 'docs', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'approved'
         Get-FakeLog | Should Match '(?m)\. Revisa solo los cambios en estas rutas, con el resto del código como contexto: `docs`\.$'
+        Remove-Item -Force $env:FAKE_LOG
+        $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', ' docs , a.txt', '-Feature', 'feat', '-Repo', $script:Repo)
+        $r.Result.status | Should Be 'approved'
+        Get-FakeLog | Should Match '(?m)contexto: `docs`, `a\.txt`\.$'
+    }
+
+    It 'refuses a -Paths that names no path' {
+        $r = Invoke-Review 'approved' @('-Range', 'HEAD..HEAD', '-Paths', ' , ', '-Feature', 'feat', '-Repo', $script:Repo)
+        $r.Result.status | Should Be 'error'
+        $r.Result.message | Should Be '-Paths names no path.'
+        Get-FakeLog | Should Be ''
     }
 
     It 'refuses a path outside the repository' {
