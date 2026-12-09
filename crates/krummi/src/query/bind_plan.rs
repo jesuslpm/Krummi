@@ -454,6 +454,27 @@ pub(crate) fn top_k_column(extractions: &[Extraction], output: &[OutColumn], col
     }
 }
 
+/// The input columns a `top_k` gives, by their position in `output`: its keys, then the primary key's columns `key`
+/// that are not keys, in key order (PE5); in place of a key on an extraction, the column it comes from, once (TJ14).
+/// Binding and execution both lay a `top_k`'s rows out with it, so two projected columns that read the same
+/// extraction stay two columns.
+pub(crate) fn top_k_output(
+    extractions: &[Extraction],
+    output: &[OutColumn],
+    keys: impl Iterator<Item = usize> + Clone,
+    key: &[usize],
+) -> Vec<usize> {
+    let mut taken: Vec<usize> = Vec::with_capacity(key.len() + 4);
+    for col in keys.clone() {
+        let at = top_k_column(extractions, output, col);
+        if !taken.contains(&at) {
+            taken.push(at);
+        }
+    }
+    taken.extend(key.iter().filter(|&&at| !keys.clone().any(|col| col == at)));
+    taken
+}
+
 /// [`Binder::place`], numbering in `extractions`.
 fn place(extractions: &mut Vec<Extraction>, input: &Bound, at: usize, operand: &Operand) -> usize {
     if !operand.is_extraction() {
@@ -1202,16 +1223,8 @@ impl Binder<'_> {
                     self.check_u64(offset, &o.at, "offset");
                 }
                 let key = self.key_of(&bound, input);
-                // Its keys, then the primary key's columns that are not keys, in key order (PE5); in place of a key on
-                // an extraction, the column it comes from, once (TJ14).
-                let mut taken: Vec<usize> = Vec::with_capacity(keys.len() + key.len());
-                for k in &keys {
-                    let at = top_k_column(&self.extractions, &bound.op.output, k.col);
-                    if !taken.contains(&at) {
-                        taken.push(at);
-                    }
-                }
-                taken.extend(key.iter().filter(|at| !keys.iter().any(|k| k.col == **at)));
+                let cols = keys.iter().map(|k| k.col);
+                let taken = top_k_output(&self.extractions, &bound.op.output, cols, &key);
                 // A key that did not resolve has position 0 and its error noted; over an input with no
                 // columns that position does not exist, so it is skipped instead of indexed.
                 let output = taken

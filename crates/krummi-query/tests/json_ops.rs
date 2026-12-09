@@ -763,6 +763,43 @@ fn tj14_a_top_k_over_a_projected_extraction_gives_the_projected_column() {
     assert_eq!(row.get::<i64>(1).unwrap(), 0);
 }
 
+/// Codex `code-08#R2` (TJ14, PE5): two projected columns that read the same extraction under different names are two
+/// columns for a `top_k` above them: its rows give both and the primary key, and a `project` above reads its own
+/// columns, in the `top_k`'s order.
+#[test]
+fn tj14_a_top_k_keeps_two_projected_columns_of_one_extraction() {
+    let store = store();
+    let read = store.read().unwrap();
+    let doc = r#"{"krummi":"query/1.1","table":"d","params":[],"root":{"op":"project","columns":["id",{"col":"doc","path":["a"],"read":{"type":"i64"},"as":"a"},{"col":"doc","path":["a"],"read":{"type":"i64"},"as":"again"}],"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    let plan = member(&explained, "plan").unwrap();
+    let (head, root) = plan.split_once(r#""root":"#).unwrap();
+    let head = head.replace(r#""params":[]"#, r#""params":[{"type":"u64"}]"#);
+    let root = &root[..root.len() - 1];
+    let top_k = format!(
+        r#"{{"op":"top_k","keys":[{{"col":"a","desc":true,"nulls":"last"}},{{"col":"again"}}],"k":{{"param":0}},"input":{root}}}"#
+    );
+    let whole = format!(r#"{head}"root":{top_k}}}"#);
+    let prepared = krummi_query::prepare(&read, &whole).unwrap();
+    let names: Vec<String> = prepared.columns().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["a", "again", "id"]);
+    let rows = texts(&store, &execution(&whole, r#"["3"]"#));
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let ids: Vec<String> = (rows.iter())
+        .map(|row| {
+            let values: Vec<&str> = row.trim_matches(['[', ']']).split(',').collect();
+            assert_eq!(values.len(), 3, "{row}");
+            assert_eq!(values[0], values[1], "{row}");
+            format!("[{}]", values[2])
+        })
+        .collect();
+    let projected =
+        format!(r#"{head}"root":{{"op":"project","columns":["id"],"input":{top_k}}}}}"#);
+    assert_eq!(texts(&store, &execution(&projected, r#"["3"]"#)), ids);
+}
+
 /// A `json` constant of the fluent API.
 fn json_constant(text: &str) -> Constant {
     Constant::try_from(Value::Json(Json::new(text))).unwrap()

@@ -24,7 +24,7 @@ use crate::{Error, Result};
 
 use super::access::TableAccess;
 use super::bind::{BoundAggregate, BoundColumn, BoundKey, Pred, ResultColumn};
-use super::bind_plan::{BoundNode, BoundOp, BoundPlan, OutColumn, top_k_column};
+use super::bind_plan::{BoundNode, BoundOp, BoundPlan, OutColumn, top_k_output};
 use super::compare::ColumnKind;
 use super::cursor::SortedRows;
 use super::exec::{
@@ -401,18 +401,13 @@ impl Builder<'_> {
                         columns.push((built.layout[at], *primary));
                     }
                 }
-                // The rows give the keys, in place of a key that specifies an extraction the column it comes from,
-                // once (TJ14), and the primary key's other columns, as binding lays them out: a column of the input,
-                // an extraction it projects included, stays itself.
-                let given = (keys.iter())
-                    .map(|k| positions[top_k_column(self.extractions, &input.output, k.col)])
-                    .chain(columns[keys.len()..].iter().map(|(at, _)| *at));
-                let mut layout: Vec<usize> = Vec::with_capacity(columns.len());
-                for at in given {
-                    if !layout.contains(&at) {
-                        layout.push(at);
-                    }
-                }
+                // The rows give the columns binding gives, chosen among the input's columns before they become
+                // positions: two projected columns that read one extraction share a position and stay two.
+                let cols = keys.iter().map(|k| k.col);
+                let layout: Vec<usize> = top_k_output(self.extractions, &input.output, cols, key)
+                    .into_iter()
+                    .map(|at| positions[at])
+                    .collect();
                 let node = Node::Sort {
                     path,
                     keys: columns,
