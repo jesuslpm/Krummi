@@ -48,6 +48,10 @@ def files(test, rows, rules=''):
     return f
 
 
+def f_rules(test, rules):
+    return files(test, [], rules).rules
+
+
 THREE_FEATURES = [
     row('a', 'unchecked-overflow', 'docs/reviews/a/x.md#R1'),
     row('a', 'unchecked-overflow', 'docs/reviews/a/x.md#R2'),
@@ -145,6 +149,27 @@ class ReportTest(unittest.TestCase):
         code, out, _ = files(self, [row('a', 'p-one', 'r1')], RULES).run('report')
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), 'Ningún patrón aparece en 3 o más features.')
+
+    def test_residual_patterns_and_dismissed_findings_do_not_count(self):
+        rows = THREE_FEATURES + [
+            row('a', 'misc-correctness', 'm1'), row('b', 'misc-correctness', 'm2'), row('c', 'misc-correctness', 'm3'),
+            row('d', 'unchecked-overflow', 'd1', disposition='dismissed'),
+            row('c', 'stale-doc-after-change', 'c9', disposition='dismissed'),
+        ]
+        code, out, _ = files(self, rows, RULES).run('report')
+        self.assertEqual(code, 0)
+        self.assertIn('| `unchecked-overflow` | 3 | 4 | RR1 |', out)
+        self.assertNotIn('misc-correctness', out)
+        self.assertNotIn('stale-doc-after-change', out)
+
+    def test_patterns_line_wrapped_over_several_lines_covers_every_pattern(self):
+        rules = ('### RR7 — Wrapped\n\n- Patterns: `other-tag`,\n  `stale-doc-after-change`, `x-y`,\n'
+                 '  `unchecked-overflow`\n- Rule: `not-a-pattern` here.\n')
+        code, out, _ = files(self, THREE_FEATURES, rules).run('report', '--threshold', '2')
+        self.assertEqual(code, 0)
+        self.assertIn('| `unchecked-overflow` | 3 | 4 | RR7 |', out)
+        self.assertIn('| `stale-doc-after-change` | 2 | 2 | RR7 |', out)
+        self.assertEqual(review_patterns.rules_by_pattern(f_rules(self, rules)).get('not-a-pattern'), None)
 
     def test_missing_rules_document_means_no_rule(self):
         f = files(self, THREE_FEATURES)

@@ -2,7 +2,7 @@
 
 The catalog, ``docs/methodology/review-findings.tsv``, holds one review finding per row (Codex and RDD), tagged
 with a general ``pattern``. The rules, ``docs/methodology/review-rules.md``, name the patterns each rule covers
-on a ``- Patterns: `a`, `b``` line under the rule's ``RR<n>`` heading.
+on a ``- Patterns: `a`, `b``` line under the rule's ``RR<n>`` heading, which may wrap onto indented lines.
 
 Commands, run from anywhere with ``python -I scripts/docs/review_patterns.py <command> [options]``:
 
@@ -11,6 +11,8 @@ Commands, run from anywhere with ``python -I scripts/docs/review_patterns.py <co
 - ``report [--threshold N] [--feature F]``: prints a Markdown table of the patterns found in at least N distinct
   features (default 3), with their feature and finding counts and the rule that covers each one (``—`` for
   none). With ``--feature``, only the repeated patterns that feature has, which is what a closing report needs.
+  Residual patterns (``misc-<area>``, a finding that fits no specific pattern) and findings dismissed with
+  evidence do not count: neither is a mistake a rule could prevent.
 
 ``--catalog`` and ``--rules`` override the default paths.
 """
@@ -35,8 +37,10 @@ ALLOWED = {
     'disposition': {'fixed', 'dismissed', 'pending', 'accepted', 'other', 'unknown'},
 }
 PATTERN = re.compile(r'[a-z0-9]+(-[a-z0-9]+)+')
+RESIDUAL = 'misc-'
 RULE_HEADING = re.compile(r'^#+\s+(RR\d+)\b')
 PATTERNS_LINE = re.compile(r'^\s*-\s*Patterns:(.*)$')
+CONTINUATION = re.compile(r'^\s+(?![-*]\s)\S')
 
 
 def load(catalog):
@@ -73,15 +77,22 @@ def rules_by_pattern(rules):
     covered = defaultdict(list)
     if not rules.is_file():
         return covered
-    rule = None
+    rule, listing = None, False
     for line in rules.read_text(encoding='utf-8').splitlines():
         heading = RULE_HEADING.match(line)
         if heading:
-            rule = heading.group(1)
+            rule, listing = heading.group(1), False
             continue
         listed = PATTERNS_LINE.match(line)
-        if listed and rule:
-            for pattern in re.findall(r'`([^`]+)`', listed.group(1)):
+        if listed:
+            listing, text = rule is not None, listed.group(1)
+        elif listing and CONTINUATION.match(line):
+            text = line
+        else:
+            listing = False
+            continue
+        if listing:
+            for pattern in re.findall(r'`([^`]+)`', text):
                 covered[pattern].append(rule)
     return covered
 
@@ -89,6 +100,8 @@ def rules_by_pattern(rules):
 def report(rows, covered, threshold, feature=None):
     features, findings = defaultdict(set), defaultdict(int)
     for entry in rows:
+        if entry['pattern'].startswith(RESIDUAL) or entry['disposition'] == 'dismissed':
+            continue
         features[entry['pattern']].add(entry['feature'])
         findings[entry['pattern']] += 1
     repeated = [p for p in features if len(features[p]) >= threshold and (feature is None or feature in features[p])]
