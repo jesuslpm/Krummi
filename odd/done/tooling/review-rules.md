@@ -188,3 +188,7 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   `436928a2..73c36821` ([report](../../../docs/reviews/review-rules/2026-12-09-code-04.md)): `findings`, R1
   verified resolved; R2 still open: the report's *Resumen* still said 1435 findings — fixed (1444) in this entry's
   record commit, with the two RDD reviews above added to the report. Next: Codex's second follow-up.
+- **L19** (2026-12-09) — Codex's second follow-up over `73c36821..b9305b08`
+  ([report](../../../docs/reviews/review-rules/2026-12-09-code-05.md)): `approved`, R2 verified resolved; the loop
+  ends after three rounds. Both RDD chains and the Codex chain of the post-close range are closed; the branch stays
+  unmerged and unpushed for the user's review.

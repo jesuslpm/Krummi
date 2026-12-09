@@ -58,3 +58,14 @@ Fix commit: the record commit that adds this section (R2).
   describes the stale total as a finding. The figures 1296 and 1281 that remain describe the catalog at the close
   and when the rules were written, and say so.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-12-09 (verification 2)
+
+Follow-up [2026-12-09-code-05.md](2026-12-09-code-05.md) over `73c36821..b9305b08`, verdict quoted: "**Verdict:
+Approved — R2 verified resolved; no open findings in the requested scope.**"
+
+- R2: "verified resolved".
+
+Review record: `docs/reviews/review-rules/2026-12-09-code-05.md`, wrapper status `approved` (no open findings, no
+open questions), `threadId` `01a25c46-ddc9-7630-ac84-d4da3bd2a775`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
+reviewer `krummi-review` `gpt-6.1-sol` / `high`.

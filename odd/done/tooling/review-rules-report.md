@@ -34,8 +34,10 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code.md),
   [seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-02.md),
   [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)). La segunda, sobre lo
-  posterior al cierre (`e06c5d76..436928a2`), abrió dos hallazgos menores, corregidos (L17, L18)
+  posterior al cierre (`e06c5d76..436928a2`), abrió dos hallazgos menores, corregidos y verificados resueltos en su tercera ronda (L17–L19)
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code-03.md),
+  [seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-04.md),
+  [segundo seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-05.md),
   [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-03-resolutions.md)).
 - **Hallazgos corregidos por el camino:**
   - Al escribir las reglas apareció un fallo del script: una línea `- Patterns:` partida en dos perdía la
