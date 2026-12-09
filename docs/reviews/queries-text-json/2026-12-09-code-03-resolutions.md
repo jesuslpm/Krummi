@@ -35,3 +35,11 @@ Fix commits: `23accce6`.
   `tj15_an_index_prefix_interval_longer_than_any_key_is_estimated_empty` (prefixes of 2,100 and 2,501 bytes on
   `ix_b`: 0 rows), both in `crates/krummi-query/tests/text_ranges.rs`.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-12-09 (checks before the follow-up)
+
+At `637a7d5a`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace` 109 suites, 1,860 passed, 0 failed, 38 ignored. Every reproduction named above passes in
+that run. RDD reviews of the fix commits approved (execution Log L66). The follow-up's fix range is
+`b5f9a9ef..HEAD`: every commit up to `b5f9a9ef` was reviewed by one of the six slices, and the whole branch range was
+refused by OpenAI's filter (L63).

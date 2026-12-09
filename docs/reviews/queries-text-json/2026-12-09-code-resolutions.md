@@ -35,3 +35,15 @@ Fix commits: `f706cf59` (R1), `bf25f8cc` and `0ffaad5a` (R2).
   entries: every failure is `OutOfMemory`, the commit fails with it and the stored entries are unchanged. RED before
   the fix: the removed list's reservation (296 bytes) was never requested.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-12-09 (checks before the follow-up)
+
+At `637a7d5a`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace` 109 suites, 1,860 passed, 0 failed, 38 ignored. Every reproduction named above passes in
+that run. RDD reviews of the fix commits approved (execution Log L66). The follow-up's fix range is
+`b5f9a9ef..HEAD`: every commit up to `b5f9a9ef` was reviewed by one of the six slices, and the whole branch range was
+refused by OpenAI's filter (L63).
+
+Added evidence for R2: `3c9517e6` ends `codex_r2_memory_for_the_difference_of_an_update_fails_with_out_of_memory`
+with the same update committed after the sweep, leaving the 41 entries (the store stays usable). For R1: `42a50b91`
+and `637a7d5a` check that a cursor whose pattern passed the budget fails again as misused, never reaching the `like`.

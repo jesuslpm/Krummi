@@ -43,3 +43,11 @@ Fix commits: `0ffaad5a` (R1, R2).
   prefix's entries as an `"upper_bound"`. TJ23's text does not cover this case; changing it or the confidence is a
   product decision, asked to the user after the loop.
 - Status: pending.
+
+## 2026-12-09 (checks before the follow-up)
+
+At `637a7d5a`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace` 109 suites, 1,860 passed, 0 failed, 38 ignored. Every reproduction named above passes in
+that run. RDD reviews of the fix commits approved (execution Log L66). The follow-up's fix range is
+`b5f9a9ef..HEAD`: every commit up to `b5f9a9ef` was reviewed by one of the six slices, and the whole branch range was
+refused by OpenAI's filter (L63).

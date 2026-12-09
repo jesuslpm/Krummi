@@ -25,3 +25,17 @@ Fix commits: `0ffaad5a`.
   the commit fails and nothing is applied; afterwards the operation succeeds with the same text and
   `has_navigation_index()`. RED before the fix: the D1 reservation (1,204 bytes) was never requested.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-12-09 (checks before the follow-up)
+
+At `637a7d5a`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace` 109 suites, 1,860 passed, 0 failed, 38 ignored. Every reproduction named above passes in
+that run. RDD reviews of the fix commits approved (execution Log L66). The follow-up's fix range is
+`b5f9a9ef..HEAD`: every commit up to `b5f9a9ef` was reviewed by one of the six slices, and the whole branch range was
+refused by OpenAI's filter (L63).
+
+Added evidence for R1: `the_fallible_build_stores_the_same_index_as_the_infallible_one`
+(`crates/krummi/src/table/json/nav_index_tests.rs`, `3c9517e6`) compares the fallible and infallible builds over
+1,500 random documents and the row room below, at and above each index's length: same bytes. An independent
+verifier ran the same differential against the previous build of `23accce6` (3,000 documents, threshold, width and
+row-room cases): identical (execution Log L65).

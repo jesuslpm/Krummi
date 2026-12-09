@@ -821,3 +821,14 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   identical; advisories at the base (`stats.rs` `add_element`, `schema.rs` defaults over 256 bytes, the row buffer).
   Its two suggestions added in `3c9517e6` (`the_fallible_build_stores_the_same_index_as_the_infallible_one`, a final
   successful update in `codex_r2_*`). Verifier scratch removed by the parent.
+- **L66 (2026-12-09):** RDD of the commits after `397bba7b`, split because the whole range and the T13 range with the
+  docs before it exceeded the lens budget (`lens_context_budget_exceeded`); each slice reviewed with HEAD detached at
+  its last commit, then back on the branch:
+  - RDD db696d84..37c137b8 readability approved review-1e9aa087a56df158; R2-001 WARNING report status out of date -> rewritten at close; R2-002 SUGGESTION report:59-61 indentation -> fixed at close; db696d84 alone lens_context_budget_exceeded (1178 lines docs), not reviewable.
+  - RDD 37c137b8..23accce6 (T13) reliability,risk approved review-8952565b0100ba51; R3-topk-multientry-fallback WARNING inferential: dismissed with evidence, with_extractions (tree.rs:307) maps every extraction number to its own position and top_k_column (bind_plan.rs:447-454) returns col for an extraction without source column, so positions[col] is the property's own position as before; R3-write-prefix-uncovered SUGGESTION: write-transaction estimate path shares check_prefix, accepted as noted.
+  - RDD 23accce6..0ffaad5a (T14) risk,resilience,reliability approved review-0b978f10beaf8c30; R3-exact-request-size-coupling SUGGESTION: kept, the exact sizes prove each new reservation is reached; a change of the growth policy updates them.
+  - RDD 0ffaad5a..f706cf59 (T15) resilience,reliability approved review-ed50bb886d246060; R4-cursor-retry-after-pattern-budget-error and R3-retry-after-pattern-budget-error WARNING inferential: dismissed with evidence, a failed cursor goes to Stage::Failed (cursor.rs:377-380) and next() then returns Misuse (cursor.rs:355-360), never reaching the like; pinned in like_with_memory (text_ops.rs); R3-expect-invariant-coupling SUGGESTION: Patterns built whenever the cursor evaluates its predicate (self.filter), accepted as noted.
+  - RDD f706cf59..42a50b91 reliability,readability approved review-4479a5cc50e9340d; R2-001 and R3-misuse-assertion-scope SUGGESTION: expect_err with the contract's message; R2-002 SUGGESTION: resolutions code-06 and code list the added tests.
+  Full checks at `637a7d5a`: fmt and clippy clean; `cargo test --workspace` 109 suites, 1,860 passed, 0 failed, 38
+  ignored. Codex follow-ups next, one per report with findings, fix range `b5f9a9ef..HEAD` (every earlier commit was
+  reviewed by one of the six slices; the whole branch was refused by OpenAI's filter).

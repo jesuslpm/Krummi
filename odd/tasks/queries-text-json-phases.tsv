@@ -64,3 +64,7 @@
 2026-12-09T12:08:33+00:00	mark	fix	T13-T15
 2026-12-09T12:33:36+00:00	bg-start	checks	T13-T15 full checks
 2026-12-09T12:35:43+00:00	bg-end	checks	T13-T15 full checks
+2026-12-09T12:50:31+00:00	bg-start	checks	T13-T15 full suite
+2026-12-09T13:07:12+00:00	bg-end	checks	T13-T15 full suite
+2026-12-09T13:13:22+00:00	bg-start	checks	pre-follow-up checks
+2026-12-09T13:31:30+00:00	bg-end	checks	pre-follow-up checks

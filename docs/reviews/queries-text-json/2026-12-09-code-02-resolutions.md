@@ -38,3 +38,11 @@ Fix commits: `ddbcb2e3` (R1), `23accce6` (R2), `0c404601` (R3).
 - Evidence: the slice 4 report ([2026-12-09-code-04.md](2026-12-09-code-04.md), "Earlier findings") verified it
   resolved with `tj10_a_json_null_in_a_list_fails_as_a_null_element`.
 - Status: verified by the slice 4 review.
+
+## 2026-12-09 (checks before the follow-up)
+
+At `637a7d5a`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace` 109 suites, 1,860 passed, 0 failed, 38 ignored. Every reproduction named above passes in
+that run. RDD reviews of the fix commits approved (execution Log L66). The follow-up's fix range is
+`b5f9a9ef..HEAD`: every commit up to `b5f9a9ef` was reviewed by one of the six slices, and the whole branch range was
+refused by OpenAI's filter (L63).
