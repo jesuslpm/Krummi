@@ -27,7 +27,9 @@ use super::bind::{BoundAggregate, BoundColumn, BoundKey, Pred, ResultColumn};
 use super::bind_plan::{BoundNode, BoundOp, BoundPlan, OutColumn, top_k_column};
 use super::compare::ColumnKind;
 use super::cursor::SortedRows;
-use super::exec::{Accumulator, Arg, Columns, Control, Held, Predicate, RawRow, extended};
+use super::exec::{
+    Accumulator, Arg, Columns, Control, Held, Patterns, Predicate, RawRow, extended,
+};
 use super::extract::Extraction;
 use super::keyset::{Combine, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::limits::ExecutionBudgets;
@@ -595,6 +597,7 @@ impl Node {
                     streams,
                     columns: columns.clone(),
                     residual,
+                    patterns: None,
                     values: Rc::clone(values),
                     kinds: Arc::clone(&context.kinds),
                 });
@@ -613,10 +616,15 @@ impl Node {
                 Ok((Box::new(source), rows(table_columns())))
             }
             Node::Filter {
-                pred, kinds, input, ..
+                path,
+                pred,
+                kinds,
+                input,
             } => {
                 let (input, columns) = input.open(context, control)?;
                 let source = Filter {
+                    path: Arc::clone(path),
+                    patterns: None,
                     input,
                     columns: columns.clone(),
                     pred: pred.clone(),
@@ -760,6 +768,8 @@ struct Scan<'t> {
     merge: Option<Merge<'t>>,
     columns: Columns,
     residual: Option<Pred>,
+    /// The `like` patterns of the residual, tokenized at its first read.
+    patterns: Option<Patterns>,
     values: Rc<Values>,
     kinds: Arc<[ColumnKind]>,
 }
@@ -778,15 +788,27 @@ impl<'t> Source<'t> for Scan<'t> {
                 Some(merge) => merge.next(&mut self.streams, &self.columns, &self.path, control)?,
             };
             let Some(row) = row else { return Ok(None) };
-            let passes = self.residual.as_ref().is_none_or(|pred| {
-                let predicate = Predicate {
+            let Some(pred) = &self.residual else {
+                return Ok(Some(row));
+            };
+            let patterns = match &mut self.patterns {
+                Some(patterns) => patterns,
+                None => self.patterns.insert(Patterns::new(
                     pred,
-                    kinds: &self.kinds,
-                    args: &self.values.args,
-                    lists: &self.values.lists,
-                };
-                predicate.passes(&self.columns, &row)
-            });
+                    &self.kinds,
+                    &self.values.args,
+                    control,
+                    &self.path,
+                )?),
+            };
+            let predicate = Predicate {
+                pred,
+                kinds: &self.kinds,
+                args: &self.values.args,
+                lists: &self.values.lists,
+                patterns,
+            };
+            let passes = predicate.passes(&self.columns, &row);
             if passes {
                 return Ok(Some(row));
             }
@@ -960,6 +982,9 @@ impl<'t> Source<'t> for Lookup<'t> {
 
 /// The rows of its input that its predicate makes true.
 struct Filter<'t> {
+    path: Arc<str>,
+    /// The `like` patterns of the predicate, tokenized at its first read.
+    patterns: Option<Patterns>,
     input: Box<dyn Source<'t> + 't>,
     columns: Columns,
     pred: Pred,
@@ -969,11 +994,22 @@ struct Filter<'t> {
 
 impl<'t> Source<'t> for Filter<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        let patterns = match &mut self.patterns {
+            Some(patterns) => patterns,
+            None => self.patterns.insert(Patterns::new(
+                &self.pred,
+                &self.kinds,
+                &self.values.args,
+                control,
+                &self.path,
+            )?),
+        };
         let predicate = Predicate {
             pred: &self.pred,
             kinds: &self.kinds,
             args: &self.values.args,
             lists: &self.values.lists,
+            patterns,
         };
         while let Some(row) = self.input.next(control)? {
             if predicate.passes(&self.columns, &row) {

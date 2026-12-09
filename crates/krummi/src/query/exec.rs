@@ -16,7 +16,7 @@ use krummi_pager::{Detail, ErrorKind, QueryError};
 use crate::table::json::JsonValue;
 use crate::table::projection::{ReadAs, RowColumns, from_value};
 use crate::table::value::{ColumnType, Decimal, Value};
-use crate::table::{IndexEntry, TableRow};
+use crate::table::{Collation, IndexEntry, TableRow};
 use crate::{Error, Result};
 
 use super::bind::{BoundAggregate, Pred, ResultColumn, TextTest};
@@ -487,12 +487,87 @@ impl Columns {
     }
 }
 
-/// The predicate of an execution, with its parameters' values and the list of each `in` (CU8).
+/// The predicate of an execution, with its parameters' values, the list of each `in` (CU8) and its `like` patterns.
 pub(crate) struct Predicate<'a> {
     pub pred: &'a Pred,
     pub kinds: &'a [ColumnKind],
     pub args: &'a [Arg],
     pub lists: &'a [Option<Vec<Value<'static>>>],
+    pub patterns: &'a Patterns,
+}
+
+/// The `like` patterns of a predicate, each tokenized once for the collation of its operand by the operator that
+/// evaluates it, at its first read: kept in the execution's memory budget (CS8) until that operator is dropped, when
+/// the cursor ends or is dropped.
+#[derive(Default)]
+pub(crate) struct Patterns {
+    /// The parameter and collation of each pattern, and its tokens.
+    patterns: Vec<(usize, Collation, text::Pattern)>,
+    held: Option<Held>,
+}
+
+impl Patterns {
+    /// The patterns of the `like` of `pred` whose parameter in `args` is not null, kept for the work of the node at
+    /// `path`: passing the memory budget fails here (CF4 of the one-row cursor PRD).
+    pub(crate) fn new(
+        pred: &Pred,
+        kinds: &[ColumnKind],
+        args: &[Arg],
+        control: &mut Control,
+        path: &str,
+    ) -> Result<Patterns> {
+        let mut patterns = Patterns::default();
+        patterns.add(pred, kinds, args, control, path)?;
+        Ok(patterns)
+    }
+
+    fn add(
+        &mut self,
+        pred: &Pred,
+        kinds: &[ColumnKind],
+        args: &[Arg],
+        control: &mut Control,
+        path: &str,
+    ) -> Result<()> {
+        match pred {
+            Pred::Text {
+                op: TextTest::Like,
+                col,
+                param,
+            } => {
+                let collation = kinds[*col].collation;
+                if let Arg::Scalar(Value::String(pattern)) = &args[*param]
+                    && self.get(*param, collation).is_none()
+                {
+                    let held = self.held.get_or_insert_with(|| control.held());
+                    let tokens = text::Pattern::new(collation, pattern, held, control, path)?;
+                    self.patterns.push((*param, collation, tokens));
+                }
+            }
+            Pred::Quantified { condition, .. } | Pred::Not(condition) => {
+                self.add(condition, kinds, args, control, path)?;
+            }
+            Pred::And(preds) | Pred::Or(preds) => {
+                for pred in preds {
+                    self.add(pred, kinds, args, control, path)?;
+                }
+            }
+            Pred::Cmp { .. }
+            | Pred::In { .. }
+            | Pred::Text { .. }
+            | Pred::IsNull { .. }
+            | Pred::Exists { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// The pattern of the parameter `param` tokenized for `collation`.
+    #[inline]
+    fn get(&self, param: usize, collation: Collation) -> Option<&text::Pattern> {
+        (self.patterns.iter())
+            .find(|(p, c, _)| *p == param && *c == collation)
+            .map(|(_, _, pattern)| pattern)
+    }
 }
 
 impl Predicate<'_> {
@@ -550,7 +625,15 @@ impl Predicate<'_> {
                 let collation = self.kinds[*col].collation;
                 match op {
                     TextTest::Prefix => text::prefix(collation, &v, p),
-                    TextTest::Like => text::like(collation, &v, p),
+                    TextTest::Like => match p {
+                        Value::Null => None,
+                        _ => text::like(
+                            collation,
+                            &v,
+                            (self.patterns.get(*param, collation))
+                                .expect("tokenized at the first read of its operator"),
+                        ),
+                    },
                     TextTest::LikePrefix => text::like_prefix(collation, &v, p),
                 }
             }

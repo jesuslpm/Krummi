@@ -9,11 +9,12 @@
 //! pattern `stra__e` matches `Straße`, folded `strasse`. The match is greedy and retries from the last `%` one character
 //! further on a mismatch, which takes at most in proportion to the product of the lengths, whatever the pattern.
 
-use std::cell::RefCell;
-
+use crate::Result;
 use crate::table::Collation;
 use crate::table::collation::fold;
 use crate::table::value::Value;
+
+use super::exec::{Control, Held};
 
 /// The character of a pattern that escapes the next one (TJ3).
 const ESCAPE: char = '\\';
@@ -102,57 +103,81 @@ enum Token {
     Many,
 }
 
-/// The tokens of the pattern being compared, and the text of its literal run being read: reused by each comparison of
-/// the thread, so that comparing a row allocates nothing beyond the folding.
-#[derive(Default)]
-struct Scratch {
+/// A `like` pattern tokenized for the collation of its operand: what an execution keeps of it while it compares its
+/// rows, built once and kept in the execution's memory budget (CS8), so that comparing a row allocates nothing beyond
+/// the folding of the value.
+#[derive(Debug)]
+pub(crate) struct Pattern {
     tokens: Vec<Token>,
-    run: String,
 }
 
-thread_local! {
-    static SCRATCH: RefCell<Scratch> = RefCell::default();
+impl Pattern {
+    /// The tokens of `pattern`, each literal run folded whole under `collation`, kept in `held` for the work of the
+    /// node at `path`: the text of a literal run while they are read, then the tokens, each counted before it is
+    /// allocated, so that passing the memory budget fails there (CF4 of the one-row cursor PRD), and running out of
+    /// memory fails with the out-of-memory class (P13). The pattern was admitted: a `\` at its end stands for nothing.
+    pub(crate) fn new(
+        collation: Collation,
+        pattern: &str,
+        held: &mut Held,
+        control: &mut Control,
+        path: &str,
+    ) -> Result<Pattern> {
+        let run_bytes = pattern.len() as u64;
+        held.reserve(control, run_bytes, path)?;
+        let mut run = Vec::new();
+        krummi_tx::try_reserve(&mut run, pattern.len())?;
+        let mut run = String::from_utf8(run).expect("an empty text");
+        let mut count = 0;
+        tokenize(collation, pattern, &mut run, |_| count += 1);
+        let bytes = (count as u64).saturating_mul(size_of::<Token>() as u64);
+        held.reserve(control, bytes, path)?;
+        let mut tokens = Vec::new();
+        krummi_tx::try_reserve(&mut tokens, count)?;
+        tokenize(collation, pattern, &mut run, |t| tokens.push(t));
+        drop(run);
+        held.release(control, run_bytes, path);
+        Ok(Pattern { tokens })
+    }
 }
 
-/// Whether `value` matches the `like` pattern `pattern`, both values of a `string` operand of `collation`; `None` when
-/// either is null (TJ3). The pattern was admitted: a `\` at its end stands for nothing.
-pub(crate) fn like(collation: Collation, value: &Value<'_>, pattern: &Value<'_>) -> Option<bool> {
-    let (Value::String(v), Value::String(p)) = (value, pattern) else {
+/// Whether `value` matches the `like` pattern `pattern`, tokenized for `collation`, the collation of the `string`
+/// operand `value`; `None` when the value is null (TJ3).
+pub(crate) fn like(collation: Collation, value: &Value<'_>, pattern: &Pattern) -> Option<bool> {
+    let Value::String(v) = value else {
         return None;
     };
     let value = fold(collation, v);
-    SCRATCH.with(|scratch| {
-        let Scratch { tokens, run } = &mut *scratch.borrow_mut();
-        tokenize(collation, p, tokens, run);
-        let (matched, steps) = matches(&value, tokens);
-        #[cfg(feature = "test-hooks")]
-        super::exec::testing::note_like_steps(steps);
-        #[cfg(not(feature = "test-hooks"))]
-        let _ = steps;
-        Some(matched)
-    })
+    let (matched, steps) = matches(&value, &pattern.tokens);
+    #[cfg(feature = "test-hooks")]
+    super::exec::testing::note_like_steps(steps);
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = steps;
+    Some(matched)
 }
 
-/// The tokens of `pattern` in `tokens`, each literal run folded whole under `collation`, read in `run`.
-fn tokenize(collation: Collation, pattern: &str, tokens: &mut Vec<Token>, run: &mut String) {
-    let flush = |tokens: &mut Vec<Token>, run: &mut String| {
-        tokens.extend(fold(collation, run).chars().map(Token::Char));
+/// Each token of `pattern` to `token`, each literal run folded whole under `collation`, read in `run`, which has room
+/// for the whole pattern.
+fn tokenize(collation: Collation, pattern: &str, run: &mut String, mut token: impl FnMut(Token)) {
+    let flush = |run: &mut String, token: &mut dyn FnMut(Token)| {
+        fold(collation, run)
+            .chars()
+            .for_each(|c| token(Token::Char(c)));
         run.clear();
     };
-    tokens.clear();
     run.clear();
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         match c {
             '%' | '_' => {
-                flush(tokens, run);
-                tokens.push(if c == '%' { Token::Many } else { Token::One });
+                flush(run, &mut token);
+                token(if c == '%' { Token::Many } else { Token::One });
             }
             ESCAPE => run.extend(chars.next()),
             other => run.push(other),
         }
     }
-    flush(tokens, run);
+    flush(run, &mut token);
 }
 
 /// Whether the folded `value` matches `tokens` from its start to its end, and the steps it took: each character
@@ -210,8 +235,18 @@ mod tests {
         Value::String(Cow::Borrowed(t))
     }
 
+    /// The tokens of `pattern` under `collation`, without a budget.
+    fn tokens(collation: Collation, pattern: &str) -> Vec<Token> {
+        let mut tokens = Vec::new();
+        tokenize(collation, pattern, &mut String::new(), |t| tokens.push(t));
+        tokens
+    }
+
     fn like_of(collation: Collation, value: &str, pattern: &str) -> bool {
-        like(collation, &text(value), &text(pattern)).expect("not null")
+        let pattern = Pattern {
+            tokens: tokens(collation, pattern),
+        };
+        like(collation, &text(value), &pattern).expect("not null")
     }
 
     #[test]
@@ -250,8 +285,10 @@ mod tests {
         assert!(like_of(Collation::Ci, "Straße", "%SS%"));
         assert!(like_of(Collation::CiAi, "JOSÉ", "jose"));
         assert!(!like_of(Collation::Ci, "JOSÉ", "jose"));
-        assert_eq!(like(binary, &Value::Null, &text("%")), None);
-        assert_eq!(like(binary, &text("a"), &Value::Null), None);
+        let any = Pattern {
+            tokens: tokens(binary, "%"),
+        };
+        assert_eq!(like(binary, &Value::Null, &any), None);
     }
 
     #[test]
@@ -319,8 +356,7 @@ mod tests {
     fn text_like_takes_at_most_the_product_of_the_lengths() {
         let value = "a".repeat(2_000);
         for pattern in ["%a%a%a%a%a%a%a%a%b", "%%%%%%%%b", "%_%_%_%_b", "a%a%a%a%"] {
-            let mut tokens = Vec::new();
-            tokenize(Collation::Binary, pattern, &mut tokens, &mut String::new());
+            let tokens = tokens(Collation::Binary, pattern);
             let (_, steps) = matches(&value, &tokens);
             assert!(
                 steps <= ((value.len() + 1) * (tokens.len() + 1)) as u64,

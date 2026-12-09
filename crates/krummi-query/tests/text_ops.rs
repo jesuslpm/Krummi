@@ -14,6 +14,7 @@ use krummi::{
     Collation, Column, Detail, DocumentCode as C, ErrorKind, Schema, Store, StoreOptions, TableMode,
 };
 use krummi_query::{DocumentKind, ExecuteOptions, json_schema};
+use support::documents::plan_refs_of;
 use support::{member, rows, s, schema::valid};
 
 /// The texts of the rows of `w`, by `id`; `None` is a null. The same text is in its `binary`, `ci` and `ci_ai`
@@ -837,6 +838,78 @@ fn ac_tj2_the_cost_of_like_is_at_most_the_product_of_the_lengths() {
     let doc = doc.replace("%b", "%");
     assert_eq!(ids(&store, &doc), [1]);
     assert!(krummi::query::testing::like_steps() <= (value.len() * pattern.len()) as u64);
+}
+
+/// The `like` over `col` of `w` with its pattern as parameter 0, as a `query/1.1` or, with `plan`, as a `plan/1.1`
+/// filtering a table scan.
+fn like_statement(store: &Store, col: &str, plan: bool) -> String {
+    let like = format!(r#"{{"op":"like","col":"{col}","value":{{"param":0}}}}"#);
+    if !plan {
+        return query("w", r#"{"type":"string"}"#, &like);
+    }
+    format!(
+        r#"{{"krummi":"plan/1.1","refs":{},"params":[{{"type":"string"}}],"root":{{"op":"filter","predicate":{like},"input":{{"op":"table_scan","table":"w","ranges":[{{}}],"dir":"forward","cols":["id","{col}"]}}}}}}"#,
+        plan_refs_of(store, "w", &["id", col], &[])
+    )
+}
+
+/// The ids of the rows of `statement` with the pattern `pattern` and the memory budget `memory`, or the error of the
+/// first read of its cursor; the execution itself must start.
+fn like_with_memory(
+    store: &Store,
+    statement: &str,
+    pattern: &str,
+    memory: Option<u64>,
+) -> krummi::Result<Vec<i64>> {
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, statement).unwrap();
+    let mut args = statement.args();
+    args.set(0, s(pattern)).unwrap();
+    let mut options = ExecuteOptions::default();
+    options.limits.memory_bytes = memory;
+    let mut cursor = statement
+        .execute(&read, &args, &options)
+        .expect("the execution starts: its pattern is kept at its first read");
+    let mut ids = Vec::new();
+    while let Some(row) = cursor.next()? {
+        ids.push(match row.value(0).unwrap() {
+            Value::I64(id) => id,
+            other => panic!("{other:?}"),
+        });
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[test]
+fn ac_cs6_the_pattern_of_like_is_kept_in_the_memory_budget_of_its_execution() {
+    let store = store();
+    let long = long_text();
+    for plan in [false, true] {
+        // A 0-byte budget is zero, not "no limit" (CU16): keeping the pattern passes it, at the first read (CF4).
+        for col in ["b", "ci", "ai"] {
+            let statement = like_statement(&store, col, plan);
+            let error =
+                like_with_memory(&store, &statement, &"a".repeat(100_000), Some(0)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{col}: {error}");
+            let error = error.query().unwrap();
+            assert_eq!(error.found, Some(Detail::text("memory_bytes")), "{col}");
+            // The path of the filter, whose pattern passed the budget.
+            let filter = if plan { "/root" } else { "/root/input" };
+            assert_eq!(error.path.as_deref(), Some(filter), "{col}");
+        }
+        // A budget that holds the pattern matches as without a budget, the long row included.
+        for (col, collation) in COLUMNS {
+            let statement = like_statement(&store, col, plan);
+            for pattern in [long.as_str(), "%Q", "jos%", "stra__e", "%"] {
+                assert_eq!(
+                    like_with_memory(&store, &statement, pattern, Some(1 << 20)).unwrap(),
+                    model_ids(|t| model_like(collation, t, pattern)),
+                    "{col} {pattern} plan: {plan}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
