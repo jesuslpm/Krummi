@@ -521,6 +521,22 @@ impl Patterns {
         Ok(patterns)
     }
 
+    /// Room in `list` for one more pattern: when it is full, the room it grows by, as many places as it has and at
+    /// least four, is kept in `held` before it is reserved, so the budget follows what the list holds (CF4).
+    fn room<T>(
+        list: &mut Vec<T>,
+        held: &mut Held,
+        control: &mut Control,
+        path: &str,
+    ) -> Result<()> {
+        if list.len() < list.capacity() {
+            return Ok(());
+        }
+        let more = list.capacity().max(4);
+        held.reserve(control, (more * std::mem::size_of::<T>()) as u64, path)?;
+        krummi_tx::try_reserve(list, more)
+    }
+
     fn add(
         &mut self,
         pred: &Pred,
@@ -540,15 +556,8 @@ impl Patterns {
                     && self.get(*param, collation).is_none()
                 {
                     let held = self.held.get_or_insert_with(|| control.held());
-                    // Its place in the list, kept like its tokens and before them, by the room the list grows by: an
-                    // empty pattern holds a place too.
-                    if self.patterns.len() == self.patterns.capacity() {
-                        let before = self.patterns.capacity();
-                        krummi_tx::try_reserve(&mut self.patterns, 1)?;
-                        let entry = std::mem::size_of::<(usize, Collation, text::Pattern)>();
-                        let grown = (self.patterns.capacity() - before) * entry;
-                        held.reserve(control, grown as u64, path)?;
-                    }
+                    // Its place in the list, kept like its tokens and before them: an empty pattern holds one too.
+                    Self::room(&mut self.patterns, held, control, path)?;
                     let tokens = text::Pattern::new(collation, pattern, held, control, path)?;
                     self.patterns.push((*param, collation, tokens));
                 }
@@ -1002,7 +1011,51 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::Memory;
+    use std::sync::Arc;
+
+    use super::{Control, ExecutionBudgets, Memory, Patterns};
+    use crate::ErrorKind;
+
+    fn with_memory(memory_bytes: u64) -> Control {
+        let budgets = ExecutionBudgets {
+            memory_bytes,
+            spill_bytes: 0,
+            rows_examined: None,
+            deadline_ms: None,
+            max_lookup_points: u64::MAX,
+        };
+        Control::new(None, budgets, None, Arc::from("/root"))
+    }
+
+    /// Codex `code-07#R1` and its review: the list of an execution's `like` patterns is kept in its memory budget by
+    /// the room it grows by, before reserving it, and a place in that room costs nothing more.
+    #[test]
+    fn the_patterns_list_keeps_the_room_it_grows_by_before_reserving_it() {
+        let entry = std::mem::size_of::<[u64; 4]>() as u64;
+        let mut control = with_memory(u64::MAX);
+        let mut held = control.held();
+        let mut list: Vec<[u64; 4]> = Vec::new();
+        for n in 0..9u64 {
+            Patterns::room(&mut list, &mut held, &mut control, "/root").unwrap();
+            list.push([n; 4]);
+            let room = if n < 4 {
+                4
+            } else if n < 8 {
+                8
+            } else {
+                16
+            };
+            assert_eq!(list.capacity() as u64, room, "{n}");
+            assert_eq!(control.memory(), room * entry, "{n}");
+        }
+        // A budget one byte short of the first room fails before reserving anything.
+        let mut control = with_memory(4 * entry - 1);
+        let mut held = control.held();
+        let mut list: Vec<[u64; 4]> = Vec::new();
+        let error = Patterns::room(&mut list, &mut held, &mut control, "/root").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
+        assert_eq!(list.capacity(), 0);
+    }
 
     /// The count kept before an operator shares it carries over to the shared cell, and what the operator gives back
     /// through it is what the execution then reads.
