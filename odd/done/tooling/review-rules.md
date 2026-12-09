@@ -238,3 +238,6 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   ([report](../../../docs/reviews/review-rules/2026-12-09-code-08.md)): `approved`, R3 verified resolved, no
   regressions; chain `code-06` closed. Its JSON `message`, `Ningún hallazgo abierto en el alcance.`, reached the
   caller as valid UTF-8.
+- **L24** (2026-12-09) — RDD of the last slice `1591738e..9325d842` (the `1f4916b0` assertions, the SKILL.md line
+  on the UTF-8 Spanish result and the records of L22–L23), readability and reliability: approved and acknowledged
+  with no findings, `review-cfb190ef0e489cdd`.

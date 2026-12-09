@@ -28,7 +28,7 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
   `report` listaba los patrones repetidos sin ninguno marcado `—`. Todas las referencias del catálogo apuntan a
   ficheros existentes (L8). Tras L22, en Windows: «Catálogo válido: 1463 hallazgos.», ningún patrón sin regla y la
   salida en UTF-8 también por una tubería.
-- **Revisiones y verificación:** veinte revisiones RDD aprobadas (más una detenida por presupuesto) y tres cadenas
+- **Revisiones y verificación:** veintiuna revisiones RDD aprobadas (más una detenida por presupuesto) y tres cadenas
   de revisión cruzada con Codex. La primera, sobre el rango hasta el cierre (`dcdf62c`), abrió R1–R3 y las
   verificó resueltas en su segunda ronda
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code.md),
@@ -84,6 +84,7 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
 | `0bb9db5..783216a` (preparación repuesta) | reliability | aprobada | SUGGESTION `FAKE_CODEX_MODE` sin restaurar; SUGGESTION carpeta de la preparación quizá inexistente: descartados, `Invoke-Review` lo fija en cada llamada y `New-TestRepo` crea la carpeta | `review-346d1f2e8800a81b` |
 | `783216a..c108488` (correcciones de R1 y R2 de Codex y sus registros) | readability, reliability | aprobada | SUGGESTION (dos lentes, el mismo punto) una coma seguida más adelante de `)` no partía la lista, como en `docs,x)y`: corregido en `37e1ae1` | `review-7b07c00a86bbff80` |
 | `c108488..1591738` (comas ante `)`, mensajes en español, registros de L21) | readability, reliability | aprobada | WARNING (dos lentes) los registros seguían dando R3 por pendiente: corregido en los registros de L22; WARNING traducir también los mensajes antiguos podía romper a quien leyera el texto inglés: descartado, nadie lo lee y ahora se fijan los de `approved` y `findings`; SUGGESTION (dos lentes) el caso del paréntesis solo comprobaba el mensaje: corregido en `1f4916b`; SUGGESTION el test fuerza UTF-8: descartado, el wrapper fija esa salida | `review-df3d7e305c3bbba9` |
+| `1591738..9325d84` (aserciones de `1f4916b` y registros de L22–L23) | readability, reliability | aprobada | ninguno | `review-cfb190ef0e489cdd` |
 
 El commit `bc35e25` (el catálogo, 262 KB de datos) no lo revisó RDD porque no cabe solo en el presupuesto; lo
 cubren `check`, la comprobación de referencias y Codex. Los commits `dcdf62c` y `2a91a71` solo registran
