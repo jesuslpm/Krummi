@@ -94,9 +94,21 @@ Describe 'Invoke-CodexReview' {
     }
 
     It 'refuses a -Paths that names no path' {
-        $r = Invoke-Review 'approved' @('-Range', 'HEAD..HEAD', '-Paths', ' , ', '-Feature', 'feat', '-Repo', $script:Repo)
+        Set-Content (Join-Path $script:Repo 'a.txt') 'changed'
+        git -C $script:Repo -c user.name=t -c user.email=t@t commit -q -am change
+        $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', ' , ', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'error'
         $r.Result.message | Should Be '-Paths names no path.'
+        Get-FakeLog | Should Be ''
+    }
+
+    It 'refuses -Paths on a follow-up, whose scope is its chain' {
+        Set-Content (Join-Path $script:Repo "docs/reviews/feat/2026-10-01-code.md") 'report'
+        Set-Content (Join-Path $script:Repo "docs/reviews/feat/2026-10-01-code-resolutions.md") 'resolutions'
+        $env:FAKE_CODEX_MODE = 'approved'
+        $out = & pwsh -NoProfile -File $script:Wrapper -FollowUp docs/reviews/feat/2026-10-01-code.md -FixRange HEAD..HEAD `
+            -Paths docs -Repo $script:Repo -CodexPath $script:Fake 2>&1
+        ($out -join "`n") | Should Match 'Parameter set cannot be resolved'
         Get-FakeLog | Should Be ''
     }
 
