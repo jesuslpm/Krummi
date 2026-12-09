@@ -1,22 +1,26 @@
-# Condiciones de texto y JSON de las consultas: implementadas y verificadas, con la revisión cruzada de Codex pendiente
+# Condiciones de texto y JSON de las consultas: implementadas y verificadas, con la revisión cruzada de Codex resuelta
 
-Informe de cierre de `queries-text-json` (2026-12-08). Enfoque de ejecución: ODD.
-Origen: [queries-text-json.prd.md](../../docs/prd/krummi/queries/queries-text-json.prd.md) (17.3, v1.0).
+Informe de cierre de `queries-text-json` (2026-12-08, actualizado el 2026-12-09 tras la revisión cruzada de Codex).
+Enfoque de ejecución: ODD.
+Origen: [queries-text-json.prd.md](../../docs/prd/krummi/queries/queries-text-json.prd.md) (17.3, v1.1).
 Documento de ejecución: [queries-text-json.md](queries-text-json.md).
 
-En la rama `feat/queries-text-json`, desde `main` en `bf84602d`; último commit `397bba7b`. Sin fusionar y sin publicar
-(la rama no tiene rama remota). La revisión cruzada de Codex no terminó (L61, L63): OpenAI cortó las dos rondas por
-riesgo de ciberseguridad; queda pendiente de una decisión del usuario.
+En la rama `feat/queries-text-json`, desde `main` en `bf84602d`; último commit `792447a0`. Sin fusionar y sin publicar
+(la rama no tiene rama remota). La revisión cruzada de Codex terminó: el filtro de ciberseguridad de OpenAI rechazó dos
+veces el rango entero (L61, L63), la revisión en seis tramos pasó (L64) y sus 11 hallazgos quedaron verificados como
+resueltos por Codex (L64, L67, L68, L70).
 
 ## Resultado
 
 - **Especificación:** S1 a S16 entregados en las tareas T1 a T12 (tabla de tareas del documento de ejecución), con un
   test o una medición para cada criterio AC-TJ1 a AC-TJ17 (tabla siguiente). D1 (S14, TJ24) se construyó porque W37
-  costaba 8,3 veces su suelo en Windows, más del doble que lo exige (L46).
-- **Checks finales (L59), a `77cec79d`:** `cargo fmt --all --check` limpio, `cargo clippy --workspace --all-targets --
-  -D warnings` limpio, `cargo test --workspace` 1.849 pasan, 0 fallan, 38 ignorados, 109 suites. `397bba7b` llegó
-  después (las cotas de trabajo de dos tests de daño de D1 y el énfasis anidado de dos anotaciones); sobre él,
-  clippy sobre `krummi` limpio (L60) y `cargo test --workspace` 1.849 pasan, 0 fallan, 38 ignorados, 109 suites (L62).
+  costaba 8,3 veces su suelo en Windows, más del doble que lo exige (L46). Los hallazgos de Codex se corrigieron en
+  T13 (S6, S7), T14 (S8, S10, S14) y T15 (S1, S12), y en una segunda vuelta tras los seguimientos (L65, L67).
+- **Checks finales (L67), a `0e10bfba`:** `cargo fmt --all --check` limpio, `cargo clippy --workspace --all-targets --
+  -D warnings` limpio, `cargo test --workspace` 1.864 pasan, 0 fallan, 38 ignorados, 109 suites. Los commits
+  posteriores (`bda19cba` a `792447a0`) solo cambian documentación: los registros, los informes de Codex y sus
+  resoluciones, y la anotación de TJ23 en el PRD y su traducción. Antes: a `77cec79d` (L59) y a `397bba7b` (L62),
+  1.849 pasan; a `637a7d5a`, tras T13–T15, 1.860 pasan (L66); siempre 0 fallan, 38 ignorados, 109 suites.
 - **Aceptación (AC-TJ15, TJ20):** banco completo de Krummi y Voron en Windows y en Linux, antes y después de D1;
   comparación con SQLite en Linux; coste de escribir y tamaño guardado con `json_measure`; N11 en los dos sistemas.
   Razón de cada carga frente a su operación directa (umbral 0,80) y frente a su suelo de `string`:
@@ -32,7 +36,8 @@ riesgo de ciberseguridad; queda pendiente de una decisión del usuario.
   Todas llegan a 0,80 frente a su operación directa. Con D1, W37 pasa de 8,3 a 1,69 veces su suelo en Windows y queda
   en 0,93 veces en Linux. Los bancos completos de la tabla cumplieron 35 de 37 umbrales (el de L53, perturbado, 34);
   los dos que fallan, `consulta-lecturas` y `consulta-intervalos`, fallan igual en la base `bf84602d` (L45) y son
-  anteriores a esta ejecución.
+  anteriores a esta ejecución. Las mediciones son anteriores a T13–T15 y no se repitieron; T14 hace falible la
+  construcción de D1, y el verificador comprobó que guarda los mismos bytes que la anterior (L65).
 
   - **Coste de escribir y tamaño guardado (L53),** `json_measure` con 5 rondas, medianas en ns por documento, sin D1
     (`2e301fcf`) frente a con D1 (`e008abee`) en Windows: insertar JSON de 200 B 1.578 → 1.685, de 4 KB 21.546 →
@@ -50,15 +55,47 @@ riesgo de ciberseguridad; queda pendiente de una decisión del usuario.
     `3d4408eb` dio W18 1,035, W20 0,971 (2 de 10 rondas más lentas) y W33 1,002, así que el 0,974 de W33 no se repite.
     Windows (L58): una ronda de W1–W35 dejó 14 cargas a más del 3 %, en las dos direcciones; sus 10 rondas, entre 0,959
     (W6, 4 de 10 rondas más lentas) y 1,066 (W16). W20 y W6 ejecutan código que la rama no cambia: ruido, registrado.
-- **Revisiones y verificación:** 22 revisiones RDD aprobadas, una de ellas tras su corrección, y tres arranques
-  detenidos por `lens_context_budget_exceeded` que llevaron a partir los commits (tabla RDD). Tres verificadores
-  independientes, sin bloqueos: T2 (L10, formato 17 e índice multientrada), T7 (L35, estadísticas persistidas) y T10
-  (L50, D1, «S14 PASS»). **Codex: no hecha.** La ronda 1 sobre `bf84602d..77cec79d` terminó con estado `violation`:
-  Codex salió con código 1 y «This content was flagged for possible cybersecurity risk…» tras 33 órdenes, y no guardó
-  informe (`docs/reviews/queries-text-json/2026-12-08-code.md` no existe; L61). Según la habilidad `codex-review`, una
-  `violation` nunca es una aprobación: el bucle se detuvo. Un reintento a pedido del usuario sobre `bf84602d..7b47a274`,
-con el árbol sin tocar, terminó en `error` por el mismo aviso tras 38 órdenes y 10 min 36 s, sin informe ni cambios
-inesperados (L63).
+- **Revisiones y verificación:** 31 revisiones RDD aprobadas, una de ellas tras su corrección, y seis arranques
+  detenidos por `lens_context_budget_exceeded` que llevaron a partir los commits (tabla RDD). Cuatro verificadores
+  independientes, sin bloqueos: T2 (L10, formato 17 e índice multientrada), T7 (L35, estadísticas persistidas), T10
+  (L50, D1, «S14 PASS») y T14 (L65, `0ffaad5a`, los bytes de D1: PASS; un diferencial de la construcción antigua y la
+  nueva sobre 3.000 documentos aleatorios y casos de umbral, anchura y espacio de fila dio resultados idénticos; sus
+  dos sugerencias, en `3c9517e6`; tres avisos sobre código de la base, en *Pendiente*). El verificador no es RDD.
+- **Revisión cruzada de Codex: hecha.** La ronda 1 sobre `bf84602d..77cec79d` terminó con estado `violation`: Codex
+  salió con código 1 y «This content was flagged for possible cybersecurity risk…» tras 33 órdenes, sin informe (L61).
+  El reintento a pedido del usuario sobre `bf84602d..7b47a274`, con el árbol sin tocar, terminó en `error` por el mismo
+  aviso tras 38 órdenes, sin informe ni cambios inesperados (L63): el bloqueo venía del filtro de contenido de OpenAI,
+  no de escrituras concurrentes. A pedido del usuario, la revisión se partió en seis tramos por grupos de tareas, y
+  todos pasaron el filtro (L64): 11 hallazgos, 3 bloqueantes (`code-02#R1`, `code-02#R2`, `code-03#R1`) y 8 mayores;
+  `code-05` aprobó sin hallazgos. `code-02#R1` y `code-02#R3` ya estaban corregidos en la rama (`ddbcb2e3`,
+  `0c404601`), y `code#R2` en parte (`bf25f8cc`). El resto se corrigió en T13–T15 (`23accce6`, `0ffaad5a`,
+  `f706cf59`, `3c9517e6`, `42a50b91`, `637a7d5a`) y, tras los primeros seguimientos, en una segunda vuelta
+  (`6cecb9c2`, `aeefdccd`, `2598fb64`, y los hallazgos RDD de esta en `ddcd28bc` y `0e10bfba`). `code-04#R3` (una
+  cota tras la primera columna clave de un índice multientrada es `upper_bound` y TJ23 decía `estimated`) se resolvió
+  con la decisión de producto del usuario, «Anotar TJ23 (Recomendado)» (L69): TJ23 anotada en el PRD v1.1
+  (`f447e317`, `792447a0`), sin cambiar el código. Los seguimientos de Codex verificaron resueltos todos los hallazgos
+  en cuatro rondas de las diez (la revisión en tramos y tres de seguimiento: `-07` a `-11`, `-12` a `-14` y `-15`;
+  L67, L68, L70).
+  - Informes de los tramos: [code](../../docs/reviews/queries-text-json/2026-12-09-code.md),
+    [code-02](../../docs/reviews/queries-text-json/2026-12-09-code-02.md),
+    [code-03](../../docs/reviews/queries-text-json/2026-12-09-code-03.md),
+    [code-04](../../docs/reviews/queries-text-json/2026-12-09-code-04.md),
+    [code-05](../../docs/reviews/queries-text-json/2026-12-09-code-05.md),
+    [code-06](../../docs/reviews/queries-text-json/2026-12-09-code-06.md).
+  - Resoluciones: [code](../../docs/reviews/queries-text-json/2026-12-09-code-resolutions.md),
+    [code-02](../../docs/reviews/queries-text-json/2026-12-09-code-02-resolutions.md),
+    [code-03](../../docs/reviews/queries-text-json/2026-12-09-code-03-resolutions.md),
+    [code-04](../../docs/reviews/queries-text-json/2026-12-09-code-04-resolutions.md),
+    [code-06](../../docs/reviews/queries-text-json/2026-12-09-code-06-resolutions.md).
+  - Seguimientos: [code-07](../../docs/reviews/queries-text-json/2026-12-09-code-07.md),
+    [code-08](../../docs/reviews/queries-text-json/2026-12-09-code-08.md),
+    [code-09](../../docs/reviews/queries-text-json/2026-12-09-code-09.md),
+    [code-10](../../docs/reviews/queries-text-json/2026-12-09-code-10.md),
+    [code-11](../../docs/reviews/queries-text-json/2026-12-09-code-11.md),
+    [code-12](../../docs/reviews/queries-text-json/2026-12-09-code-12.md),
+    [code-13](../../docs/reviews/queries-text-json/2026-12-09-code-13.md),
+    [code-14](../../docs/reviews/queries-text-json/2026-12-09-code-14.md),
+    [code-15](../../docs/reviews/queries-text-json/2026-12-09-code-15.md).
 - **Hallazgos corregidos por el camino:**
   - `From<Json>` entraba en pánico con un texto JSON no válido: las constantes JSON pasan por `Constant::try_from`; el
     fuzz encontró además un pánico en `bind_plan::top_k_column` con una columna clave sin resolver (T3, L13).
@@ -84,11 +121,25 @@ inesperados (L63).
   - La construcción del índice de D1 ocupaba unas 28 veces el texto en un array de elementos pequeños (16 MiB llegaron
     a unos 455 MB, A1 del verificador y `R4-unbounded-index-build-before-size-check`): ahora se detiene en cuanto no cabe
     en lo que queda de fila (`6973c7c6`, L52).
+  - Codex `code-02#R2` (bloqueante): `top_k` sustituía un escalar ya proyectado por su documento JSON de origen
+    (`23accce6`); en el seguimiento `code-08`, dos alias de una misma extracción se fundían en uno (`aeefdccd`).
+  - Codex `code-03#R1` (bloqueante): explicar un filtro de texto sobre una extracción proyectada entraba en pánico; ahora
+    se estima `upper_bound` con las filas de su entrada (`23accce6`).
+  - Codex `code-03#R2`: un prefijo largo sobre una columna sin índice se estimaba vacío; las cotas estadísticas de
+    prefijo ya no aplican el límite físico de clave a una columna que no está en una clave (`23accce6`), ni, tras el
+    seguimiento `code-09`, a una columna de la clave de un índice multientrada (`2598fb64`).
+  - Codex `code#R1`: el espacio de trabajo de `like` no pasaba por el presupuesto de memoria de la ejecución y
+    sobrevivía al cursor; ahora un patrón se descompone una vez por ejecución, se carga al presupuesto y se suelta con el
+    cursor (`f706cf59`); el `push` de la lista de patrones que quedaba (seguimiento `code-07`), en `6cecb9c2`, y su
+    contabilidad, tras RDD, en `ddcd28bc` y `0e10bfba`.
+  - Codex `code#R2` (resto), `code-04#R1`, `code-04#R2` y `code-06#R1`: listas de diferencia multientrada, fallos del
+    muestreo a través de `tx.fail`, copias de prefijos en `EntryGathers::finish` y la construcción de D1 en las
+    escrituras, con reservas falibles que hacen fallar la escritura sin memoria (`0ffaad5a`, `3c9517e6`).
 
 ## Cobertura de los criterios de aceptación
 
-Los tests están en `crates/krummi-query/tests/` salvo donde se indica. Resultado: la suite completa a `77cec79d`
-(1.849 pasan, 0 fallan; L59).
+Los tests están en `crates/krummi-query/tests/` salvo donde se indica. Resultado: la suite completa a `0e10bfba`, el
+último commit con código (1.864 pasan, 0 fallan; L67).
 
 | Criterio | Test o comprobación | Resultado |
 |---|---|---|
@@ -113,7 +164,7 @@ Los tests están en `crates/krummi-query/tests/` salvo donde se indica. Resultad
 
 ## Revisiones RDD
 
-Hallazgos con su resolución completa en el registro del documento de ejecución (L8 a L60).
+Hallazgos con su resolución completa en el registro del documento de ejecución (L8 a L71).
 
 | Commits | Lentes | Resultado | Hallazgos y resolución | Linaje |
 |---|---|---|---|---|
@@ -142,41 +193,70 @@ Hallazgos con su resolución completa en el registro del documento de ejecución
 | `6973c7c6..e008abee` | fiabilidad, legibilidad | aprobada | WARNINGs `R2-001`, `R2-002`, `R3-damaged-index-time-bound-removed`, `R3-damaged-rows-time-bound-removed` (revierten `R3-001`): cotas holgadas en `3d4408eb`; SUGGESTION `R2-003`: corregido | `review-9965f0734b7d730e` |
 | `e008abee..77cec79d` (último tramo: `3d4408eb` y anotaciones) | fiabilidad, legibilidad | aprobada | WARNINGs `R2-bound-comment-mismatch`, `R3-damaged-nav-bound-mismatch`, `R2-unexplained-old-bound`, `R3-damaged-rows-loose-bound` y SUGGESTION `R2-nested-emphasis`: corregidos en `397bba7b` (cotas de 5 s y 60 s con su razón) | `review-fb1820ed31d51dbf` |
 | `77cec79d..397bba7b` (los arreglos de la revisión anterior) | fiabilidad, legibilidad | aprobada | SUGGESTION `R3-001` (las cotas de tiempo pueden fallar bajo instrumentación pesada, como cobertura o emulación; un contador de trabajo sería determinista): aceptada como límite conocido (L62) | `review-ca71b2d48171451c` |
+| El rango entero tras `397bba7b` y el de T13 con los documentos anteriores (L66) | — | detenidas: `lens_context_budget_exceeded` | sin autoridad; se partió por commits, cada tramo revisado con HEAD separada en su último commit | — |
+| `397bba7b..db696d84` (el primer informe de cierre, 1.178 líneas de documentación) | — | detenida: `lens_context_budget_exceeded` | sin autoridad; no se puede revisar solo, y este informe reescribe su contenido | — |
+| `db696d84..37c137b8` (archivo, informes de Codex, reapertura y plan de T13–T15) | legibilidad | aprobada | WARNING `R2-001` (el estado de este informe estaba desactualizado): resuelto con esta actualización; SUGGESTION `R2-002` (las líneas de continuación de un punto, 59–61 del informe anterior, sin sangría): corregido en esta actualización | `review-1e9aa087a56df158` |
+| `37c137b8..23accce6` (T13) | fiabilidad, riesgo | aprobada | WARNING inferencial `R3-topk-multientry-fallback`: descartado con evidencia (`with_extractions`, `tree.rs:307`, da a cada extracción su propia posición, y `top_k_column`, `bind_plan.rs:447-454`, devuelve `col` para una extracción sin columna de origen); SUGGESTION `R3-write-prefix-uncovered`: aceptada (la estimación de una transacción de escritura comparte `check_prefix`) | `review-8952565b0100ba51` |
+| `23accce6..0ffaad5a` (T14) | riesgo, resiliencia, fiabilidad | aprobada | SUGGESTION `R3-exact-request-size-coupling`: se mantiene (los tamaños exactos prueban que se llega a cada reserva nueva; un cambio de la política de crecimiento los actualiza) | `review-0b978f10beaf8c30` |
+| `0ffaad5a..f706cf59` (T15) | resiliencia, fiabilidad | aprobada | WARNINGs inferenciales `R4-cursor-retry-after-pattern-budget-error` y `R3-retry-after-pattern-budget-error`: descartados con evidencia (un cursor fallido pasa a `Stage::Failed`, `cursor.rs:377-380`, y `next()` da `Misuse`, `cursor.rs:355-360`, sin llegar al `like`), fijados en `like_with_memory` (`text_ops.rs`); SUGGESTION `R3-expect-invariant-coupling`: aceptada | `review-ed50bb886d246060` |
+| `f706cf59..42a50b91` (`3c9517e6`, resoluciones, `42a50b91`) | fiabilidad, legibilidad | aprobada | SUGGESTIONs `R2-001` y `R3-misuse-assertion-scope`: `expect_err` con el mensaje del contrato (`637a7d5a`); SUGGESTION `R2-002`: las resoluciones de `code-06` y `code` listan los tests añadidos | `review-4479a5cc50e9340d` |
+| `42a50b91..2598fb64` (correcciones de la segunda vuelta de Codex y documentación) | fiabilidad, riesgo | aprobada | WARNING `R3-pattern-registry-capacity-accounting` y SUGGESTION `R3-topk-alias-test-ordering-unasserted`: corregidos en `ddcd28bc` (el registro se carga por la capacidad en que crece; el test comprueba las filas) | `review-22c7b9d4e35b1ae2` |
+| `2598fb64..ddcd28bc` | fiabilidad, resiliencia | aprobada | WARNINGs `R4-reserve-order-uncharged-capacity`, `R3-held-after-alloc` y `R3-no-accounting-test`: corregidos en `0e10bfba` (`Patterns::room` guarda el espacio antes de reservarlo, con un test unitario); SUGGESTION `R3-initial-capacity`: la lista empieza vacía y cada crecimiento se carga | `review-731ee21f15c290d3` |
+| `ddcd28bc..0e10bfba` | fiabilidad, resiliencia | aprobada | WARNING inferencial `R3-charge-assumes-exact-growth`: descartado con evidencia (el test unitario comprueba en cada paso que la capacidad es el espacio cargado); SUGGESTION `R3-reserve-fail-leaves-charge`: descartado (`Held` devuelve sus bytes al soltarse con la ejecución fallida); SUGGESTION `R3-add-path-untested`: cubierto por `ac_cs6_an_empty_like_pattern_still_fails_a_zero_memory_budget` | `review-7ac1546d902c1a78` |
+| `0e10bfba..fbf463ce` (registros de Codex y anotación de TJ23) | legibilidad | aprobada | SUGGESTION `R2-tj23-pronoun-split`: corregido en `792447a0` («sin los valores») | `review-747acd8a1694f93f` |
 
-Cada commit de `bf84602d..397bba7b` entró en alguna de las revisiones aprobadas; `397bba7b` se revisó al final (L62). Varios tramos
-evaluados `medium`, `under_budget`, se revisaron igualmente (L13, L18, L20). La revisión del último tramo se lanzó dos
-veces por error; la segunda se rechazó mientras la primera tenía las capturas (L60).
+Cada commit de `bf84602d..792447a0` entró en alguna de las revisiones aprobadas salvo dos: `db696d84`, el primer
+informe de cierre, que no cabe solo en el presupuesto de los revisores y cuyo contenido reescribe este informe, y
+`792447a0`, la corrección de la última sugerencia, posterior a esa revisión (L71; solo cambia el PRD y su traducción).
+Varios tramos evaluados `medium`, `under_budget`, se revisaron igualmente (L13, L18, L20). La revisión del último
+tramo del 2026-12-08 se lanzó dos veces por error; la segunda se rechazó mientras la primera tenía las capturas (L60).
+La revisión de `ddcd28bc..0e10bfba` figura en L67 y otra vez en L71, con el mismo linaje: es una sola.
 
 ## Tiempo
 
 - Estimación: 18 h a 30 h. Arranque confirmado: 2026-12-08 06:29:12 UTC (documento de ejecución; el registro de fases
-  empieza a las 06:29:18). Fin del registro de fases: 2026-12-08 21:57:27 UTC.
-- **Activo desde el arranque: 15 h 28 min**, por debajo del mínimo de la estimación (2 h 32 min menos que 18 h). Las
-  fases que más tiempo llevaron: código y tests, 8 h 01 min (52 %); revisión RDD, 3 h 06 min (20 %); correcciones de
-  hallazgos, 1 h 54 min (12 %); documentación, 1 h 13 min (8 %). Las mediciones (5 h 24 min en segundo plano) se
-  solaparon con el trabajo.
-- Esperas por el usuario: ninguna. El usuario pidió no hacer más preguntas al arrancar (L3).
+  empieza a las 06:29:18). Fin del registro de fases: 2026-12-09 17:47:34 UTC.
+- **Activo desde el arranque: 18 h 29 min**, dentro de la estimación (29 min por encima de su mínimo de 18 h). Las
+  fases que más tiempo llevaron: código y tests, 8 h 01 min (43 %); correcciones de hallazgos, 4 h 51 min (26 %);
+  revisión RDD, 3 h 06 min (17 %); documentación, 1 h 18 min (7 %). Las mediciones (5 h 24 min) y los checks del
+  2026-12-09 (1 h 28 min) corrieron en segundo plano y se solaparon con el trabajo.
+- Esperas por el usuario: 2 h 38 min, de 15:03:23 a 17:42:15 UTC del 2026-12-09, la pregunta de producto de TJ23
+  (L69). Al arrancar, el usuario pidió no hacer más preguntas (L3); las decisiones de L63, L64 y L69 llegaron después
+  del primer cierre. Pausa entre sesiones: 14 h 09 min, de 2026-12-08 21:57:27 a 2026-12-09 12:06:58 UTC.
+- Ejecuciones de Codex fuera del registro de fases: las del 2026-12-09 de 07:17:35 a 07:28:11 (reintento, L63), de
+  08:56:18 a 12:06:20 (los seis tramos, L64), de 13:31:51 a 13:56:06 (L67), de 14:51:49 a 15:02:57 (L68) y de
+  17:42:58 a 17:46:21 UTC (L70) no se marcaron, porque escribir el registro mientras Codex corre dispararía su guarda
+  de cambios inesperados; sus horas vienen de `date`. El hueco de 2026-12-08 21:57 a 2026-12-09 12:06 que el
+  generador da como pausa contiene las dos primeras y las esperas por las respuestas del usuario (L63, L64); las tres
+  últimas caen dentro del tiempo activo, en la fase marcada entonces: correcciones de hallazgos las dos primeras y
+  documentación la última. La ronda 1 del 2026-12-08 sí está en el registro, como la tarea en segundo plano `codex-R1`.
 - Salvedad: el registro de fases se llevó a través de una compactación del contexto de la sesión, así que las marcas
   son las que se registraron. El tiempo de código de T5 está bajo la marca `implement T4`, porque no se marcó su
-  lanzamiento (L24); solo el verificador de T10 tiene marca propia de verificación independiente.
+  lanzamiento (L24); solo el verificador de T10 tiene marca propia de verificación independiente. El trabajo del
+  2026-12-09 hasta la pregunta de TJ23 (T13–T15 y su verificador, las revisiones RDD y la segunda vuelta) está bajo
+  correcciones de hallazgos, con las etiquetas `codex-R1`, `T13-T15` y `codex-R2`: ese día no hay marca de revisión
+  RDD, y la fila de revisión RDD conserva los 12 tramos del 2026-12-08.
 
 ### Tiempo por fase
 
 | Fase | Duración | % del activo | Tramos |
 |---|---|---|---|
 | Exploración y mapa | 4 min 20 s | 0 % | 1 |
-| Código y tests | 8 h 01 min | 52 % | 9 |
+| Código y tests | 8 h 01 min | 43 % | 9 |
 | Checks (fmt, clippy, suite de tests) | 22 min 53 s | 2 % | 1 |
-| Verificación independiente | 44 min 06 s | 5 % | 1 |
-| Revisión RDD | 3 h 06 min | 20 % | 12 |
-| Correcciones de hallazgos | 1 h 54 min | 12 % | 4 |
-| Documentación | 1 h 13 min | 8 % | 2 |
-| Cierre (informe y merge) | 0 min 05 s | 0 % | 1 |
-| **Total activo** | **15 h 28 min** | **100 %** | **31** |
+| Verificación independiente | 44 min 06 s | 4 % | 1 |
+| Revisión RDD | 3 h 06 min | 17 % | 12 |
+| Correcciones de hallazgos | 4 h 51 min | 26 % | 7 |
+| Documentación | 1 h 18 min | 7 % | 3 |
+| Cierre (informe y merge) | 0 min 17 s | 0 % | 2 |
+| **Total activo** | **18 h 29 min** | **100 %** | **36** |
 
-- Inicio: 2026-12-08 06:29:18 +00:00. Fin: 2026-12-08 21:57:27 +00:00.
-- Arranque confirmado: 06:29:18. Activo desde el arranque: **15 h 28 min** (compárese con la estimación); antes del arranque: 0 min 00 s.
-- Esperas por el usuario: ninguna.
+- Inicio: 2026-12-08 06:29:18 +00:00. Fin: 2026-12-09 17:47:34 +00:00.
+- Arranque confirmado: 06:29:18. Activo desde el arranque: **18 h 29 min** (compárese con la estimación); antes del arranque: 0 min 00 s.
+- Esperas por el usuario (fuera del activo): 2 h 38 min.
+  - 15:03:23–17:42:15 (2 h 38 min): TJ23 product question
+- Pausas entre sesiones (fuera del activo): 14 h 09 min.
+  - 2026-12-08 21:57:27 +00:00 – 2026-12-09 12:06:58 +00:00 (14 h 09 min)
 
 En segundo plano (se solapa con las fases de arriba; no suma al activo):
 
@@ -197,6 +277,13 @@ En segundo plano (se solapa con las fases de arriba; no suma al activo):
 | Aceptación | N11 Linux follow-up | 20:25:28 | 20:46:21 | 20 min 53 s |
 | Aceptación | N11 Windows follow-up | 20:40:12 | 21:34:12 | 54 min 00 s |
 | Revisión RDD | codex-R1 | 21:51:50 | 21:56:54 | 5 min 04 s |
+| Checks (fmt, clippy, suite de tests) | T13-T15 full checks | 12:33:36 | 12:35:43 | 2 min 07 s |
+| Checks (fmt, clippy, suite de tests) | T13-T15 full suite | 12:50:31 | 13:07:12 | 16 min 41 s |
+| Checks (fmt, clippy, suite de tests) | pre-follow-up checks | 13:13:22 | 13:31:30 | 18 min 08 s |
+| Checks (fmt, clippy, suite de tests) | codex-R2 full checks | 13:59:53 | 14:18:46 | 18 min 53 s |
+| Checks (fmt, clippy, suite de tests) | codex-R2 checks at ddcd28bc | 14:18:55 | 14:37:02 | 18 min 07 s |
+| Checks (fmt, clippy, suite de tests) | codex-R2 checks at 0e10bfba | 14:37:09 | 14:51:16 | 14 min 07 s |
+| **Checks (fmt, clippy, suite de tests) (total)** | | | | **1 h 28 min** |
 | **Aceptación (total)** | | | | **5 h 24 min** |
 | **Revisión RDD (total)** | | | | **5 min 04 s** |
 
@@ -244,32 +331,58 @@ Tiempo por commit (cada fila va desde el commit anterior; las esperas no cuentan
 | `3d4408eb` | test(json): keep loose work bounds in the D1 damage tests, and document json_measure's stored sizes | RDD T10b, RDD last slice | 48 min 35 s | Revisión RDD 48 min 35 s |
 | `77cec79d` | docs: annotate the earlier PRDs and design documents with the changes of the text and JSON conditions (17.3) | RDD last slice, T12 annotations | 19 min 00 s | Revisión RDD 15 min 20 s, Documentación 3 min 40 s |
 | `397bba7b` | test(json): state the D1 damage tests' work bounds from their measured times, and fix nested emphasis in two annotations | T12 annotations, final checks | 1 h 09 min | Checks (fmt, clippy, suite de tests) 19 min 49 s, Documentación 50 min 10 s |
-| — | después del último commit | final checks, closing report | 3 min 09 s | Checks (fmt, clippy, suite de tests) 3 min 04 s, Cierre (informe y merge) 0 min 05 s |
-| **Total** | | | **15 h 28 min** | |
+| `db696d84` | docs: add the queries-text-json closing report | final checks, closing report | 3 min 09 s | Checks (fmt, clippy, suite de tests) 3 min 04 s, Cierre (informe y merge) 0 min 05 s |
+| `7b47a274` | docs: archive the queries-text-json execution |  | 0 min 00 s |  |
+| `b5f9a9ef` | docs: record the retried Codex cross review of queries-text-json |  | 0 min 00 s |  |
+| `6a50eb79` | docs: add the Codex code review reports of queries-text-json |  | 0 min 00 s |  |
+| `0adbbd0d` | docs: reopen the queries-text-json execution for the Codex findings | codex-R1 | 0 min 04 s | Correcciones de hallazgos 0 min 04 s |
+| `37c137b8` | docs(odd): plan the fixes of the Codex findings of queries-text-json | codex-R1 | 1 min 13 s | Correcciones de hallazgos 1 min 13 s |
+| `23accce6` | fix(query): keep projected extractions in top_k, estimate text filters over them as upper bounds, and drop the key limit from statistical prefixes | codex-R1, T13-T15 | 16 min 52 s | Correcciones de hallazgos 16 min 52 s |
+| `0ffaad5a` | fix(table): reserve multi-entry difference lists, entry statistics and D1 navigation indexes fallibly, failing the write on out-of-memory | T13-T15 | 7 min 56 s | Correcciones de hallazgos 7 min 56 s |
+| `f706cf59` | fix(query): tokenize a like pattern once per execution and charge it to the execution's memory budget | T13-T15 | 0 min 26 s | Correcciones de hallazgos 0 min 26 s |
+| `3c9517e6` | test(table): compare the fallible and infallible D1 builds, and update again after the difference sweep | T13-T15 | 16 min 40 s | Correcciones de hallazgos 16 min 40 s |
+| `4294daa3` | docs: record the resolutions of the Codex code review of queries-text-json | T13-T15 | 0 min 15 s | Correcciones de hallazgos 0 min 15 s |
+| `42a50b91` | test(query): a cursor whose like pattern passed the memory budget keeps failing as misused | T13-T15 | 21 min 56 s | Correcciones de hallazgos 21 min 56 s |
+| `637a7d5a` | test(query): state the misuse contract of a failed like cursor in its expectation | T13-T15 | 1 min 02 s | Correcciones de hallazgos 1 min 02 s |
+| `fd4c8c57` | docs: record the RDD reviews and the checks of the Codex fixes of queries-text-json | T13-T15 | 18 min 24 s | Correcciones de hallazgos 18 min 24 s |
+| `91a36c45` | docs: add the Codex follow-up reports of queries-text-json | T13-T15 | 24 min 30 s | Correcciones de hallazgos 24 min 30 s |
+| `6cecb9c2` | fix(query): charge and reserve the place of each like pattern in its execution's patterns | T13-T15, codex-R2 | 3 min 27 s | Correcciones de hallazgos 3 min 27 s |
+| `aeefdccd` | fix(query): lay out a top_k's rows from the input columns binding chooses, keeping two projected columns of one extraction | codex-R2 | 0 min 01 s | Correcciones de hallazgos 0 min 01 s |
+| `2598fb64` | fix(table): keep the large values in long prefixes of a column in a multi-entry index key |  | 0 min 00 s |  |
+| `ddcd28bc` | fix(query): charge the like patterns' list by the room it grows by, and pin the rows of the two-alias top_k test | codex-R2 | 3 min 33 s | Correcciones de hallazgos 3 min 33 s |
+| `0e10bfba` | fix(query): keep the room the like patterns' list grows by before reserving it, with a unit test | codex-R2 | 19 min 28 s | Correcciones de hallazgos 19 min 28 s |
+| `bda19cba` | docs: record the second Codex round of queries-text-json | codex-R2 | 28 min 59 s | Correcciones de hallazgos 28 min 59 s |
+| `35522e9a` | docs: record the third Codex round of queries-text-json | codex-R2 | 11 min 30 s | Correcciones de hallazgos 11 min 30 s |
+| `f447e317` | docs(prd): annotate TJ23 with the upper bound of a later key column of a multi-entry index (17.3 v1.1) | codex-R2, TJ23 annotation | 0 min 47 s | Correcciones de hallazgos 0 min 09 s, Documentación 0 min 38 s |
+| `fbf463ce` | docs: record the Codex verification of the TJ23 decision | TJ23 annotation | 3 min 40 s | Documentación 3 min 40 s |
+| `792447a0` | docs(prd): say which values TJ23's fallback lacks | TJ23 annotation | 0 min 49 s | Documentación 0 min 49 s |
+| — | después del último commit | closing report | 0 min 12 s | Cierre (informe y merge) 0 min 12 s |
+| **Total** | | | **18 h 29 min** | |
 
-El código y sus tests, delegados a un writer por tarea, llevan la mitad del tiempo activo; la revisión RDD y las
-correcciones de sus hallazgos, casi un tercio, con 22 revisiones y tres arranques que hubo que partir por el
-presupuesto de contexto de los revisores. La aceptación no figura en primer plano: las mediciones de Windows y Linux
-corrieron en segundo plano (5 h 24 min) mientras seguían el código y las revisiones.
+El código y sus tests, delegados a un writer por tarea, llevan el 43 % del tiempo activo; las correcciones de
+hallazgos, que el 2026-12-09 incluyen T13–T15, sus revisiones RDD y la segunda vuelta de Codex, el 26 %, y la revisión
+RDD del 2026-12-08, con 22 revisiones y tres arranques que hubo que partir por el presupuesto de contexto de los
+revisores, el 17 %. La aceptación no figura en primer plano: las mediciones de Windows y Linux corrieron en segundo
+plano (5 h 24 min) mientras seguían el código y las revisiones.
 
-## Informe de cambios (`bf84602d..397bba7b`)
+## Informe de cambios (`bf84602d..792447a0`)
 
 | Área | + | − | Código + | Comentarios + | Archivos |
 |---|---|---|---|---|---|
-| `crates/krummi-query` | 9.254 | 432 | 8.131 | 761 | 27 |
-| `crates/krummi` | 8.761 | 776 | 7.372 | 1.038 | 67 |
+| `crates/krummi` | 9.536 | 795 | 8.025 | 1.128 | 67 |
+| `crates/krummi-query` | 9.572 | 432 | 8.415 | 784 | 27 |
+| `docs` | 2.056 | 43 | — | — | 50 |
 | `crates/krummi-bench` | 1.298 | 153 | 1.033 | 191 | 15 |
-| `docs` | 692 | 37 | — | — | 28 |
+| `odd` | 1.341 | 0 | — | — | 3 |
 | `crates/krummi-pager` | 81 | 13 | 52 | 29 | 5 |
-| `odd` | 91 | 0 | — | — | 2 |
 | `crates/krummi-tx` | 4 | 4 | 2 | 2 | 2 |
 | `README.md` | 3 | 1 | — | — | 1 |
-| **Total** | **20.184** | **1.416** | **16.590** | **2.021** | **147** |
+| **Total** | **23.891** | **1.441** | **17.527** | **2.134** | **170** |
 
 Código + y Comentarios + desglosan las líneas añadidas en archivos de código (Rust, Python, PowerShell, JavaScript/TypeScript, TOML, YAML y shell); las líneas en blanco no cuentan en ninguna de las dos.
 
-La tabla cuenta los commits hasta `397bba7b`: las entradas L59 a L61 del documento de ejecución, su registro de fases y
-este informe, aún sin confirmar, no están. Sin previsión de líneas: el documento de ejecución no la registró.
+La tabla cuenta los commits hasta `792447a0`: las entradas del documento de ejecución y del registro de fases aún sin
+confirmar y esta actualización del informe no están. Sin previsión de líneas: el documento de ejecución no la registró.
 
 ## Resumen
 
@@ -339,15 +452,36 @@ ejecución.
   construcción se detiene sin índice cuando no cabe en lo que queda de fila.
 - **L55 y L60:** los tests de daño de D1 tienen cotas de trabajo holgadas con su razón (5 s, 35 veces la navegación
   dañada más lenta medida; 60 s frente a una ejecución de unos 0,2 s).
+- **L64:** la revisión de Codex se partió en seis tramos por grupos de tareas (`bf84602d..18811961`,
+  `18811961..e1dc4e20`, `e1dc4e20..db231cb9`, `db231cb9..17d8fefc`, `17d8fefc..2e301fcf` y `2e301fcf..b5f9a9ef`),
+  ejecutados uno tras otro con el árbol sin tocar.
+- **L66:** el rango de corrección de los seguimientos de Codex es `b5f9a9ef..HEAD`, no la cabeza de cada tramo: cada
+  commit anterior lo revisó uno de los seis tramos, y la rama entera la rechazó el filtro de OpenAI.
+- **L65 y L67 (T13):** las cotas estadísticas de prefijo conservan el límite físico de clave para una columna que está
+  en una clave de un índice ordinario o en la clave primaria (sus valores caben en una clave, IX10, así que 0 es
+  exacto); tras `code-09#R2`, excluyen también las claves de los índices multientrada, que no tienen entrada para cada
+  fila (`2598fb64`).
+- **L65 (T14, T15):** las reservas falibles de D1 cubren, más allá del informe de Codex, las inserciones y
+  actualizaciones de filas (`rows.rs`, superficie ampliada por el padre); con `memory_bytes = 0`, todo `like` falla
+  ahora en su primera lectura (CU16).
+- **L66:** las revisiones RDD de los commits posteriores a `397bba7b` se partieron por commits, cada tramo revisado
+  con HEAD separada en su último commit y vuelta a la rama después.
+- **L69:** la sección de tiempo de elaboración del PRD se deja como estaba: `prd_time.py` mide la sesión entera, que
+  ahora incluye la implementación, así que su nueva ejecución se revirtió.
 
 ## Pendiente (no bloqueante)
 
-- **Revisión cruzada de Codex (L61), pendiente de una decisión del usuario.** La ronda 1 terminó en `violation` sin
-  informe; CLAUDE.md la pide al final de cada ejecución. Durante esa ronda se escribieron `397bba7b` y las entradas del
-  registro, que Codex informó como cambios inesperados. El reintento con el árbol sin tocar (L63) terminó en `error`
-  por el mismo aviso de ciberseguridad de OpenAI: el bloqueo está en el contenido revisado, no en la concurrencia.
-- **Cotas de tiempo de los tests de daño de D1** (`R3-001` de L62): 5 s por navegación y 60 s por corrida, con su
-  razón medida; bajo instrumentación pesada podrían fallar, y un contador de trabajo determinista sería la alternativa.
+- **Cotas de tiempo de los tests de daño de D1** (`R3-001` de L62), límite conocido: 5 s por navegación y 60 s por
+  corrida, con su razón medida; bajo instrumentación pesada podrían fallar, y un contador de trabajo determinista sería
+  la alternativa.
+- **Avisos del verificador de T14 sobre código de la base (L65):** `add_element` de `stats.rs`, los valores por
+  defecto JSON de más de 256 bytes de `schema.rs` y el búfer de fila; quedan fuera de los hallazgos de Codex que
+  corrige T14.
+- **Commits sin revisión RDD propia:** `db696d84`, el primer informe de cierre (1.178 líneas de documentación), no
+  cabe solo en el presupuesto de los revisores (`lens_context_budget_exceeded`, L66) y su contenido lo reescribe este
+  informe; `792447a0`, la corrección de `R2-tj23-pronoun-split`, es posterior a la última revisión (L71).
+- **Sugerencias RDD aceptadas de T13–T15 (L66):** `R3-write-prefix-uncovered`, `R3-expect-invariant-coupling` y
+  `R3-exact-request-size-coupling`.
 - **L22, `R1-001`:** el coste de los cuantificadores anidados (unas N^k evaluaciones por fila) no tiene presupuesto por
   elemento; el PRD no lo fija, y el coste de una fila sigue acotado por `nodes`, `depth` y el tamaño guardado (JS2).
 - **L34:** una serie de valores dañada que encuentra el muestreo lo hace fallar, y con él un `analyze` o una estimación
@@ -384,16 +518,17 @@ ejecución.
 **Riesgo:** ítem 1 (formato persistido): versión de formato `17`, índices multientrada en el catálogo, entradas
 `Prefix` de estadísticas con su sufijo y la forma guardada `0x11` de D1, verificados por los verificadores
 independientes de T2, T7 y T10 (L10, L35, L50); el formato `17` es nuevo en esta rama y un almacén `16` no se abre.
-Ítem 3 (contratos): versiones nuevas de los documentos, `Error::InvalidSize` con `element`, el campo público
-`Plan.multi_entry`, un `null` JSON en una lista `json` que ahora falla y esquemas de explicación y almacén más
-estrictos, todo pedido por el PRD o registrado (L9, L29, L38). Ítem 6 en L27: solo los tests nuevos comprueban las
-estimaciones de la explicación.
+T14 cambia la construcción de D1 en las escrituras a reservas falibles; el verificador de T14 comprobó que guarda los
+mismos bytes (L65). Ítem 3 (contratos): versiones nuevas de los documentos, `Error::InvalidSize` con `element`, el
+campo público `Plan.multi_entry`, un `null` JSON en una lista `json` que ahora falla y esquemas de explicación y
+almacén más estrictos, todo pedido por el PRD o registrado (L9, L29, L38); con `memory_bytes = 0`, un `like` falla en
+su primera lectura (L65). Ítem 6 en L27: solo los tests nuevos comprueban las estimaciones de la explicación.
 
 ## Siguientes pasos para el usuario
 
-- Decidir cómo seguir con la revisión cruzada de Codex, que OpenAI corta por riesgo de ciberseguridad (L63).
 - La revisión independiente antes de fusionar.
-- Fusionar en `main` y publicar son decisiones del usuario; este informe no las autoriza.
+- Fusionar en `main` solo cuando el usuario lo pida; nada se ha publicado (la rama no tiene rama remota). Este
+  informe no autoriza ninguna de las dos cosas.
 
 ## Limpieza manual
 

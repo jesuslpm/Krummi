@@ -855,3 +855,7 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
 - **L70 (2026-12-09):** Codex follow-up of `code-04` (17:42:58–17:46:21 UTC), fix range `35522e9a..f447e317`:
   `code-15` approved, `code-04#R3` verified resolved. Every finding of the six slice reports is verified resolved;
   four rounds used of ten.
+- **L71 (2026-12-09):** RDD of the last commits:
+  - RDD ddcd28bc..0e10bfba reliability,resilience approved review-7ac1546d902c1a78; R3-charge-assumes-exact-growth WARNING inferential: dismissed with evidence, the_patterns_list_keeps_the_room_it_grows_by_before_reserving_it asserts the capacity equals the charged room at every step, so another growth policy fails it; R3-reserve-fail-leaves-charge SUGGESTION: dismissed, Held gives its bytes back when dropped with the failed execution; R3-add-path-untested SUGGESTION: covered end to end by ac_cs6_an_empty_like_pattern_still_fails_a_zero_memory_budget.
+  - RDD 0e10bfba..fbf463ce (docs) readability approved review-747acd8a1694f93f; R2-tj23-pronoun-split SUGGESTION: fixed, «sin los valores» / «without the values».
+  The pronoun fix is `docs(prd): say which values TJ23's fallback lacks`. Verification ends here; closing next.
