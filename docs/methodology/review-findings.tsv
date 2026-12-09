@@ -147,7 +147,7 @@ transfer-background-thread	rdd	odd/done/journal/transfer-background-thread.md#re
 transfer-background-thread	rdd	odd/done/journal/transfer-background-thread.md#review-f25c21c7fef249d3#3	2026-10-23	suggestion	tests	timing-dependent-test	accepted	The 1.5 s test relies on wall-clock time.
 transfer-background-thread	rdd	odd/done/journal/transfer-background-thread.md#review-335f8ae885f136d8#1	2026-10-23	suggestion	tests	timing-dependent-test	accepted	The 2 to 40 pass bounds of the paced-retry test depend on the scheduler.
 transfer-background-thread	rdd	odd/done/journal/transfer-background-thread.md#review-335f8ae885f136d8#2	2026-10-23	suggestion	correctness	misc-correctness	dismissed	A refused-store branch might keep retrying; next_work tests failed before retry_at.
-transfer-pacing	rdd	odd/done/journal/transfer-pacing.md#review-466d1175ad27d417#1	2026-10-23	suggestion	performance	repeated-work-per-row	accepted	A commit during a slow first pass may start one extra pass.
+transfer-pacing	rdd	odd/done/journal/transfer-pacing.md#review-466d1175ad27d417#1	2026-10-23	suggestion	performance	stale-cache-not-invalidated	accepted	A commit during a slow first pass may start one extra pass.
 transfer-pacing	rdd	odd/done/journal/transfer-pacing.md#review-466d1175ad27d417#2	2026-10-23	suggestion	tests	weak-test-assertion	fixed	The growth test had no positive half.
 transfer-pacing	rdd	odd/done/journal/transfer-pacing.md#review-466d1175ad27d417#3	2026-10-23	suggestion	correctness	misc-correctness	accepted	A shortened pacing interval does not pull in a pending deadline (test hook only).
 transfer-pacing	rdd	odd/done/journal/transfer-pacing.md#review-74f106f7a3a80f30#1	2026-10-23	warning	tests	weak-test-assertion	pending	The positive half of the growth test could pass without the growth rule if a deadline fell in its window.
@@ -191,7 +191,7 @@ integrity-once	rdd	odd/done/pager/integrity-once.md#review-dcfd54d316821ac3#1	20
 integrity-once	rdd	odd/done/pager/integrity-once.md#review-dcfd54d316821ac3#2	2026-11-06	suggestion	correctness	boundary-value-mishandled	fixed	A length beyond the mark's 16 bits left a mark.
 integrity-once	rdd	odd/done/pager/integrity-once.md#review-dcfd54d316821ac3#3	2026-11-06	suggestion	correctness	empty-input-mishandled	fixed	An empty slot could be taken as a mark of length 0.
 margin	rdd	odd/done/pager/margin.md#review-84f63d463f2430fb#1	2026-11-09	warning	correctness	boundary-value-mishandled	fixed	With a maximum size a shared chunk could fail as full where a run's exact chunk fit.
-margin	rdd	odd/done/pager/margin.md#review-84f63d463f2430fb#2	2026-11-09	warning	concurrency	unsynchronized-shared-state	fixed	flush_all lowered the filter count for pages that had no versions.
+margin	rdd	odd/done/pager/margin.md#review-84f63d463f2430fb#2	2026-11-09	warning	concurrency	misc-correctness	fixed	flush_all lowered the filter count for pages that had no versions.
 margin	rdd	odd/done/pager/margin.md#review-84f63d463f2430fb#3	2026-11-09	suggestion	tests	untested-code-path	fixed	AC-H2 did not hold a snapshot so its first pass path was unpinned.
 margin	rdd	odd/done/pager/margin.md#review-84f63d463f2430fb#4	2026-11-09	suggestion	resources	unbounded-memory-growth	accepted	The filter has a fixed 256 KiB footprint.
 margin	rdd	odd/done/pager/margin.md#review-84f63d463f2430fb#5	2026-11-09	suggestion	tests	timing-dependent-test	accepted	The stress test depends on timing.
@@ -748,8 +748,9 @@ tables-schema	rdd	odd/done/tables/tables-schema.md#review-1b1106545ae7a5fc#4	202
 tables-schema	rdd	odd/done/tables/tables-schema.md#review-1b1106545ae7a5fc#5	2026-11-11	suggestion	correctness	misc-correctness	accepted	R2-004 left as is.
 tables-schema	rdd	odd/done/tables/tables-schema.md#review-1b1106545ae7a5fc#6	2026-11-11	suggestion	tests	error-path-untested	accepted	Stored defaults damage is untested.
 tables-schema	rdd	odd/done/tables/tables-schema.md#review-b92e1a87e7a74c7a#1	2026-11-11	unknown	docs	stale-doc-after-change	fixed	The check-fits doc was stale.
-tables-schema	rdd	odd/done/tables/tables-schema.md#review-b92e1a87e7a74c7a#2	2026-11-11	unknown	docs	undocumented-rationale	accepted	alter overrides the check-fits name and a change reports the version first; documented.
-tables-schema	rdd	odd/done/tables/tables-schema.md#review-b92e1a87e7a74c7a#3	2026-11-11	unknown	correctness	misc-correctness	dismissed	Only creation and add_column take defaults and modify only allows nulls.
+tables-schema	rdd	odd/done/tables/tables-schema.md#review-b92e1a87e7a74c7a#2	2026-11-11	unknown	docs	undocumented-rationale	accepted	alter took the change's own column name over the check-fits name without saying why (decided by E5); documented.
+tables-schema	rdd	odd/done/tables/tables-schema.md#review-b92e1a87e7a74c7a#3	2026-11-11	unknown	docs	undocumented-rationale	accepted	A change reported the version first without saying why (decided by E5); documented.
+tables-schema	rdd	odd/done/tables/tables-schema.md#review-b92e1a87e7a74c7a#4	2026-11-11	unknown	correctness	misc-correctness	dismissed	A column modify was suspected of skipping defaults; only creation and add_column take them.
 tables-statistics-followups	rdd	odd/done/tables/tables-statistics-followups.md#review-2dc33303854f3e5d#1	2026-11-20	warning	errors	error-swallowed-silently	dismissed	The background save opens a read before the write queue and a read failing at close returns an error; no caller can observe it.
 tables-statistics-followups	rdd	odd/done/tables/tables-statistics-followups.md#review-2dc33303854f3e5d#2	2026-11-20	suggestion	performance	repeated-work-per-row	fixed	The retain ran on every retire instead of only when a table was deleted.
 tables-statistics-followups	rdd	odd/done/tables/tables-statistics-followups.md#review-2dc33303854f3e5d#3	2026-11-20	suggestion	tests	timing-dependent-test	fixed	The write_unless test bounded the stop with a wall-clock assert.

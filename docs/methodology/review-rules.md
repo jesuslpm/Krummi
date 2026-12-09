@@ -244,7 +244,9 @@ feature	source	ref	date	severity	area	pattern	disposition	summary
 - `summary`: one English sentence of at most 160 characters saying what was wrong.
 
 Each finding counts once, where it first appears: a follow-up report adds only the findings that are new in it,
-and open product questions are not findings. A review with no findings adds no rows. A finding that fits no
+and open product questions are not findings. Findings with their own IDs get a row each, unless the record says
+they are the same point (two lenses on one defect, described together): then they share one row, with the higher
+severity. A review with no findings adds no rows. A finding that fits no
 specific pattern gets the residual tag `misc-<area>` (`misc-correctness`); residual tags and findings dismissed
 with evidence stay in the catalog but never count toward a repeated pattern.
 
