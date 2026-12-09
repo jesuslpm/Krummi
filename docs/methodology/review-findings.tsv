@@ -1280,3 +1280,18 @@ trees-scan	codex-prd	docs/reviews/trees-scan/2026-10-26-prd.md#R2	2026-10-26	low
 trees-scan	codex-prd	docs/reviews/trees-scan/2026-10-26-prd.md#R3	2026-10-26	low	prd-clarity	starting-state-inaccurate	fixed	Starting state omits the internal traversal used by Listar.
 trees-scan	codex-prd	docs/reviews/trees-scan/2026-10-26-prd.md#R4	2026-10-26	low	prd-clarity	starting-state-inaccurate	fixed	R3 overstates the difference from Rust's range behavior.
 trees-split-after-new-entry	codex-prd	docs/reviews/trees-split-after-new-entry/2026-11-28-prd.md#R1	2026-11-28	low	prd-clarity	starting-state-inaccurate	fixed	Z4 incompletely describes existing merge triggers.
+review-rules	rdd	odd/tasks/review-rules.md#review-eb4253749ded3c05#1	2026-12-09	warning	docs	doc-reference-error	fixed	The Commit column of the task table pointed to a log entry that names no commits.
+review-rules	rdd	odd/tasks/review-rules.md#review-eb4253749ded3c05#2	2026-12-09	suggestion	docs	undocumented-rationale	fixed	The rule evidence counts did not say which catalog snapshot they came from.
+review-rules	rdd	odd/tasks/review-rules.md#review-9213d857976fe63c#1	2026-12-09	warning	cli	cli-message-wrong	fixed	With --feature and no repeated pattern, the report said the whole catalog had none.
+review-rules	rdd	odd/tasks/review-rules.md#review-9213d857976fe63c#2	2026-12-09	warning	docs	reviewer-context-gap	dismissed	The new closing step pointed to a catalog and rules added by later commits of the same branch.
+review-rules	rdd	odd/tasks/review-rules.md#review-9213d857976fe63c#3	2026-12-09	suggestion	docs	doc-claim-unsupported	fixed	The docstring said dismissed with evidence while the code filters the dismissed disposition.
+review-rules	rdd	odd/tasks/review-rules.md#review-9213d857976fe63c#4	2026-12-09	suggestion	tests	misleading-name-or-wording	fixed	A test helper name did not say what it returns.
+review-rules	rdd	odd/tasks/review-rules.md#review-9213d857976fe63c#5	2026-12-09	suggestion	correctness	path-or-pattern-edge-case	fixed	A non-rule Markdown heading kept the previous rule active for later Patterns lines.
+review-rules	rdd	odd/tasks/review-rules.md#review-9213d857976fe63c#6	2026-12-09	suggestion	correctness	misc-correctness	fixed	A pattern named twice by one rule listed the rule ID twice.
+review-rules	rdd	odd/tasks/review-rules.md#review-9213d857976fe63c#7	2026-12-09	suggestion	correctness	input-validation-gap	fixed	The --threshold option accepted zero or negative values.
+review-rules	rdd	odd/tasks/review-rules.md#review-ec420ce078c5f9a0#1	2026-12-09	suggestion	tests	untested-code-path	fixed	No test reached the non-integer branch of the --threshold validator.
+review-rules	rdd	odd/tasks/review-rules.md#review-8f0edeff46e0accf#1	2026-12-09	suggestion	docs	doc-claim-unsupported	fixed	The log said verified for findings that were only reproduced.
+review-rules	rdd	odd/tasks/review-rules.md#review-8f0edeff46e0accf#2	2026-12-09	suggestion	tooling	unenforced-invariant	accepted	Nothing rejects a catalog row that uses a review-folder alias as its feature.
+review-rules	codex-code	docs/reviews/review-rules/2026-12-09-code.md#R1	2026-12-09	high	docs	contradicts-inherited-contract	fixed	RR16 required tie-breakers that the query PRD explicitly leaves unspecified.
+review-rules	codex-code	docs/reviews/review-rules/2026-12-09-code.md#R2	2026-12-09	low	tooling	identity-collision-or-conflation	fixed	One execution appeared under two feature names, so report --feature missed part of its findings.
+review-rules	codex-code	docs/reviews/review-rules/2026-12-09-code.md#R3	2026-12-09	low	docs	misc-docs	fixed	A follow-up restating a pending finding was counted as a new catalog row.

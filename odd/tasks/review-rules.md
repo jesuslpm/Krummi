@@ -43,7 +43,7 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
 | T2 | S1 | inline: `review_patterns.py` + tests | done | `bb58e74`, `99050fc` |
 | T3 | S1, S2 | inline: `review-rules.md`, links from `CLAUDE.md` and `AGENTS.md` | done | `6f4e3c7` |
 | T4 | S1 | inline: recurring step in the `closing-report` skill | done | `a656e7c` |
-| T5 | — | close: checks, RDD, Codex review, closing report, archive | pending | |
+| T5 | — | close: checks, RDD, Codex review, closing report, archive | done | `551c3e1`–`2a91a71`, report commit |
 
 ## Log
 
@@ -116,3 +116,6 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
 - **L12** (2026-12-09) — Codex round 2, follow-up over `2dda820..dcdf62c`
   ([report](../../docs/reviews/review-rules/2026-12-09-code-02.md)): `approved`, R1, R2 and R3 verified resolved.
   The loop ends after two rounds.
+- **L13** (2026-12-09) — Close: step 4 of `closing-report` applied to this run: its 15 findings (12 RDD, 3 Codex)
+  catalogued under `review-rules` (1296 findings); every repeated pattern of the run already has a rule, so no rule
+  is proposed. Closing report: [review-rules-report.md](review-rules-report.md).
