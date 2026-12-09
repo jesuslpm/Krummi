@@ -827,6 +827,12 @@ fn codex_r2_memory_for_the_difference_of_an_update_fails_with_out_of_memory() {
         for list in [37 * word, 41 * word, 37 * 2 * word] {
             assert!(requested.contains(&list), "{list}: {requested:?}");
         }
+        // The store stays usable: the same update then commits and leaves the 41 entries.
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        update(&mut write, &table).unwrap();
+        write.commit().unwrap();
+        assert_eq!(stored_entries(store, "by_line").len(), 41);
     });
 }
 

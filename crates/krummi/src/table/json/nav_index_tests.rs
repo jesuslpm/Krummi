@@ -405,6 +405,41 @@ fn ac_tj16_random_documents_navigate_the_same_through_their_index() {
     assert!(indexed > 300 && docs > 2000);
 }
 
+/// Codex `code-06#R1`, adopted from its verification: the fallible build that storage writes use stores the same bytes
+/// as the infallible one, for random documents and for the room left in a row below, at and above the index's length.
+#[test]
+fn the_fallible_build_stores_the_same_index_as_the_infallible_one() {
+    let mut rng = Rng(0x2545f4914f6cdd1d);
+    let mut indexed = 0;
+    for _ in 0..1500 {
+        let node = gen_node(&mut rng, 5);
+        let mut raw = String::new();
+        write_raw(&mut rng, &node, &mut raw);
+        let Ok(text) = normalize_fn(raw.as_bytes()) else {
+            continue;
+        };
+        let whole = build_all(&text);
+        let len = whole.as_ref().map_or(0, Vec::len);
+        indexed += usize::from(whole.is_some());
+        for max in [
+            0,
+            1,
+            len.saturating_sub(1),
+            len,
+            len + 1,
+            len / 2,
+            usize::MAX,
+        ] {
+            assert_eq!(
+                try_build(&text, max).unwrap(),
+                build(&text, max),
+                "{text} {max}"
+            );
+        }
+    }
+    assert!(indexed > 100, "{indexed}");
+}
+
 /// A string-padded array/object whose container text has exactly `n` bytes.
 fn array_of(n: usize) -> String {
     format!("[\"{}\"]", "a".repeat(n - 4))
