@@ -1,0 +1,124 @@
+"""Finds the review findings that repeat across features, so they can become written rules.
+
+The catalog, ``docs/methodology/review-findings.tsv``, holds one review finding per row (Codex and RDD), tagged
+with a general ``pattern``. The rules, ``docs/methodology/review-rules.md``, name the patterns each rule covers
+on a ``- Patterns: `a`, `b``` line under the rule's ``RR<n>`` heading.
+
+Commands, run from anywhere with ``python -I scripts/docs/review_patterns.py <command> [options]``:
+
+- ``check``: validates the catalog (header, columns, allowed values, kebab-case patterns, unique refs) and exits
+  with 1 naming each bad line.
+- ``report [--threshold N] [--feature F]``: prints a Markdown table of the patterns found in at least N distinct
+  features (default 3), with their feature and finding counts and the rule that covers each one (``—`` for
+  none). With ``--feature``, only the repeated patterns that feature has, which is what a closing report needs.
+
+``--catalog`` and ``--rules`` override the default paths.
+"""
+
+import argparse
+import csv
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CATALOG = ROOT / 'docs' / 'methodology' / 'review-findings.tsv'
+RULES = ROOT / 'docs' / 'methodology' / 'review-rules.md'
+
+COLUMNS = ['feature', 'source', 'ref', 'date', 'severity', 'area', 'pattern', 'disposition', 'summary']
+ALLOWED = {
+    'source': {'codex-code', 'codex-prd', 'rdd'},
+    'severity': {'critical', 'high', 'medium', 'low', 'blocker', 'warning', 'suggestion', 'unknown'},
+    'area': {'correctness', 'concurrency', 'durability', 'errors', 'resources', 'performance', 'tests',
+             'spec-conformance', 'prd-clarity', 'docs', 'cli', 'tooling', 'security', 'api', 'other'},
+    'disposition': {'fixed', 'dismissed', 'pending', 'accepted', 'other', 'unknown'},
+}
+PATTERN = re.compile(r'[a-z0-9]+(-[a-z0-9]+)+')
+RULE_HEADING = re.compile(r'^#+\s+(RR\d+)\b')
+PATTERNS_LINE = re.compile(r'^\s*-\s*Patterns:(.*)$')
+
+
+def load(catalog):
+    """Returns the catalog rows as dicts, and the errors found, one message per bad line."""
+    if not catalog.is_file():
+        return [], [f'{catalog}: el catálogo no existe.']
+    with catalog.open(encoding='utf-8', newline='') as handle:
+        lines = list(csv.reader(handle, delimiter='\t', quoting=csv.QUOTE_NONE))
+    if not lines or lines[0] != COLUMNS:
+        return [], [f'{catalog}: línea 1: la cabecera debe ser: ' + '\t'.join(COLUMNS)]
+    rows, errors, seen = [], [], {}
+    for number, fields in enumerate(lines[1:], start=2):
+        if not any(fields):
+            continue
+        if len(fields) != len(COLUMNS):
+            errors.append(f'línea {number}: tiene {len(fields)} columnas y deben ser {len(COLUMNS)}.')
+            continue
+        entry = dict(zip(COLUMNS, fields))
+        for column, allowed in ALLOWED.items():
+            if entry[column] not in allowed:
+                errors.append(f'línea {number}: {column} «{entry[column]}» no es válido.')
+        if not PATTERN.fullmatch(entry['pattern']):
+            errors.append(f'línea {number}: pattern «{entry["pattern"]}» debe ser kebab-case de dos o más palabras.')
+        if entry['ref'] in seen:
+            errors.append(f'línea {number}: ref repetida «{entry["ref"]}» (ya está en la línea {seen[entry["ref"]]}).')
+        else:
+            seen[entry['ref']] = number
+        rows.append(entry)
+    return rows, errors
+
+
+def rules_by_pattern(rules):
+    """Maps each pattern to the rule IDs whose ``- Patterns:`` line names it."""
+    covered = defaultdict(list)
+    if not rules.is_file():
+        return covered
+    rule = None
+    for line in rules.read_text(encoding='utf-8').splitlines():
+        heading = RULE_HEADING.match(line)
+        if heading:
+            rule = heading.group(1)
+            continue
+        listed = PATTERNS_LINE.match(line)
+        if listed and rule:
+            for pattern in re.findall(r'`([^`]+)`', listed.group(1)):
+                covered[pattern].append(rule)
+    return covered
+
+
+def report(rows, covered, threshold, feature=None):
+    features, findings = defaultdict(set), defaultdict(int)
+    for entry in rows:
+        features[entry['pattern']].add(entry['feature'])
+        findings[entry['pattern']] += 1
+    repeated = [p for p in features if len(features[p]) >= threshold and (feature is None or feature in features[p])]
+    if not repeated:
+        return f'Ningún patrón aparece en {threshold} o más features.'
+    repeated.sort(key=lambda p: (-len(features[p]), -findings[p], p))
+    table = ['| Patrón | Features | Hallazgos | Regla |', '|---|---:|---:|---|']
+    for p in repeated:
+        table.append(f'| `{p}` | {len(features[p])} | {findings[p]} | {", ".join(covered.get(p, [])) or "—"} |')
+    return '\n'.join(table)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description='Repeated review findings and the rules that cover them.')
+    parser.add_argument('command', choices=['check', 'report'])
+    parser.add_argument('--catalog', type=Path, default=CATALOG)
+    parser.add_argument('--rules', type=Path, default=RULES)
+    parser.add_argument('--threshold', type=int, default=3)
+    parser.add_argument('--feature')
+    args = parser.parse_args(argv)
+    rows, errors = load(args.catalog)
+    if errors:
+        print('\n'.join(errors), file=sys.stderr)
+        return 1
+    if args.command == 'check':
+        print(f'Catálogo válido: {len(rows)} hallazgos.')
+    else:
+        print(report(rows, rules_by_pattern(args.rules), args.threshold, args.feature))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

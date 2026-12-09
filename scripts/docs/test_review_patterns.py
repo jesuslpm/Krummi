@@ -1,0 +1,165 @@
+"""Tests of review_patterns.py, each on catalog and rules files in a temporary folder.
+
+Run with `python -m unittest discover -s scripts/docs`.
+"""
+
+import contextlib
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import review_patterns  # noqa: E402
+
+HEADER = 'feature\tsource\tref\tdate\tseverity\tarea\tpattern\tdisposition\tsummary'
+
+
+def row(feature, pattern, ref, area='correctness', source='codex-code', severity='high', disposition='fixed'):
+    return '\t'.join([feature, source, ref, '2026-12-01', severity, area, pattern, disposition, 'Something wrong.'])
+
+
+class Files:
+    """A catalog and a rules document in a temporary folder."""
+
+    def __init__(self, rows, rules=''):
+        self._dir = tempfile.TemporaryDirectory()
+        base = Path(self._dir.name)
+        self.catalog = base / 'review-findings.tsv'
+        self.catalog.write_text('\n'.join([HEADER, *rows]) + '\n', encoding='utf-8')
+        self.rules = base / 'review-rules.md'
+        self.rules.write_text(rules, encoding='utf-8')
+
+    def run(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = review_patterns.main([args[0], '--catalog', str(self.catalog), '--rules', str(self.rules),
+                                         *args[1:]])
+        return code, out.getvalue(), err.getvalue()
+
+    def close(self):
+        self._dir.cleanup()
+
+
+def files(test, rows, rules=''):
+    f = Files(rows, rules)
+    test.addCleanup(f.close)
+    return f
+
+
+THREE_FEATURES = [
+    row('a', 'unchecked-overflow', 'docs/reviews/a/x.md#R1'),
+    row('a', 'unchecked-overflow', 'docs/reviews/a/x.md#R2'),
+    row('b', 'unchecked-overflow', 'docs/reviews/b/x.md#R1'),
+    row('c', 'unchecked-overflow', 'docs/reviews/c/x.md#R1'),
+    row('a', 'stale-doc-after-change', 'docs/reviews/a/x.md#R3', area='docs'),
+    row('b', 'stale-doc-after-change', 'docs/reviews/b/x.md#R2', area='docs'),
+]
+
+RULES = """# Review rules
+
+### RR1 — Check integer arithmetic
+
+- Patterns: `unchecked-overflow`, `other-tag`
+- Rule: text.
+
+### RR2 — Another
+
+- Patterns: `never-seen`
+"""
+
+
+class CheckTest(unittest.TestCase):
+    def test_valid_catalog_passes(self):
+        code, out, err = files(self, THREE_FEATURES).run('check')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), 'Catálogo válido: 6 hallazgos.')
+        self.assertEqual(err, '')
+
+    def test_duplicate_ref_fails_naming_both_lines(self):
+        rows = [row('a', 'p-one', 'docs/reviews/a/x.md#R1'), row('b', 'p-one', 'docs/reviews/a/x.md#R1')]
+        code, out, err = files(self, rows).run('check')
+        self.assertEqual(code, 1)
+        self.assertIn('línea 3: ref repetida', err)
+        self.assertIn('línea 2', err)
+
+    def test_invalid_fields_fail_with_their_line(self):
+        rows = [
+            row('a', 'Not-Kebab', 'r1'),
+            row('a', 'p-one', 'r2', area='weather'),
+            row('a', 'p-one', 'r3', source='gpt'),
+            row('a', 'p-one', 'r4', severity='huge'),
+            row('a', 'p-one', 'r5', disposition='maybe'),
+            'a\tcodex-code\tr6\t2026-12-01',
+        ]
+        code, _, err = files(self, rows).run('check')
+        self.assertEqual(code, 1)
+        for line, word in [(2, 'pattern'), (3, 'area'), (4, 'source'), (5, 'severity'), (6, 'disposition'),
+                           (7, 'columnas')]:
+            self.assertIn(f'línea {line}:', err)
+            self.assertIn(word, err)
+
+    def test_wrong_header_fails(self):
+        f = files(self, [])
+        f.catalog.write_text('feature\tsource\n', encoding='utf-8')
+        code, _, err = f.run('check')
+        self.assertEqual(code, 1)
+        self.assertIn('cabecera', err)
+
+    def test_missing_catalog_fails(self):
+        f = files(self, [])
+        f.catalog.unlink()
+        code, _, err = f.run('check')
+        self.assertEqual(code, 1)
+        self.assertIn('no existe', err)
+
+
+class ReportTest(unittest.TestCase):
+    def test_lists_patterns_in_threshold_features_with_their_rule(self):
+        code, out, _ = files(self, THREE_FEATURES, RULES).run('report')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip().splitlines(), [
+            '| Patrón | Features | Hallazgos | Regla |',
+            '|---|---:|---:|---|',
+            '| `unchecked-overflow` | 3 | 4 | RR1 |',
+        ])
+
+    def test_lower_threshold_includes_more_and_marks_uncovered(self):
+        code, out, _ = files(self, THREE_FEATURES, RULES).run('report', '--threshold', '2')
+        self.assertEqual(code, 0)
+        self.assertIn('| `stale-doc-after-change` | 2 | 2 | — |', out)
+        lines = out.strip().splitlines()
+        self.assertLess(lines.index('| `unchecked-overflow` | 3 | 4 | RR1 |'),
+                        lines.index('| `stale-doc-after-change` | 2 | 2 | — |'))
+
+    def test_feature_keeps_only_its_repeated_patterns(self):
+        rows = THREE_FEATURES + [row('d', 'unchecked-overflow', 'd1'), row('d', 'one-off', 'd2')]
+        code, out, _ = files(self, rows, RULES).run('report', '--feature', 'd')
+        self.assertEqual(code, 0)
+        self.assertIn('| `unchecked-overflow` | 4 | 5 | RR1 |', out)
+        self.assertNotIn('one-off', out)
+        self.assertNotIn('stale-doc', out)
+
+    def test_nothing_repeated_says_so(self):
+        code, out, _ = files(self, [row('a', 'p-one', 'r1')], RULES).run('report')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), 'Ningún patrón aparece en 3 o más features.')
+
+    def test_missing_rules_document_means_no_rule(self):
+        f = files(self, THREE_FEATURES)
+        f.rules.unlink()
+        code, out, _ = f.run('report')
+        self.assertEqual(code, 0)
+        self.assertIn('| `unchecked-overflow` | 3 | 4 | — |', out)
+
+    def test_invalid_catalog_is_not_reported(self):
+        rows = [row('a', 'p-one', 'r1'), row('b', 'p-one', 'r1')]
+        code, out, err = files(self, rows).run('report')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '')
+        self.assertIn('ref repetida', err)
+
+
+if __name__ == '__main__':
+    unittest.main()
