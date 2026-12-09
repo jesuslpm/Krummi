@@ -3441,3 +3441,92 @@ fn no_memory_for_an_entry_fails_the_row_write_with_out_of_memory() {
         }
     });
 }
+
+/// Codex `code-06#R1` (IX2, P13, T11; TJ24): creating an index whose included JSON column has a navigation index (D1)
+/// builds that index in the transaction's fallible way, so that memory the system does not give fails the creation with
+/// out of memory and T11, leaving the table without the index and the store usable, instead of ending the process; the
+/// index created afterwards keeps the same payload.
+#[test]
+fn no_memory_for_the_navigation_index_of_an_included_json_fails_the_creation() {
+    use krummi::table::json::Json;
+    use krummi_pager::testing::{self, Action, Op};
+    const ZEROS: usize = 300;
+    let doc = format!("[{}]", vec!["0"; ZEROS].join(","));
+    stores(|store, _| {
+        let schema = Schema::new(
+            vec![
+                Column::new("id", ColumnType::I64).not_null(),
+                Column::new("k", ColumnType::I64),
+                Column::new("doc", ColumnType::Json),
+            ],
+            &["id"],
+        );
+        let mut write = store.write().unwrap();
+        let table = create_table(&mut write, "t", &schema);
+        let row = [
+            ("id", Value::I64(1)),
+            ("k", Value::I64(7)),
+            ("doc", Value::Json(Json::new(doc.clone()))),
+        ];
+        write.insert_row(&table, &row).unwrap();
+        write.commit().unwrap();
+        let ix = index("ix_k", &[key("k")]).with_included(&["doc"]);
+        let has_index = |store: &Store| {
+            let read = store.read().unwrap();
+            let names = read.describe_table("t").unwrap();
+            index_names(&names).contains(&"ix_k")
+        };
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        testing::reset();
+        write
+            .create_index(&table, &ix, IndexMode::CreateNew)
+            .unwrap();
+        let reservations = testing::count(Op::Alloc);
+        testing::reset();
+        drop(write);
+        let mut requested = Vec::new();
+        for nth in 0..reservations {
+            let mut write = store.write().unwrap();
+            let table = write.open_table("t").unwrap();
+            testing::reset();
+            testing::inject(
+                Op::Alloc,
+                nth,
+                Action::Fail(std::io::ErrorKind::OutOfMemory),
+            );
+            let created = write.create_index(&table, &ix, IndexMode::CreateNew);
+            testing::reset();
+            let Err(error) = created else {
+                continue;
+            };
+            let Error::OutOfMemory { requested: bytes } = error else {
+                panic!("{nth}: {error}");
+            };
+            requested.push(bytes);
+            assert_eq!(
+                write.commit().unwrap_err().kind(),
+                ErrorKind::OutOfMemory,
+                "{nth}: T11"
+            );
+            assert!(!has_index(store), "{nth}");
+        }
+        // The array's entry in the navigation index: its end, its count and the value and child of each element, in
+        // positions of 2 bytes (document 13, *Index (D1)*).
+        let entry = (2 + 2 * ZEROS as u64) * 2;
+        assert!(requested.contains(&entry), "{requested:?}");
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        write
+            .create_index(&table, &ix, IndexMode::CreateNew)
+            .unwrap();
+        write.commit().unwrap();
+        let created = read_entries(store, "ix_k");
+        assert_eq!(created.len(), 1);
+        let [Value::Json(stored)] = &created[0].included[..] else {
+            panic!("{:?}", created[0].included);
+        };
+        assert_eq!(stored.text(), Some(&doc[..]));
+        assert!(stored.has_navigation_index(), "the hook of TJ22");
+    });
+}

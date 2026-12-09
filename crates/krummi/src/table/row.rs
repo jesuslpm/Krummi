@@ -24,7 +24,9 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::convert::Infallible;
 
-use super::json::{FORM_TEXT_V1, FORM_TEXT_V1_INDEXED, Json, build_index, stored_parts};
+use super::json::{
+    FORM_TEXT_V1, FORM_TEXT_V1_INDEXED, Json, build_index, stored_parts, try_build_index,
+};
 use super::projection::ReadAs;
 use super::value::{
     ColumnType, Decimal, Value, fits_precision, is_of_type, stored_in_domain, vector_norm,
@@ -318,6 +320,28 @@ impl RowLayout {
     /// [`RowLayout::encoded_len`]), to check its size and then encode it without building them again. Each index is
     /// built within the room the row has left for it, so its cost is bounded by that room and its text.
     pub(crate) fn prepare(&self, values: &[Value<'_>]) -> Encoding {
+        self.prepare_with(values, |text, room| Ok(build_index(text, room)))
+            .expect("an infallible build does not fail")
+    }
+
+    /// [`RowLayout::prepare`] for a storage write in `tx`: the indexes are built in the fallible way, so that memory
+    /// the system does not give fails the operation with out of memory, the transaction's failure in a write (P13,
+    /// T11), instead of ending the process.
+    pub(crate) fn try_prepare<S: krummi_tree::PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        values: &[Value<'_>],
+    ) -> krummi_pager::Result<Encoding> {
+        self.prepare_with(values, try_build_index)
+            .map_err(|error| tx.fail(error))
+    }
+
+    /// [`RowLayout::prepare`], building each index with `build`.
+    fn prepare_with(
+        &self,
+        values: &[Value<'_>],
+        build: impl Fn(&str, usize) -> krummi_pager::Result<Option<Vec<u8>>>,
+    ) -> krummi_pager::Result<Encoding> {
         let mut variable = self.variable_len(values);
         let mut indexes = Vec::new();
         for (i, value) in values.iter().enumerate() {
@@ -326,7 +350,10 @@ impl RowLayout {
                 continue;
             };
             let room = MAX_ROW.saturating_sub(self.stored_len(variable) + INDEXED_EXTRA);
-            let Some(index) = json.text().and_then(|text| build_index(text, room)) else {
+            let Some(text) = json.text() else {
+                continue;
+            };
+            let Some(index) = build(text, room)? else {
                 continue;
             };
             let with = variable + INDEXED_EXTRA + index.len();
@@ -336,11 +363,11 @@ impl RowLayout {
                 indexes[i] = Some(index);
             }
         }
-        Encoding {
+        Ok(Encoding {
             len: self.stored_len(variable),
             variable,
             indexes,
-        }
+        })
     }
 
     /// The stored length of a row whose variable section takes `variable` bytes.

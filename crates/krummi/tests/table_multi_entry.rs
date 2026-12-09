@@ -732,6 +732,233 @@ fn ac_tj9_memory_for_the_entries_of_a_row_fails_with_out_of_memory() {
     });
 }
 
+/// A change that a write makes in the table `t`.
+type Step<'a> = &'a dyn Fn(&mut WriteTransaction<'_>, &WriteTable<'_>) -> krummi::Result<()>;
+
+/// Makes each reservation of `operation`, in a new write of `t` that `prepare` changed first, fail in turn with out of
+/// memory (P13): each one that fails it fails with the out-of-memory class and leaves the write unable to commit, its
+/// commit failing with that class and applying nothing (T11), which `unchanged` checks on the store afterwards. Gives
+/// the sizes the failed reservations requested, in bytes.
+fn out_of_memory_sweep(
+    store: &Store,
+    prepare: Step<'_>,
+    operation: Step<'_>,
+    unchanged: &dyn Fn(&Store),
+) -> Vec<u64> {
+    use krummi_pager::testing::{self, Action, Op};
+    let mut write = store.write().unwrap();
+    let table = write.open_table("t").unwrap();
+    prepare(&mut write, &table).unwrap();
+    testing::reset();
+    operation(&mut write, &table).unwrap();
+    let reservations = testing::count(Op::Alloc);
+    testing::reset();
+    drop(write);
+    let mut requested = Vec::new();
+    for nth in 0..reservations {
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        prepare(&mut write, &table).unwrap();
+        testing::reset();
+        testing::inject(
+            Op::Alloc,
+            nth,
+            Action::Fail(std::io::ErrorKind::OutOfMemory),
+        );
+        let done = operation(&mut write, &table);
+        testing::reset();
+        let Err(error) = done else {
+            continue;
+        };
+        let Error::OutOfMemory { requested: bytes } = error else {
+            panic!("{nth}: {error}");
+        };
+        requested.push(bytes);
+        assert_eq!(
+            write.commit().unwrap_err().kind(),
+            ErrorKind::OutOfMemory,
+            "{nth}: T11"
+        );
+        unchanged(store);
+    }
+    assert!(!requested.is_empty(), "no reservation failed");
+    requested
+}
+
+/// The stored entries of `index` of `t` that a new read sees.
+fn stored_entries(store: &Store, index: &str) -> Vec<StoredIndexEntry> {
+    let read = store.read().unwrap();
+    let table = read.open_table("t").unwrap();
+    read.stored_index_entries(&table, index).unwrap().unwrap()
+}
+
+/// Codex `code#R2` (TJ16, IX2, P13, T11): the lists of the difference that an update applies, of the entries it
+/// removes, adds and keeps, are reserved in the transaction's fallible way, so that memory the system does not give
+/// fails the update with out of memory and T11, leaving the index as it was, instead of ending the process.
+#[test]
+fn codex_r2_memory_for_the_difference_of_an_update_fails_with_out_of_memory() {
+    let doc = |elements: std::ops::Range<i64>| {
+        let elements: Vec<String> = elements.map(|i| format!(r#"{{"cantidad":{i}}}"#)).collect();
+        json(&format!(r#"{{"lineas":[{}]}}"#, elements.join(",")))
+    };
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        let table = create_table(&mut write);
+        write
+            .create_index(&table, &by_line(), IndexMode::CreateNew)
+            .unwrap();
+        write
+            .insert_row(&table, &[("id", Value::I64(1)), ("doc", doc(0..37))])
+            .unwrap();
+        write.commit().unwrap();
+        let before = stored_entries(store, "by_line");
+        assert_eq!(before.len(), 37);
+        // 37 entries before, 41 after: 20 removed, 24 added, 17 kept.
+        let update: Step<'_> = &|write, table| {
+            let row = [("id", Value::I64(1)), ("doc", doc(20..61))];
+            write
+                .update_row(table, &row)
+                .map(|updated| assert!(updated))
+        };
+        let unchanged = |store: &Store| assert_eq!(stored_entries(store, "by_line"), before);
+        let requested = out_of_memory_sweep(store, &|_, _| Ok(()), update, &unchanged);
+        // The lists of the difference, reserved for every entry before and after: removed, added and in both.
+        let word = std::mem::size_of::<usize>() as u64;
+        for list in [37 * word, 41 * word, 37 * 2 * word] {
+            assert!(requested.contains(&list), "{list}: {requested:?}");
+        }
+    });
+}
+
+/// Codex `code-04#R1` (TJ23, ST7, T11): memory the system does not give while analyze samples the entries of a
+/// multi-entry index fails the write with out of memory, like any operation of a write: it can no longer commit, and
+/// committing fails with that class and applies none of its changes, the row it inserted included.
+#[test]
+fn codex_04_r1_out_of_memory_in_analyze_fails_the_write() {
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        let table = create_table(&mut write);
+        write
+            .create_index(&table, &by_line(), IndexMode::CreateNew)
+            .unwrap();
+        write.commit().unwrap();
+        let insert: Step<'_> = &|write, table| {
+            let doc = json(r#"{"lineas":[{"producto":"a","cantidad":1}]}"#);
+            write.insert_row(table, &[("id", Value::I64(1)), ("doc", doc)])
+        };
+        let unchanged = |store: &Store| {
+            let read = store.read().unwrap();
+            let table = read.open_table("t").unwrap();
+            assert_eq!(read.row_count(&table).unwrap(), 0);
+            assert!(read.column_statistics(&table, "id").unwrap().is_none());
+            assert!(stored_entries(store, "by_line").is_empty());
+        };
+        let analyze: Step<'_> = &|write, table| write.analyze(table, None);
+        out_of_memory_sweep(store, insert, analyze, &unchanged);
+        // The store stays usable: the same write commits once memory is given.
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        insert(&mut write, &table).unwrap();
+        write.analyze(&table, None).unwrap();
+        write.commit().unwrap();
+        let read = store.read().unwrap();
+        let table = read.open_table("t").unwrap();
+        assert_eq!(read.row_count(&table).unwrap(), 1);
+        assert!(read.column_statistics(&table, "id").unwrap().is_some());
+    });
+}
+
+/// Codex `code-04#R2` (TJ23, ST7, P13, T11): finishing the statistics of a multi-entry index copies the prefixes of
+/// the entries it sampled in the transaction's fallible way, so that memory the system does not give fails analyze with
+/// out of memory and T11, which saves nothing, instead of ending the process.
+#[test]
+fn codex_04_r2_memory_for_the_prefixes_of_the_entries_fails_with_out_of_memory() {
+    let (tag, product) = ("t".repeat(300), "p".repeat(200));
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        let table = create_table(&mut write);
+        let index =
+            IndexDefinition::new("by_tag_line", vec![IndexKey::new("tag")]).with_elements(lines());
+        write
+            .create_index(&table, &index, IndexMode::CreateNew)
+            .unwrap();
+        let doc = json(&format!(
+            r#"{{"lineas":[{{"producto":"{product}","cantidad":1}}]}}"#
+        ));
+        let row = [("id", Value::I64(1)), ("tag", s(&tag)), ("doc", doc)];
+        write.insert_row(&table, &row).unwrap();
+        write.commit().unwrap();
+        let unchanged = |store: &Store| {
+            let read = store.read().unwrap();
+            let table = read.open_table("t").unwrap();
+            assert!(read.column_statistics(&table, "id").unwrap().is_none());
+        };
+        let analyze: Step<'_> = &|write, table| write.analyze(table, None);
+        let requested = out_of_memory_sweep(store, &|_, _| Ok(()), analyze, &unchanged);
+        // The copy of the prefix of the tag and the product, without the quantity: the tag's 300 bytes and the
+        // product's 200, each with the 2 bytes of its encoding.
+        assert!(requested.contains(&504), "{requested:?}");
+        store.analyze("t", None).unwrap();
+        let read = store.read().unwrap();
+        let table = read.open_table("t").unwrap();
+        assert!(read.column_statistics(&table, "id").unwrap().is_some());
+    });
+}
+
+/// Codex `code-06#R1`, the row's part (P13, T11; TJ24): an insert or an update of a row whose JSON value has a
+/// navigation index (D1) builds that index in the transaction's fallible way, so that memory the system does not give
+/// fails the write with out of memory and T11, leaving the table as it was, instead of ending the process; the row
+/// written afterwards keeps its text and its index.
+#[test]
+fn codex_06_r1_memory_for_the_navigation_index_of_a_row_fails_with_out_of_memory() {
+    let doc = |zeros: usize| format!(r#"{{"lineas":[{}]}}"#, vec!["0"; zeros].join(","));
+    // The array's entry in the navigation index: its end, its count and the value and child of each element, in
+    // positions of 2 bytes (document 13, *Index (D1)*).
+    let entry = |zeros: usize| (2 + 2 * zeros as u64) * 2;
+    // The text of the row `1` that a new read sees, and whether it carries its index (the hook of TJ22).
+    let stored = |store: &Store| {
+        let read = store.read().unwrap();
+        let table = read.open_table("t").unwrap();
+        let row = read.get_row(&table, &[Value::I64(1)]).unwrap()?;
+        let Some(Value::Json(json)) = row.value(1) else {
+            panic!("a document")
+        };
+        Some((json.text().unwrap().to_owned(), json.has_navigation_index()))
+    };
+    stores(|store, _| {
+        let mut write = store.write().unwrap();
+        create_table(&mut write);
+        write.commit().unwrap();
+        let insert = |write: &mut WriteTransaction<'_>, table: &WriteTable<'_>| {
+            write.insert_row(table, &[("id", Value::I64(1)), ("doc", json(&doc(300)))])
+        };
+        let requested = out_of_memory_sweep(store, &|_, _| Ok(()), &insert, &|store| {
+            assert_eq!(stored(store), None)
+        });
+        assert!(requested.contains(&entry(300)), "insert: {requested:?}");
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        insert(&mut write, &table).unwrap();
+        write.commit().unwrap();
+        assert_eq!(stored(store), Some((doc(300), true)));
+        let update = |write: &mut WriteTransaction<'_>, table: &WriteTable<'_>| {
+            let row = [("id", Value::I64(1)), ("doc", json(&doc(310)))];
+            write
+                .update_row(table, &row)
+                .map(|updated| assert!(updated))
+        };
+        let requested = out_of_memory_sweep(store, &|_, _| Ok(()), &update, &|store| {
+            assert_eq!(stored(store), Some((doc(300), true)))
+        });
+        assert!(requested.contains(&entry(310)), "update: {requested:?}");
+        let mut write = store.write().unwrap();
+        let table = write.open_table("t").unwrap();
+        update(&mut write, &table).unwrap();
+        write.commit().unwrap();
+        assert_eq!(stored(store), Some((doc(310), true)));
+    });
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Definitions (TJ16: IX1, IX2, IX3, IX5, IX6)
 

@@ -23,6 +23,8 @@
 
 use std::cmp::Ordering;
 
+use krummi_pager::{Error, Result};
+
 use super::nav::{JsonValue, string_end, value_end};
 use super::normalize::escaped;
 
@@ -45,8 +47,51 @@ struct Item {
 /// The most items a container can hold and still span at most [`SPAN`] bytes: `k` elements take at least `2k + 1`.
 const SMALL_ITEMS: usize = (SPAN - 1) / 2;
 
-/// The index cannot be built within its limit.
-struct Over;
+/// Why [`build_with`] stops without an index: it cannot be built within its limit, or the system does not give the
+/// memory of building it.
+enum Stop {
+    Over,
+    Memory(Error),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Stop {
+        Stop::Memory(error)
+    }
+}
+
+/// How a build takes its memory: through the reservation that fails with out of memory instead of ending the process
+/// (P13), for a storage write that must fail with that class, or as the standard collections do.
+#[derive(Clone, Copy)]
+enum Memory {
+    Fallible,
+    Infallible,
+}
+
+impl Memory {
+    /// Room for `additional` more items in `vec`; when it has none, room for at least as many as it holds, so that it
+    /// doubles and reserves O(log n) times.
+    fn room<T>(self, vec: &mut Vec<T>, additional: usize) -> Result<()> {
+        if vec.capacity() - vec.len() >= additional {
+            return Ok(());
+        }
+        let wanted = additional.max(vec.len()).max(8);
+        match self {
+            Memory::Fallible => krummi_tx::try_reserve(vec, wanted),
+            Memory::Infallible => {
+                vec.reserve(wanted);
+                Ok(())
+            }
+        }
+    }
+
+    /// `item` pushed on `vec`, with [`room`](Self::room) for it.
+    fn push<T>(self, vec: &mut Vec<T>, item: T) -> Result<()> {
+        self.room(vec, 1)?;
+        vec.push(item);
+        Ok(())
+    }
+}
 
 /// The navigation index of the normalized text `text`, or `None` when no container of it spans more than [`SPAN`]
 /// bytes, or when the index would take more than `max` bytes: the room it has beside the text in its row (TJ24). Its
@@ -56,29 +101,53 @@ struct Over;
 /// containers wait on one stack; those of a container with more than [`SMALL_ITEMS`] will be written, so the build
 /// stops as soon as they and the index written so far pass `max`: its memory is bounded by the text and `max`.
 pub(crate) fn build(text: &str, max: usize) -> Option<Vec<u8>> {
+    build_in(text, max, Memory::Infallible).expect("an infallible reservation does not fail")
+}
+
+/// [`build`] for a storage write: its memory is reserved in the fallible way, so that memory the system does not give
+/// fails with out of memory instead of ending the process (IX2, P13).
+pub(crate) fn try_build(text: &str, max: usize) -> Result<Option<Vec<u8>>> {
+    build_in(text, max, Memory::Fallible)
+}
+
+/// [`build`], taking its memory as `memory` says.
+fn build_in(text: &str, max: usize, memory: Memory) -> Result<Option<Vec<u8>>> {
     let narrow = usize::from(u16::MAX);
     if text.len() <= narrow {
-        match build_with(text, 2, max.min(narrow)) {
-            Ok(index) => return index,
-            Err(Over) if max > narrow => {}
-            Err(Over) => return None,
+        match build_with(text, 2, max.min(narrow), memory) {
+            Ok(index) => return Ok(index),
+            Err(Stop::Over) if max > narrow => {}
+            Err(Stop::Over) => return Ok(None),
+            Err(Stop::Memory(error)) => return Err(error),
         }
     }
-    build_with(text, 4, max).ok().flatten()
+    match build_with(text, 4, max, memory) {
+        Ok(index) => Ok(index),
+        Err(Stop::Over) => Ok(None),
+        Err(Stop::Memory(error)) => Err(error),
+    }
 }
 
 /// [`build`] with positions of `width` bytes, failing when the index passes `limit` bytes.
-fn build_with(text: &str, width: usize, limit: usize) -> Result<Option<Vec<u8>>, Over> {
+fn build_with(
+    text: &str,
+    width: usize,
+    limit: usize,
+    memory: Memory,
+) -> std::result::Result<Option<Vec<u8>>, Stop> {
     let bytes = text.as_bytes();
     if bytes.len() <= SPAN || u32::try_from(bytes.len()).is_err() {
         return Ok(None);
     }
+    // Writes within the room reserved for the entry.
     let put = |index: &mut Vec<u8>, n: u32| index.extend_from_slice(&n.to_le_bytes()[..width]);
     // The open containers: where each starts, whether it is an object and where its items start in `items`.
     let mut open: Vec<(usize, bool, usize)> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
     // The width, then room for the root's position, written last.
-    let mut index = vec![0; 1 + width];
+    let mut index = Vec::new();
+    memory.room(&mut index, 1 + width)?;
+    index.resize(1 + width, 0);
     index[0] = width as u8;
     let mut root = 0;
     let mut name = NO_NAME;
@@ -106,7 +175,7 @@ fn build_with(text: &str, width: usize, limit: usize) -> Result<Option<Vec<u8>>,
                 child: 0,
             }),
             b'{' | b'[' => {
-                open.push((i, byte == b'{', items.len()));
+                memory.push(&mut open, (i, byte == b'{', items.len()))?;
                 (byte == b'[' && bytes.get(i + 1) != Some(&b']')).then_some(Item {
                     name: NO_NAME,
                     value,
@@ -124,6 +193,8 @@ fn build_with(text: &str, width: usize, limit: usize) -> Result<Option<Vec<u8>>,
                     if object {
                         own.sort_unstable_by(|a, b| name_bytes(bytes, a).cmp(name_bytes(bytes, b)));
                     }
+                    let words = 2 + own.len() * if object { 3 } else { 2 };
+                    memory.room(&mut index, words * width)?;
                     let at = index.len() as u32;
                     put(&mut index, end as u32);
                     put(&mut index, own.len() as u32);
@@ -135,7 +206,7 @@ fn build_with(text: &str, width: usize, limit: usize) -> Result<Option<Vec<u8>>,
                         put(&mut index, item.child);
                     }
                     if index.len() > limit {
-                        return Err(Over);
+                        return Err(Stop::Over);
                     }
                     // The item that holds this container is its parent's last, pushed right before it opened.
                     match first.checked_sub(1).and_then(|p| items.get_mut(p)) {
@@ -149,13 +220,13 @@ fn build_with(text: &str, width: usize, limit: usize) -> Result<Option<Vec<u8>>,
             _ => None,
         };
         if let Some(item) = item {
-            items.push(item);
+            memory.push(&mut items, item)?;
             // A lower bound of the bytes the index must still write: an open container with more than SMALL_ITEMS items
             // spans more than SPAN bytes and gets an entry, so at most SMALL_ITEMS items of each open container can go
             // unwritten, and every written item costs at least two words (an array element's).
             let pending = items.len().saturating_sub(SMALL_ITEMS * open.len());
             if index.len() + pending * 2 * width > limit {
-                return Err(Over);
+                return Err(Stop::Over);
             }
         }
         i += 1;
@@ -163,9 +234,7 @@ fn build_with(text: &str, width: usize, limit: usize) -> Result<Option<Vec<u8>>,
     if root == 0 || !open.is_empty() {
         return Ok(None);
     }
-    let mut position = Vec::with_capacity(width);
-    put(&mut position, root);
-    index[1..1 + width].copy_from_slice(&position);
+    index[1..1 + width].copy_from_slice(&root.to_le_bytes()[..width]);
     Ok(Some(index))
 }
 

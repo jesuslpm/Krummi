@@ -700,20 +700,34 @@ impl RowEntries {
     }
 
     /// The positions of the entries that `old` has and `new` does not, of those that `new` has and `old` does not, and
-    /// of those both have, each pair of positions in `old` and in `new` (TJ16: a write applies the difference). With
-    /// other ordinary columns, no entry is in both.
-    pub(super) fn difference(
-        old: &RowEntries,
-        new: &RowEntries,
-    ) -> (Vec<usize>, Vec<usize>, Vec<(usize, usize)>) {
-        if (&old.prefix, &old.primary) != (&new.prefix, &new.primary) {
-            return (
-                (0..old.len()).collect(),
-                (0..new.len()).collect(),
-                Vec::new(),
-            );
-        }
+    /// of those both have, each pair of positions in `old` and in `new` (TJ16: a write applies the difference); a row
+    /// without entries is `None`. With other ordinary columns, no entry is in both. The lists are reserved in `tx`'s
+    /// fallible way, for every entry of `old` and `new` (IX2, P13).
+    pub(super) fn difference<S: PageSource + ?Sized>(
+        tx: &S,
+        old: Option<&RowEntries>,
+        new: Option<&RowEntries>,
+    ) -> Result<Difference> {
+        let (old_len, new_len) = (
+            old.map_or(0, RowEntries::len),
+            new.map_or(0, RowEntries::len),
+        );
         let (mut removed, mut added, mut both) = (Vec::new(), Vec::new(), Vec::new());
+        krummi_tree::reserve(tx, &mut removed, old_len)?;
+        krummi_tree::reserve(tx, &mut added, new_len)?;
+        let (old, new) = match (old, new) {
+            (Some(old), Some(new))
+                if (&old.prefix, &old.primary) == (&new.prefix, &new.primary) =>
+            {
+                (old, new)
+            }
+            _ => {
+                removed.extend(0..old_len);
+                added.extend(0..new_len);
+                return Ok((removed, added, both));
+            }
+        };
+        krummi_tree::reserve(tx, &mut both, old_len.min(new_len))?;
         let (mut i, mut j) = (0, 0);
         while i < old.len() || j < new.len() {
             match (old.parts.get(i), new.parts.get(j)) {
@@ -736,9 +750,12 @@ impl RowEntries {
                 }
             }
         }
-        (removed, added, both)
+        Ok((removed, added, both))
     }
 }
+
+/// The positions of the entries a write removes, adds and keeps, as [`RowEntries::difference`] gives them.
+pub(super) type Difference = (Vec<usize>, Vec<usize>, Vec<(usize, usize)>);
 
 impl EntryLayout {
     /// The layout of the entries of `index`, an index of `schema`.
@@ -887,7 +904,8 @@ impl EntryLayout {
 
     /// The value of an entry of the row whose live column at place `i` has `value(i)`: its included columns and the
     /// original texts of its `ci` and `ci_ai` key columns, empty without either; [`TooLarge::Included`] over the
-    /// maximum of a row. Reserved in `tx`'s fallible way (IX2, P13).
+    /// maximum of a row. Reserved, with the navigation indexes (D1) of its JSON values, in `tx`'s fallible way (IX2,
+    /// P13).
     fn included_value<'v, S: PageSource + ?Sized>(
         &self,
         tx: &S,
@@ -898,7 +916,7 @@ impl EntryLayout {
             let places = self.included_places.iter().copied();
             let originals = self.original_places.iter().copied();
             let values: Vec<Value<'v>> = places.chain(originals).map(value).collect();
-            let encoding = included.prepare(&values);
+            let encoding = included.try_prepare(tx, &values)?;
             if encoding.len() > MAX_ROW {
                 return Ok(Err(TooLarge::Included(encoding.len())));
             }

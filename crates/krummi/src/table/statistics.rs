@@ -256,23 +256,28 @@ impl EntryGathers {
             return Ok(());
         };
         for part in &parts {
-            self.entries.offer(prefix.len() + part.len(), |entry| {
-                entry.extend_from_slice(&prefix);
-                entry.extend_from_slice(part);
-            })?;
+            // Memory the system does not give fails a write as any of its operations (ST7, T11).
+            self.entries
+                .offer(prefix.len() + part.len(), |entry| {
+                    entry.extend_from_slice(&prefix);
+                    entry.extend_from_slice(part);
+                })
+                .map_err(|error| tx.fail(error))?;
         }
         Ok(())
     }
 
     /// The statistics of the index's prefixes of 1 key column up to all, in that order, from the entries kept, of
-    /// `read` rows of a snapshot of `rows` rows and counter `counter`, or `None` once `cancel` says so.
-    fn finish(
+    /// `read` rows of a snapshot of `rows` rows and counter `counter`, or `None` once `cancel` says so. The prefixes
+    /// are copied in `tx`'s fallible way (P13, T11).
+    fn finish<S: krummi_tree::PageSource + ?Sized>(
         self,
+        tx: &S,
         rows: u64,
         read: u64,
         counter: u64,
         cancel: &dyn Fn() -> bool,
-    ) -> Option<Vec<ColumnStats>> {
+    ) -> Result<Option<Vec<ColumnStats>>> {
         let Kind::MultiEntry(multi) = self.layout.kind() else {
             unreachable!("a multi-entry index")
         };
@@ -297,13 +302,13 @@ impl EntryGathers {
                     first.add(&value);
                 } else {
                     let len = entry.len() - rest.len();
-                    combinations[at - 1].add_element(entry[..len].to_vec());
+                    combinations[at - 1].add_element(krummi_tree::copy(tx, &entry[..len])?);
                 }
             }
         }
-        (std::iter::once(first).chain(combinations).enumerate())
+        Ok((std::iter::once(first).chain(combinations).enumerate())
             .map(|(at, gather)| gather.finish_entries(rows, read, counts, counter, at == 0, cancel))
-            .collect()
+            .collect())
     }
 }
 
@@ -526,7 +531,7 @@ pub(crate) fn build<'r, S: krummi_tree::PageSource + ?Sized>(
     // A multi-entry index's prefixes of 1 column up to all, of its entries (TJ23).
     for gathers in entry_indexes {
         let index = gathers.index;
-        let Some(prefixes) = gathers.finish(count, read, counter, cancel) else {
+        let Some(prefixes) = gathers.finish(tx, count, read, counter, cancel)? else {
             return Ok(cancelled());
         };
         for (at, stats) in prefixes.into_iter().enumerate() {

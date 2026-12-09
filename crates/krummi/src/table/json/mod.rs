@@ -14,7 +14,7 @@ mod time;
 
 pub(crate) use meaning::compare as compare_meaning;
 pub use nav::{Elements, JsonKind, JsonValue, Members};
-pub(crate) use nav_index::build as build_index;
+pub(crate) use nav_index::{build as build_index, try_build as try_build_index};
 #[doc(hidden)]
 pub use normalize::normalize;
 pub(crate) use path::path_text;

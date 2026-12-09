@@ -377,13 +377,11 @@ impl WriteTransaction<'_> {
         old: Option<RowEntries>,
         new: Option<RowEntries>,
     ) -> Result<()> {
-        let none = Vec::new();
-        let (removed, added, both) = match (&old, &new) {
-            (Some(old), Some(new)) => RowEntries::difference(old, new),
-            (Some(old), None) => ((0..old.len()).collect(), none, Vec::new()),
-            (None, Some(new)) => (none, (0..new.len()).collect(), Vec::new()),
-            (None, None) => return Ok(()),
-        };
+        if old.is_none() && new.is_none() {
+            return Ok(());
+        }
+        let (removed, added, both) =
+            RowEntries::difference(&self.inner, old.as_ref(), new.as_ref())?;
         let rewrite = match (&old, &new) {
             (Some(old), Some(new)) if old.value != new.value => both,
             _ => Vec::new(),
