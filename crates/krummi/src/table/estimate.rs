@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::catalog::{ReadTable, WriteTable};
-use super::key::{KeyColumn, starts_bounds};
+use super::key::{KeyColumn, starts_bounds, value_starts_bounds};
 use super::schema::{SchemaColumn, TableSchema, TableStats};
 use super::statistics::{Built, stats_column, stored, stored_prefix};
 use super::stats::{ColumnStats, element_column, is_large_folded};
@@ -623,17 +623,31 @@ fn value_fault(folder: Folder<'_>, table: &str, column: &SchemaColumn, rule: Val
     }
 }
 
-/// The interval of the elements of `column` whose values start with `start` (TJ15): a null, or a value that is not a
-/// `string` or `bytes` of the column's type, fails.
+/// The interval of the elements of `column` of a table whose schema is `schema` whose values start with `start`
+/// (TJ15): a null, or a value that is not a `string` or `bytes` of the column's type, fails. Values have no size limit
+/// (ST2), so a long `start` is no empty interval, unless every value of the column fits in a key ([`in_a_key`]).
 fn check_prefix(
     folder: Folder<'_>,
     table: &str,
+    schema: &TableSchema,
     column: &SchemaColumn,
     start: &Value<'_>,
 ) -> Result<Checked> {
-    let range = starts_bounds(Vec::new(), &element_column(column), start)
-        .map_err(|rule| value_fault(folder, table, column, rule))?;
+    let element = element_column(column);
+    let range = if in_a_key(schema, column) {
+        starts_bounds(Vec::new(), &element, start)
+    } else {
+        value_starts_bounds(&element, start)
+    };
+    let range = range.map_err(|rule| value_fault(folder, table, column, rule))?;
     Ok(Checked::Range(range.lower, range.upper))
+}
+
+/// Whether `column` is in the primary key or in an index's key, of a table whose schema is `schema`: then each of its
+/// values fits in a key (IX10), and none starts with a `start` longer than a key.
+fn in_a_key(schema: &TableSchema, column: &SchemaColumn) -> bool {
+    schema.primary_key().contains(&column.name.as_str())
+        || (schema.indexes().iter()).any(|index| index.key.iter().any(|k| k.id == column.id))
 }
 
 /// The values of `condition` on `column` of `table`, with the failures of ST12: a value of another type or out of
@@ -1080,7 +1094,7 @@ impl ReadTransaction<'_> {
     ) -> Result<Estimate> {
         self.check_table(table)?;
         self.estimate_column(table, column, |column| {
-            check_prefix(self.folder, &table.name, column, start)
+            check_prefix(self.folder, &table.name, &table.schema, column, start)
         })
     }
 
@@ -1232,7 +1246,7 @@ impl WriteTransaction<'_> {
             return Ok(estimate);
         }
         drop(state);
-        self.estimate_column(table, condition.column(), |name, column| {
+        self.estimate_column(table, condition.column(), |name, _, column| {
             check(self.folder, name, column, condition)
         })
     }
@@ -1247,21 +1261,21 @@ impl WriteTransaction<'_> {
     ) -> Result<Estimate> {
         self.check_write_table(table)?;
         self.folder.check_column_name(column)?;
-        self.estimate_column(table, column, |name, column| {
-            check_prefix(self.folder, name, column, start)
+        self.estimate_column(table, column, |name, schema, column| {
+            check_prefix(self.folder, name, schema, column, start)
         })
     }
 
-    /// The estimate of a condition on `column` of `table` that `check` checks, given the table's name.
+    /// The estimate of a condition on `column` of `table` that `check` checks, given the table's name and schema.
     fn estimate_column(
         &self,
         table: &WriteTable<'_>,
         column: &str,
-        check: impl FnOnce(&str, &SchemaColumn) -> Result<Checked>,
+        check: impl FnOnce(&str, &TableSchema, &SchemaColumn) -> Result<Checked>,
     ) -> Result<Estimate> {
         let state = self.live_table(table)?;
         let column = stats_column(self.folder, &state.name, &state.schema, column)?.clone();
-        let checked = check(&state.name, &column)?;
+        let checked = check(&state.name, &state.schema, &column)?;
         let (rows, stats, name, schema, id) = (
             state.count,
             state.stats,

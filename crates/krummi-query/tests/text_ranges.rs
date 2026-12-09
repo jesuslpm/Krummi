@@ -1348,3 +1348,111 @@ fn ac_tj12_a_negated_like_is_estimated_as_the_negation_of_its_equality_or_prefix
     assert_eq!((confidence.as_str(), gives), ("estimated", 6));
     assert!((0.0..=NAMES.len() as f64).contains(&rows), "{rows}");
 }
+
+#[test]
+fn tj15_a_text_filter_on_a_projected_extraction_is_an_upper_bound_of_its_input_s_rows() {
+    let store = store();
+    store.analyze("t", None).unwrap();
+    let read = store.read().unwrap();
+    // A `project` gives the extraction as a new column (TJ14), whose selectivity is not estimated (TJ15).
+    let filter = |predicate: &str| {
+        plan(
+            &store,
+            "t",
+            &["id", "doc"],
+            &[],
+            STRING,
+            &format!(
+                r#"{{"op":"filter","predicate":{predicate},"input":{{"op":"project","columns":["id",{{"col":"doc","path":["a"],"read":{{"type":"string"}},"as":"a"}}],"input":{{"op":"table_scan","table":"t","ranges":[{{}}],"dir":"forward","cols":["id","doc"]}}}}}}"#
+            ),
+        )
+    };
+    for op in ["prefix", "like"] {
+        let doc = filter(&format!(
+            r#"{{"op":"{op}","col":"a","value":{{"param":0}}}}"#
+        ));
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        for values in [r#"["x"]"#, r#"["1%"]"#, "[null]"] {
+            let mut args = statement.args();
+            krummi_query::set_args(&mut args, values).unwrap();
+            for explain in [Explain::WithValues(&args), Explain::WithoutValues] {
+                let explained = krummi_query::explain(&read, &statement, explain)
+                    .unwrap_or_else(|e| panic!("{op} {values}: {e}"));
+                let (confidence, rows, input) = applying(&explained);
+                assert_eq!(confidence, "upper_bound", "{op} {values}: {explained}");
+                assert_eq!(Some(rows), input, "{op} {values}: {explained}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tj15_a_prefix_longer_than_any_key_keeps_the_large_values_of_an_unindexed_column() {
+    // Values have no size limit (ST2), so an unindexed column's prefix past 2,048 bytes is no empty interval.
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("s", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let t = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    let row = [("id", Value::I64(1)), ("s", s(&"x".repeat(5_000)))];
+    write.insert_row(&t, &row).unwrap();
+    write.commit().unwrap();
+    store.analyze("t", None).unwrap();
+    let read = store.read().unwrap();
+    let t = read.open_table("t").unwrap();
+    let interval = Condition::Range {
+        column: "s",
+        lower: Bound::Included(s(&"x".repeat(3_000))),
+        upper: Bound::Excluded(s(&format!("{}y", "x".repeat(2_999)))),
+    };
+    let direct = read.estimate(&t, &interval).unwrap().rows;
+    assert!(direct > 0.0, "{direct}");
+    for (op, value) in [
+        ("prefix", "x".repeat(3_000)),
+        ("like", format!("{}%", "x".repeat(3_000))),
+    ] {
+        let doc = plan(
+            &store,
+            "t",
+            &["id", "s"],
+            &[],
+            STRING,
+            &format!(
+                r#"{{"op":"filter","predicate":{{"op":"{op}","col":"s","value":{{"param":0}}}},"input":{{"op":"table_scan","table":"t","ranges":[{{}}],"dir":"forward","cols":["id","s"]}}}}"#
+            ),
+        );
+        assert_eq!(
+            filter_estimate(&read, &doc, &arg(&value)),
+            ("estimated".to_owned(), direct, 1),
+            "{op}"
+        );
+    }
+}
+
+#[test]
+fn tj15_an_index_prefix_interval_longer_than_any_key_is_estimated_empty() {
+    // An index holds no key past 2,048 bytes (IX10): its interval for a longer prefix has no entry, and no row.
+    let store = store();
+    store.analyze("t", None).unwrap();
+    let read = store.read().unwrap();
+    let doc = ix_plan(&store, "ix_b", "b", STRING, PREFIX, "forward");
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    for long in ["q".repeat(2_100), "Q".repeat(2_501)] {
+        let mut args = statement.args();
+        krummi_query::set_args(&mut args, arg(&long)).unwrap();
+        let explained =
+            krummi_query::explain(&read, &statement, Explain::WithValues(&args)).unwrap();
+        assert_eq!(
+            node_estimate(&explained, "/plan/root"),
+            (0.0, "estimated".to_owned()),
+            "{explained}"
+        );
+    }
+}

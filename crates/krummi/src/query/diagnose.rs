@@ -247,18 +247,20 @@ impl Estimator<'_, '_> {
     ///   its argument, and negation swaps `and` and `or` (three-valued logic keeps `not (a and b)` as
     ///   `not a or not b`).
     /// - `None` without values, with any other condition, whose selectivity is not estimated, or with a condition on
-    ///   an extraction.
+    ///   an extraction, the one a `project` gives included.
     fn condition_rows(&self, pred: &Pred, input: &BoundOp, negated: bool) -> Result<Option<f64>> {
         let Some(values) = self.values else {
             return Ok(None);
         };
         Ok(match pred {
             Pred::Text { op, col, param } => {
-                let column = input.output.get(*col).and_then(|c| c.table);
+                // A column of the table: an extraction a `project` gives is past them (TJ14) and has no statistics.
+                let column = (input.output.get(*col).and_then(|c| c.table))
+                    .and_then(|at| self.plan.columns.get(at));
                 let (Some(column), Some(Arg::Scalar(value))) = (column, &values[*param]) else {
                     return Ok(None);
                 };
-                let column = self.plan.columns[column].name.as_str();
+                let column = column.name.as_str();
                 let prefix = |start: &Value<'_>| -> Result<Option<f64>> {
                     Ok(Some(self.table.estimate_prefix(column, start)?.rows))
                 };

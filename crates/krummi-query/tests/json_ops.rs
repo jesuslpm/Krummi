@@ -719,6 +719,50 @@ fn ac_tj14_plans_project_sort_and_aggregate_extractions_and_top_k_gives_the_json
     );
 }
 
+#[test]
+fn tj14_a_top_k_over_a_projected_extraction_gives_the_projected_column() {
+    let store = store();
+    let read = store.read().unwrap();
+    // The plan of a scan that projects an extraction, with a `top_k` on its plain column above it: that column is new
+    // for the `top_k` (TJ14), so it gives it with its type, not the JSON column it comes from.
+    let doc = r#"{"krummi":"query/1.1","table":"d","params":[],"root":{"op":"project","columns":["id",{"col":"doc","path":["a"],"read":{"type":"i64"},"as":"a"}],"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    let plan = member(&explained, "plan").unwrap();
+    let (head, root) = plan.split_once(r#""root":"#).unwrap();
+    let head = head.replace(r#""params":[]"#, r#""params":[{"type":"u64"}]"#);
+    let root = &root[..root.len() - 1];
+    assert!(root.starts_with(r#"{"op":"project""#), "{plan}");
+    let top_k = format!(
+        r#"{head}"root":{{"op":"top_k","keys":[{{"col":"a","desc":true,"nulls":"last"}}],"k":{{"param":0}},"input":{root}}}}}"#
+    );
+    let prepared = krummi_query::prepare(&read, &top_k).unwrap();
+    let described: Vec<(String, ColumnType, bool)> = (prepared.columns().into_iter())
+        .map(|c| (c.name, c.ty, c.nullable))
+        .collect();
+    assert_eq!(
+        described,
+        [
+            ("a".into(), ColumnType::I64, true),
+            ("id".into(), ColumnType::I64, false)
+        ]
+    );
+    assert_eq!(
+        texts(&store, &execution(&top_k, r#"["3"]"#)),
+        [r#"["1","0"]"#, r#"["1","1"]"#, r#"["1","2"]"#],
+        "{top_k}"
+    );
+    let mut args = prepared.args();
+    krummi_query::set_args(&mut args, r#"["1"]"#).unwrap();
+    let mut cursor = prepared
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    let row = cursor.next().unwrap().unwrap();
+    assert_eq!(row.get::<Option<i64>>(0).unwrap(), Some(1));
+    assert_eq!(row.get::<i64>(1).unwrap(), 0);
+}
+
 /// A `json` constant of the fluent API.
 fn json_constant(text: &str) -> Constant {
     Constant::try_from(Value::Json(Json::new(text))).unwrap()

@@ -24,7 +24,7 @@ use crate::{Error, Result};
 
 use super::access::TableAccess;
 use super::bind::{BoundAggregate, BoundColumn, BoundKey, Pred, ResultColumn};
-use super::bind_plan::{BoundNode, BoundOp, BoundPlan, OutColumn};
+use super::bind_plan::{BoundNode, BoundOp, BoundPlan, OutColumn, top_k_column};
 use super::compare::ColumnKind;
 use super::cursor::SortedRows;
 use super::exec::{Accumulator, Arg, Columns, Control, Held, Predicate, RawRow, extended};
@@ -399,16 +399,14 @@ impl Builder<'_> {
                         columns.push((built.layout[at], *primary));
                     }
                 }
-                // The rows give the keys, with the column of an extraction in its place, once (TJ14), and the primary
-                // key's other columns, as binding lays them out.
+                // The rows give the keys, in place of a key that specifies an extraction the column it comes from,
+                // once (TJ14), and the primary key's other columns, as binding lays them out: a column of the input,
+                // an extraction it projects included, stays itself.
+                let given = (keys.iter())
+                    .map(|k| positions[top_k_column(self.extractions, &input.output, k.col)])
+                    .chain(columns[keys.len()..].iter().map(|(at, _)| *at));
                 let mut layout: Vec<usize> = Vec::with_capacity(columns.len());
-                for (at, _) in &columns {
-                    let at = match at.checked_sub(self.columns.len()) {
-                        // A property of a multi-entry index reads no column: it keeps its own position, as binding
-                        // lays it out.
-                        Some(number) => self.extractions[number].col.unwrap_or(*at),
-                        None => *at,
-                    };
+                for at in given {
                     if !layout.contains(&at) {
                         layout.push(at);
                     }

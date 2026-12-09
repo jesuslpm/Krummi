@@ -528,6 +528,26 @@ pub(crate) fn starts_bounds(
     next: &KeyColumn,
     start: &Value<'_>,
 ) -> Result<KeyRange, ValueRule> {
+    starts_up_to(p, next, start, MAX_KEY)
+}
+
+/// The bounds of the elements of `column` whose values start with `start`, as [`starts_bounds`] gives them for an
+/// empty prefix but without the limit of a key: values, and the statistics of their elements, have no size limit
+/// (ST2), so a long `start` is no empty interval.
+pub(crate) fn value_starts_bounds(
+    column: &KeyColumn,
+    start: &Value<'_>,
+) -> Result<KeyRange, ValueRule> {
+    starts_up_to(Vec::new(), column, start, usize::MAX)
+}
+
+/// [`starts_bounds`], with `max` as the length of the longest key.
+fn starts_up_to(
+    p: Vec<u8>,
+    next: &KeyColumn,
+    start: &Value<'_>,
+    max: usize,
+) -> Result<KeyRange, ValueRule> {
     if matches!(start, Value::Null) {
         return Err(ValueRule::InvalidRange);
     }
@@ -538,8 +558,8 @@ pub(crate) fn starts_bounds(
     next.encode(start, &mut low)?;
     // The terminator: `00`, and `00 01` inverted in a descending column.
     low.truncate(low.len() - if next.descending() { 2 } else { 1 });
-    if low.len() > MAX_KEY {
-        low.truncate(MAX_KEY);
+    if low.len() > max {
+        low.truncate(max);
         return Ok(KeyRange {
             lower: Included(low.clone()),
             upper: Excluded(low),
