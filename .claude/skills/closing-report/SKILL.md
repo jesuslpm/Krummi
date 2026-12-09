@@ -99,7 +99,8 @@ foreground phase runs at a time; a foreground acceptance run is `mark acceptance
    - For each pattern in that table with no rule (`—`), propose one in `review-rules.md`, committed with the
      report, for the user to accept when reviewing the branch. A pattern that repeated although a rule covers
      it goes in the report as a sign that the rule needs rewording.
-   - A run with no findings adds no rows; the section says so.
+   - A run with no findings adds no rows and skips `report`, which fails for a feature with no findings (as for
+     a misspelt one); the section says so.
 5. Fill `assets/closing-report-template.md`, section by section; delete a section only when it truly does
    not apply, and say why in one line.
 6. Save it at the path from the Location table, link it as described, and commit it with the change when the

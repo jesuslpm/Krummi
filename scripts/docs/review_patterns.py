@@ -7,10 +7,12 @@ on a ``- Patterns: `a`, `b``` line under the rule's ``RR<n>`` heading, which may
 Commands, run from anywhere with ``python -I scripts/docs/review_patterns.py <command> [options]``:
 
 - ``check``: validates the catalog (header, columns, allowed values, kebab-case patterns, unique refs) and exits
-  with 1 naming each bad line.
+  with 1 naming each bad line. Both files are UTF-8, with or without a byte order mark; another encoding fails
+  naming the line of its first bad byte.
 - ``report [--threshold N] [--feature F]``: prints a Markdown table of the patterns found in at least N distinct
   features (default 3), with their feature and finding counts and the rule that covers each one (``—`` for
-  none). With ``--feature``, only the repeated patterns that feature has, which is what a closing report needs.
+  none). With ``--feature``, only the repeated patterns that feature has, which is what a closing report needs;
+  a feature with no finding in the catalog, such as a misspelt slug, fails.
   Residual patterns (``misc-<area>``, a finding that fits no specific pattern) and findings whose disposition is
   ``dismissed`` do not count: neither is a mistake a rule could prevent.
 
@@ -19,6 +21,7 @@ Commands, run from anywhere with ``python -I scripts/docs/review_patterns.py <co
 
 import argparse
 import csv
+import io
 import re
 import sys
 from collections import defaultdict
@@ -44,12 +47,26 @@ PATTERNS_LINE = re.compile(r'^\s*-\s*Patterns:(.*)$')
 CONTINUATION = re.compile(r'^\s+(?![-*]\s)\S')
 
 
+class Unreadable(Exception):
+    """A file that is not UTF-8; the message names the file and the line of its first bad byte."""
+
+
+def read_text(path):
+    """Returns a UTF-8 file's text without its byte order mark, if any (Windows editors add one)."""
+    data = path.read_bytes()
+    try:
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError as error:
+        line = data.count(b'\n', 0, error.start) + 1
+        raise Unreadable(f'{path}: línea {line}: no está en UTF-8.') from None
+
+
 def load(catalog):
     """Returns the catalog rows as dicts, and the errors found, one message per bad line."""
     if not catalog.is_file():
         return [], [f'{catalog}: el catálogo no existe.']
-    with catalog.open(encoding='utf-8', newline='') as handle:
-        lines = list(csv.reader(handle, delimiter='\t', quoting=csv.QUOTE_NONE))
+    text = io.StringIO(read_text(catalog), newline='')
+    lines = list(csv.reader(text, delimiter='\t', quoting=csv.QUOTE_NONE))
     if not lines or lines[0] != COLUMNS:
         return [], [f'{catalog}: línea 1: la cabecera debe ser: ' + '\t'.join(COLUMNS)]
     rows, errors, seen = [], [], {}
@@ -79,7 +96,7 @@ def rules_by_pattern(rules):
     if not rules.is_file():
         return covered
     rule, listing = None, False
-    for line in rules.read_text(encoding='utf-8').splitlines():
+    for line in read_text(rules).splitlines():
         if HEADING.match(line):
             heading = RULE_HEADING.match(line)
             rule, listing = heading.group(1) if heading else None, False
@@ -139,14 +156,21 @@ def main(argv):
     parser.add_argument('--threshold', type=positive, default=3)
     parser.add_argument('--feature')
     args = parser.parse_args(argv)
-    rows, errors = load(args.catalog)
+    try:
+        rows, errors = load(args.catalog)
+        covered = rules_by_pattern(args.rules) if args.command == 'report' and not errors else None
+    except Unreadable as error:
+        errors = [str(error)]
     if errors:
         print('\n'.join(errors), file=sys.stderr)
         return 1
     if args.command == 'check':
         print(f'Catálogo válido: {len(rows)} hallazgos.')
-    else:
-        print(report(rows, rules_by_pattern(args.rules), args.threshold, args.feature))
+        return 0
+    if args.feature is not None and all(entry['feature'] != args.feature for entry in rows):
+        print(f'La feature «{args.feature}» no tiene ningún hallazgo en el catálogo.', file=sys.stderr)
+        return 1
+    print(report(rows, covered, args.threshold, args.feature))
     return 0
 
 

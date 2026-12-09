@@ -120,6 +120,27 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('no existe', err)
 
+    def test_catalog_saved_with_a_bom_is_valid(self):
+        # Notepad and other Windows editors start a UTF-8 file with a byte order mark.
+        f = files(self, THREE_FEATURES)
+        f.catalog.write_bytes(b'\xef\xbb\xbf' + f.catalog.read_bytes())
+        self.assertEqual(f.run('check'), (0, 'Catálogo válido: 6 hallazgos.\n', ''))
+
+    def test_catalog_not_in_utf8_fails_naming_its_line(self):
+        f = files(self, THREE_FEATURES[:1])
+        f.catalog.write_bytes(f.catalog.read_bytes() + row('b', 'p-one', 'r9').replace('Something', 'Algo está')
+                              .encode('cp1252') + b'\n')
+        code, out, err = f.run('check')
+        self.assertEqual((code, out), (1, ''))
+        self.assertEqual(err.strip(), f'{f.catalog}: línea 3: no está en UTF-8.')
+
+    def test_rules_not_in_utf8_fail_naming_their_line(self):
+        f = files(self, THREE_FEATURES)
+        f.rules.write_bytes('# Review rules\n\n### RR1 — Café\n'.encode('cp1252'))
+        code, out, err = f.run('report')
+        self.assertEqual((code, out), (1, ''))
+        self.assertEqual(err.strip(), f'{f.rules}: línea 3: no está en UTF-8.')
+
 
 class ReportTest(unittest.TestCase):
     def test_lists_patterns_in_threshold_features_with_their_rule(self):
@@ -178,6 +199,12 @@ class ReportTest(unittest.TestCase):
         code, out, _ = files(self, rows, RULES).run('report', '--feature', 'd')
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), 'Ningún patrón de la feature d aparece en 3 o más features.')
+
+    def test_feature_with_no_findings_fails_naming_it(self):
+        # A misspelt slug would otherwise read as a run whose findings do not repeat.
+        code, out, err = files(self, THREE_FEATURES, RULES).run('report', '--feature', 'queries-txt')
+        self.assertEqual((code, out), (1, ''))
+        self.assertEqual(err.strip(), 'La feature «queries-txt» no tiene ningún hallazgo en el catálogo.')
 
     def test_heading_that_is_not_a_rule_ends_the_previous_rule(self):
         rules = '### RR1 — A\n\n- Patterns: `other-tag`\n\n## Examples\n\n- Patterns: `unchecked-overflow`\n'
