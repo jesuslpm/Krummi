@@ -95,9 +95,9 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
 | T10b | S14 (verifier probes, A1) | delegated (T10's writer continued, context backstop) | done | `6973c7c6`, `49aecf95`, `e008abee`; see L51–L52 |
 | T11 | S15 | inline | done: guides updated with each task (T1–T8); README bench disk note | 2e301fcf |
 | T12 | S16, closing | delegated (writer, context backstop) | done | `77cec79d` |
-| T13 | S6, S7 (Codex `code-02#R2`, `code-03#R1`, `code-03#R2`) | delegated writer (parallel units with T14 and T15) | in progress | L64 |
-| T14 | S8, S10, S14 (Codex `code#R2` residual, `code-04#R1`, `code-04#R2`, `code-06#R1`) | delegated writer (parallel units with T13 and T15) | in progress | L64 |
-| T15 | S1, S12 (Codex `code#R1`) | delegated writer (parallel units with T13 and T14) | in progress | L64 |
+| T13 | S6, S7 (Codex `code-02#R2`, `code-03#R1`, `code-03#R2`) | delegated writer (parallel units with T14 and T15) | done | `23accce6`; L65 |
+| T14 | S8, S10, S14 (Codex `code#R2` residual, `code-04#R1`, `code-04#R2`, `code-06#R1`) | delegated writer (parallel units with T13 and T15; risk item 1: independent verifier) | done (verifier PASS, L65) | `0ffaad5a`, `3c9517e6`; L65 |
+| T15 | S1, S12 (Codex `code#R1`) | delegated writer (parallel units with T13 and T14; continued after T13 for `tree.rs`) | done | `f706cf59`; L65 |
 
 ## Log
 
@@ -805,3 +805,19 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   prefix bounds without the physical key limit), T14 (storage allocation: multi-entry difference lists, reservoir
   failures through `tx.fail`, fallible prefix copies in `EntryGathers::finish`, fallible D1 build in storage writes)
   and T15 (LIKE scratch charged to the execution's memory budget and released with the cursor).
+- **L65 (2026-12-09):** T13–T15 done, each RED then GREEN through the public interface (tests and dispositions in the
+  resolutions files next to each Codex report). T13 `23accce6`: top-k output columns chosen with
+  `bind_plan::top_k_column`; `condition_rows` treats a projected extraction as having no statistics
+  (`upper_bound`, its input's rows); statistical prefix bounds without the key limit for a column in no key (a column
+  in a key keeps the limit: its values fit a key, IX10, so 0 is exact; pinned by
+  `tj15_an_index_prefix_interval_longer_than_any_key_is_estimated_empty`). T14 `0ffaad5a`: difference lists, reservoir
+  failures through `tx.fail`, fallible prefix copies, fallible D1 build (`try_build`, `RowLayout::try_prepare`) for
+  index entries and, beyond the report, row inserts and updates (`rows.rs`, surface extended by the parent). T15
+  `f706cf59`: T15's writer stopped first because the fix needed `cursor.rs` and `tree.rs` (T13's surface); continued
+  after T13 with the surface extended: the thread-local scratch is gone, a pattern is tokenized once per execution,
+  charged through `Held`/`Control` at the filter's path and dropped with the cursor; with `memory_bytes = 0` any
+  `like` now fails its first read (CU16). Independent verifier on `0ffaad5a` (risk item 1, D1 bytes): PASS, no
+  blockers; differential of the old and new D1 builds over 3,000 random documents, threshold, width and row-room cases:
+  identical; advisories at the base (`stats.rs` `add_element`, `schema.rs` defaults over 256 bytes, the row buffer).
+  Its two suggestions added in `3c9517e6` (`the_fallible_build_stores_the_same_index_as_the_infallible_one`, a final
+  successful update in `codex_r2_*`). Verifier scratch removed by the parent.
