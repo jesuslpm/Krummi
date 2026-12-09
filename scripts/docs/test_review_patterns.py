@@ -106,6 +106,13 @@ class CheckTest(unittest.TestCase):
             self.assertIn(f'línea {line}:', err)
             self.assertIn(word, err)
 
+    def test_residual_pattern_must_name_the_area_of_its_row(self):
+        rows = [row('a', 'misc-correctness', 'r1'), row('a', 'misc-tooling', 'r2', area='correctness')]
+        code, _, err = files(self, rows).run('check')
+        self.assertEqual(code, 1)
+        self.assertEqual(err.strip(), 'línea 3: pattern «misc-tooling» residual debe ser «misc-correctness», '
+                                      'el de su area.')
+
     def test_wrong_header_fails(self):
         f = files(self, [])
         f.catalog.write_text('feature\tsource\n', encoding='utf-8')
@@ -133,6 +140,13 @@ class CheckTest(unittest.TestCase):
         code, out, err = f.run('check')
         self.assertEqual((code, out), (1, ''))
         self.assertEqual(err.strip(), f'{f.catalog}: línea 3: no está en UTF-8.')
+
+    def test_rules_saved_with_a_bom_still_name_their_first_rule(self):
+        f = files(self, THREE_FEATURES, RULES.split('\n', 2)[2])
+        f.rules.write_bytes(b'\xef\xbb\xbf' + f.rules.read_bytes())
+        code, out, _ = f.run('report')
+        self.assertEqual(code, 0)
+        self.assertIn('| `unchecked-overflow` | 3 | 4 | RR1 |', out)
 
     def test_rules_not_in_utf8_fail_naming_their_line(self):
         f = files(self, THREE_FEATURES)

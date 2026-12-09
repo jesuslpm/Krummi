@@ -247,7 +247,7 @@ Each finding counts once, where it first appears: a follow-up report adds only t
 and open product questions are not findings. Findings with their own IDs get a row each, unless the record says
 they are the same point (two lenses on one defect, described together): then they share one row, with the higher
 severity. A review with no findings adds no rows. A finding that fits no
-specific pattern gets the residual tag `misc-<area>` (`misc-correctness`); residual tags and findings dismissed
+specific pattern gets the residual tag `misc-<area>` of its own `area` (`misc-correctness`; `check` rejects another); residual tags and findings dismissed
 with evidence stay in the catalog but never count toward a repeated pattern.
 
 ### From pattern to rule

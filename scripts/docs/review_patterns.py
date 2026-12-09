@@ -6,9 +6,9 @@ on a ``- Patterns: `a`, `b``` line under the rule's ``RR<n>`` heading, which may
 
 Commands, run from anywhere with ``python -I scripts/docs/review_patterns.py <command> [options]``:
 
-- ``check``: validates the catalog (header, columns, allowed values, kebab-case patterns, unique refs) and exits
-  with 1 naming each bad line. Both files are UTF-8, with or without a byte order mark; another encoding fails
-  naming the line of its first bad byte.
+- ``check``: validates the catalog (header, columns, allowed values, kebab-case patterns, residual patterns of
+  their row's area, unique refs) and exits with 1 naming each bad line. Both files are UTF-8, with or without a
+  byte order mark; another encoding fails naming the line of its first bad byte.
 - ``report [--threshold N] [--feature F]``: prints a Markdown table of the patterns found in at least N distinct
   features (default 3), with their feature and finding counts and the rule that covers each one (``—`` for
   none). With ``--feature``, only the repeated patterns that feature has, which is what a closing report needs;
@@ -82,6 +82,9 @@ def load(catalog):
                 errors.append(f'línea {number}: {column} «{entry[column]}» no es válido.')
         if not PATTERN.fullmatch(entry['pattern']):
             errors.append(f'línea {number}: pattern «{entry["pattern"]}» debe ser kebab-case de dos o más palabras.')
+        elif entry['pattern'].startswith(RESIDUAL) and entry['pattern'] != RESIDUAL + entry['area']:
+            errors.append(f'línea {number}: pattern «{entry["pattern"]}» residual debe ser '
+                          f'«{RESIDUAL}{entry["area"]}», el de su area.')
         if entry['ref'] in seen:
             errors.append(f'línea {number}: ref repetida «{entry["ref"]}» (ya está en la línea {seen[entry["ref"]]}).')
         else:
