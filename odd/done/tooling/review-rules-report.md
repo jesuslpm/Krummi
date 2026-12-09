@@ -10,14 +10,14 @@ Rama `feat/review-rules` en la máquina Linux, sin fusionar en `main` y sin push
 ## Resultado
 
 - **Especificación:** S1–S4 entregadas.
-  - **Catálogo** ([review-findings.tsv](../../docs/methodology/review-findings.tsv)): los hallazgos históricos de
+  - **Catálogo** ([review-findings.tsv](../../../docs/methodology/review-findings.tsv)): los hallazgos históricos de
     Codex y RDD, uno por fila con su patrón canónico; 1281 hallazgos más los 15 de esta ejecución.
-  - **Reglas** ([review-rules.md](../../docs/methodology/review-rules.md)): RR1–RR19 cubren los 80 patrones
+  - **Reglas** ([review-rules.md](../../../docs/methodology/review-rules.md)): RR1–RR19 cubren los 80 patrones
     repetidos en 3 o más features, cada una con su evidencia, y se enlazan desde `CLAUDE.md`, `AGENTS.md` y la
     guía de metodología.
   - **Paso fijo:** el paso 4 de la skill `closing-report` cataloga los hallazgos de cada ejecución y avisa de los
     que se repiten.
-  - **Script:** [review_patterns.py](../../scripts/docs/review_patterns.py) valida el catálogo y lista los
+  - **Script:** [review_patterns.py](../../../scripts/docs/review_patterns.py) valida el catálogo y lista los
     patrones repetidos con su regla. Tiene 17 tests; la suite de `scripts/docs` (42 tests) y la de
     `closing-report/scripts` (62 tests) pasan.
 - **Aceptación:** sobre el catálogo real, `review_patterns.py check` da «Catálogo válido: 1296 hallazgos.» y
@@ -25,9 +25,9 @@ Rama `feat/review-rules` en la máquina Linux, sin fusionar en `main` y sin push
   ficheros existentes (L8).
 - **Revisiones y verificación:** cuatro revisiones RDD aprobadas (más una detenida por presupuesto) y revisión
   cruzada con Codex en dos rondas: la primera abrió R1–R3, la segunda las verificó resueltas
-  ([informe](../../docs/reviews/review-rules/2026-12-09-code.md),
-  [seguimiento](../../docs/reviews/review-rules/2026-12-09-code-02.md),
-  [resoluciones](../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)).
+  ([informe](../../../docs/reviews/review-rules/2026-12-09-code.md),
+  [seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-02.md),
+  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)).
 - **Hallazgos corregidos por el camino:**
   - Al escribir las reglas apareció un fallo del script: una línea `- Patterns:` partida en dos perdía la
     continuación. Se corrigió con test primero.

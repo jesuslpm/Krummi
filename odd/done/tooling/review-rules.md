@@ -102,8 +102,8 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
     branch of `--threshold` — fixed with a coverage test (`0`, `-2`, `three`, `2.5`), green on the first run as
     expected: the behavior already existed.
 - **L10** (2026-12-09) — Codex round 1 over `f69a9ee..2dda820`
-  ([report](../../docs/reviews/review-rules/2026-12-09-code.md),
-  [resolutions](../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)): `findings`, R1 major (RR16 forced
+  ([report](../../../docs/reviews/review-rules/2026-12-09-code.md),
+  [resolutions](../../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)): `findings`, R1 major (RR16 forced
   tie-breakers a PRD leaves unspecified), R2 minor (feature aliases split a run's findings), R3 minor (a pending
   finding counted twice). All three reproduced and fixed, pending Codex's follow-up: `319a25a` (R2, R3: the catalog's `feature` is the execution
   slug, 24 rows renamed, one row removed, 1281 findings), `7b88209` (R1).
@@ -114,7 +114,7 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   the execution that owns each review folder, and links do not give it reliably (`tables` is linked from
   `tables-statistics`, a follow-up of another feature); step 4 of `closing-report` names the execution slug.
 - **L12** (2026-12-09) — Codex round 2, follow-up over `2dda820..dcdf62c`
-  ([report](../../docs/reviews/review-rules/2026-12-09-code-02.md)): `approved`, R1, R2 and R3 verified resolved.
+  ([report](../../../docs/reviews/review-rules/2026-12-09-code-02.md)): `approved`, R1, R2 and R3 verified resolved.
   The loop ends after two rounds.
 - **L13** (2026-12-09) — Close: step 4 of `closing-report` applied to this run: its 15 findings (12 RDD, 3 Codex)
   catalogued under `review-rules` (1296 findings); every repeated pattern of the run already has a rule, so no rule
