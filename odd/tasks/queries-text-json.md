@@ -95,6 +95,9 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
 | T10b | S14 (verifier probes, A1) | delegated (T10's writer continued, context backstop) | done | `6973c7c6`, `49aecf95`, `e008abee`; see L51–L52 |
 | T11 | S15 | inline | done: guides updated with each task (T1–T8); README bench disk note | 2e301fcf |
 | T12 | S16, closing | delegated (writer, context backstop) | done | `77cec79d` |
+| T13 | S6, S7 (Codex `code-02#R2`, `code-03#R1`, `code-03#R2`) | delegated writer (parallel units with T14 and T15) | in progress | L64 |
+| T14 | S8, S10, S14 (Codex `code#R2` residual, `code-04#R1`, `code-04#R2`, `code-06#R1`) | delegated writer (parallel units with T13 and T15) | in progress | L64 |
+| T15 | S1, S12 (Codex `code#R1`) | delegated writer (parallel units with T13 and T14) | in progress | L64 |
 
 ## Log
 
@@ -787,3 +790,18 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   reviewer krummi-review-critical gpt-6-astra/xhigh; log
   `%TEMP%\codex-review\20261209-071744-queries-text-json-code`. The block comes from OpenAI's content filter, not from
   concurrent writes. Stopped per the skill; pending a user decision.
+- **L64 (2026-12-09):** User: "Sí, partila en tramos". Codex review in six slices, run in sequence with the tree
+  untouched (08:56:18–12:06:20 UTC, from `date`): every slice passed OpenAI's filter. Reports `2026-12-09-code.md`
+  (`bf84602d..18811961`, R1 and R2 major), `-02` (`18811961..e1dc4e20`, R1 and R2 blocker, R3 major), `-03`
+  (`e1dc4e20..db231cb9`, R1 blocker, R2 major), `-04` (`db231cb9..17d8fefc`, R1, R2 and R3 major), `-05`
+  (`17d8fefc..2e301fcf`, approved) and `-06` (`2e301fcf..b5f9a9ef`, R1 major); committed in `6a50eb79`,
+  execution reopened in `0adbbd0d`. Triage against HEAD: `code-02#R1` and `code-02#R3` were already fixed in the branch
+  (`ddbcb2e3`, `0c404601`) and verified by the later slices; `code#R2` was partly fixed in `bf25f8cc` (the remaining
+  `RowEntries::difference` and `maintain.rs` lists are new in this run). `code-04#R3` (a bound after the first key
+  column of a multi-entry index is `upper_bound`, TJ23 says `estimated`): the entry statistics hold no distribution of
+  a later column within a prefix, so an `estimated` figure would be a guess; kept as is and left `pending` as a product
+  question for the user after the loop. The other eight go to three parallel units with disjoint edit surfaces:
+  T13 (query: top-k over a projected extraction, explain of a text filter over a projected extraction, statistical
+  prefix bounds without the physical key limit), T14 (storage allocation: multi-entry difference lists, reservoir
+  failures through `tx.fail`, fallible prefix copies in `EntryGathers::finish`, fallible D1 build in storage writes)
+  and T15 (LIKE scratch charged to the execution's memory budget and released with the cursor).
