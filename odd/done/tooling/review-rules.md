@@ -212,3 +212,12 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   empty `-Paths ''` widened the review to the whole range) and R2 minor (splitting on every comma broke pathspec
   magic) reproduced with tests and fixed in `26816100`; R3 minor (the new messages are English, against the CLI
   language rule) pending for the user, since every other message of the wrapper is English. Catalogued: 1458.
+- **L21** (2026-12-09) — RDD of `783216aa..c1084880` (the `-Paths` fixes and their records), readability and
+  reliability: approved and acknowledged, `review-7b07c00a86bbff80`, two SUGGESTIONs on one point (readability
+  R2-001, reliability R3): the split regex `,(?![^(]*\))` kept a comma whenever a `)` followed later in the same
+  element, as in `docs,x)y`, and neither the comment nor a test said so. Fixed in `37e1ae16`: the split skips only a
+  comma after an open `:(` (`(?<!:\([^)]*),`), with a test RED before the fix; Pester 24 passed. Its assessment:
+  `medium`, `under_budget`, left for the last slice. Codex follow-up over `783216aa..37e1ae16`
+  ([report](../../../docs/reviews/review-rules/2026-12-09-code-07.md)): `findings`, R1 and R2 verified resolved, no
+  new regressions; R3 still open, Codex holding that translating the three new messages needs no product decision.
+  It stays pending for the user. Catalogued: 1459.

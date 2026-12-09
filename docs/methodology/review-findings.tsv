@@ -1457,3 +1457,4 @@ queries-text-json	rdd	odd/done/queries/queries-text-json.md#review-7ac1546d902c1
 queries-text-json	rdd	odd/done/queries/queries-text-json.md#review-7ac1546d902c1a78#2	2026-12-09	suggestion	resources	resource-not-released	dismissed	A failed reservation might leave its charge held.
 queries-text-json	rdd	odd/done/queries/queries-text-json.md#review-7ac1546d902c1a78#3	2026-12-09	suggestion	tests	untested-code-path	dismissed	The add path of the pattern registry was untested.
 queries-text-json	rdd	odd/done/queries/queries-text-json.md#review-747acd8a1694f93f#1	2026-12-09	suggestion	docs	misleading-name-or-wording	fixed	TJ23's fallback sentence split its pronoun from the values it referred to.
+review-rules	rdd	odd/done/tooling/review-rules.md#review-7b07c00a86bbff80#1	2026-12-09	suggestion	tooling	valid-input-rejected	fixed	A comma before a later ")" in a -Paths element was not split, so docs,x)y became one path.

@@ -42,3 +42,21 @@ Checks: `pwsh -NoProfile -Command "Invoke-Pester .claude/skills/codex-review/scr
 Review record: `docs/reviews/review-rules/2026-12-09-code-06.md`, wrapper status `findings` (R1, R2, R3 open; no
 open questions), `threadId` `01a25c5e-235e-7421-bdab-a0749962c82d`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
 reviewer `krummi-review` `gpt-6.1-sol` / `high`.
+
+## 2026-12-09 (verification)
+
+Follow-up report: `docs/reviews/review-rules/2026-12-09-code-07.md`, over `783216aa..37e1ae16`. Its verdict:
+"findings — R3 remains open (minor); R1 and R2 verified resolved; no new regressions identified."
+
+- R1: "verified resolved".
+- R2: "verified resolved".
+- R3: "still open; the fix range leaves these messages unchanged". Codex holds that translating the three new
+  messages "does not require changing all older errors or making a product decision". It stays pending for the
+  user, who decides whether the wrapper's messages, the three new ones or all of them, move to Spanish.
+
+Between the rounds, `37e1ae16` narrowed R2's split to a comma after an open `:(` (RDD `review-7b07c00a86bbff80`:
+a comma before a later `)` was not split, as in `docs,x)y`); Codex reviewed it in this follow-up.
+
+Review record: `docs/reviews/review-rules/2026-12-09-code-07.md`, wrapper status `findings` (R3 open; no open
+questions), `threadId` `01a25c68-efc2-76a2-bba2-a0134a378b71`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
+reviewer `krummi-review` `gpt-6.1-sol` / `high`.
