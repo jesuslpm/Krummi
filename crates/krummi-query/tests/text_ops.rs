@@ -871,7 +871,17 @@ fn like_with_memory(
         .execute(&read, &args, &options)
         .expect("the execution starts: its pattern is kept at its first read");
     let mut ids = Vec::new();
-    while let Some(row) = cursor.next()? {
+    loop {
+        let row = match cursor.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                // A cursor that failed keeps failing as misused, never reaching an untokenized pattern.
+                let again = cursor.next().map(|_| ()).unwrap_err();
+                assert_eq!(again.kind(), ErrorKind::Misuse, "{again}");
+                return Err(error);
+            }
+        };
         ids.push(match row.value(0).unwrap() {
             Value::I64(id) => id,
             other => panic!("{other:?}"),
