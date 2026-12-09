@@ -5,6 +5,7 @@ Run with `python -m unittest discover -s scripts/docs`.
 
 import contextlib
 import io
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -204,6 +205,20 @@ class ReportTest(unittest.TestCase):
         code, out, _ = f.run('report')
         self.assertEqual(code, 0)
         self.assertIn('| `unchecked-overflow` | 3 | 4 | — |', out)
+
+    def test_messages_are_utf8_when_output_goes_to_a_pipe(self):
+        # A pipe gets the locale's encoding (cp1252 on Windows) unless the script asks for UTF-8.
+        script = str(Path(review_patterns.__file__))
+        f = files(self, THREE_FEATURES, RULES)
+        ok = subprocess.run([sys.executable, '-I', script, 'check', '--catalog', str(f.catalog)],
+                            capture_output=True)
+        self.assertEqual(ok.returncode, 0)
+        self.assertEqual(ok.stdout.decode('utf-8').strip(), 'Catálogo válido: 6 hallazgos.')
+        bad = files(self, [row('a', 'p-one', 'r1'), row('b', 'p-one', 'r1')])
+        failed = subprocess.run([sys.executable, '-I', script, 'check', '--catalog', str(bad.catalog)],
+                                capture_output=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn('línea 3: ref repetida «r1»', failed.stderr.decode('utf-8'))
 
     def test_invalid_catalog_is_not_reported(self):
         rows = [row('a', 'p-one', 'r1'), row('b', 'p-one', 'r1')]
