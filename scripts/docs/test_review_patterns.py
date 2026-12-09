@@ -214,11 +214,13 @@ class ReportTest(unittest.TestCase):
 
         def check(catalog):
             done = subprocess.run([sys.executable, str(Path(review_patterns.__file__)), 'check', '--catalog',
-                                   str(catalog)], capture_output=True, env=env)
-            return done.returncode, done.stdout.decode('utf-8'), done.stderr.decode('utf-8')
+                                   str(catalog)], capture_output=True, env=env, timeout=60)
+            # The pipe may carry CRLF on Windows; the text is compared exactly after that.
+            return (done.returncode, done.stdout.decode('utf-8').replace('\r\n', '\n'),
+                    done.stderr.decode('utf-8').replace('\r\n', '\n'))
 
         code, out, err = check(files(self, THREE_FEATURES).catalog)
-        self.assertEqual((code, out.strip(), err), (0, 'Catálogo válido: 6 hallazgos.', ''))
+        self.assertEqual((code, out, err), (0, 'Catálogo válido: 6 hallazgos.\n', ''))
         code, _, err = check(files(self, [row('a', 'p-one', 'r1'), row('b', 'p-one', 'r1')]).catalog)
         self.assertEqual(code, 1)
         self.assertIn('línea 3: ref repetida «r1»', err)
