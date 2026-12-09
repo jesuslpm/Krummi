@@ -39,3 +39,9 @@ Added evidence for R1: `the_fallible_build_stores_the_same_index_as_the_infallib
 1,500 random documents and the row room below, at and above each index's length: same bytes. An independent
 verifier ran the same differential against the previous build of `23accce6` (3,000 documents, threshold, width and
 row-room cases): identical (execution Log L65).
+
+## 2026-12-09 (verification)
+
+Review record: [2026-12-09-code-11.md](2026-12-09-code-11.md), wrapper status `approved`, thread `01a25b13-8265-72f1-ad4e-e1c8f77b6ff8`; coordinator gpt-6.1-sol/high, reviewer krummi-review-critical gpt-6-astra/xhigh (from the wrapper's telemetry). Fix range `b5f9a9ef..fd4c8c57`.
+
+- R1: verified resolved; the follow-up approved the report's scope.

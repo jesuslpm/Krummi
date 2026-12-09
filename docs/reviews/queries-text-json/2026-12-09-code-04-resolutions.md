@@ -51,3 +51,10 @@ At `637a7d5a`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-
 that run. RDD reviews of the fix commits approved (execution Log L66). The follow-up's fix range is
 `b5f9a9ef..HEAD`: every commit up to `b5f9a9ef` was reviewed by one of the six slices, and the whole branch range was
 refused by OpenAI's filter (L63).
+
+## 2026-12-09 (verification)
+
+Review record: [2026-12-09-code-10.md](2026-12-09-code-10.md), wrapper status `findings`, thread `01a25b0e-f2a8-7d40-aafb-3eafbe55ce83`; coordinator gpt-6.1-sol/high, reviewer krummi-review-critical gpt-6-astra/xhigh (from the wrapper's telemetry). Fix range `b5f9a9ef..fd4c8c57`.
+
+- R1 and R2: verified resolved.
+- R3: still open, pending the user's product decision (asked after the loop); no further follow-up runs for it.

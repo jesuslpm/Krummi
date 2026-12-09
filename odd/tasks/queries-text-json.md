@@ -832,3 +832,14 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   Full checks at `637a7d5a`: fmt and clippy clean; `cargo test --workspace` 109 suites, 1,860 passed, 0 failed, 38
   ignored. Codex follow-ups next, one per report with findings, fix range `b5f9a9ef..HEAD` (every earlier commit was
   reviewed by one of the six slices; the whole branch was refused by OpenAI's filter).
+- **L67 (2026-12-09):** Codex follow-ups (13:31:51–13:56:06 UTC), fix range `b5f9a9ef..fd4c8c57`: `code-07`
+  (`code#R2` verified, `code#R1` partly open: the patterns list's `push`), `code-08` (`code-02#R2` partly open: two
+  aliases of one extraction collapsed), `code-09` (`code-03#R1` verified, `code-03#R2` partly open: multi-entry key
+  columns), `code-10` (`code-04#R1`, `#R2` verified, `#R3` still pending), `code-11` (`code-06#R1` verified,
+  approved). Fixed inline, test first (RED observed on the previous code for each): `6cecb9c2`, `aeefdccd`,
+  `2598fb64`, then the RDD findings in `ddcd28bc` and `0e10bfba`. RDD:
+  - RDD 42a50b91..2598fb64 (codex-R2 fixes and docs) reliability,risk approved review-22c7b9d4e35b1ae2; R3-pattern-registry-capacity-accounting WARNING: fixed, the registry is charged by the capacity it grows by; R3-topk-alias-test-ordering-unasserted SUGGESTION: fixed, the test asserts the rows.
+  - RDD 2598fb64..ddcd28bc reliability,resilience approved review-731ee21f15c290d3; R4-reserve-order-uncharged-capacity, R3-held-after-alloc and R3-no-accounting-test WARNING: fixed, Patterns::room keeps the room before reserving it, unit test the_patterns_list_keeps_the_room_it_grows_by_before_reserving_it; R3-initial-capacity SUGGESTION: the list starts empty (Patterns::default) and every growth is charged.
+  - RDD ddcd28bc..0e10bfba reliability,resilience approved review-7ac1546d902c1a78; R3-charge-assumes-exact-growth WARNING inferential: dismissed with evidence, the_patterns_list_keeps_the_room_it_grows_by_before_reserving_it asserts the capacity equals the charged room at every step, so another growth policy fails it; R3-reserve-fail-leaves-charge SUGGESTION: dismissed, Held gives its bytes back when dropped with the failed execution; R3-add-path-untested SUGGESTION: covered end to end by ac_cs6_an_empty_like_pattern_still_fails_a_zero_memory_budget.
+  Full checks at `0e10bfba`: fmt and clippy clean; `cargo test --workspace` 109 suites, 1,864 passed, 0 failed, 38
+  ignored. Next: follow-ups of `code`, `code-02` and `code-03` with fix range `fd4c8c57..HEAD`.

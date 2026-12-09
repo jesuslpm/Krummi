@@ -47,3 +47,30 @@ refused by OpenAI's filter (L63).
 Added evidence for R2: `3c9517e6` ends `codex_r2_memory_for_the_difference_of_an_update_fails_with_out_of_memory`
 with the same update committed after the sweep, leaving the 41 entries (the store stays usable). For R1: `42a50b91`
 and `637a7d5a` check that a cursor whose pattern passed the budget fails again as misused, never reaching the `like`.
+
+## 2026-12-09 (verification)
+
+Review record: [2026-12-09-code-07.md](2026-12-09-code-07.md), wrapper status `findings`, thread `01a25b00-e77d-7d63-8c5d-d83b8b46c96d`; coordinator gpt-6.1-sol/high, reviewer krummi-review-critical gpt-6-astra/xhigh (from the wrapper's telemetry). Fix range `b5f9a9ef..fd4c8c57`.
+
+- R2: verified resolved.
+- R1: partially resolved, still open: the list of the execution's patterns grew through an unreserved, uncharged
+  `push`, so an empty pattern passed a zero budget.
+
+### R1 — major: LIKE's pattern registry still bypasses the execution memory budget
+
+- Disposition: fixed.
+- Fix: `6cecb9c2`, then `ddcd28bc` and `0e10bfba` after the RDD reviews of the fix: `Patterns::room`
+  (`crates/krummi/src/query/exec.rs`) keeps the room the list grows by (its capacity, at least four places) in the
+  execution's budget before reserving it with `krummi_tx::try_reserve`, so a failed charge reserves nothing.
+- Tests: `ac_cs6_an_empty_like_pattern_still_fails_a_zero_memory_budget` (`crates/krummi-query/tests/text_ops.rs`):
+  an empty pattern with `memory_bytes = 0` fails its first read with `LimitExceeded` (`memory_bytes`) for `query/1.1`
+  and `plan/1.1`, and reads with 1 MiB; RED before the fix: the read succeeded. Unit test
+  `the_patterns_list_keeps_the_room_it_grows_by_before_reserving_it` (`exec.rs`): the charged memory equals the list's
+  capacity at every growth, and a budget one byte short fails before reserving.
+- On the lifetime note of the verification: the patterns are released when the cursor or its operator is dropped,
+  not when it ends; the earlier "ends or is dropped" wording was too broad.
+- Status: claimed fixed, unverified until a follow-up review.
+
+Checks at `0e10bfba`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace` 109 suites, 1,864 passed, 0 failed, 38 ignored. RDD of the fix commits approved (execution
+Log L67).

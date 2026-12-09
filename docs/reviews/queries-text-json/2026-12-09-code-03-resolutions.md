@@ -43,3 +43,26 @@ At `637a7d5a`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-
 that run. RDD reviews of the fix commits approved (execution Log L66). The follow-up's fix range is
 `b5f9a9ef..HEAD`: every commit up to `b5f9a9ef` was reviewed by one of the six slices, and the whole branch range was
 refused by OpenAI's filter (L63).
+
+## 2026-12-09 (verification)
+
+Review record: [2026-12-09-code-09.md](2026-12-09-code-09.md), wrapper status `findings`, thread `01a25b0a-eeb9-7770-bafc-05db7c0f31aa`; coordinator gpt-6.1-sol/high, reviewer krummi-review gpt-6.1-sol/high (from the wrapper's telemetry). Fix range `b5f9a9ef..fd4c8c57`.
+
+- R1: verified resolved.
+- R2: partially resolved, still open: a column in the key of a multi-entry index kept the key limit, but a row with
+  no elements has no entry (TJ16) and may hold a longer value.
+
+### R2 — major: Long prefixes still estimate zero when a multi-entry index has no entry for the row
+
+- Disposition: fixed.
+- Fix: `2598fb64`: `in_a_key` (`crates/krummi/src/table/estimate.rs`) counts only the primary key and the keys of
+  indexes that are not multi-entry.
+- Test: `tj15_a_prefix_longer_than_any_key_keeps_the_large_values_of_a_multi_entry_key_column`
+  (`crates/krummi-query/tests/text_ranges.rs`, sharing its body with the unindexed case): the report's index and row
+  with `[]`; `prefix` and trailing-`%` `like` are estimated as the interval they start. RED before the fix:
+  `("estimated", 0.0, 1)`.
+- Status: claimed fixed, unverified until a follow-up review.
+
+Checks at `0e10bfba`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace` 109 suites, 1,864 passed, 0 failed, 38 ignored. RDD of the fix commits approved (execution
+Log L67).

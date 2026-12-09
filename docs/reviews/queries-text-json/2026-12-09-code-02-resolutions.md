@@ -46,3 +46,25 @@ At `637a7d5a`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-
 that run. RDD reviews of the fix commits approved (execution Log L66). The follow-up's fix range is
 `b5f9a9ef..HEAD`: every commit up to `b5f9a9ef` was reviewed by one of the six slices, and the whole branch range was
 refused by OpenAI's filter (L63).
+
+## 2026-12-09 (verification)
+
+Review record: [2026-12-09-code-08.md](2026-12-09-code-08.md), wrapper status `findings`, thread `01a25b05-c557-7212-bc61-c5fdebd12568`; coordinator gpt-6.1-sol/high, reviewer krummi-review gpt-6.1-sol/high (from the wrapper's telemetry). Fix range `b5f9a9ef..fd4c8c57`.
+
+- R2: partially resolved, still open: two projected columns that read the same extraction under different names were
+  merged by the executor, which deduplicated physical positions.
+
+### R2 — blocker: TOP_K still collapses distinct projected aliases of one extraction
+
+- Disposition: fixed.
+- Fix: `aeefdccd`: `bind_plan::top_k_output` chooses the input columns a `top_k` gives (its keys, the column of an
+  extraction key once, then the primary key's other columns) and both binding and execution use it; the executor
+  maps that choice to positions afterwards, so two columns sharing a position stay two.
+- Test: `tj14_a_top_k_keeps_two_projected_columns_of_one_extraction` (`crates/krummi-query/tests/json_ops.rs`): the
+  report's plan; columns `a`, `again`, `id`, the exact rows `["1","1","0"]`, `["1","1","1"]`, `["1","1","2"]` (pinned in
+  `ddcd28bc`), and a parent `project` of `id` reading the same ids. RED before the fix: rows of 2 values.
+- Status: claimed fixed, unverified until a follow-up review.
+
+Checks at `0e10bfba`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace` 109 suites, 1,864 passed, 0 failed, 38 ignored. RDD of the fix commits approved (execution
+Log L67).

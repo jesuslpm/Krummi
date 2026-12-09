@@ -68,3 +68,10 @@
 2026-12-09T13:07:12+00:00	bg-end	checks	T13-T15 full suite
 2026-12-09T13:13:22+00:00	bg-start	checks	pre-follow-up checks
 2026-12-09T13:31:30+00:00	bg-end	checks	pre-follow-up checks
+2026-12-09T13:56:24+00:00	mark	fix	codex-R2
+2026-12-09T13:59:53+00:00	bg-start	checks	codex-R2 full checks
+2026-12-09T14:18:46+00:00	bg-end	checks	codex-R2 full checks
+2026-12-09T14:18:55+00:00	bg-start	checks	codex-R2 checks at ddcd28bc
+2026-12-09T14:37:02+00:00	bg-end	checks	codex-R2 checks at ddcd28bc
+2026-12-09T14:37:09+00:00	bg-start	checks	codex-R2 checks at 0e10bfba
+2026-12-09T14:51:16+00:00	bg-end	checks	codex-R2 checks at 0e10bfba
