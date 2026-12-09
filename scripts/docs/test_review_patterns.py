@@ -48,7 +48,7 @@ def files(test, rows, rules=''):
     return f
 
 
-def f_rules(test, rules):
+def rules_file(test, rules):
     return files(test, [], rules).rules
 
 
@@ -169,7 +169,33 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('| `unchecked-overflow` | 3 | 4 | RR7 |', out)
         self.assertIn('| `stale-doc-after-change` | 2 | 2 | RR7 |', out)
-        self.assertEqual(review_patterns.rules_by_pattern(f_rules(self, rules)).get('not-a-pattern'), None)
+        self.assertEqual(review_patterns.rules_by_pattern(rules_file(self, rules)).get('not-a-pattern'), None)
+
+    def test_feature_without_repeated_patterns_says_so_for_that_feature(self):
+        rows = THREE_FEATURES + [row('d', 'one-off', 'd1')]
+        code, out, _ = files(self, rows, RULES).run('report', '--feature', 'd')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), 'Ningún patrón de la feature d aparece en 3 o más features.')
+
+    def test_heading_that_is_not_a_rule_ends_the_previous_rule(self):
+        rules = '### RR1 — A\n\n- Patterns: `other-tag`\n\n## Examples\n\n- Patterns: `unchecked-overflow`\n'
+        code, out, _ = files(self, THREE_FEATURES, rules).run('report')
+        self.assertEqual(code, 0)
+        self.assertIn('| `unchecked-overflow` | 3 | 4 | — |', out)
+
+    def test_pattern_named_twice_by_one_rule_shows_the_rule_once(self):
+        rules = '### RR1 — A\n\n- Patterns: `unchecked-overflow`,\n  `unchecked-overflow`\n'
+        code, out, _ = files(self, THREE_FEATURES, rules).run('report')
+        self.assertEqual(code, 0)
+        self.assertIn('| `unchecked-overflow` | 3 | 4 | RR1 |', out)
+
+    def test_threshold_below_one_is_rejected(self):
+        f = files(self, THREE_FEATURES, RULES)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as exit_:
+            review_patterns.main(['report', '--catalog', str(f.catalog), '--threshold', '0'])
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertIn('debe ser un entero mayor que 0', err.getvalue())
 
     def test_missing_rules_document_means_no_rule(self):
         f = files(self, THREE_FEATURES)

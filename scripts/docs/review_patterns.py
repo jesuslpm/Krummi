@@ -11,8 +11,8 @@ Commands, run from anywhere with ``python -I scripts/docs/review_patterns.py <co
 - ``report [--threshold N] [--feature F]``: prints a Markdown table of the patterns found in at least N distinct
   features (default 3), with their feature and finding counts and the rule that covers each one (``—`` for
   none). With ``--feature``, only the repeated patterns that feature has, which is what a closing report needs.
-  Residual patterns (``misc-<area>``, a finding that fits no specific pattern) and findings dismissed with
-  evidence do not count: neither is a mistake a rule could prevent.
+  Residual patterns (``misc-<area>``, a finding that fits no specific pattern) and findings whose disposition is
+  ``dismissed`` do not count: neither is a mistake a rule could prevent.
 
 ``--catalog`` and ``--rules`` override the default paths.
 """
@@ -38,6 +38,7 @@ ALLOWED = {
 }
 PATTERN = re.compile(r'[a-z0-9]+(-[a-z0-9]+)+')
 RESIDUAL = 'misc-'
+HEADING = re.compile(r'^#+\s')
 RULE_HEADING = re.compile(r'^#+\s+(RR\d+)\b')
 PATTERNS_LINE = re.compile(r'^\s*-\s*Patterns:(.*)$')
 CONTINUATION = re.compile(r'^\s+(?![-*]\s)\S')
@@ -79,9 +80,9 @@ def rules_by_pattern(rules):
         return covered
     rule, listing = None, False
     for line in rules.read_text(encoding='utf-8').splitlines():
-        heading = RULE_HEADING.match(line)
-        if heading:
-            rule, listing = heading.group(1), False
+        if HEADING.match(line):
+            heading = RULE_HEADING.match(line)
+            rule, listing = heading.group(1) if heading else None, False
             continue
         listed = PATTERNS_LINE.match(line)
         if listed:
@@ -93,7 +94,8 @@ def rules_by_pattern(rules):
             continue
         if listing:
             for pattern in re.findall(r'`([^`]+)`', text):
-                covered[pattern].append(rule)
+                if rule not in covered[pattern]:
+                    covered[pattern].append(rule)
     return covered
 
 
@@ -106,7 +108,8 @@ def report(rows, covered, threshold, feature=None):
         findings[entry['pattern']] += 1
     repeated = [p for p in features if len(features[p]) >= threshold and (feature is None or feature in features[p])]
     if not repeated:
-        return f'Ningún patrón aparece en {threshold} o más features.'
+        scope = f' de la feature {feature}' if feature else ''
+        return f'Ningún patrón{scope} aparece en {threshold} o más features.'
     repeated.sort(key=lambda p: (-len(features[p]), -findings[p], p))
     table = ['| Patrón | Features | Hallazgos | Regla |', '|---|---:|---:|---|']
     for p in repeated:
@@ -114,12 +117,22 @@ def report(rows, covered, threshold, feature=None):
     return '\n'.join(table)
 
 
+def positive(text):
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f'«{text}» debe ser un entero mayor que 0')
+    return value
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description='Repeated review findings and the rules that cover them.')
     parser.add_argument('command', choices=['check', 'report'])
     parser.add_argument('--catalog', type=Path, default=CATALOG)
     parser.add_argument('--rules', type=Path, default=RULES)
-    parser.add_argument('--threshold', type=int, default=3)
+    parser.add_argument('--threshold', type=positive, default=3)
     parser.add_argument('--feature')
     args = parser.parse_args(argv)
     rows, errors = load(args.catalog)
