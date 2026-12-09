@@ -84,9 +84,11 @@ written (RR1–RR19: 2026-12-09, 1281 findings); `review_patterns.py report` giv
 
 - Patterns: `error-swallowed-silently`, `panic-on-unexpected-input`, `panic-instead-of-error`,
   `infallible-allocation-abort`, `wrong-error-class-or-message`, `failure-path-not-handled`
-- Rule: propagate every error with its context and the right class; never turn it into a default or a success. No
-  `unwrap`, `expect` or `unimplemented!` on a reachable path; extreme or malformed input returns an error;
-  allocations on new paths are fallible (`try_reserve`). Every failure (spawn, open, write) has a handling.
+- Rule: propagate every error with its context and the right class; never turn it into a default or a success.
+  What a caller, a file or the disk provides, extreme or malformed, returns an error, never a panic: no `unwrap`,
+  `expect` or `unimplemented!` where such input can reach. A broken internal invariant may still stop with an
+  assertion (RR12). In the engine's crates, an allocation sized by input or charged to a memory budget is fallible
+  (`try_reserve`); tests and benchmarks are exempt. Every failure (spawn, open, write) has a handling.
 - Evidence: 26 features, 63 findings. Examples:
   `docs/reviews/tables-statistics/2026-11-19-code.md#R1`;
   `odd/done/queries/queries-plans-explain.md#review-d1395f41b766f6ba#1`.
@@ -128,7 +130,8 @@ written (RR1–RR19: 2026-12-09, 1281 findings); `review_patterns.py report` giv
 - Patterns: `damage-not-detected`, `unenforced-invariant`, `trust-assumption-unverified`,
   `identity-collision-or-conflation`
 - Rule: on-disk data that is inconsistent fails as damage, never as valid data or a panic. An invariant that
-  matters is checked in release builds, not only by a debug assertion or a comment; a safety premise (unsafe,
+  matters is checked in release builds, not only by a debug assertion or a comment, and only input the code itself
+  produced can reach that check (RR8); a safety premise (unsafe,
   hashing, external writers) is verified or written down with its proof. Distinct identities are compared in full.
 - Evidence: 18 features, 40 findings. Examples:
   `docs/reviews/queries-single-table/2026-11-28-code.md#R1`;
@@ -229,6 +232,7 @@ feature	source	ref	date	severity	area	pattern	disposition	summary
   the log entry, `L8`, when no lineage was recorded), `#`, the finding's ordinal in that review.
 - `date`: `YYYY-MM-DD` of the report or log entry.
 - `severity`: as recorded, one of `critical`, `high`, `medium`, `low`, `blocker`, `warning`, `suggestion`,
+  `unknown`. Codex's `major` and `minor` are recorded as `high` and `low`; a finding recorded without a severity is
   `unknown`.
 - `area`: one of `correctness`, `concurrency`, `durability`, `errors`, `resources`, `performance`, `tests`,
   `spec-conformance`, `prd-clarity`, `docs`, `cli`, `tooling`, `security`, `api`, `other`.
