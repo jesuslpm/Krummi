@@ -70,3 +70,11 @@ Review record: [2026-12-09-code-10.md](2026-12-09-code-10.md), wrapper status `f
   say how that column is spread within each prefix. The implementation already behaves so and keeps its test
   `ac_tj12_a_bound_after_the_first_key_column_of_a_multi_entry_index_is_an_upper_bound`.
 - Status: claimed fixed, unverified until a follow-up review.
+
+## 2026-12-09 (verification of the product decision)
+
+Review record: [2026-12-09-code-15.md](2026-12-09-code-15.md), wrapper status `approved`, thread
+`01a25be6-ccab-7720-b6bd-17c141b027e7`; coordinator gpt-6.1-sol/high, reviewer krummi-review gpt-6.1-sol/high (from
+the wrapper's telemetry). Fix range `35522e9a..f447e317`.
+
+- R3: verified resolved; no finding open in the report's scope.

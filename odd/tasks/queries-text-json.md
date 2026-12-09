@@ -852,3 +852,6 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   keeps every entry of the key prefix before it, with `"upper_bound"`. Code unchanged. The elaboration-time section of
   the PRD is left as it was: `prd_time.py` measures the whole session, which now holds the implementation too, so its
   rerun was reverted.
+- **L70 (2026-12-09):** Codex follow-up of `code-04` (17:42:58–17:46:21 UTC), fix range `35522e9a..f447e317`:
+  `code-15` approved, `code-04#R3` verified resolved. Every finding of the six slice reports is verified resolved;
+  four rounds used of ten.
