@@ -786,7 +786,9 @@ fn tj14_a_top_k_keeps_two_projected_columns_of_one_extraction() {
     let names: Vec<String> = prepared.columns().into_iter().map(|c| c.name).collect();
     assert_eq!(names, ["a", "again", "id"]);
     let rows = texts(&store, &execution(&whole, r#"["3"]"#));
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    // `a` is 1 in the first three rows by `id`, which breaks the ties (PE3).
+    let expected = [r#"["1","1","0"]"#, r#"["1","1","1"]"#, r#"["1","1","2"]"#];
+    assert_eq!(rows, expected, "{whole}");
     let ids: Vec<String> = (rows.iter())
         .map(|row| {
             let values: Vec<&str> = row.trim_matches(['[', ']']).split(',').collect();

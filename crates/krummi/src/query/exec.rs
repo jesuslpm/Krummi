@@ -540,10 +540,15 @@ impl Patterns {
                     && self.get(*param, collation).is_none()
                 {
                     let held = self.held.get_or_insert_with(|| control.held());
-                    // Its place in the list, kept like its tokens, before them: an empty pattern holds that place.
-                    let entry = std::mem::size_of::<(usize, Collation, text::Pattern)>() as u64;
-                    held.reserve(control, entry, path)?;
-                    krummi_tx::try_reserve(&mut self.patterns, 1)?;
+                    // Its place in the list, kept like its tokens and before them, by the room the list grows by: an
+                    // empty pattern holds a place too.
+                    if self.patterns.len() == self.patterns.capacity() {
+                        let before = self.patterns.capacity();
+                        krummi_tx::try_reserve(&mut self.patterns, 1)?;
+                        let entry = std::mem::size_of::<(usize, Collation, text::Pattern)>();
+                        let grown = (self.patterns.capacity() - before) * entry;
+                        held.reserve(control, grown as u64, path)?;
+                    }
                     let tokens = text::Pattern::new(collation, pattern, held, control, path)?;
                     self.patterns.push((*param, collation, tokens));
                 }
