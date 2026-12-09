@@ -24,12 +24,19 @@
     pwsh -NoProfile -File .claude/skills/codex-review/scripts/Invoke-CodexReview.ps1 -Range main..feat/x -Feature trees-keys
 
 .EXAMPLE
+    pwsh -NoProfile -File .claude/skills/codex-review/scripts/Invoke-CodexReview.ps1 -Range main..feat/x -Paths crates/krummi-query,docs -Feature trees-keys
+
+    -Paths limits a code review to the range's changes under those Git pathspecs (relative to the repository root,
+    comma-separated), for a range too large for one review. Each pathspec must match a change in the range.
+
+.EXAMPLE
     pwsh -NoProfile -File .claude/skills/codex-review/scripts/Invoke-CodexReview.ps1 -FollowUp docs/reviews/trees-keys/2026-10-26-code.md -FixRange 1a2b3c4..HEAD
 #>
 [CmdletBinding(DefaultParameterSetName = 'Prd')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Prd')][string]$Prd,
     [Parameter(Mandatory, ParameterSetName = 'Code')][string]$Range,
+    [Parameter(ParameterSetName = 'Code')][string[]]$Paths,
     [Parameter(Mandatory, ParameterSetName = 'FollowUp')][string]$FollowUp,
     [Parameter(ParameterSetName = 'FollowUp')][string]$FixRange,
     [Parameter(Mandatory, ParameterSetName = 'Prd')]
@@ -125,6 +132,21 @@ function Resolve-Range([string]$Text) {
     $parts | ForEach-Object { (Invoke-Git rev-parse --verify --quiet "$_^{commit}") -join '' }
 }
 
+# Git pathspecs relative to the repository root, given as a list or comma-separated (pwsh -File passes one string).
+# Each must lie inside the repository and match a change in the range, so a misspelt path fails before Codex runs.
+function Resolve-ReviewPaths([string[]]$Given, [string]$RangeText, [string]$Base, [string]$Head) {
+    $list = @($Given | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($path in $list) {
+        $relative = [IO.Path]::GetRelativePath($Repo, [IO.Path]::GetFullPath($path, $Repo))
+        if ([IO.Path]::IsPathRooted($path) -or $relative -match '^\.\.([\\/]|$)') {
+            throw "Path '$path' must be relative to the repository root, inside it."
+        }
+        # Quoted: PowerShell takes a bare -- as its own end-of-parameters marker and drops it.
+        if (-not (Invoke-Git diff --name-only $Base $Head '--' $path)) { throw "No changes in $RangeText under '$path'." }
+    }
+    $list
+}
+
 function Get-RepoRelative([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path, $Repo)
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "File not found: $Path" }
@@ -214,6 +236,11 @@ try {
             $kind = 'code'
             $base, $head = Resolve-Range $Range
             $request = "Revisa el código de $Range ($base..$head)."
+            if ($Paths) {
+                $quoted = @(Resolve-ReviewPaths $Paths $Range $base $head) | ForEach-Object { "``$_``" }
+                $request += " Revisa solo los cambios en estas rutas, con el resto del código como contexto: " +
+                    ($quoted -join ', ') + '.'
+            }
         }
         'FollowUp' {
             $originalRel = Get-RepoRelative $FollowUp

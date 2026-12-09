@@ -76,6 +76,26 @@ Describe 'Invoke-CodexReview' {
         Get-FakeLog | Should Match ([regex]::Escape("Revisa el código de HEAD..HEAD ($head..$head)."))
     }
 
+    It 'limits a code review to the paths given, named in the request' {
+        Set-Content (Join-Path $script:Repo 'a.txt') 'changed'
+        Set-Content (Join-Path $script:Repo 'docs/prd/x.prd.md') '# PRD changed'
+        git -C $script:Repo -c user.name=t -c user.email=t@t commit -q -am change
+        $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', 'docs,b dir', '-Feature', 'feat', '-Repo', $script:Repo)
+        $r.Result.status | Should Be 'error'
+        $r.Result.message | Should Be "No changes in HEAD~1..HEAD under 'b dir'."
+        Get-FakeLog | Should Be ''
+        $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', 'docs', '-Feature', 'feat', '-Repo', $script:Repo)
+        $r.Result.status | Should Be 'approved'
+        Get-FakeLog | Should Match '(?m)\. Revisa solo los cambios en estas rutas, con el resto del código como contexto: `docs`\.$'
+    }
+
+    It 'refuses a path outside the repository' {
+        $r = Invoke-Review 'approved' @('-Range', 'HEAD..HEAD', '-Paths', '../x', '-Feature', 'feat', '-Repo', $script:Repo)
+        $r.Result.status | Should Be 'error'
+        $r.Result.message | Should Be "Path '../x' must be relative to the repository root, inside it."
+        Get-FakeLog | Should Be ''
+    }
+
     It 'reports open findings' {
         $r = Invoke-Review 'findings' @('-Prd', 'docs/prd/x.prd.md', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Exit | Should Be 0
