@@ -5,6 +5,8 @@ Run with `python -m unittest discover -s scripts/docs`.
 
 import contextlib
 import io
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -205,20 +207,18 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('| `unchecked-overflow` | 3 | 4 | — |', out)
 
-    def test_messages_are_utf8_on_streams_opened_as_cp1252(self):
-        # A Windows pipe gets the locale's encoding, cp1252, unless the script asks for UTF-8. The streams are
-        # cp1252 here on every platform, so the test fails without the fix also on Linux.
-        def check(catalog):
-            out, err = io.BytesIO(), io.BytesIO()
-            streams = (io.TextIOWrapper(out, 'cp1252', newline='\n'),
-                       io.TextIOWrapper(err, 'cp1252', newline='\n'))
-            with contextlib.redirect_stdout(streams[0]), contextlib.redirect_stderr(streams[1]):
-                code = review_patterns.main(['check', '--catalog', str(catalog)])
-            for stream in streams:
-                stream.flush()
-            return code, out.getvalue().decode('utf-8'), err.getvalue().decode('utf-8')
+    def test_messages_are_utf8_through_a_cp1252_pipe(self):
+        # A Windows pipe gets the locale's encoding, cp1252, unless the script asks for UTF-8. PYTHONIOENCODING
+        # opens the pipes as cp1252 on every platform, so the test fails without the fix also on Linux.
+        env = {**os.environ, 'PYTHONIOENCODING': 'cp1252'}
 
-        self.assertEqual(check(files(self, THREE_FEATURES).catalog), (0, 'Catálogo válido: 6 hallazgos.\n', ''))
+        def check(catalog):
+            done = subprocess.run([sys.executable, str(Path(review_patterns.__file__)), 'check', '--catalog',
+                                   str(catalog)], capture_output=True, env=env)
+            return done.returncode, done.stdout.decode('utf-8'), done.stderr.decode('utf-8')
+
+        code, out, err = check(files(self, THREE_FEATURES).catalog)
+        self.assertEqual((code, out.strip(), err), (0, 'Catálogo válido: 6 hallazgos.', ''))
         code, _, err = check(files(self, [row('a', 'p-one', 'r1'), row('b', 'p-one', 'r1')]).catalog)
         self.assertEqual(code, 1)
         self.assertIn('línea 3: ref repetida «r1»', err)
