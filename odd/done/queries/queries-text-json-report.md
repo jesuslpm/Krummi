@@ -2,7 +2,7 @@
 
 Informe de cierre de `queries-text-json` (2026-12-08, actualizado el 2026-12-09 tras la revisión cruzada de Codex).
 Enfoque de ejecución: ODD.
-Origen: [queries-text-json.prd.md](../../docs/prd/krummi/queries/queries-text-json.prd.md) (17.3, v1.1).
+Origen: [queries-text-json.prd.md](../../../docs/prd/krummi/queries/queries-text-json.prd.md) (17.3, v1.1).
 Documento de ejecución: [queries-text-json.md](queries-text-json.md).
 
 En la rama `feat/queries-text-json`, desde `main` en `bf84602d`; último commit `792447a0`. Sin fusionar y sin publicar
@@ -76,26 +76,26 @@ resueltos por Codex (L64, L67, L68, L70).
   (`f447e317`, `792447a0`), sin cambiar el código. Los seguimientos de Codex verificaron resueltos todos los hallazgos
   en cuatro rondas de las diez (la revisión en tramos y tres de seguimiento: `-07` a `-11`, `-12` a `-14` y `-15`;
   L67, L68, L70).
-  - Informes de los tramos: [code](../../docs/reviews/queries-text-json/2026-12-09-code.md),
-    [code-02](../../docs/reviews/queries-text-json/2026-12-09-code-02.md),
-    [code-03](../../docs/reviews/queries-text-json/2026-12-09-code-03.md),
-    [code-04](../../docs/reviews/queries-text-json/2026-12-09-code-04.md),
-    [code-05](../../docs/reviews/queries-text-json/2026-12-09-code-05.md),
-    [code-06](../../docs/reviews/queries-text-json/2026-12-09-code-06.md).
-  - Resoluciones: [code](../../docs/reviews/queries-text-json/2026-12-09-code-resolutions.md),
-    [code-02](../../docs/reviews/queries-text-json/2026-12-09-code-02-resolutions.md),
-    [code-03](../../docs/reviews/queries-text-json/2026-12-09-code-03-resolutions.md),
-    [code-04](../../docs/reviews/queries-text-json/2026-12-09-code-04-resolutions.md),
-    [code-06](../../docs/reviews/queries-text-json/2026-12-09-code-06-resolutions.md).
-  - Seguimientos: [code-07](../../docs/reviews/queries-text-json/2026-12-09-code-07.md),
-    [code-08](../../docs/reviews/queries-text-json/2026-12-09-code-08.md),
-    [code-09](../../docs/reviews/queries-text-json/2026-12-09-code-09.md),
-    [code-10](../../docs/reviews/queries-text-json/2026-12-09-code-10.md),
-    [code-11](../../docs/reviews/queries-text-json/2026-12-09-code-11.md),
-    [code-12](../../docs/reviews/queries-text-json/2026-12-09-code-12.md),
-    [code-13](../../docs/reviews/queries-text-json/2026-12-09-code-13.md),
-    [code-14](../../docs/reviews/queries-text-json/2026-12-09-code-14.md),
-    [code-15](../../docs/reviews/queries-text-json/2026-12-09-code-15.md).
+  - Informes de los tramos: [code](../../../docs/reviews/queries-text-json/2026-12-09-code.md),
+    [code-02](../../../docs/reviews/queries-text-json/2026-12-09-code-02.md),
+    [code-03](../../../docs/reviews/queries-text-json/2026-12-09-code-03.md),
+    [code-04](../../../docs/reviews/queries-text-json/2026-12-09-code-04.md),
+    [code-05](../../../docs/reviews/queries-text-json/2026-12-09-code-05.md),
+    [code-06](../../../docs/reviews/queries-text-json/2026-12-09-code-06.md).
+  - Resoluciones: [code](../../../docs/reviews/queries-text-json/2026-12-09-code-resolutions.md),
+    [code-02](../../../docs/reviews/queries-text-json/2026-12-09-code-02-resolutions.md),
+    [code-03](../../../docs/reviews/queries-text-json/2026-12-09-code-03-resolutions.md),
+    [code-04](../../../docs/reviews/queries-text-json/2026-12-09-code-04-resolutions.md),
+    [code-06](../../../docs/reviews/queries-text-json/2026-12-09-code-06-resolutions.md).
+  - Seguimientos: [code-07](../../../docs/reviews/queries-text-json/2026-12-09-code-07.md),
+    [code-08](../../../docs/reviews/queries-text-json/2026-12-09-code-08.md),
+    [code-09](../../../docs/reviews/queries-text-json/2026-12-09-code-09.md),
+    [code-10](../../../docs/reviews/queries-text-json/2026-12-09-code-10.md),
+    [code-11](../../../docs/reviews/queries-text-json/2026-12-09-code-11.md),
+    [code-12](../../../docs/reviews/queries-text-json/2026-12-09-code-12.md),
+    [code-13](../../../docs/reviews/queries-text-json/2026-12-09-code-13.md),
+    [code-14](../../../docs/reviews/queries-text-json/2026-12-09-code-14.md),
+    [code-15](../../../docs/reviews/queries-text-json/2026-12-09-code-15.md).
 - **Hallazgos corregidos por el camino:**
   - `From<Json>` entraba en pánico con un texto JSON no válido: las constantes JSON pasan por `Constant::try_from`; el
     fuzz encontró además un pánico en `bind_plan::top_k_column` con una columna clave sin resolver (T3, L13).
