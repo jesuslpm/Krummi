@@ -96,6 +96,9 @@ Describe 'Invoke-CodexReview' {
         $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', ':(top,literal)a.txt,docs', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'approved'
         Get-FakeLog | Should Match '(?m)contexto: `:\(top,literal\)a\.txt`, `docs`\.$'
+        # Outside pathspec magic a ')' in a name does not protect the comma before it.
+        $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', 'docs,x)y', '-Feature', 'feat', '-Repo', $script:Repo)
+        $r.Result.message | Should Be "No changes in HEAD~1..HEAD under 'x)y'."
     }
 
     It 'refuses a -Paths that names no path' {

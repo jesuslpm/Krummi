@@ -134,10 +134,11 @@ function Resolve-Range([string]$Text) {
 }
 
 # Git pathspecs relative to the repository root, given as a list or comma-separated (pwsh -File passes one string);
-# a comma inside pathspec magic, as in :(top,literal)path, stays in its pathspec. Each must lie inside the
-# repository and match a change in the range, so a misspelt path fails before Codex runs.
+# a comma inside pathspec magic, as in :(top,literal)path, stays in its pathspec: the split skips a comma after an
+# open ':(' with no ')' yet, and only that one. Each must lie inside the repository and match a change in the
+# range, so a misspelt path fails before Codex runs.
 function Resolve-ReviewPaths([string[]]$Given, [string]$RangeText, [string]$Base, [string]$Head) {
-    $list = @($Given | ForEach-Object { $_ -split ',(?![^(]*\))' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $list = @($Given | ForEach-Object { $_ -split '(?<!:\([^)]*),' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if (-not $list) { throw '-Paths names no path.' }
     foreach ($path in $list) {
         $relative = [IO.Path]::GetRelativePath($Repo, [IO.Path]::GetFullPath($path, $Repo))
