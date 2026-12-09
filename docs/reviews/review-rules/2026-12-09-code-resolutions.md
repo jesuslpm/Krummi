@@ -49,3 +49,17 @@ a rule.
 Review record: `docs/reviews/review-rules/2026-12-09-code.md`, wrapper status `findings` (R1, R2, R3 open, no open
 questions), `threadId` `01a25a42-11a9-7e02-81bc-a086f9542fd8`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
 reviewer `krummi-review` `gpt-6.1-sol` / `high`.
+
+## 2026-12-09 (verification)
+
+Follow-up [2026-12-09-code-02.md](2026-12-09-code-02.md) over `2dda820..dcdf62c`, verdict quoted: "**Verdict:
+Approved.** R1, R2 and R3 are verified resolved. No open findings or correction-caused regressions were found in the
+requested scope."
+
+- R1: "verified resolved".
+- R2: "verified resolved".
+- R3: "verified resolved".
+
+Review record: `docs/reviews/review-rules/2026-12-09-code-02.md`, wrapper status `approved` (no open findings, no
+open questions), `threadId` `01a25a4d-12dc-7460-aa1f-00e2122e9b76`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
+reviewer `krummi-review` `gpt-6.1-sol` / `high`.

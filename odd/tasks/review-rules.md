@@ -113,3 +113,6 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   catalog row that uses a review-folder alias as `feature` — accepted, not changed: telling an alias apart needs
   the execution that owns each review folder, and links do not give it reliably (`tables` is linked from
   `tables-statistics`, a follow-up of another feature); step 4 of `closing-report` names the execution slug.
+- **L12** (2026-12-09) — Codex round 2, follow-up over `2dda820..dcdf62c`
+  ([report](../../docs/reviews/review-rules/2026-12-09-code-02.md)): `approved`, R1, R2 and R3 verified resolved.
+  The loop ends after two rounds.
