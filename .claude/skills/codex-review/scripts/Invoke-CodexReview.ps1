@@ -73,7 +73,7 @@ function Complete([string]$Status, [string]$Message) {
 function Invoke-Git {
     $output = & git -C $Repo @args 2>&1
     $errors = @($output | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
-    if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed: $($errors -join ' ')" }
+    if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') falló: $($errors -join ' ')" }
     $output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }
 }
 
@@ -129,7 +129,7 @@ function Compare-RepoState($Before, $After, [string]$AllowedPath) {
 
 function Resolve-Range([string]$Text) {
     $parts = $Text -split '\.\.', 2
-    if ($parts.Count -ne 2 -or -not $parts[0] -or -not $parts[1]) { throw "Range '$Text' must be <base>..<head>." }
+    if ($parts.Count -ne 2 -or -not $parts[0] -or -not $parts[1]) { throw "El rango '$Text' debe tener la forma <base>..<head>." }
     $parts | ForEach-Object { (Invoke-Git rev-parse --verify --quiet "$_^{commit}") -join '' }
 }
 
@@ -139,21 +139,21 @@ function Resolve-Range([string]$Text) {
 # range, so a misspelt path fails before Codex runs.
 function Resolve-ReviewPaths([string[]]$Given, [string]$RangeText, [string]$Base, [string]$Head) {
     $list = @($Given | ForEach-Object { $_ -split '(?<!:\([^)]*),' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if (-not $list) { throw '-Paths names no path.' }
+    if (-not $list) { throw '-Paths no indica ninguna ruta.' }
     foreach ($path in $list) {
         $relative = [IO.Path]::GetRelativePath($Repo, [IO.Path]::GetFullPath($path, $Repo))
         if ([IO.Path]::IsPathRooted($path) -or $relative -match '^\.\.([\\/]|$)') {
-            throw "Path '$path' must be relative to the repository root, inside it."
+            throw "La ruta '$path' debe ser relativa a la raíz del repositorio y estar dentro de él."
         }
         # Quoted: PowerShell takes a bare -- as its own end-of-parameters marker and drops it.
-        if (-not (Invoke-Git diff --name-only $Base $Head '--' $path)) { throw "No changes in $RangeText under '$path'." }
+        if (-not (Invoke-Git diff --name-only $Base $Head '--' $path)) { throw "No hay cambios en $RangeText bajo '$path'." }
     }
     $list
 }
 
 function Get-RepoRelative([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path, $Repo)
-    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "File not found: $Path" }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "No existe el fichero: $Path" }
     [IO.Path]::GetRelativePath($Repo, $full) -replace '\\', '/'
 }
 
@@ -251,13 +251,13 @@ try {
             $originalRel = Get-RepoRelative $FollowUp
             $leaf = Split-Path $originalRel -Leaf
             if ($leaf -notmatch '^\d{4}-\d{2}-\d{2}-(prd|code)(-\d{2,})?\.md$') {
-                throw "FollowUp must name a review report (<date>-<prd|code>[-NN].md), not '$leaf'."
+                throw "-FollowUp debe indicar un informe de revisión (<date>-<prd|code>[-NN].md), no '$leaf'."
             }
             $kind = $Matches[1]
             $Feature = Split-Path (Split-Path $originalRel -Parent) -Leaf
             $resolutionsRel = $originalRel -replace '\.md$', '-resolutions.md'
             if (-not (Test-Path -LiteralPath (Join-Path $Repo $resolutionsRel))) {
-                throw "No resolutions to verify: $resolutionsRel does not exist. Pass the chain's original report; follow-up reports share its resolutions."
+                throw "No hay resoluciones que verificar: $resolutionsRel no existe. Indica el informe original de la cadena; los informes de seguimiento comparten sus resoluciones."
             }
             $result.resolutions = $resolutionsRel
             $request = "Claude lo ha corregido: $resolutionsRel. Revisión de seguimiento de ${originalRel}: verifica solo " +
@@ -266,7 +266,7 @@ try {
                 "pendiente, consulta sus informes anteriores, las resoluciones y sus reproducciones. Las resoluciones " +
                 "'dismissed with evidence' también se verifican: confirma o rebate su evidencia."
             if ($kind -eq 'code' -and -not $FixRange) {
-                throw 'A code follow-up needs -FixRange <base>..<head> with the fix commits.'
+                throw 'Un seguimiento de código necesita -FixRange <base>..<head> con los commits de las correcciones.'
             }
             # The skill runs the regression tests and the CLAUDE.md checks before a code follow-up and records them in
             # the resolutions: information to avoid needless repetition, never a substitute for Codex's own checks.
@@ -282,7 +282,7 @@ try {
             }
         }
     }
-    if ($Feature -notmatch '^[a-z0-9][a-z0-9-]*$') { throw "Feature '$Feature' must be a lowercase slug." }
+    if ($Feature -notmatch '^[a-z0-9][a-z0-9-]*$') { throw "La feature '$Feature' debe ser un slug en minúsculas." }
     $result.kind = $kind
     $result.feature = $Feature
     $reportRel = Get-NextReportPath $Feature $kind
@@ -292,12 +292,12 @@ try {
     # #Requires above, always defines $IsWindows).
     $command = Get-Command $CodexPath -CommandType Application -ErrorAction SilentlyContinue |
         Where-Object { -not $IsWindows -or $_.Extension -in '.exe', '.cmd', '.bat' } | Select-Object -First 1
-    if (-not $command) { throw "Codex CLI not found: $CodexPath" }
+    if (-not $command) { throw "No se encuentra la CLI de Codex: $CodexPath" }
     $script:CodexExe = $command.Source
 
     $versionRun = Invoke-Codex @('--version') $null 1
     if ($versionRun.Stdout -notmatch '(\d+\.\d+\.\d+)' -or [version]$Matches[1] -lt $MinCodexVersion) {
-        throw "Codex CLI $MinCodexVersion or later is required; found '$($versionRun.Stdout.Trim())'. Run: npm install -g @openai/codex"
+        throw "Se necesita la CLI de Codex $MinCodexVersion o posterior; se encontró '$($versionRun.Stdout.Trim())'. Ejecuta: npm install -g @openai/codex"
     }
 
     # Codex loads .codex/config.toml (model and review agents) only in trusted paths; elsewhere it silently uses the
@@ -307,12 +307,12 @@ try {
         Select-String -LiteralPath $configPath -Pattern '^\s*model\s*=\s*"([^"]+)"' | Select-Object -First 1 |
             ForEach-Object { $_.Matches[0].Groups[1].Value }
     }
-    if (-not $projectModel) { throw "No model in $configPath." }
+    if (-not $projectModel) { throw "No hay modelo en $configPath." }
     $doctor = Invoke-Codex @('doctor', '--json') $null 3
     $loadedModel = $null
     try { $loadedModel = ($doctor.Stdout | ConvertFrom-Json).checks.'config.load'.details.model } catch { }
     if ($loadedModel -ne $projectModel) {
-        throw "Codex does not load the project config here (model '$loadedModel', expected '$projectModel'). Trust this folder in Codex ($Repo) and retry."
+        throw "Codex no carga aquí la configuración del proyecto (modelo '$loadedModel', se esperaba '$projectModel'). Marca esta carpeta como de confianza en Codex ($Repo) y vuelve a intentarlo."
     }
 
     $logDir = Join-Path ([IO.Path]::GetTempPath()) ("codex-review/{0}-{1}-{2}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Feature, $kind)
@@ -355,15 +355,15 @@ Automated invocation through .claude/skills/codex-review/scripts/Invoke-CodexRev
             'error' { $failures += (Get-Prop $item 'message') }
         }
     }
-    try { $result.telemetry = Get-Telemetry $result.threadId $started } catch { $result.telemetry = "unavailable: $($_.Exception.Message)" }
+    try { $result.telemetry = Get-Telemetry $result.threadId $started } catch { $result.telemetry = "no disponible: $($_.Exception.Message)" }
 
     $problem = $null
     if ($run.TimedOut) {
-        $problem = "Codex timed out after $TimeoutMinutes min."
-        if (-not $run.Stopped) { $problem += " Process $($run.ProcessId) could not be stopped and may still change files; end it by hand." }
+        $problem = "Codex superó el tiempo límite de $TimeoutMinutes min."
+        if (-not $run.Stopped) { $problem += " No se pudo detener el proceso $($run.ProcessId), que aún puede cambiar ficheros; termínalo a mano." }
     }
     elseif ($run.ExitCode -ne 0 -or $failures -or -not $completed) {
-        $problem = "Codex failed (exit $($run.ExitCode)): $(($failures | Where-Object { $_ }) -join ' | ')"
+        $problem = "Codex falló (código de salida $($run.ExitCode)): $(($failures | Where-Object { $_ }) -join ' | ')"
     }
     $answer = $null
     if (-not $problem) {
@@ -371,28 +371,28 @@ Automated invocation through .claude/skills/codex-review/scripts/Invoke-CodexRev
         $fields = 'report_path', 'approved', 'verdict', 'open_findings', 'open_questions'
         if (-not $answer -or @($fields | Where-Object { -not $answer.PSObject.Properties[$_] }) -or
             $answer.approved -isnot [bool]) {
-            $problem = 'Codex gave no valid final result (see last-message.json).'
+            $problem = 'Codex no dio un resultado final válido (ver last-message.json).'
         }
         elseif (($answer.report_path -replace '\\', '/') -ne $reportRel) {
-            $problem = "Codex named report '$($answer.report_path)' instead of '$reportRel'."
+            $problem = "Codex indicó el informe '$($answer.report_path)' en lugar de '$reportRel'."
         }
         elseif (-not (Test-Path -LiteralPath (Join-Path $Repo $reportRel) -PathType Leaf)) {
-            $problem = "Codex did not save the report at $reportRel."
+            $problem = "Codex no guardó el informe en $reportRel."
         }
     }
 
     $changes = @(Compare-RepoState $before $after $reportRel)
     if ($changes) {
         $result.unexpectedChanges = $changes
-        Complete 'violation' ("Repository changed beyond the report; nothing was reverted. $problem").Trim()
+        Complete 'violation' ("El repositorio cambió más allá del informe; no se revirtió nada. $problem").Trim()
     }
     if ($problem) { Complete 'error' $problem }
 
     $result.verdict = $answer.verdict
     $result.openFindings = @($answer.open_findings)
     $result.openQuestions = @($answer.open_questions)
-    if ($answer.approved -and $result.openFindings.Count -eq 0) { Complete 'approved' 'No finding open in scope.' }
-    Complete 'findings' ("{0} finding(s) open." -f $result.openFindings.Count)
+    if ($answer.approved -and $result.openFindings.Count -eq 0) { Complete 'approved' 'Ningún hallazgo abierto en el alcance.' }
+    Complete 'findings' ("Hallazgos abiertos: {0}." -f $result.openFindings.Count)
 }
 catch {
     Complete 'error' $_.Exception.Message

@@ -22,7 +22,11 @@ function New-TestRepo {
 
 function Invoke-Review([string]$Mode, [string[]]$Arguments) {
     $env:FAKE_CODEX_MODE = $Mode
-    $out = & pwsh -NoProfile -File $script:Wrapper @Arguments -CodexPath $script:Fake 2>&1
+    # The wrapper prints UTF-8; read it as such, not with the console's code page.
+    $encoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    try { $out = & pwsh -NoProfile -File $script:Wrapper @Arguments -CodexPath $script:Fake 2>&1 }
+    finally { [Console]::OutputEncoding = $encoding }
     $exit = $LASTEXITCODE
     $json = ($out | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     $result = $json | ConvertFrom-Json
@@ -82,7 +86,7 @@ Describe 'Invoke-CodexReview' {
         git -C $script:Repo -c user.name=t -c user.email=t@t commit -q -am change
         $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', 'docs,b dir', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'error'
-        $r.Result.message | Should Be "No changes in HEAD~1..HEAD under 'b dir'."
+        $r.Result.message | Should Be "No hay cambios en HEAD~1..HEAD bajo 'b dir'."
         Get-FakeLog | Should Be ''
         $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', 'docs', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'approved'
@@ -98,7 +102,7 @@ Describe 'Invoke-CodexReview' {
         Get-FakeLog | Should Match '(?m)contexto: `:\(top,literal\)a\.txt`, `docs`\.$'
         # Outside pathspec magic a ')' in a name does not protect the comma before it.
         $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', 'docs,x)y', '-Feature', 'feat', '-Repo', $script:Repo)
-        $r.Result.message | Should Be "No changes in HEAD~1..HEAD under 'x)y'."
+        $r.Result.message | Should Be "No hay cambios en HEAD~1..HEAD bajo 'x)y'."
     }
 
     It 'refuses a -Paths that names no path' {
@@ -107,7 +111,7 @@ Describe 'Invoke-CodexReview' {
         foreach ($empty in ' , ', '') {
             $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', $empty, '-Feature', 'feat', '-Repo', $script:Repo)
             $r.Result.status | Should Be 'error'
-            $r.Result.message | Should Be '-Paths names no path.'
+            $r.Result.message | Should Be '-Paths no indica ninguna ruta.'
             Get-FakeLog | Should Be ''
         }
     }
@@ -129,7 +133,7 @@ Describe 'Invoke-CodexReview' {
     It 'refuses a path outside the repository' {
         $r = Invoke-Review 'approved' @('-Range', 'HEAD..HEAD', '-Paths', '../x', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'error'
-        $r.Result.message | Should Be "Path '../x' must be relative to the repository root, inside it."
+        $r.Result.message | Should Be "La ruta '../x' debe ser relativa a la raíz del repositorio y estar dentro de él."
         Get-FakeLog | Should Be ''
     }
 
@@ -155,7 +159,7 @@ Describe 'Invoke-CodexReview' {
     It 'treats a missing report as an error' {
         $r = Invoke-Review 'noreport' @('-Prd', 'docs/prd/x.prd.md', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'error'
-        $r.Result.message | Should Match 'did not save the report'
+        $r.Result.message | Should Match 'no guardó el informe'
     }
 
     It 'treats a timeout as an error and returns without waiting for the hung process' {
@@ -163,14 +167,14 @@ Describe 'Invoke-CodexReview' {
         $r = Invoke-Review 'hang' @('-Prd', 'docs/prd/x.prd.md', '-Feature', 'feat', '-Repo', $script:Repo, '-TimeoutMinutes', '0.05')
         $clock.Stop()
         $r.Result.status | Should Be 'error'
-        $r.Result.message | Should Match 'timed out'
+        $r.Result.message | Should Match 'superó el tiempo límite'
         $clock.Elapsed.TotalSeconds | Should BeLessThan 20
     }
 
     It 'treats a final message with a non-boolean approved as an error, never an approval' {
         $r = Invoke-Review 'stringapproved' @('-Prd', 'docs/prd/x.prd.md', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'error'
-        $r.Result.message | Should Match 'no valid final result'
+        $r.Result.message | Should Match 'no dio un resultado final válido'
     }
 
     It 'reports a change to a tracked file as a violation and leaves it in place' {
@@ -204,7 +208,7 @@ Describe 'Invoke-CodexReview' {
         $env:FAKE_MODEL = 'gpt-5.5'
         $r = Invoke-Review 'approved' @('-Prd', 'docs/prd/x.prd.md', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'error'
-        $r.Result.message | Should Match 'does not load the project config'
+        $r.Result.message | Should Match 'no carga aquí la configuración del proyecto'
         Get-FakeLog | Should Be ''
     }
 
@@ -212,7 +216,7 @@ Describe 'Invoke-CodexReview' {
         $env:FAKE_CODEX_VERSION = '0.138.0'
         $r = Invoke-Review 'approved' @('-Prd', 'docs/prd/x.prd.md', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'error'
-        $r.Result.message | Should Match '0\.163\.0 or later'
+        $r.Result.message | Should Match '0\.163\.0 o posterior'
     }
 
     It 'limits a code follow-up to pending findings and the fix commits' {
@@ -266,13 +270,13 @@ Describe 'Invoke-CodexReview' {
     It 'refuses a follow-up without resolutions, without fix range, or of a follow-up report' {
         Set-Content (Join-Path $script:Repo "docs/reviews/feat/2026-10-01-code.md") 'report'
         (Invoke-Review 'approved' @('-FollowUp', 'docs/reviews/feat/2026-10-01-code.md', '-FixRange', 'HEAD..HEAD', '-Repo', $script:Repo)).Result.message |
-            Should Match 'No resolutions to verify'
+            Should Match 'No hay resoluciones que verificar'
         Set-Content (Join-Path $script:Repo "docs/reviews/feat/2026-10-01-code-resolutions.md") 'resolutions'
         (Invoke-Review 'approved' @('-FollowUp', 'docs/reviews/feat/2026-10-01-code.md', '-Repo', $script:Repo)).Result.message |
-            Should Match 'needs -FixRange'
+            Should Match 'necesita -FixRange'
         Set-Content (Join-Path $script:Repo "docs/reviews/feat/2026-10-01-code-02.md") 'follow-up'
         (Invoke-Review 'approved' @('-FollowUp', 'docs/reviews/feat/2026-10-01-code-02.md', '-Repo', $script:Repo)).Result.message |
-            Should Match 'No resolutions to verify'
+            Should Match 'No hay resoluciones que verificar'
         Get-FakeLog | Should Be ''
     }
 }
