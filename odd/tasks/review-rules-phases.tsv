@@ -1,0 +1,11 @@
+2026-12-09T09:34:56+00:00	start	plan	T0
+2026-12-09T09:36:27+00:00	bg-start	explore	T1 extraction workers
+2026-12-09T09:36:27+00:00	mark	plan	T0
+2026-12-09T09:37:25+00:00	mark	implement	T2
+2026-12-09T09:38:31+00:00	mark	implement	T4
+2026-12-09T09:48:48+00:00	bg-end	explore	T1 extraction workers
+2026-12-09T09:48:48+00:00	bg-start	explore	T1 normalization
+2026-12-09T09:55:18+00:00	bg-end	explore	T1 normalization
+2026-12-09T09:55:18+00:00	mark	implement	T2
+2026-12-09T09:58:30+00:00	mark	checks	T5
+2026-12-09T09:58:51+00:00	mark	review	T5
