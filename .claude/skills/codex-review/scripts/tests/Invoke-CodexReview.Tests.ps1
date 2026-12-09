@@ -104,7 +104,11 @@ Describe 'Invoke-CodexReview' {
 
     It 'refuses -Paths on a follow-up, whose scope is its chain' {
         # Parameter binding fails before the script body, so no JSON result is printed; the binder's message is
-        # localized, so the test checks the exit code and the missing result instead.
+        # localized, so the test checks the exit code and the missing result instead. The fixtures make a valid
+        # follow-up: were -Paths bindable here, the run would succeed and print its result.
+        Set-Content (Join-Path $script:Repo "docs/reviews/feat/2026-10-01-code.md") 'report'
+        Set-Content (Join-Path $script:Repo "docs/reviews/feat/2026-10-01-code-resolutions.md") 'resolutions'
+        $env:FAKE_CODEX_MODE = 'approved'
         $out = & pwsh -NoProfile -File $script:Wrapper -FollowUp docs/reviews/feat/2026-10-01-code.md -FixRange HEAD..HEAD `
             -Paths docs -Repo $script:Repo -CodexPath $script:Fake 2>&1
         $LASTEXITCODE | Should Not Be 0
