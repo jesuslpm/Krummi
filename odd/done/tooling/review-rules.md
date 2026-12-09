@@ -119,3 +119,10 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
 - **L13** (2026-12-09) — Close: step 4 of `closing-report` applied to this run: its 15 findings (12 RDD, 3 Codex)
   catalogued under `review-rules` (1296 findings); every repeated pattern of the run already has a rule, so no rule
   is proposed. Closing report: [review-rules-report.md](review-rules-report.md).
+- **L14** (2026-12-09) — After the close, `origin/main` brought the `queries-text-json` run (17.3), finished on
+  Windows without step 4. User: "sí, haz el merge y cataloga los de 17.3". Merged `origin/main` (`e06c5d76`, no
+  conflicts; a merge keeps the commit hashes the Codex reports cite). Catalogued its 132 findings (4 Codex PRD,
+  11 Codex code, 117 RDD) in `2ce3885e` (1428 findings); no repeated pattern lacks a rule, so no rule is proposed.
+  RDD review of `e06c5d76..2ce3885e` (readability, lineage `review-5a41a08d1d00c939`): approved, one SUGGESTION
+  (R2-001: the format 17 compatibility row was tagged `breaking-api-change`), fixed by retagging it
+  `persisted-format-incompatible`.
