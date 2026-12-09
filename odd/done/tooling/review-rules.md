@@ -154,3 +154,30 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   through RDD except the record commits. Catalogued: 1435 findings. Checks on Windows: both suites OK (43 and 62
   tests), `check` and `report` with no pattern lacking a rule, `move_docs.py check` lists the same 157 links broken
   on `main`.
+- **L17** (2026-12-09) — User: "Haz lo pendiente." The two items left pending in L15 and L16, both done:
+  - Points 5 and 6 of the Windows review. Catalog (`f4bda95e`): `margin`'s unconditional decrement is no
+    concurrency defect, retagged as residual; `transfer-pacing`'s stale `kept` during a pass is
+    `stale-cache-not-invalidated`; `tables-schema`'s `review-b92e1a87e7a74c7a#2`, two findings with their own IDs,
+    is split into `#2` and `#3` (the dismissed one becomes `#4`, with a summary of what was claimed), and
+    `review-rules.md` says when findings share a row: when the record calls them the same point, with the higher
+    severity (`queries-text-json`'s `review-4aacee3b153f5be8#3` is such a row). Script (`035140cd`): a BOM is
+    accepted, a file that is not UTF-8 fails naming the line of its first bad byte, and `report --feature` fails
+    for a feature with no findings, so a misspelt slug no longer reads as a run without repeats; step 4 of
+    `closing-report` says to skip `report` when a run has no findings. A differential run of the previous script
+    against the new one over the real catalog (`check`, `report`, `report --feature`, `--threshold`) printed the
+    same output and exit codes.
+  - RDD of `16e14b60..035140cd` (readability, reliability), lineage `review-b0b8658ed91c1b0d`: **approved**,
+    acknowledged. R2-001 WARNING the report still gave 1435 findings and R2-002 WARNING the log did not record
+    points 5 and 6 — fixed in these records; R3-001 WARNING the `margin` row read `misc-correctness` with area
+    `concurrency`, and nothing checked it — fixed in `34a4e8f0`: `check` requires `misc-<area>` of the row's own
+    area, which found four more mismatched rows (two `linux-runner`, one `tables-statistics`, one
+    `queries-text-json` whose area is now `api`); R3-002 SUGGESTION no test of a rules file with a BOM — added in
+    `34a4e8f0`. RDD of `035140cd..34a4e8f0` (readability, reliability), lineage `review-7db44149487297bd`:
+    **approved**, acknowledged; two SUGGESTIONs that the rules BOM test was unexplained and outside the commit's
+    stated scope: it is R3-002 above, and a comment says why it starts at the RR1 heading (`436928a2`).
+  - Codex code review of the post-close range `e06c5d76..436928a2`
+    ([report](../../../docs/reviews/review-rules/2026-12-09-code-03.md),
+    [resolutions](../../../docs/reviews/review-rules/2026-12-09-code-03-resolutions.md)): `findings`, R1 minor (a BOM
+    shifted the reported line of a bad byte) reproduced with a test and fixed in `1cfc0f3a`; R2 minor (the closing
+    report listed delivered fixes as pending, with stale totals) fixed in these records. Catalogued: 1444 findings.
+    Next: RDD of the fix and the records, then Codex's follow-up.

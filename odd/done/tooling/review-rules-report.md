@@ -6,31 +6,37 @@ Fuente de producto: ninguna (tooling y metodología, sin PRD). Documento de ejec
 
 Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes de fusionar; sin fusionar en `main`.
 Último commit antes de este informe: `2a91a71`. Después del cierre: la fusión de `origin/main` con el catálogo de
-`queries-text-json` (L14) y las correcciones de la revisión en Windows (L15).
+`queries-text-json` (L14) y las correcciones de la revisión en Windows (L15–L17).
 
 ## Resultado
 
 - **Especificación:** S1–S4 entregadas.
   - **Catálogo** ([review-findings.tsv](../../../docs/methodology/review-findings.tsv)): los hallazgos históricos de
-    Codex y RDD, uno por fila con su patrón canónico; 1281 hallazgos más los 15 de esta ejecución; tras el cierre, los 132 de `queries-text-json` (L14) y los 7 de las
-    revisiones RDD posteriores (L14–L16): 1435.
+    Codex y RDD, uno por fila con su patrón canónico; 1281 hallazgos más los 15 de esta ejecución; tras el cierre, los 132 de `queries-text-json` (L14), los 13 de las
+    revisiones RDD y los 2 de la tercera revisión de Codex posteriores (L14–L17) y una fila de `tables-schema` que
+    juntaba dos hallazgos, ahora separados (L17): 1444.
   - **Reglas** ([review-rules.md](../../../docs/methodology/review-rules.md)): RR1–RR19 cubren los 80 patrones
     repetidos en 3 o más features, cada una con su evidencia, y se enlazan desde `CLAUDE.md`, `AGENTS.md` y la
     guía de metodología.
   - **Paso fijo:** el paso 4 de la skill `closing-report` cataloga los hallazgos de cada ejecución y avisa de los
     que se repiten.
   - **Script:** [review_patterns.py](../../../scripts/docs/review_patterns.py) valida el catálogo y lista los
-    patrones repetidos con su regla. Tiene 18 tests; la suite de `scripts/docs` (43 tests) y la de
-    `closing-report/scripts` (62 tests) pasan en Linux y en Windows.
+    patrones repetidos con su regla. Tiene 25 tests; la suite de `scripts/docs` (50 tests) y la de
+    `closing-report/scripts` (62 tests) pasan en Windows (la de `scripts/docs`, con 42 tests, en Linux antes del
+    cierre).
 - **Aceptación:** sobre el catálogo real, `review_patterns.py check` da «Catálogo válido: 1296 hallazgos.» y
   `report` lista los patrones repetidos sin ninguno marcado `—`. Todas las referencias del catálogo apuntan a
-  ficheros existentes (L8). Tras L16, en Windows: «Catálogo válido: 1435 hallazgos.», ningún patrón sin regla y la
+  ficheros existentes (L8). Tras L17, en Windows: «Catálogo válido: 1444 hallazgos.», ningún patrón sin regla y la
   salida en UTF-8 también por una tubería.
-- **Revisiones y verificación:** nueve revisiones RDD aprobadas (más una detenida por presupuesto) y revisión
-  cruzada con Codex en dos rondas, sobre el rango hasta el cierre (`dcdf62c`): la primera abrió R1–R3, la segunda las verificó resueltas
+- **Revisiones y verificación:** once revisiones RDD aprobadas (más una detenida por presupuesto) y dos cadenas
+  de revisión cruzada con Codex. La primera, sobre el rango hasta el cierre (`dcdf62c`), abrió R1–R3 y las
+  verificó resueltas en su segunda ronda
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code.md),
   [seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-02.md),
-  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)).
+  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)). La segunda, sobre lo
+  posterior al cierre (`e06c5d76..436928a2`), abrió dos hallazgos menores, corregidos (L17)
+  ([informe](../../../docs/reviews/review-rules/2026-12-09-code-03.md),
+  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-03-resolutions.md)).
 - **Hallazgos corregidos por el camino:**
   - Al escribir las reglas apareció un fallo del script: una línea `- Patterns:` partida en dos perdía la
     continuación. Se corrigió con test primero.
@@ -54,6 +60,8 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
 | `771f3a5..2050d0e` (test de cp1252 y registros de L15) | readability, reliability | aprobada | SUGGESTION el rango sin Codex terminaba en `HEAD`, que se mueve: ahora nombra el último commit revisado; SUGGESTION el test de UTF-8 ya no pasaba por el punto de entrada real: ahora ejecuta el script con `PYTHONIOENCODING=cp1252` (L16) | `review-8b3f958d778e0a75` |
 | `2050d0e..b1b7378` (test por tubería cp1252) | reliability | aprobada | SUGGESTION el subproceso no tenía `timeout`; SUGGESTION `strip()` ocultaba salida de más: corregidos en `16e14b6` | `review-aabe0a7afc5f32d2` |
 | `b1b7378..16e14b6` (`timeout` y comparación exacta) | reliability | aprobada | ninguno | `review-e4119e40dceff52f` |
+| `16e14b6..035140c` (puntos 5 y 6 de la revisión en Windows, L17) | readability, reliability | aprobada | WARNING el total del informe seguía en 1435; WARNING el log no recogía los puntos 5 y 6: corregidos en los registros de L17; WARNING la fila de `margin` decía `misc-correctness` con área `concurrency`, y nada lo comprobaba: corregido en `34a4e8f`, `check` exige `misc-<area>`; SUGGESTION sin test de unas reglas con BOM: test añadido | `review-b0b8658ed91c1b0d` |
+| `035140c..34a4e8f` (residual de su área) | readability, reliability | aprobada | SUGGESTION el test del BOM en las reglas no explicaba su recorte: comentario en `436928a`; SUGGESTION ese test cubre algo que el commit no cambia: es el R3-002 anterior, explicado en L17 | `review-7db44149487297bd` |
 
 El commit `bc35e25` (el catálogo, 262 KB de datos) no lo revisó RDD porque no cabe solo en el presupuesto; lo
 cubren `check`, la comprobación de referencias y Codex. Los commits `dcdf62c` y `2a91a71` solo registran
@@ -188,11 +196,6 @@ etapa de aprendizaje de ASDD (rsc-harness), sin adoptar su harness.
   patrones repetidos tienen decenas de hallazgos y un error suelto no cambia qué se repite.
 - **Alias de feature sin comprobación automática** (RDD `review-8f0edeff46e0accf`, R3-001). El paso 4 exige el
   slug de la ejecución; detectar un alias necesitaría saber de qué ejecución es cada carpeta de revisión.
-- **Codex sobre lo posterior al cierre.** La revisión cruzada cubrió hasta `dcdf62c`; el catálogo de
-  `queries-text-json` y las correcciones de L15 y L16 (`e06c5d76..16e14b60`) solo pasaron por RDD.
-- **Restos de la revisión en Windows** (L15, no corregidos): algunas etiquetas dudosas del catálogo (`margin`,
-  `transfer-pacing`), filas que juntan dos hallazgos del log sin que el formato diga cuándo, y casos límite del
-  script sin mensaje propio (un TSV con BOM o que no es UTF-8, una `--feature` mal escrita).
 - **Eficacia de las reglas.** Se sabrá con las próximas ejecuciones: si un patrón cubierto sigue repitiéndose, su
   regla necesita otra redacción (paso 4).
 
