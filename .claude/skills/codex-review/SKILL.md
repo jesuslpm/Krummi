@@ -12,7 +12,7 @@ metadata:
 Claude drives the cross review; Codex only reviews. Codex's side (role, skills, report format, models, delegation)
 is `AGENTS.md` and `.agents/skills/review-*`; this skill does not restate or change it. Each Codex run goes
 through `scripts/Invoke-CodexReview.ps1`, which checks the setup, runs `codex exec`, verifies that Codex changed
-nothing but its new report, and prints a JSON result.
+nothing but its new report, and prints a JSON result in UTF-8, its `message` in Spanish.
 
 Use it without waiting to be asked (project rule in `CLAUDE.md`): on every PRD once it is agreed with the user
 (before its translations), and on every implementation run once its checks pass (before the closing report). The

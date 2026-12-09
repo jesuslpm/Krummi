@@ -51,6 +51,7 @@ Describe 'Invoke-CodexReview' {
         $r = Invoke-Review 'approved' @('-Prd', 'docs/prd/x.prd.md', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Exit | Should Be 0
         $r.Result.status | Should Be 'approved'
+        $r.Result.message | Should Be 'Ningún hallazgo abierto en el alcance.'
         $r.Result.report | Should Be "docs/reviews/feat/$script:Date-prd.md"
         Test-Path (Join-Path $script:Repo $r.Result.report) | Should Be $true
         $r.Result.openQuestions[0] | Should Be 'Q1?'
@@ -101,8 +102,11 @@ Describe 'Invoke-CodexReview' {
         $r.Result.status | Should Be 'approved'
         Get-FakeLog | Should Match '(?m)contexto: `:\(top,literal\)a\.txt`, `docs`\.$'
         # Outside pathspec magic a ')' in a name does not protect the comma before it.
+        Remove-Item -Force $env:FAKE_LOG
         $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', 'docs,x)y', '-Feature', 'feat', '-Repo', $script:Repo)
+        $r.Result.status | Should Be 'error'
         $r.Result.message | Should Be "No hay cambios en HEAD~1..HEAD bajo 'x)y'."
+        Get-FakeLog | Should Be ''
     }
 
     It 'refuses a -Paths that names no path' {
@@ -141,6 +145,7 @@ Describe 'Invoke-CodexReview' {
         $r = Invoke-Review 'findings' @('-Prd', 'docs/prd/x.prd.md', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Exit | Should Be 0
         $r.Result.status | Should Be 'findings'
+        $r.Result.message | Should Be 'Hallazgos abiertos: 1.'
         $r.Result.openFindings[0].id | Should Be 'R1'
     }
 
