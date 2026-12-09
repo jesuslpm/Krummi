@@ -118,7 +118,7 @@ Claude ODD assignment table into the global `CLAUDE.md`.
 
 - Write the closing report with the `closing-report` skill and save it in the repository next to the
   execution document (for ODD, `odd/tasks/<feature>-report.md`). The ODD run's last commit archives it in
-  `odd/done/<module>/` with `scripts/docs/move_docs.py` (`closing-report` skill, step 6), so `odd/tasks/` holds only
+  `odd/done/<module>/` with `scripts/docs/move_docs.py` (`closing-report` skill, step 7), so `odd/tasks/` holds only
   the executions in progress; reopen an archived one with `move_docs.py reopen <feature>` before working on it.
 - **Never merge automatically.** Close the run on its feature branch, fully verified and with its report, and
   leave it unmerged: the user reviews it first (for example with an independent review). Merge into `main` only

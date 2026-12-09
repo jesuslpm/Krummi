@@ -4,7 +4,7 @@ description: "Trigger: close a feature, closing report, informe de cierre, finis
 license: MIT
 metadata:
   author: inercya
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Activation Contract
@@ -40,7 +40,7 @@ Link the report from the execution document's closing section and the execution 
 `odd/tasks/` holds only the executions in progress; a finished one lives in `odd/done/<module>/`, where `<module>`
 is the folder under `docs/prd/krummi/` of the PRD it implements (`tooling` for repository tooling with no product
 module; without a PRD, the module of the code it changes). `scripts/docs/move_docs.py` moves an execution's files
-together and rewrites every link and path to them: `archive <feature> <module>` when the run closes (step 6), and
+together and rewrites every link and path to them: `archive <feature> <module>` when the run closes (step 7), and
 `reopen <feature>` before working again on an archived one.
 
 ## Phase log
@@ -87,11 +87,24 @@ foreground phase runs at a time; a foreground acceptance run is `mark acceptance
    `python -I .claude/skills/closing-report/scripts/numstat_by_area.py <base> HEAD --lang es`, adding
    `--apart '<glob>'` for each generated file (for example an exported `slides.html`) so it stays out of the
    totals. Where there is no `python` command (most Linux systems), run it with `python3`.
-4. Fill `assets/closing-report-template.md`, section by section; delete a section only when it truly does
+4. Catalog the run's review findings, so a mistake that keeps coming back becomes a rule
+   (`docs/methodology/review-rules.md`, which defines the catalog's format and counting rules):
+   - Append one row per finding of the run's RDD reviews (the record of step 1) and Codex reviews (the run's
+     reports under `docs/reviews/<feature>/` and their resolutions) to `docs/methodology/review-findings.tsv`.
+     Reuse an existing pattern tag when one fits; coin a new one only when none does.
+   - Run `python -I scripts/docs/review_patterns.py check`, then
+     `python -I scripts/docs/review_patterns.py report --feature <feature>`, and paste the table in the
+     report's *Repeated findings* section.
+   - For each pattern in that table with no rule (`—`), propose one in `review-rules.md`, committed with the
+     report, for the user to accept when reviewing the branch. A pattern that repeated although a rule covers
+     it goes in the report as a sign that the rule needs rewording.
+   - A run with no findings adds no rows; the section says so.
+5. Fill `assets/closing-report-template.md`, section by section; delete a section only when it truly does
    not apply, and say why in one line.
-5. Save it at the path from the Location table, link it as described, and commit it with the change when the
-   change is being committed (`docs: add the <feature> closing report`).
-6. ODD only, as the run's last commit, after the report's: archive the execution with
+6. Save it at the path from the Location table, link it as described, and commit it with the change when the
+   change is being committed (`docs: add the <feature> closing report`), with the catalog rows and rules of
+   step 4.
+7. ODD only, as the run's last commit, after the report's: archive the execution with
    `python -I scripts/docs/move_docs.py archive <feature> <module>`, check that `python -I scripts/docs/move_docs.py
    check` lists no link that was not broken before, and commit (`docs: archive the <feature> execution`). Later
    phase marks of the same run go to the archived log.
@@ -110,6 +123,8 @@ Return the report path, the real-versus-estimated time line and the list of pend
   show `—`.
 - `scripts/phase_times.py` — phase log during the run and, at its end, the time by phase and by commit.
 - Tests of both scripts: `python -m unittest discover -s .claude/skills/closing-report/scripts`.
+- `scripts/docs/review_patterns.py` (repository root) — validates the review findings catalog and lists the
+  repeated patterns with their rules (step 4); tests: `python -m unittest discover -s scripts/docs`.
 - `scripts/docs/move_docs.py` (repository root) — archives and reopens executions; tests:
   `python -m unittest discover -s scripts/docs`.
 - Example: `odd/done/trees/range-step-report.md`.

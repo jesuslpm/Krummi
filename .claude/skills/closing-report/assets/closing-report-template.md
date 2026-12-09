@@ -32,6 +32,13 @@ through its lenses; it does not check the PRD, which is the job of the acceptanc
 |---|---|---|---|---|
 | <base..head, short SHAs> | <risk, resilience, readability, reliability> | <approved / corrected, then approved / stopped: reason code> | <each finding: severity, one line, how it was resolved; or "none"> | <review-…> |
 
+## Repeated findings
+
+<The table from `review_patterns.py report --feature <feature>` (step 4): the patterns of this run's findings
+that appear in three or more features, with the rule that covers each one. For each pattern with no rule (`—`),
+the rule proposed in `docs/methodology/review-rules.md`. If the run had no findings, or none repeated, say so in
+one line.>
+
 ## Reuse
 
 <Required for vibe coding; optional otherwise. What the change reused, extended or extracted from existing
