@@ -11,7 +11,7 @@ The idea comes from the learning stage of ASDD in [rsc-harness](https://github.c
 
 Evidence counts are distinct features and findings in the catalog, without findings dismissed with evidence; the
 examples are refs to the findings themselves. The counts are a snapshot of the catalog taken when the rule was
-written (RR1–RR19: 2026-12-09, 1282 findings); `review_patterns.py report` gives the current count of each pattern.
+written (RR1–RR19: 2026-12-09, 1281 findings); `review_patterns.py report` gives the current count of each pattern.
 
 ### RR1 — A test proves the effect, not that the code ran
 
@@ -19,7 +19,7 @@ written (RR1–RR19: 2026-12-09, 1282 findings); `review_patterns.py report` giv
 - Rule: assert the observable effect (output, persisted data, the error returned) and check the test fails without
   the change. Accept every result the spec allows, derive sizes and positions from the code instead of hardcoding
   them, and make sure a CI step really runs something (no empty filter, no skipped feature).
-- Evidence: 40 features, 116 findings. Examples:
+- Evidence: 40 features, 115 findings. Examples:
   `docs/reviews/tables-statistics-followups/2026-11-20-code.md#R1`;
   `odd/done/journal/journal.md#review-ed0f0e4daf403899#2`.
 
@@ -51,7 +51,7 @@ written (RR1–RR19: 2026-12-09, 1282 findings); `review_patterns.py report` giv
 - Rule: in the same commit, update every doc, comment, task table and report that describes what changed. State
   only what the code or a measurement supports; check links, line numbers and IDs; run the example commands. A log
   entry says what happened without needing the conversation.
-- Evidence: 39 features, 98 findings. Examples:
+- Evidence: 38 features, 98 findings. Examples:
   `docs/reviews/trees-multivalue/2026-10-29-prd.md#R2`;
   `odd/done/tooling/github-actions-ci.md#review-ca79ed5edb730044#1`.
 
@@ -217,7 +217,11 @@ this header:
 feature	source	ref	date	severity	area	pattern	disposition	summary
 ```
 
-- `feature`: the feature's slug, the folder name under `docs/reviews/` (the execution document uses the same one).
+- `feature`: the slug of the execution the finding belongs to: the name of its execution document
+  (`odd/.../<feature>.md`, or a `docs/reports/` file without its date). A Codex review folder named otherwise takes
+  the slug of the execution whose document links it, or whose PRD it reviews (`docs/reviews/tables-row-reads/` →
+  `table-row-reads`); a review with no execution keeps its folder name. One feature, one name, so
+  `report --feature` sees all its findings.
 - `source`: `codex-code`, `codex-prd` or `rdd`.
 - `ref`: where the finding is, unique in the catalog. Codex: report path and anchor
   (`docs/reviews/pager-mapping/2026-11-04-code.md#R1`). RDD: execution document path, `#`, the review lineage (or

@@ -90,7 +90,8 @@ foreground phase runs at a time; a foreground acceptance run is `mark acceptance
 4. Catalog the run's review findings, so a mistake that keeps coming back becomes a rule
    (`docs/methodology/review-rules.md`, which defines the catalog's format and counting rules):
    - Append one row per finding of the run's RDD reviews (the record of step 1) and Codex reviews (the run's
-     reports under `docs/reviews/<feature>/` and their resolutions) to `docs/methodology/review-findings.tsv`.
+     reports under `docs/reviews/` and their resolutions) to `docs/methodology/review-findings.tsv`, all under the
+     run's execution slug as `feature`, whatever the Codex review folder is called.
      Reuse an existing pattern tag when one fits; coin a new one only when none does.
    - Run `python -I scripts/docs/review_patterns.py check`, then
      `python -I scripts/docs/review_patterns.py report --feature <feature>`, and paste the table in the
