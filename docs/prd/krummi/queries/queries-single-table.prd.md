@@ -75,6 +75,12 @@ JSON Schema cubren los tipos nuevos (PE22). CU21: el planificador no elige un ca
 presupuesto `in_list` se llama `max_lookup_points`, con el mismo valor por defecto y el mismo máximo; `in_list` deja de
 aceptarse (PE26).*
 
+*Anotación del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](queries-text-json.prd.md), 17.3): CU3, CU4, CU5, CU6 (la forma de los valores `json`), CU7,
+CU8, CU9, CU10, CU12, CU14 (el orden de la admisión), CU20 (`store/1.1` y los índices multientrada), la forma escrita y
+la tabla de códigos: las operaciones, operandos, parámetros, normalización, forma escrita y códigos de TJ2–TJ13 y TJ18;
+`eq` e `in` se admiten sobre `json` (TJ8).*
+
 ### Formas de los valores
 
 | Tipo | Forma que escribe Krummi | También acepta | Rechaza (todo lo demás; por ejemplo) |

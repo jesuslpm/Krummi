@@ -10,11 +10,16 @@ use crate::table::{Collation, Nulls, TableSchema};
 use crate::{Error, Result};
 
 use super::compare::{ColumnKind, matches};
+use super::exec::Arg;
+use super::extract::{Extraction, kind_of, number};
 use super::model::{
-    AggregateFn, Chain, CmpOp, ColumnRef, Expr, NodePaths, Output, Param, ParamRef, ParamType,
-    Place, Query, ScalarType,
+    AggregateFn, Chain, CmpOp, ColumnRef, Expr, NodePaths, Operand, Output, Param, ParamRef,
+    ParamType, Place, Quantifier, Query, ScalarType, TextOp,
 };
 use super::normalize::normalize;
+use super::text::valid_pattern;
+use crate::table::json::JsonStep;
+use crate::table::value::Value;
 
 /// A column of a bound query's table.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,12 +46,48 @@ pub(crate) enum Pred {
         list: usize,
         path: Box<str>,
     },
+    /// A `prefix` or a `like` (TJ2, TJ3), or the `like_prefix` of a plan's interval (TJ14): the column's own collation
+    /// compares them.
+    Text {
+        op: TextTest,
+        col: usize,
+        param: usize,
+    },
     IsNull {
         col: usize,
+    },
+    /// An `exists` (TJ7): whether `path` is there in the JSON value at `col`, a column or an element.
+    Exists {
+        col: usize,
+        path: Box<[JsonStep]>,
+    },
+    /// An `any` or an `all` (TJ11): `condition` over each element of the array at `array`.
+    Quantified {
+        quantifier: Quantifier,
+        array: usize,
+        condition: Box<Pred>,
     },
     Not(Box<Pred>),
     And(Vec<Pred>),
     Or(Vec<Pred>),
+}
+
+/// What a [`Pred::Text`] tests: a text operation of the queries, or that the value starts with the literal part of a
+/// pattern, as a `like_prefix` interval of a plan bounds it (TJ14 of the text and JSON conditions PRD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextTest {
+    Prefix,
+    Like,
+    LikePrefix,
+}
+
+impl From<TextOp> for TextTest {
+    fn from(op: TextOp) -> TextTest {
+        match op {
+            TextOp::Prefix => TextTest::Prefix,
+            TextOp::Like => TextTest::Like,
+        }
+    }
 }
 
 /// A sort key of a bound query.
@@ -96,8 +137,10 @@ pub(crate) struct Bound {
     pub schema_state: u64,
     pub index_state: u64,
     pub columns: Vec<BoundColumn>,
-    /// The comparison kinds of the columns, in schema order, shared by the executions.
+    /// The comparison kinds of the columns, in schema order, then those of its extractions, shared by the executions.
     pub kinds: std::sync::Arc<[ColumnKind]>,
+    /// Its extractions (TJ6), which its rows hold past the table's columns ([`extract`](super::extract)).
+    pub extractions: std::sync::Arc<[Extraction]>,
     pub predicate: Option<Pred>,
     /// How many `in` expressions the predicate has: each has its slot of lists.
     pub lists: usize,
@@ -109,6 +152,86 @@ pub(crate) struct Bound {
     pub paths: NodePaths,
     /// The scan's path of `paths`, shared by the executions, which name it in their errors.
     pub scan_path: std::sync::Arc<str>,
+}
+
+/// A value of an execution that its admission checks before its budgets, in the order of the document (CU14, PE8,
+/// TJ18), with the path of its error.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ValueCheck {
+    /// A `count`, `offset` or `k`, which cannot be null; `message` says which.
+    NotNull {
+        param: usize,
+        path: Box<str>,
+        message: &'static str,
+    },
+    /// The pattern of a `like`, which must be valid (TJ3).
+    Pattern { param: usize, path: Box<str> },
+}
+
+/// What `expected` says of an invalid `like` pattern (TJ18).
+const VALID_PATTERN: &str = "\\ followed by %, _ or \\";
+
+/// The checks of the patterns of the `like` expressions of `predicate`, each with its place in the reading order, its
+/// path with `prefix` before it.
+pub(crate) fn pattern_checks(predicate: &Expr, prefix: &str, out: &mut Vec<(u32, ValueCheck)>) {
+    for leaf in leaves(predicate) {
+        if let Expr::Text {
+            op: TextOp::Like,
+            value,
+            at,
+            ..
+        } = leaf
+        {
+            let path = format!("{prefix}{}", at.path).into();
+            out.push((
+                at.order,
+                ValueCheck::Pattern {
+                    param: value.index,
+                    path,
+                },
+            ));
+        }
+    }
+}
+
+/// Fails with invalid value the first of `checks` whose value in `values`, every one set, is not admitted: a null
+/// `count`, `offset` or `k`, or an invalid pattern (CU14, PE8, TJ18).
+pub(crate) fn check_values(checks: &[ValueCheck], values: &[Option<Arg>]) -> Result<()> {
+    for check in checks {
+        match check {
+            ValueCheck::NotNull {
+                param,
+                path,
+                message,
+            } => {
+                if matches!(values[*param], Some(Arg::Scalar(Value::Null))) {
+                    return Err(
+                        QueryError::new(krummi_pager::ErrorKind::InvalidValue, *message)
+                            .at(path.to_string())
+                            .found(Detail::Null)
+                            .into(),
+                    );
+                }
+            }
+            ValueCheck::Pattern { param, path } => {
+                if let Some(Arg::Scalar(Value::String(pattern))) = &values[*param]
+                    && !valid_pattern(pattern)
+                {
+                    return Err(QueryError::new(
+                        krummi_pager::ErrorKind::InvalidValue,
+                        format!(
+                            "the like pattern {pattern:?} has a \\ that is not followed by %, _ or \\"
+                        ),
+                    )
+                    .at(path.to_string())
+                    .expected(Detail::text(VALID_PATTERN))
+                    .found(Detail::text(pattern.as_ref()))
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An invalid document error of `code` at `at`.
@@ -149,27 +272,20 @@ impl First {
     }
 }
 
-/// Every column reference of a chain, in no particular order.
-fn column_refs(chain: &Chain) -> Vec<&ColumnRef> {
-    fn expr<'q>(e: &'q Expr, out: &mut Vec<&'q ColumnRef>) {
-        match e {
-            Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. } => {
-                out.push(col)
-            }
-            Expr::And { args, .. } | Expr::Or { args, .. } => {
-                args.iter().for_each(|a| expr(a, out))
-            }
-            Expr::Not { arg, .. } => expr(arg, out),
-        }
-    }
-    let mut out = Vec::new();
+/// Every operand of a chain, in no particular order.
+fn operands(chain: &Chain) -> Vec<&Operand> {
+    let mut out: Vec<&Operand> = Vec::new();
     if let Some(filter) = &chain.filter {
-        expr(&filter.predicate, &mut out);
+        out.extend(
+            leaves(&filter.predicate)
+                .into_iter()
+                .filter_map(Expr::operand),
+        );
     }
     match &chain.output {
         Output::Rows { sort, project, .. } => {
             out.extend(sort.iter().flatten().map(|key| &key.col));
-            out.extend(project.iter().flatten());
+            out.extend(project.iter().flatten().map(|p| &p.col));
         }
         Output::Aggregate(aggregates) => {
             out.extend(aggregates.iter().filter_map(|a| a.col.as_ref()))
@@ -233,7 +349,10 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     if let Some(pinned) = &query.bind {
         check_bind(&query.table, pinned.table, &pinned.columns, Some(schema))?;
     }
-    let refs = column_refs(&query.chain);
+    let refs: Vec<&ColumnRef> = (operands(&query.chain).into_iter())
+        .filter(|o| !o.elem)
+        .map(|o| &o.col)
+        .collect();
     // The binding phase: every name resolves (CU13).
     let mut first = First(None);
     for col in &refs {
@@ -258,6 +377,7 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
             .position(|c| c.name == col.name)
             .expect("a resolved column")
     };
+    let position = &position;
     let columns = bound_columns(schema);
     let paths = query.chain.paths();
     check_types(query, &columns, &position, prefix, &paths)?;
@@ -272,16 +392,33 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     used.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     used.dedup();
     let mut lists = 0;
+    // Each extraction at its number past the table's columns (TJ6).
+    let width = columns.len();
+    let mut extractions = Vec::new();
+    let mut place = |operand: &Operand| {
+        let path = operand.path.as_deref().unwrap_or_default();
+        if operand.elem {
+            return width + number(&mut extractions, 0, path, operand.read, true);
+        }
+        let col = position(&operand.col);
+        match operand.is_extraction() {
+            false => col,
+            true => width + number(&mut extractions, col, path, operand.read, false),
+        }
+    };
     let predicate = query
         .chain
         .filter
         .as_ref()
-        .map(|f| compile(&normalize(&f.predicate), &position, prefix, &mut lists));
-    let (output, result) = bind_output(query, &columns, &position, prefix);
-    let kinds = columns.iter().map(|c| c.kind).collect();
+        .map(|f| compile(&normalize(&f.predicate), &mut place, prefix, &mut lists));
+    let (output, result) = bind_output(query, &columns, &mut place, prefix);
+    let kinds = (columns.iter().map(|c| c.kind))
+        .chain(extractions.iter().map(Extraction::kind))
+        .collect();
     let paths = prefixed(paths, prefix);
     Ok(Bound {
         kinds,
+        extractions: extractions.into(),
         table_id: schema.table_id(),
         schema_state: schema.schema_state(),
         index_state: schema.index_state(),
@@ -295,6 +432,31 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         scan_path: paths.scan.as_str().into(),
         paths,
     })
+}
+
+/// The values the admission of an execution of `query` checks, in the order of the document: its `count` and `offset`
+/// and its patterns (CU14, TJ18), with `prefix` before their paths.
+pub(crate) fn value_checks(query: &Query, prefix: &str) -> Vec<ValueCheck> {
+    let paths = query.chain.paths();
+    let mut out = Vec::new();
+    if let Output::Rows {
+        limit: Some(limit), ..
+    } = &query.chain.output
+    {
+        for r in [&limit.count, &limit.offset].into_iter().flatten() {
+            let check = ValueCheck::NotNull {
+                param: r.index,
+                path: format!("{prefix}{}", paths.limit.clone().unwrap_or_default()).into(),
+                message: "count and offset cannot be null",
+            };
+            out.push((r.at.order, check));
+        }
+    }
+    if let Some(filter) = &query.chain.filter {
+        pattern_checks(&filter.predicate, prefix, &mut out);
+    }
+    out.sort_by_key(|(order, _)| *order);
+    out.into_iter().map(|(_, check)| check).collect()
 }
 
 /// The columns of `schema`, in schema order, as a bound query or plan has them.
@@ -328,7 +490,7 @@ fn param<'q>(params: &'q [Param], r: &ParamRef) -> &'q Param {
     &params[r.index]
 }
 
-/// The comparisons, `in` and `is_null` of a predicate, in the order of the document.
+/// The leaves of a predicate and its quantifiers, each before the leaves of its `where`, in the order of the document.
 pub(crate) fn leaves(predicate: &Expr) -> Vec<&Expr> {
     fn walk<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
         match e {
@@ -336,6 +498,10 @@ pub(crate) fn leaves(predicate: &Expr) -> Vec<&Expr> {
                 args.iter().for_each(|a| walk(a, out))
             }
             Expr::Not { arg, .. } => walk(arg, out),
+            Expr::Quantified { condition, .. } => {
+                out.push(e);
+                walk(condition, out);
+            }
             leaf => out.push(leaf),
         }
     }
@@ -344,9 +510,47 @@ pub(crate) fn leaves(predicate: &Expr) -> Vec<&Expr> {
     out
 }
 
-/// Notes in `first` the type error of the comparison or `in` `leaf` on the column `name` of `kind`, when its parameter
-/// does not match it or the column has no order (CU5, CU8); `is_null` admits every column. The error is built only when
-/// it is the first so far.
+/// The kind of the values of `operand`, an operand at `at` over the column `name` of `kind`; or `None` after noting
+/// in `first` its type error: a path or a read on a column that is not JSON (TJ5, TJ18).
+pub(crate) fn operand_kind(
+    first: &mut First,
+    operand: &Operand,
+    name: &str,
+    kind: &ColumnKind,
+    at: &Place,
+    prefix: &str,
+) -> Option<ColumnKind> {
+    if !operand.is_extraction() {
+        return Some(*kind);
+    }
+    if kind.ty != ColumnType::Json {
+        let member = if operand.path.is_some() {
+            "path"
+        } else {
+            "read"
+        };
+        first.note(at.order, || {
+            invalid(
+                DocumentCode::TypeMismatch,
+                at,
+                prefix,
+                "a json column",
+                format!("{member} on a {} column", kind.ty),
+                format!(
+                    "{member} on column {name} of type {}, which is not json",
+                    kind.ty
+                ),
+            )
+        });
+        return None;
+    }
+    Some(kind_of(operand.read))
+}
+
+/// Notes in `first` the type error of the leaf `leaf` on the column `name` of `kind` (CU5, CU8, TJ8, TJ18): an
+/// operand with a path or a read on a column that is not JSON, an `exists` with a read, a parameter that does not match
+/// the operand, or an operation that its type does not admit. `is_null` admits every operand, and a JSON operand admits
+/// `eq` and `in` with `json` parameters. The error is built only when it is the first so far.
 pub(crate) fn leaf_mismatch(
     first: &mut First,
     leaf: &Expr,
@@ -355,13 +559,64 @@ pub(crate) fn leaf_mismatch(
     params: &[Param],
     prefix: &str,
 ) {
+    let Some(operand) = leaf.operand() else {
+        return;
+    };
+    // A quantifier's array is of a JSON column or an element (TJ11, TJ18).
+    if let Expr::Quantified { .. } = leaf {
+        if kind.ty != ColumnType::Json {
+            first.note(leaf.at().order, || {
+                invalid(
+                    DocumentCode::TypeMismatch,
+                    leaf.at(),
+                    prefix,
+                    "a json column",
+                    format!("{} on a {} column", leaf.op(), kind.ty),
+                    format!(
+                        "{} on column {name} of type {}, which is not json",
+                        leaf.op(),
+                        kind.ty
+                    ),
+                )
+            });
+        }
+        return;
+    }
+    let Some(kind) = operand_kind(first, operand, name, kind, leaf.at(), prefix) else {
+        return;
+    };
+    let kind = &kind;
     let (value, list) = match leaf {
         Expr::Cmp { value, .. } => (value, false),
         Expr::In { values, .. } => (values, true),
+        Expr::Text { op, value, .. } => {
+            return text_mismatch(first, leaf, *op, value, name, kind, params, prefix);
+        }
+        Expr::Exists { col, .. } => {
+            if col.read.is_some() {
+                first.note(leaf.at().order, || {
+                    invalid(
+                        DocumentCode::TypeMismatch,
+                        leaf.at(),
+                        prefix,
+                        "exists without read",
+                        "exists with read",
+                        format!("exists on column {name} has a read"),
+                    )
+                });
+            }
+            return;
+        }
         _ => return,
     };
     let ty = param(params, value).ty;
-    let ok = kind.ty.is_orderable()
+    let json = kind.ty == ColumnType::Json;
+    let admitted = if json {
+        matches!(leaf, Expr::Cmp { op: CmpOp::Eq, .. } | Expr::In { .. })
+    } else {
+        kind.ty.is_orderable()
+    };
+    let ok = admitted
         && match (ty, list) {
             (ParamType::Scalar(s), false) | (ParamType::List(s), true) => matches(s, &kind.ty),
             _ => false,
@@ -370,7 +625,9 @@ pub(crate) fn leaf_mismatch(
         return;
     }
     first.note(leaf.at().order, || {
-        let expected = if kind.ty.is_orderable() {
+        let expected = if json && !admitted {
+            "eq, in or is_null on a json value".to_owned()
+        } else if admitted {
             format!(
                 "a {}parameter that matches a {} column",
                 if list { "list " } else { "" },
@@ -392,6 +649,71 @@ pub(crate) fn leaf_mismatch(
             ),
         )
     });
+}
+
+/// Notes in `first` the type error of the `prefix` or `like` `leaf` on the column `name` of `kind`: `prefix` takes a
+/// `string` or `bytes` column and `like` a `string` one, each with a parameter of the column's type (TJ2, TJ3, TJ18).
+#[allow(clippy::too_many_arguments)]
+fn text_mismatch(
+    first: &mut First,
+    leaf: &Expr,
+    op: TextOp,
+    value: &ParamRef,
+    name: &str,
+    kind: &ColumnKind,
+    params: &[Param],
+    prefix: &str,
+) {
+    let like = op == TextOp::Like;
+    let ty = param(params, value).ty;
+    let Some((expected, found, message)) = text_types(op.name(), like, name, &kind.ty, ty) else {
+        return;
+    };
+    first.note(leaf.at().order, || {
+        invalid(
+            DocumentCode::TypeMismatch,
+            leaf.at(),
+            prefix,
+            expected,
+            found,
+            message,
+        )
+    });
+}
+
+/// The `expected`, `found` and message of the type mismatch of the text operation `op` on the column `name` of type
+/// `column` with a parameter of type `ty` (TJ18): a pattern (`like`) takes a `string` column, a prefix a `string` or
+/// `bytes` column, and both a parameter of the column's type; `None` when they match.
+pub(crate) fn text_types(
+    op: &str,
+    like: bool,
+    name: &str,
+    column: &ColumnType,
+    ty: ParamType,
+) -> Option<(String, String, String)> {
+    let (admitted, columns) = if like {
+        (*column == ColumnType::String, "a string column")
+    } else {
+        (
+            matches!(column, ColumnType::String | ColumnType::Bytes),
+            "a string or bytes column",
+        )
+    };
+    if !admitted {
+        Some((
+            columns.to_owned(),
+            format!("{op} on a {column} column"),
+            format!("{op} does not take column {name} of type {column}"),
+        ))
+    } else if matches!(ty, ParamType::Scalar(s) if matches(s, column)) {
+        None
+    } else {
+        Some((
+            format!("a parameter that matches a {column} column"),
+            format!("{op} with a {ty} parameter"),
+            format!("{op} on column {name} of type {column} with a parameter of type {ty}"),
+        ))
+    }
 }
 
 /// Whether the aggregate `func` admits a column of `ty` (CU12).
@@ -424,27 +746,47 @@ fn check_types(
         )
     };
     for leaf in query.chain.filter.iter().flat_map(|f| leaves(&f.predicate)) {
-        let (Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. }) = leaf else {
-            unreachable!("a leaf")
+        let operand = leaf.operand().expect("a leaf");
+        let (name, kind) = match operand.elem {
+            // An element operand starts from a JSON value, the element (TJ11).
+            true => ("elem", kind_of(None)),
+            false => {
+                let c = column(&operand.col);
+                (c.name.as_str(), c.kind)
+            }
         };
-        let c = column(col);
-        leaf_mismatch(&mut first, leaf, &c.name, &c.kind, &query.params, prefix);
+        leaf_mismatch(&mut first, leaf, name, &kind, &query.params, prefix);
     }
     match &query.chain.output {
-        Output::Rows { sort, limit, .. } => {
+        Output::Rows {
+            sort,
+            limit,
+            project,
+        } => {
             let sort_at = paths.sort.clone().unwrap_or_default();
             for key in sort.iter().flatten() {
-                let c = column(&key.col);
-                if !c.kind.ty.is_orderable() {
-                    first.note(key.col.at.order, || {
+                let c = column(&key.col.col);
+                let at = Place::new(sort_at.as_str(), key.col.col.at.order);
+                let Some(kind) = operand_kind(&mut first, &key.col, &c.name, &c.kind, &at, prefix)
+                else {
+                    continue;
+                };
+                if !kind.ty.is_orderable() {
+                    first.note(at.order, || {
                         mismatch(
-                            &Place::new(sort_at.as_str(), key.col.at.order),
+                            &at,
                             "a column with an order".to_owned(),
-                            format!("a {} column", c.kind.ty),
-                            format!("column {} of type {} has no order", c.name, c.kind.ty),
+                            format!("a {} column", kind.ty),
+                            format!("column {} of type {} has no order", c.name, kind.ty),
                         )
                     });
                 }
+            }
+            let project_at = paths.project.clone().unwrap_or_default();
+            for p in project.iter().flatten() {
+                let c = column(&p.col.col);
+                let at = Place::new(project_at.as_str(), p.col.col.at.order);
+                operand_kind(&mut first, &p.col, &c.name, &c.kind, &at, prefix);
             }
             if let Some(limit) = limit {
                 let limit_at = paths.limit.clone().unwrap_or_default();
@@ -466,9 +808,15 @@ fn check_types(
         Output::Aggregate(aggregates) => {
             let node = paths.aggregate.clone().unwrap_or_default();
             for a in aggregates {
-                let Some(col) = &a.col else { continue };
+                let Some(operand) = &a.col else { continue };
+                let col = &operand.col;
                 let c = column(col);
-                let ty = c.kind.ty;
+                let at = Place::new(node.as_str(), col.at.order);
+                let Some(kind) = operand_kind(&mut first, operand, &c.name, &c.kind, &at, prefix)
+                else {
+                    continue;
+                };
+                let ty = kind.ty;
                 if !admits(a.func, &ty) {
                     first.note(col.at.order, || {
                         mismatch(
@@ -507,14 +855,15 @@ fn summable(ty: &ColumnType) -> bool {
     )
 }
 
-/// A normalized expression compiled with its columns' positions; each `in` takes the next slot of `lists`.
+/// A normalized expression compiled with its operands' positions, which `position` gives (numbering their extractions
+/// as it goes); each `in` takes the next slot of `lists`.
 pub(crate) fn compile(
     expr: &Expr,
-    position: &dyn Fn(&ColumnRef) -> usize,
+    position: &mut dyn FnMut(&Operand) -> usize,
     prefix: &str,
     lists: &mut usize,
 ) -> Pred {
-    let all = |args: &[Expr], lists: &mut usize| -> Vec<Pred> {
+    let mut all = |args: &[Expr], lists: &mut usize| -> Vec<Pred> {
         args.iter()
             .map(|a| compile(a, position, prefix, lists))
             .collect()
@@ -535,7 +884,31 @@ pub(crate) fn compile(
                 path: format!("{prefix}{}", at.path).into(),
             }
         }
+        Expr::Text { op, col, value, .. } => Pred::Text {
+            op: (*op).into(),
+            col: position(col),
+            param: value.index,
+        },
         Expr::IsNull { col, .. } => Pred::IsNull { col: position(col) },
+        // The JSON value whose path it looks for: the column's, or the element itself.
+        Expr::Exists { col, .. } => Pred::Exists {
+            col: position(&Operand {
+                path: col.elem.then(Vec::new),
+                read: None,
+                ..col.clone()
+            }),
+            path: col.path.as_deref().unwrap_or_default().into(),
+        },
+        Expr::Quantified {
+            quantifier,
+            array,
+            condition,
+            ..
+        } => Pred::Quantified {
+            quantifier: *quantifier,
+            array: position(array),
+            condition: Box::new(compile(condition, position, prefix, lists)),
+        },
         Expr::Not { arg, .. } => Pred::Not(Box::new(compile(arg, position, prefix, lists))),
         Expr::And { args, .. } => Pred::And(all(args, lists)),
         Expr::Or { args, .. } => Pred::Or(all(args, lists)),
@@ -564,32 +937,63 @@ pub(crate) fn aggregate_type(func: AggregateFn, ty: Option<ColumnType>) -> Colum
     }
 }
 
+/// The result column of `name` with values of `kind`.
+pub(crate) fn result_column(name: &str, kind: ColumnKind, nullable: bool) -> ResultColumn {
+    ResultColumn {
+        name: name.to_owned(),
+        ty: kind.ty,
+        nullable,
+        collation: matches!(kind.ty, ColumnType::String).then_some(kind.collation),
+    }
+}
+
+/// The kind of the values of `operand`, at the position `at` of the bound operands: a column's kind at its place among
+/// `columns`, an extraction's (past them) from its `read`.
+fn kind_at(columns: &[BoundColumn], at: usize, operand: &Operand) -> ColumnKind {
+    match operand.is_extraction() {
+        true => kind_of(operand.read),
+        false => columns[at].kind,
+    }
+}
+
 fn bind_output(
     query: &Query,
     columns: &[BoundColumn],
-    position: &dyn Fn(&ColumnRef) -> usize,
+    position: &mut dyn FnMut(&Operand) -> usize,
     prefix: &str,
 ) -> (BoundOutput, Vec<ResultColumn>) {
-    let result_of = |at: usize| {
-        let c = &columns[at];
-        ResultColumn {
-            name: c.name.clone(),
-            ty: c.kind.ty,
-            nullable: c.nullable,
-            collation: matches!(c.kind.ty, ColumnType::String).then_some(c.kind.collation),
-        }
-    };
     match &query.chain.output {
         Output::Rows {
             sort,
             limit,
             project,
         } => {
-            let project: std::sync::Arc<[usize]> = match project {
-                Some(cols) => cols.iter().map(position).collect(),
-                None => (0..columns.len()).collect(),
+            let (project, result): (std::sync::Arc<[usize]>, Vec<ResultColumn>) = match project {
+                Some(items) => {
+                    let (at, result): (Vec<usize>, Vec<ResultColumn>) = (items.iter())
+                        .map(|p| {
+                            let at = position(&p.col);
+                            let result = match p.col.is_extraction() {
+                                // An extraction may be null in any row (TJ13).
+                                true => result_column(p.name(), kind_of(p.col.read), true),
+                                // A column's position is its place among the table's columns.
+                                false => {
+                                    let column = &columns[at];
+                                    result_column(p.name(), column.kind, column.nullable)
+                                }
+                            };
+                            (at, result)
+                        })
+                        .unzip();
+                    (at.into(), result)
+                }
+                None => (
+                    (0..columns.len()).collect(),
+                    (columns.iter())
+                        .map(|c| result_column(&c.name, c.kind, c.nullable))
+                        .collect(),
+                ),
             };
-            let result = project.iter().map(|&at| result_of(at)).collect();
             let sort = sort
                 .iter()
                 .flatten()
@@ -620,16 +1024,18 @@ fn bind_output(
             let bound = aggregates
                 .iter()
                 .map(|a| {
-                    let col = a.col.as_ref().map(position);
-                    let ty = col.map(|at| columns[at].kind.ty);
-                    let out = aggregate_type(a.func, ty);
+                    let col = a.col.as_ref().map(&mut *position);
+                    let kind = (a.col.as_ref())
+                        .zip(col)
+                        .map(|(o, at)| kind_at(columns, at, o));
+                    let out = aggregate_type(a.func, kind.map(|k| k.ty));
                     result.push(ResultColumn {
                         name: a.name.clone(),
                         ty: out,
                         nullable: a.func != AggregateFn::Count,
-                        collation: col
+                        collation: kind
                             .filter(|_| matches!(out, ColumnType::String))
-                            .map(|at| columns[at].kind.collation),
+                            .map(|k| k.collation),
                     });
                     BoundAggregate {
                         func: a.func,

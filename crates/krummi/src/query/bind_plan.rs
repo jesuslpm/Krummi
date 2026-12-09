@@ -21,12 +21,16 @@ use crate::{Error, Result};
 use super::access::{QueryTx, TableAccess};
 use super::bind::{
     BoundAggregate, BoundColumn, BoundKey, First, Pred, ResultColumn, admits, aggregate_type,
-    bound_columns, compile, identity, invalid, leaf_mismatch, leaves,
+    bound_columns, compile, identity, invalid, leaf_mismatch, leaves, operand_kind, result_column,
+    text_types,
 };
 use super::compare::{ColumnKind, matches};
-use super::model::{AggregateFn, ColumnRef, Expr, Param, ParamRef, ParamType, Place, SortKey};
+use super::extract::{Extraction, kind_of, number};
+use super::model::{AggregateFn, ColumnRef, Operand, Param, ParamRef, ParamType, Place, SortKey};
 use super::normalize::normalize;
 use super::operators::{EqValue, Op, Operator, Plan, Range, RangeBound, Scan, ScanDir, TableRef};
+use super::plan::TextBound;
+use crate::table::json::path_text;
 
 /// A plan bound to the catalog a transaction sees: what its executions and its explanations read.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +51,24 @@ pub(crate) struct BoundPlan {
     pub root: BoundOp,
     /// The columns of its result: those of its root.
     pub result: Arc<[ResultColumn]>,
+    /// Its extractions (TJ6), each of a JSON column by its position in the rows. An operator reads extraction `i` at
+    /// the position `n + i` of its input's columns, where `n` is how many its input gives, and its rows hold it at the
+    /// position `columns.len() + i`, past the table's columns ([`extract`](super::extract)). The properties of the
+    /// elements of a multi-entry index that a scan reads are among them ([`Extraction::property`]).
+    pub extractions: Arc<[Extraction]>,
+    /// Whether it reads a multi-entry index (TJ14 of the text and JSON conditions PRD).
+    pub multi_entry: bool,
+}
+
+impl BoundPlan {
+    /// The kind of the column at `col` of the input `input` of an operator: one of its columns, or past them an
+    /// extraction.
+    pub(crate) fn kind(&self, input: &BoundOp, col: usize) -> ColumnKind {
+        match input.output.get(col) {
+            Some(c) => c.kind,
+            None => self.extractions[col - input.output.len()].kind(),
+        }
+    }
 }
 
 /// A bound operator: what it does, the columns it gives, and its JSON Pointer in the document as sent (with the prefix
@@ -69,8 +91,9 @@ pub(crate) struct OutColumn {
     pub table: Option<usize>,
 }
 
-/// A column of the key a scan reads, in the order of its entries (N5): its position in the table's schema, its
-/// direction and the place of its nulls.
+/// A column of the key a scan reads, in the order of its entries (N5): its position in the table's schema, or past the
+/// table's columns that of a property of a multi-entry index's elements (TJ14), its direction and the place of its
+/// nulls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyColumn {
     pub column: usize,
@@ -89,13 +112,22 @@ pub(crate) struct BoundScan {
     pub cols: Vec<usize>,
 }
 
-/// A bound interval (PE6): `eq` fixes the first columns of the scan's key, and the bounds the next one.
+/// A bound interval (PE6): `eq` fixes the first columns of the scan's key, and the bounds, or the value its values
+/// start with (TJ14 of the text and JSON conditions PRD), the next one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundRange {
     pub path: Box<str>,
     pub eq: Vec<BoundEq>,
     pub lower: Vec<BoundBound>,
     pub upper: Vec<BoundBound>,
+    pub text: Option<TextBound>,
+}
+
+impl BoundRange {
+    /// Whether the interval has no members, so it is the whole key.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.eq.is_empty() && self.lower.is_empty() && self.upper.is_empty() && self.text.is_none()
+    }
 }
 
 /// An element of a bound `eq`.
@@ -342,6 +374,8 @@ pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Resu
         columns,
         key,
         lists: 0,
+        extractions: Vec::new(),
+        properties: Vec::new(),
         read: BTreeSet::new(),
         binding: First::default(),
         types: First::default(),
@@ -353,6 +387,8 @@ pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Resu
         columns,
         key,
         lists,
+        extractions,
+        properties,
         binding,
         types,
         invariants,
@@ -361,15 +397,8 @@ pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Resu
     binding.result()?;
     types.result()?;
     invariants.result()?;
-    let result = root
-        .output
-        .iter()
-        .map(|c| ResultColumn {
-            name: c.name.clone(),
-            ty: c.kind.ty,
-            nullable: c.nullable,
-            collation: matches!(c.kind.ty, ColumnType::String).then_some(c.kind.collation),
-        })
+    let result = (root.output.iter())
+        .map(|c| result_column(&c.name, c.kind, c.nullable))
         .collect();
     Ok(BoundPlan {
         table: refs.table.clone(),
@@ -382,6 +411,8 @@ pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Resu
         lists,
         root,
         result,
+        extractions: extractions.into(),
+        multi_entry: !properties.is_empty(),
     })
 }
 
@@ -394,8 +425,11 @@ struct Binder<'a> {
     columns: Vec<BoundColumn>,
     key: Vec<usize>,
     lists: usize,
+    extractions: Vec<Extraction>,
+    /// The positions of the properties of the multi-entry indexes its scans read, with the names their errors give them.
+    properties: Vec<(usize, String)>,
     /// The columns `refs` must have (PE2): those its scans and lookups read, the primary key's and those of the keys of
-    /// the indexes it uses.
+    /// the indexes it uses, and those of a multi-entry index, its JSON column and its included columns (TJ14).
     read: BTreeSet<String>,
     binding: First,
     types: First,
@@ -407,6 +441,56 @@ struct Binder<'a> {
 struct Bound {
     op: BoundOp,
     known: Vec<bool>,
+}
+
+/// The column of `output` that a `top_k` gives for its key at `col`: that column, or the one an extraction comes from.
+pub(crate) fn top_k_column(extractions: &[Extraction], output: &[OutColumn], col: usize) -> usize {
+    match col.checked_sub(output.len()) {
+        None => col,
+        // A key whose column did not resolve has no extraction: it fails binding, whatever this gives.
+        Some(number) => (extractions.get(number).and_then(|x| x.col))
+            .and_then(|from| output.iter().position(|c| c.table == Some(from)))
+            .unwrap_or(col),
+    }
+}
+
+/// The input columns a `top_k` gives, by their position in `output`: its keys, then the primary key's columns `key`
+/// that are not keys, in key order (PE5); in place of a key on an extraction, the column it comes from, once (TJ14).
+/// Binding and execution both lay a `top_k`'s rows out with it, so two projected columns that read the same
+/// extraction stay two columns.
+pub(crate) fn top_k_output(
+    extractions: &[Extraction],
+    output: &[OutColumn],
+    keys: impl Iterator<Item = usize> + Clone,
+    key: &[usize],
+) -> Vec<usize> {
+    let mut taken: Vec<usize> = Vec::with_capacity(key.len() + 4);
+    for col in keys.clone() {
+        let at = top_k_column(extractions, output, col);
+        if !taken.contains(&at) {
+            taken.push(at);
+        }
+    }
+    taken.extend(key.iter().filter(|&&at| !keys.clone().any(|col| col == at)));
+    taken
+}
+
+/// [`Binder::place`], numbering in `extractions`.
+fn place(extractions: &mut Vec<Extraction>, input: &Bound, at: usize, operand: &Operand) -> usize {
+    if !operand.is_extraction() {
+        return at;
+    }
+    // Only a column from the table, or an extraction projected from one, can be JSON; any other fails its type check.
+    let base = input.op.output.get(at).and_then(|c| c.table);
+    let path = operand.path.as_deref().unwrap_or_default();
+    let number = number(
+        extractions,
+        base.unwrap_or(usize::MAX),
+        path,
+        operand.read,
+        operand.elem,
+    );
+    input.op.output.len() + number
 }
 
 /// A name looked up among the columns an input gives.
@@ -450,6 +534,12 @@ impl Binder<'_> {
 
     fn position(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
+    }
+
+    /// The position of `operand`, over the column at `at` of `input`, in `input`'s columns: that column's, or past them
+    /// its extraction's (TJ6), numbered across the whole plan.
+    fn place(&mut self, input: &Bound, at: usize, operand: &Operand) -> usize {
+        place(&mut self.extractions, input, at, operand)
     }
 
     /// An `unavailable_column` at `col`, which `gives` does not have.
@@ -514,22 +604,32 @@ impl Binder<'_> {
     fn keys(&mut self, keys: &[SortKey], input: &Bound, at: &Place) -> Vec<BoundKey> {
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            let col = match resolve(input, &key.col.name) {
+            let name = &key.col.col.name;
+            let col = match resolve(input, name) {
                 Resolved::Known(c) => {
-                    let ty = input.op.output[c].kind.ty;
-                    if !ty.is_orderable() {
+                    let at = Place::new(at.path.clone(), key.col.col.at.order);
+                    let column = &input.op.output[c];
+                    let kind = operand_kind(
+                        &mut self.types,
+                        &key.col,
+                        name,
+                        &column.kind,
+                        &at,
+                        self.prefix,
+                    );
+                    if let Some(ty) = kind.map(|k| k.ty).filter(|ty| !ty.is_orderable()) {
                         self.mismatch(
-                            &Place::new(at.path.clone(), key.col.at.order),
+                            &at,
                             "a column with an order".to_owned(),
                             format!("a {ty} column"),
-                            format!("column {} of type {ty} has no order", key.col.name),
+                            format!("column {name} of type {ty} has no order"),
                         );
                     }
-                    c
+                    self.place(input, c, &key.col)
                 }
                 Resolved::Unknown(c) => c,
                 Resolved::Missing => {
-                    self.not_given(&key.col, input);
+                    self.not_given(&key.col.col, input);
                     0
                 }
             };
@@ -577,12 +677,26 @@ impl Binder<'_> {
         out
     }
 
+    /// The name and the type of the key column at `column` of a scan: a table's column or a property of a multi-entry
+    /// index's elements, named by its JSON column and its path from the element.
+    fn key_column(&self, column: usize) -> (String, ColumnType) {
+        match self.columns.get(column) {
+            Some(c) => (c.name.clone(), c.kind.ty),
+            None => {
+                let (_, name) = (self.properties.iter())
+                    .find(|(at, _)| *at == column)
+                    .expect("a property of the scan");
+                let x = &self.extractions[column - self.columns.len()];
+                (name.clone(), x.kind().ty)
+            }
+        }
+    }
+
     /// The parameter `r` of an interval on the key column `column`: a value of its type or, in `eq` when `list`
     /// allows it, a list of them (PE6, CU5).
     fn range_param(&mut self, r: &ParamRef, column: usize, list: bool) {
         let ty = self.param(r);
-        let c = &self.columns[column];
-        let (name, cty) = (c.name.clone(), c.kind.ty);
+        let (name, cty) = self.key_column(column);
         let ok = match ty {
             ParamType::Scalar(s) => matches(s, &cty),
             ParamType::List(s) => list && matches(s, &cty),
@@ -599,6 +713,15 @@ impl Binder<'_> {
                 format!("a {ty} parameter"),
                 format!("the interval on column {name} of type {cty} has a parameter of type {ty}"),
             );
+        }
+    }
+
+    /// The `prefix` (or, when `like`, `like_prefix`) `r` of an interval on the column `column` (TJ14, TJ18).
+    fn text_param(&mut self, r: &ParamRef, column: usize, like: bool) {
+        let (name, cty) = self.key_column(column);
+        let op = if like { "like_prefix" } else { "prefix" };
+        if let Some((expected, found, message)) = text_types(op, like, &name, &cty, self.param(r)) {
+            self.mismatch(&r.at, expected, found, message);
         }
     }
 
@@ -621,6 +744,21 @@ impl Binder<'_> {
     /// bounds when it covers them all.
     fn range(&mut self, r: &Range, key: &[KeyColumn]) -> BoundRange {
         let prefix = self.prefix;
+        // The members that bound the column after `eq`, in the order the errors name them.
+        let bounding: Vec<&str> = [
+            ("lower", !r.lower.is_empty()),
+            ("upper", !r.upper.is_empty()),
+            ("prefix", r.prefix.is_some()),
+            ("like_prefix", r.like_prefix.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect();
+        let text = match (&r.prefix, &r.like_prefix) {
+            (Some(p), _) => Some((p, false)),
+            (None, Some(p)) => Some((p, true)),
+            (None, None) => None,
+        };
         if r.eq.len() > key.len() {
             self.binding.note(r.at.order, || {
                 invalid(
@@ -639,8 +777,7 @@ impl Binder<'_> {
                     ),
                 )
             });
-        } else if r.eq.len() == key.len() && !(r.lower.is_empty() && r.upper.is_empty()) {
-            let bound = if r.lower.is_empty() { "upper" } else { "lower" };
+        } else if let (true, Some(&bound)) = (r.eq.len() == key.len(), bounding.first()) {
             self.binding.note(r.at.order, || {
                 invalid(
                     DocumentCode::InvalidRange,
@@ -652,6 +789,18 @@ impl Binder<'_> {
                     ),
                     bound,
                     format!("the interval has a bound ({bound}) and eq fixes the whole key"),
+                )
+            });
+        } else if text.is_some() && bounding.len() > 1 {
+            let found = bounding.join(" and ");
+            self.binding.note(r.at.order, || {
+                invalid(
+                    DocumentCode::InvalidRange,
+                    &r.at,
+                    prefix,
+                    "lower and upper, prefix or like_prefix, one of them",
+                    found.as_str(),
+                    format!("the interval has {found}, which bound the same column"),
                 )
             });
         }
@@ -672,11 +821,18 @@ impl Binder<'_> {
                 })
                 .collect();
         let next = key.get(r.eq.len()).map(|k| k.column);
+        if let (Some((p, like)), Some(column)) = (text, next) {
+            self.text_param(p, column, like);
+        }
         BoundRange {
             path: format!("{prefix}{}", r.at.path).into(),
             eq,
             lower: self.bounds(&r.lower, next),
             upper: self.bounds(&r.upper, next),
+            text: text.map(|(p, like)| TextBound {
+                param: p.index,
+                like,
+            }),
         }
     }
 
@@ -762,6 +918,27 @@ impl Binder<'_> {
         for k in &key {
             self.read.insert(self.columns[k.column].name.clone());
         }
+        // A multi-entry index (TJ14): the properties of its elements follow its ordinary columns in its key, each read
+        // at a position past the table's columns; its JSON column and its included columns are in `refs`.
+        if let Some(elements) = &index.elements {
+            let json = self.columns[by_id(elements.id)].name.clone();
+            for property in &elements.keys {
+                let at = self.columns.len() + self.extractions.len();
+                let path = path_text(&property.elem);
+                self.properties.push((at, format!("{json} elem {path}")));
+                self.extractions
+                    .push(Extraction::property(&property.elem, property.read));
+                key.push(KeyColumn {
+                    column: at,
+                    desc: property.direction == Direction::Descending,
+                    nulls: property.nulls,
+                });
+            }
+            self.read.insert(json);
+            for c in &index.included {
+                self.read.insert(self.columns[by_id(c.id)].name.clone());
+            }
+        }
         key.extend(self.key.iter().map(|&column| KeyColumn {
             column,
             desc: false,
@@ -822,11 +999,21 @@ impl Binder<'_> {
             Op::Filter { predicate, input } => {
                 let bound = self.op(input);
                 for leaf in leaves(predicate) {
-                    let (Expr::Cmp { col, .. } | Expr::In { col, .. } | Expr::IsNull { col, .. }) =
-                        leaf
-                    else {
-                        unreachable!("a leaf")
-                    };
+                    let operand = leaf.operand().expect("a leaf");
+                    let col = &operand.col;
+                    if operand.elem {
+                        // An element operand starts from a JSON value, the element (TJ11).
+                        let kind = kind_of(None);
+                        leaf_mismatch(
+                            &mut self.types,
+                            leaf,
+                            "elem",
+                            &kind,
+                            self.params,
+                            self.prefix,
+                        );
+                        continue;
+                    }
                     match resolve(&bound, &col.name) {
                         Resolved::Known(at) => {
                             let c = &bound.op.output[at];
@@ -844,11 +1031,17 @@ impl Binder<'_> {
                     }
                 }
                 let output = &bound.op.output;
-                let position =
-                    |c: &ColumnRef| output.iter().position(|o| o.name == c.name).unwrap_or(0);
+                let extractions = &mut self.extractions;
+                let mut position = |o: &Operand| {
+                    let at = output
+                        .iter()
+                        .position(|c| c.name == o.col.name)
+                        .unwrap_or(0);
+                    place(extractions, &bound, at, o)
+                };
                 let predicate = compile(
                     &normalize(predicate),
-                    &position,
+                    &mut position,
                     self.prefix,
                     &mut self.lists,
                 );
@@ -864,17 +1057,47 @@ impl Binder<'_> {
                 let mut positions = Vec::with_capacity(columns.len());
                 let mut output = Vec::with_capacity(columns.len());
                 let mut known = Vec::with_capacity(columns.len());
-                for c in columns {
-                    match resolve(&bound, &c.name) {
+                for p in columns {
+                    let col = &p.col.col;
+                    match resolve(&bound, &col.name) {
+                        Resolved::Known(at) | Resolved::Unknown(at) if p.col.is_extraction() => {
+                            let column = &bound.op.output[at];
+                            let kind = match bound.known[at] {
+                                true => operand_kind(
+                                    &mut self.types,
+                                    &p.col,
+                                    &col.name,
+                                    &column.kind,
+                                    &Place::new(o.at.path.clone(), col.at.order),
+                                    self.prefix,
+                                ),
+                                false => None,
+                            };
+                            let position = self.place(&bound, at, &p.col);
+                            // A new column for the operators above, read at its extraction's position in the rows
+                            // (TJ14, PE5), which may be null in any row.
+                            let number = position - bound.op.output.len();
+                            positions.push(position);
+                            output.push(OutColumn {
+                                name: p.name().to_owned(),
+                                kind: kind.unwrap_or(kind_of(p.col.read)),
+                                nullable: true,
+                                table: Some(self.columns.len() + number),
+                            });
+                            known.push(kind.is_some());
+                        }
                         Resolved::Known(at) | Resolved::Unknown(at) => {
                             positions.push(at);
-                            output.push(bound.op.output[at].clone());
+                            output.push(OutColumn {
+                                name: p.name().to_owned(),
+                                ..bound.op.output[at].clone()
+                            });
                             known.push(bound.known[at]);
                         }
                         Resolved::Missing => {
-                            self.not_given(c, &bound);
+                            self.not_given(col, &bound);
                             positions.push(0);
-                            output.push(placeholder(&c.name));
+                            output.push(placeholder(p.name()));
                             known.push(false);
                         }
                     }
@@ -918,9 +1141,29 @@ impl Binder<'_> {
                 for a in aggregates {
                     let (col, input_kind, is_known) = match &a.col {
                         None => (None, None, true),
-                        Some(col) => match resolve(&bound, &col.name) {
+                        Some(operand) => match resolve(&bound, &operand.col.name) {
                             Resolved::Known(at) => {
-                                let kind = bound.op.output[at].kind;
+                                let col = &operand.col;
+                                let place = Place::new(o.at.path.clone(), col.at.order);
+                                let column = &bound.op.output[at];
+                                let Some(kind) = operand_kind(
+                                    &mut self.types,
+                                    operand,
+                                    &col.name,
+                                    &column.kind,
+                                    &place,
+                                    self.prefix,
+                                ) else {
+                                    output.push(placeholder(&a.name));
+                                    known.push(false);
+                                    out.push(BoundAggregate {
+                                        func: a.func,
+                                        col: Some(0),
+                                        path: format!("{}{}", self.prefix, a.at.path).into(),
+                                        name: a.name.clone(),
+                                    });
+                                    continue;
+                                };
                                 if !admits(a.func, &kind.ty) {
                                     self.mismatch(
                                         &Place::new(o.at.path.clone(), col.at.order),
@@ -934,11 +1177,11 @@ impl Binder<'_> {
                                         ),
                                     );
                                 }
-                                (Some(at), Some(kind), true)
+                                (Some(self.place(&bound, at, operand)), Some(kind), true)
                             }
                             Resolved::Unknown(at) => (Some(at), None, false),
                             Resolved::Missing => {
-                                self.not_given(col, &bound);
+                                self.not_given(&operand.col, &bound);
                                 (Some(0), None, false)
                             }
                         },
@@ -980,9 +1223,8 @@ impl Binder<'_> {
                     self.check_u64(offset, &o.at, "offset");
                 }
                 let key = self.key_of(&bound, input);
-                // Its keys, then the primary key's columns that are not keys, in key order (PE5).
-                let mut taken: Vec<usize> = keys.iter().map(|k| k.col).collect();
-                taken.extend(key.iter().filter(|at| !keys.iter().any(|k| k.col == **at)));
+                let cols = keys.iter().map(|k| k.col);
+                let taken = top_k_output(&self.extractions, &bound.op.output, cols, &key);
                 // A key that did not resolve has position 0 and its error noted; over an input with no
                 // columns that position does not exist, so it is skipped instead of indexed.
                 let output = taken

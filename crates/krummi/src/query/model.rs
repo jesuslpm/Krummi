@@ -7,6 +7,7 @@
 //! predicate.
 
 use crate::table::Nulls;
+use crate::table::json::{JsonRead, JsonStep};
 
 /// A query of one table: `query/1` without its kind and version.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,8 +66,8 @@ pub enum ParamType {
     List(ScalarType),
 }
 
-/// The types of the values of parameters: those of N4 but vectors and JSON, with no ordering or collation of their
-/// own (CU5).
+/// The types of the values of parameters: those of N4 but vectors, with no ordering or collation of their own (CU5),
+/// and `json`, a JSON value compared by its meaning (TJ9, TJ10 of the text and JSON conditions PRD).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScalarType {
     Bool,
@@ -89,6 +90,7 @@ pub enum ScalarType {
     Duration,
     Uuid,
     Ulid,
+    Json,
 }
 
 impl ScalarType {
@@ -115,6 +117,7 @@ impl ScalarType {
             ScalarType::Duration => "duration",
             ScalarType::Uuid => "uuid",
             ScalarType::Ulid => "ulid",
+            ScalarType::Json => "json",
         }
     }
 
@@ -140,6 +143,7 @@ impl ScalarType {
             "duration" => ScalarType::Duration,
             "uuid" => ScalarType::Uuid,
             "ulid" => ScalarType::Ulid,
+            "json" => ScalarType::Json,
             _ => return None,
         })
     }
@@ -184,7 +188,7 @@ pub enum Output {
     Rows {
         sort: Option<Vec<SortKey>>,
         limit: Option<Limit>,
-        project: Option<Vec<ColumnRef>>,
+        project: Option<Vec<Projected>>,
     },
     /// An `aggregate` node, which ends the chain.
     Aggregate(Vec<Aggregate>),
@@ -197,6 +201,72 @@ pub struct ColumnRef {
     pub at: Place,
 }
 
+/// The operand of an expression, a sort key, a projected column or an aggregate (TJ5, TJ6 of the text and JSON
+/// conditions PRD): a column, or an extraction of a JSON column, the value at its `path` read as JSON or with its
+/// `read`. Without both it is the column, as in 17.1. Inside the `where` of a quantifier it may be an element operand
+/// (`elem`, TJ11): the value at its `path` from the element of the innermost quantifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operand {
+    /// Its column; for an element operand, an empty name where its `elem` member is.
+    pub col: ColumnRef,
+    /// The steps of its path, 1 to 128 of them, or of its `elem`, 0 to 128; `None` for the column's whole value.
+    pub path: Option<Vec<JsonStep>>,
+    /// The type its value is read as; `None` for JSON.
+    pub read: Option<JsonRead>,
+    /// Whether it is an element operand, whose `path` starts at the element of the innermost quantifier.
+    pub elem: bool,
+}
+
+impl Operand {
+    /// The column `col` itself.
+    pub fn column(col: ColumnRef) -> Operand {
+        Operand {
+            col,
+            path: None,
+            read: None,
+            elem: false,
+        }
+    }
+
+    /// Whether it is an extraction: it has a path or a read.
+    pub fn is_extraction(&self) -> bool {
+        self.path.is_some() || self.read.is_some()
+    }
+
+    /// Whether it is the same operand as `other`, wherever each is: the same column or element, path and read.
+    pub fn same(&self, other: &Operand) -> bool {
+        self.elem == other.elem
+            && self.col.name == other.col.name
+            && self.path == other.path
+            && self.read == other.read
+    }
+}
+
+/// A column of a projection (CU9, TJ13): a column by its name, or an operand with the name of its result column, its
+/// `as`, with where that member is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Projected {
+    pub col: Operand,
+    pub alias: Option<(String, Place)>,
+}
+
+impl Projected {
+    /// The column `col` by its name.
+    pub fn column(col: ColumnRef) -> Projected {
+        Projected {
+            col: Operand::column(col),
+            alias: None,
+        }
+    }
+
+    /// The name of its result column: its `as`, or its column's.
+    pub fn name(&self) -> &str {
+        self.alias
+            .as_ref()
+            .map_or(self.col.col.name.as_str(), |(name, _)| name)
+    }
+}
+
 /// A reference to a parameter by its number, where the document has it (`{"param": i}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamRef {
@@ -207,7 +277,7 @@ pub struct ParamRef {
 /// A sort key (CU10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortKey {
-    pub col: ColumnRef,
+    pub col: Operand,
     pub desc: bool,
     pub nulls: Nulls,
 }
@@ -223,8 +293,8 @@ pub struct Limit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aggregate {
     pub func: AggregateFn,
-    /// The column; `None` only for `count`, which then counts the rows.
-    pub col: Option<ColumnRef>,
+    /// The column or extraction; `None` only for `count`, which then counts the rows.
+    pub col: Option<Operand>,
     /// The name of the result column.
     pub name: String,
     /// Where the aggregate is (its entry of `aggregates`).
@@ -310,22 +380,91 @@ impl CmpOp {
     }
 }
 
+/// A text operation of a column with a parameter (TJ2 and TJ3 of the text and JSON conditions PRD): whether the
+/// column's value starts with the parameter, or matches it as a `like` pattern, compared by their folded forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TextOp {
+    Prefix,
+    Like,
+}
+
+impl TextOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            TextOp::Prefix => "prefix",
+            TextOp::Like => "like",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<TextOp> {
+        Some(match name {
+            "prefix" => TextOp::Prefix,
+            "like" => TextOp::Like,
+            _ => return None,
+        })
+    }
+}
+
+/// A quantifier over the elements of an array (TJ11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantifier {
+    Any,
+    All,
+}
+
+impl Quantifier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Quantifier::Any => "any",
+            Quantifier::All => "all",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Quantifier> {
+        Some(match name {
+            "any" => Quantifier::Any,
+            "all" => Quantifier::All,
+            _ => return None,
+        })
+    }
+}
+
 /// An expression of a predicate (CU3). Each has where its node is in the document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Cmp {
         op: CmpOp,
-        col: ColumnRef,
+        col: Operand,
         value: ParamRef,
         at: Place,
     },
     In {
-        col: ColumnRef,
+        col: Operand,
         values: ParamRef,
         at: Place,
     },
+    /// A `prefix` or a `like` (TJ2, TJ3).
+    Text {
+        op: TextOp,
+        col: Operand,
+        value: ParamRef,
+        at: Place,
+    },
     IsNull {
-        col: ColumnRef,
+        col: Operand,
+        at: Place,
+    },
+    /// Whether the path of its operand is there in the JSON column, also when its value is JSON's `null` (TJ7).
+    Exists {
+        col: Operand,
+        at: Place,
+    },
+    /// An `any` or an `all` (TJ11): `condition`, its `where`, over each element of the array that `array` gives, a
+    /// column with an optional path or, inside another quantifier's `where`, an element operand without a read.
+    Quantified {
+        quantifier: Quantifier,
+        array: Operand,
+        condition: Box<Expr>,
         at: Place,
     },
     And {
@@ -348,7 +487,10 @@ impl Expr {
         match self {
             Expr::Cmp { at, .. }
             | Expr::In { at, .. }
+            | Expr::Text { at, .. }
             | Expr::IsNull { at, .. }
+            | Expr::Exists { at, .. }
+            | Expr::Quantified { at, .. }
             | Expr::And { at, .. }
             | Expr::Or { at, .. }
             | Expr::Not { at, .. } => at,
@@ -360,10 +502,27 @@ impl Expr {
         match self {
             Expr::Cmp { op, .. } => op.name(),
             Expr::In { .. } => "in",
+            Expr::Text { op, .. } => op.name(),
             Expr::IsNull { .. } => "is_null",
+            Expr::Exists { .. } => "exists",
+            Expr::Quantified { quantifier, .. } => quantifier.name(),
             Expr::And { .. } => "and",
             Expr::Or { .. } => "or",
             Expr::Not { .. } => "not",
+        }
+    }
+
+    /// The operand of a leaf (a comparison, `in`, `prefix`, `like`, `is_null` or `exists`), or the array of a
+    /// quantifier.
+    pub fn operand(&self) -> Option<&Operand> {
+        match self {
+            Expr::Cmp { col, .. }
+            | Expr::In { col, .. }
+            | Expr::Text { col, .. }
+            | Expr::IsNull { col, .. }
+            | Expr::Exists { col, .. }
+            | Expr::Quantified { array: col, .. } => Some(col),
+            Expr::And { .. } | Expr::Or { .. } | Expr::Not { .. } => None,
         }
     }
 }

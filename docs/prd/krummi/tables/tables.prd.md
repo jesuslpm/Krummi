@@ -152,6 +152,11 @@ distinto también cubre los usos de una proyección que dependen del esquema (PY
 - *N10: esquema distinto cubre también los documentos y sentencias de consulta cuyas identidades no coinciden con el
   catálogo, y valor no válido también los valores enlazados que no cumplen la declaración de su parámetro (CS10).*
 
+*Anotación del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3): N7: una definición de índice puede tener una
+parte `elements` sobre una columna JSON (TJ16); una columna JSON sigue sin poder ser una columna ordinaria de la clave;
+un prefijo de un plan más largo que una clave no es un error (TJ14).*
+
 ### Estado de partida
 
 Verificado el 2026-11-09 en el código, en los PRD de los ascendientes y en los documentos de diseño:

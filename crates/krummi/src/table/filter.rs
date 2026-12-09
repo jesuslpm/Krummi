@@ -358,7 +358,10 @@ impl Filter {
             return Candidates::None;
         }
         for ranges_only in [false, true] {
-            for (at, index) in schema.indexes().iter().enumerate() {
+            // A multi-entry index has an entry per element, not per row (TJ16): the queries read it.
+            let ordinary =
+                (schema.indexes().iter().enumerate()).filter(|(_, i)| !i.is_multi_entry());
+            for (at, index) in ordinary {
                 let first = index.key[0].id;
                 let Some(predicate) = self.predicates.iter().find(|p| {
                     p.id == first

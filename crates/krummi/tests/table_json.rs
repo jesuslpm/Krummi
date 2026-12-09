@@ -1,8 +1,8 @@
 //! The JSON columns of the tables (7.5, `docs/prd/krummi/tables/tables-json.prd.md`) through the public API: the
 //! round trip of the corpus (AC-JS1), the faults of a write with their table and column (AC-JS3 at table level), the
 //! column null against the document `null` (AC-JS4), reads without a copy (AC-JS7), the schema rules and defaults
-//! (AC-JS8), the identical update (AC-JS9), the largest document (AC-JS10), the format (AC-JS12) and the statistics
-//! (AC-JS13). Each criterion runs on a store on disk and on a temporary one, except the parts that reopen or rewrite
+//! (AC-JS8), the identical update (AC-JS9), the largest document (AC-JS10), the format (AC-JS12), the statistics
+//! (AC-JS13) and the navigation index D1 (AC-TJ16 of the text and JSON conditions PRD). Each criterion runs on a store on disk and on a temporary one, except the parts that reopen or rewrite
 //! the store's files, which run on disk only.
 
 // The reader tests' generator and reference model (AC-JS11 (2)), of which these tests use a part.
@@ -11,6 +11,8 @@
 mod generator;
 mod support;
 
+#[path = "table_json/navigation_index.rs"]
+mod navigation_index;
 #[path = "table_json/reads.rs"]
 mod reads;
 #[path = "table_json/round_trip.rs"]
@@ -143,7 +145,7 @@ fn string_at(row: &TableRow<'_>, name: &str) -> usize {
 }
 
 /// AC-JS12 (JS12): a store of format 13, written by 7.3, is of a previous format and this engine does not open it
-/// (F11), leaving it as it was; a new store has the current format, 16 since the vector indexes PRD (VI14).
+/// (F11), leaving it as it was; a new store has the current format, 17 since the multi-entry indexes (TJ19 of the text and JSON conditions PRD).
 #[test]
 fn ac_js12_a_store_of_format_13_is_of_a_previous_format() {
     let tmp = tempfile::tempdir().unwrap();
@@ -157,7 +159,7 @@ fn ac_js12_a_store_of_format_13_is_of_a_previous_format() {
     let [Some(a), Some(b)] = header_copies(&bytes[..2 * PAGE_SIZE]) else {
         panic!("both header copies")
     };
-    assert_eq!((a.format_version, b.format_version), (16, 16));
+    assert_eq!((a.format_version, b.format_version), (17, 17));
     let current = if a.revision >= b.revision { a } else { b };
     write_header_pages(
         &mut bytes[..2 * PAGE_SIZE],
@@ -170,10 +172,10 @@ fn ac_js12_a_store_of_format_13_is_of_a_previous_format() {
     match Store::open(tmp.path(), &krummi::StoreOptions::default()).err() {
         Some(Error::DifferentFormat {
             found, expected, ..
-        }) => assert_eq!((found, expected), (13, 16)),
+        }) => assert_eq!((found, expected), (13, 17)),
         other => panic!("expected a different format, got {other:?}"),
     }
     assert_eq!(std::fs::read(&data).unwrap(), bytes, "left as it was");
     let new = Store::open_temporary(&krummi::StoreOptions::default()).unwrap();
-    assert_eq!(new.info().format_version, 16);
+    assert_eq!(new.info().format_version, 17);
 }

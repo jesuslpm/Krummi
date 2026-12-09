@@ -5,19 +5,24 @@
 //! With values, a scan's intervals are estimated as the planner estimates its paths, from the statistics of 7.3; without
 //! them, an equality on the whole primary key or on a unique index of one column gives at most one row, `is_null` the
 //! fraction of nulls, any other equality the average frequency of its columns, and an interval or an `in` list the whole
-//! table. An operator's confidence is the weakest of its own and its inputs'.
+//! table. A scan of a multi-entry index estimates its entries from their statistics in the same way, and a `key_union`
+//! of one input gives at most the table's rows with its input's confidence (TJ23 of the text and JSON conditions PRD).
+//! A filter is estimated, with values, when the statistics estimate each condition of its predicate (TJ15), and
+//! otherwise counts the rows of its input. An operator's confidence is the weakest of its own and its inputs'.
 
 use crate::Result;
-use crate::table::Condition;
 use crate::table::TableSchema;
 use crate::table::value::Value;
+use crate::table::{Condition, EntryCondition};
 
 use super::access::TableAccess;
+use super::bind::{Pred, TextTest};
 use super::bind_plan::{BoundEq, BoundNode, BoundOp, BoundPlan, BoundRange, BoundScan};
 use super::compare::ColumnKind;
 use super::exec::{Arg, Control, normalize_list};
 use super::lower::{Interval, Slot, filter_slots, inputs, intervals};
 use super::plan::{ENTRY, FETCH, LOOKUP, Planning, ROW, SORT, estimate_rows, max_points, ranges};
+use super::text::{Rest, literal_prefix};
 
 /// How much to trust an estimate (PE12), from the strongest to the weakest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -102,7 +107,7 @@ struct Estimator<'a, 't> {
     scalars: Vec<Arg>,
     slots: Vec<Slot>,
     lists: Vec<Option<Vec<Value<'static>>>>,
-    /// The comparison kinds of the table's columns.
+    /// The comparison kinds of the table's columns, then those of the plan's extractions.
     kinds: Vec<ColumnKind>,
     rows: f64,
     control: &'a Control,
@@ -137,7 +142,9 @@ pub(crate) fn estimate_plan<'t>(
         scalars,
         lists: vec![None; slots.len()],
         slots,
-        kinds: plan.columns.iter().map(|c| c.kind).collect(),
+        kinds: (plan.columns.iter().map(|c| c.kind))
+            .chain(plan.extractions.iter().map(|x| x.kind()))
+            .collect(),
         rows: table.row_count()? as f64,
         control,
         max_points: max_points(control.budgets.max_lookup_points),
@@ -183,8 +190,13 @@ impl Estimator<'_, '_> {
                 cost: costs + first.rows * FETCH,
                 ..first
             },
-            BoundNode::Filter { .. } => {
-                Estimate::new(first.rows, weakest(Confidence::UpperBound), costs)
+            BoundNode::Filter { predicate, input } => {
+                match self.condition_rows(predicate, input, false)? {
+                    Some(rows) => {
+                        Estimate::new(rows.min(first.rows), weakest(Confidence::Estimated), costs)
+                    }
+                    None => Estimate::new(first.rows, weakest(Confidence::UpperBound), costs),
+                }
             }
             BoundNode::Project { .. } => first,
             BoundNode::Sort { .. } => Estimate {
@@ -200,6 +212,13 @@ impl Estimator<'_, '_> {
                 Estimate::new(rows, weakest(own), costs + sorting(first.rows))
             }
             BoundNode::Aggregate { .. } => Estimate::new(1.0, weakest(Confidence::Exact), costs),
+            // One input gives its rows once each (TJ14 of the text and JSON conditions PRD): at most the table's rows,
+            // with its confidence (TJ23), the entries of a multi-entry index becoming its rows.
+            BoundNode::KeyUnion { .. } if ins.len() == 1 => Estimate::new(
+                first.rows.min(self.rows),
+                first.confidence,
+                costs + sorting(first.rows),
+            ),
             BoundNode::KeyUnion { .. } => {
                 let rows = ins.iter().map(|i| i.rows).sum::<f64>().min(self.rows);
                 Estimate::new(rows, weakest(Confidence::UpperBound), costs + sorting(rows))
@@ -215,6 +234,88 @@ impl Estimator<'_, '_> {
         node.confidence = estimate.confidence;
         node.cost = estimate.cost;
         Ok(estimate)
+    }
+
+    /// The rows of the table that `pred` makes true, or false if `negated`, with the values, when the statistics
+    /// estimate each of its conditions (TJ15 of the text and JSON conditions PRD). `input` is the filter's.
+    ///
+    /// - A `prefix` on a column is estimated as the interval of the values that start with it; a `like` without
+    ///   unescaped wildcards as an equality, and one whose only unescaped wildcard is a final `%` as a prefix.
+    /// - Negated, a condition gives the table's rows minus the column's nulls minus the rows it makes true.
+    /// - A null value makes the condition unknown on every row: 0 rows, negated or not.
+    /// - An `and` gives the fewest of its arguments and an `or` their sum, capped at the table's rows; a `not` negates
+    ///   its argument, and negation swaps `and` and `or` (three-valued logic keeps `not (a and b)` as
+    ///   `not a or not b`).
+    /// - `None` without values, with any other condition, whose selectivity is not estimated, or with a condition on
+    ///   an extraction, the one a `project` gives included.
+    fn condition_rows(&self, pred: &Pred, input: &BoundOp, negated: bool) -> Result<Option<f64>> {
+        let Some(values) = self.values else {
+            return Ok(None);
+        };
+        Ok(match pred {
+            Pred::Text { op, col, param } => {
+                // A column of the table: an extraction a `project` gives is past them (TJ14) and has no statistics.
+                let column = (input.output.get(*col).and_then(|c| c.table))
+                    .and_then(|at| self.plan.columns.get(at));
+                let (Some(column), Some(Arg::Scalar(value))) = (column, &values[*param]) else {
+                    return Ok(None);
+                };
+                let column = column.name.as_str();
+                let prefix = |start: &Value<'_>| -> Result<Option<f64>> {
+                    Ok(Some(self.table.estimate_prefix(column, start)?.rows))
+                };
+                let rows = match (op, value) {
+                    // A null makes the condition unknown on every row, and so its `not`.
+                    (_, Value::Null) => return Ok(Some(0.0)),
+                    (TextTest::Prefix, start) => prefix(start)?,
+                    (_, Value::String(pattern)) => match literal_prefix(pattern) {
+                        (literal, Rest::None) if *op == TextTest::Like => {
+                            let value = Value::String(literal.into());
+                            Some(
+                                self.table
+                                    .estimate(&Condition::Equal { column, value })?
+                                    .rows,
+                            )
+                        }
+                        (literal, Rest::Any) => prefix(&Value::String(literal.into()))?,
+                        (literal, _) if *op == TextTest::LikePrefix => {
+                            prefix(&Value::String(literal.into()))?
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match rows {
+                    // The rows whose value is neither null nor one that makes it true.
+                    Some(rows) if negated => {
+                        let null = Condition::Equal {
+                            column,
+                            value: Value::Null,
+                        };
+                        let nulls = self.table.estimate(&null)?.rows;
+                        Some((self.rows - nulls - rows).max(0.0))
+                    }
+                    rows => rows,
+                }
+            }
+            Pred::And(args) | Pred::Or(args) => {
+                let mut all = Vec::with_capacity(args.len());
+                for arg in args {
+                    match self.condition_rows(arg, input, negated)? {
+                        Some(rows) => all.push(rows),
+                        None => return Ok(None),
+                    }
+                }
+                // Negated, an `and` is an `or` of the negated arguments, and an `or` an `and`.
+                Some(if matches!(pred, Pred::And(_)) != negated {
+                    all.into_iter().fold(self.rows, f64::min)
+                } else {
+                    all.into_iter().sum::<f64>().min(self.rows)
+                })
+            }
+            Pred::Not(arg) => self.condition_rows(arg, input, !negated)?,
+            _ => None,
+        })
     }
 
     /// The rows of a `limit` or `top_k` window over `input` rows, and its own confidence: exact with the values of its
@@ -264,11 +365,14 @@ impl Estimator<'_, '_> {
             }
         }
         let per_row = if index.is_some() { ENTRY } else { ROW };
+        let multi_entry = index.is_some_and(|i| self.schema.indexes()[i].is_multi_entry());
         let mut total = Estimate::new(0.0, Confidence::Exact, 0.0);
         for (interval, range) in found.iter().zip(&scan.ranges) {
-            let unbounded = range.eq.is_empty() && range.lower.is_empty() && range.upper.is_empty();
+            let unbounded = range.is_whole();
             let one = if self.rows == 0.0 || interval.keyed.is_none() {
                 IntervalEstimate::new(0.0, Confidence::Exact, LOOKUP)
+            } else if multi_entry {
+                self.entries(interval, range, index)?
             } else if unbounded {
                 IntervalEstimate::new(self.rows, Confidence::Exact, 0.0)
             } else if self.values.is_some() {
@@ -280,8 +384,64 @@ impl Estimator<'_, '_> {
             total.confidence = total.confidence.max(one.confidence);
             total.cost += one.start_cost + one.rows * per_row;
         }
-        total.rows = total.rows.min(self.rows);
+        // A multi-entry index gives a row for each of its entries, which may be more than the table's rows.
+        if !multi_entry {
+            total.rows = total.rows.min(self.rows);
+        }
         Ok(total)
+    }
+
+    /// The entries of an interval of the multi-entry index at `index` (TJ23 of the text and JSON conditions PRD), with
+    /// what starting it costs, from the statistics of its entries as a column's (PE12): every entry for the whole
+    /// index; with values, as the planner estimates them, an upper bound when a bound or start is on a key column after
+    /// the first, which leaves every entry of the prefix before it; without, an equality by the average entries of its
+    /// prefix's values, `is_null` alone by the entries of nulls, and bounds or an `in` list every entry, as an upper
+    /// bound.
+    fn entries(
+        &mut self,
+        interval: &Interval,
+        range: &BoundRange,
+        index: Option<usize>,
+    ) -> Result<IntervalEstimate> {
+        let name = &self.schema.indexes()[index.expect("an index's scan")].name;
+        if range.is_whole() {
+            let all = self.table.estimate_entries(name, &EntryCondition::All)?;
+            return Ok(IntervalEstimate::new(all.rows, Confidence::Estimated, 0.0));
+        }
+        let bounded = !range.lower.is_empty() || !range.upper.is_empty() || range.text.is_some();
+        if self.values.is_some() {
+            let mut estimate = self.with_values(interval)?;
+            if bounded && !range.eq.is_empty() && estimate.confidence == Confidence::Estimated {
+                estimate.confidence = Confidence::UpperBound;
+            }
+            return Ok(estimate);
+        }
+        // A range's `eq` holds parameters and `is_null`, never a literal value: a plan writes none in a range.
+        let (mut params, mut lists) = (false, false);
+        for eq in &range.eq {
+            match eq {
+                BoundEq::Param { list, .. } => (params, lists) = (true, lists || *list),
+                BoundEq::IsNull => {}
+            }
+        }
+        let (condition, confidence) = if lists || bounded {
+            (EntryCondition::All, Confidence::UpperBound)
+        } else if params {
+            (EntryCondition::Average(range.eq.len()), Confidence::Average)
+        } else {
+            // Every `eq` is `is_null`: the entries of nulls.
+            let nulls = vec![Value::Null; range.eq.len()];
+            let condition = EntryCondition::Values {
+                prefix: &nulls,
+                lower: std::ops::Bound::Unbounded,
+                upper: std::ops::Bound::Unbounded,
+                start: None,
+            };
+            let rows = self.table.estimate_entries(name, &condition)?.rows;
+            return Ok(IntervalEstimate::new(rows, Confidence::Estimated, LOOKUP));
+        };
+        let rows = self.table.estimate_entries(name, &condition)?.rows;
+        Ok(IntervalEstimate::new(rows, confidence, LOOKUP))
     }
 
     /// The rows of an interval with the values, as the planner estimates a keyed path; and what starting its prefixes
@@ -322,7 +482,7 @@ impl Estimator<'_, '_> {
             .eq
             .iter()
             .any(|e| matches!(e, BoundEq::Param { list: true, .. }));
-        let bounded = !range.lower.is_empty() || !range.upper.is_empty();
+        let bounded = !range.lower.is_empty() || !range.upper.is_empty() || range.text.is_some();
         if lists || bounded {
             return Ok(IntervalEstimate::new(
                 self.rows,

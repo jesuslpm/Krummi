@@ -180,6 +180,10 @@ ninguna incompatibilidad con la versión 2.1. No quisiera mantener código antig
 - The cost: a stored query that uses a removed construct has no automatic migration; its error says what to change.
 - `plan/1` follows the same versioning, but stored plans keep no promise beyond a typed rejection (U4).
 
+*Annotation of 2026-12-08 from the text and JSON conditions PRD
+([queries-text-json.prd.md](../../prd/krummi/queries/queries-text-json.prd.md), 17.3, TJ21):* `prefix` follows the
+collation of its operand and does not always compare bytes, and there is no `ci_prefix` (TJ4).
+
 | Kind | Holds | Persisted by applications | Accepted by |
 |---|---|---|---|
 | `query/1` | `table`, optional `bind` (C6), `root` (logical nodes), `params` (declarations) | Yes, the public contract | `prepare` |

@@ -108,6 +108,18 @@ impl KeyColumn {
         }
     }
 
+    /// A property of the elements of a multi-entry index (TJ14, TJ16 of the text and JSON conditions PRD): of the type
+    /// and the collation of its read, with nulls.
+    pub(crate) fn property(key: &super::index::ElementKey) -> KeyColumn {
+        KeyColumn {
+            ty: key.read.ty(),
+            direction: key.direction,
+            nulls: key.nulls,
+            nullable: true,
+            collation: key.read.collation(),
+        }
+    }
+
     fn descending(&self) -> bool {
         self.direction == Direction::Descending
     }
@@ -472,6 +484,103 @@ pub(crate) fn range_bounds(
     Ok(KeyRange {
         lower: start.map_or(Unbounded, |start| fit(start, Included, Excluded)),
         upper: end.map_or(Unbounded, |end| fit(end, Excluded, Included)),
+    })
+}
+
+/// What an interval puts on the key column after its prefix: bounds on its values, or that its values start with a
+/// `string` or `bytes` value, compared by their folded forms (TJ14 of the text and JSON conditions PRD). Not part of
+/// the interface.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum Span<'a, 'v> {
+    Bounds(Bound<&'a Value<'v>>, Bound<&'a Value<'v>>),
+    StartsWith(&'a Value<'v>),
+}
+
+impl<'a, 'v> Span<'a, 'v> {
+    /// The bounds of `bounds`.
+    pub(crate) fn of(bounds: &'a impl std::ops::RangeBounds<Value<'v>>) -> Span<'a, 'v> {
+        Span::Bounds(bounds.start_bound(), bounds.end_bound())
+    }
+}
+
+/// [`starts_bounds`] within `whole`, the interval of every key that starts with a prefix's values: from those values'
+/// encoded bytes, its lower bound (none for an empty prefix).
+pub(crate) fn starts_within(
+    whole: KeyRange,
+    next: &KeyColumn,
+    start: &Value<'_>,
+) -> Result<KeyRange, ValueRule> {
+    let p = match whole.lower {
+        Included(p) => p,
+        _ => Vec::new(),
+    };
+    starts_bounds(p, next, start)
+}
+
+/// The byte bounds of the entries that start with the encoded prefix `p` and whose next element, of `next`, is a value
+/// that starts with `start` (TJ14): from `P ‖ E`, E the element of `start` without its terminator, up to the first
+/// bytes after every key that starts with `P ‖ E`; a column whose null element starts with E (a descending `bytes`
+/// with its nulls last, and an empty `start`) ends before its nulls, which sort after its values. No key starts with a
+/// `P ‖ E` longer than [`MAX_KEY`]: its range is empty. Fails with the rule a null or a value of another type breaks.
+pub(crate) fn starts_bounds(
+    p: Vec<u8>,
+    next: &KeyColumn,
+    start: &Value<'_>,
+) -> Result<KeyRange, ValueRule> {
+    starts_up_to(p, next, start, MAX_KEY)
+}
+
+/// The bounds of the elements of `column` whose values start with `start`, as [`starts_bounds`] gives them for an
+/// empty prefix but without the limit of a key: values, and the statistics of their elements, have no size limit
+/// (ST2), so a long `start` is no empty interval.
+pub(crate) fn value_starts_bounds(
+    column: &KeyColumn,
+    start: &Value<'_>,
+) -> Result<KeyRange, ValueRule> {
+    starts_up_to(Vec::new(), column, start, usize::MAX)
+}
+
+/// [`starts_bounds`], with `max` as the length of the longest key.
+fn starts_up_to(
+    p: Vec<u8>,
+    next: &KeyColumn,
+    start: &Value<'_>,
+    max: usize,
+) -> Result<KeyRange, ValueRule> {
+    if matches!(start, Value::Null) {
+        return Err(ValueRule::InvalidRange);
+    }
+    if !matches!(next.ty, ColumnType::String | ColumnType::Bytes) {
+        return Err(ValueRule::WrongType);
+    }
+    let mut low = p.clone();
+    next.encode(start, &mut low)?;
+    // The terminator: `00`, and `00 01` inverted in a descending column.
+    low.truncate(low.len() - if next.descending() { 2 } else { 1 });
+    if low.len() > max {
+        low.truncate(max);
+        return Ok(KeyRange {
+            lower: Included(low.clone()),
+            upper: Excluded(low),
+        });
+    }
+    let upper = if next.nullable && next.null().starts_with(&low[p.len()..]) {
+        fit([p.as_slice(), next.null()].concat(), Excluded, Included)
+    } else {
+        // The first bytes after every extension of `low`: its last byte that is not `FF`, one more.
+        match low.iter().rposition(|&b| b != 0xFF) {
+            Some(at) => {
+                let mut end = low[..=at].to_vec();
+                end[at] += 1;
+                Excluded(end)
+            }
+            None => Unbounded,
+        }
+    };
+    Ok(KeyRange {
+        lower: Included(low),
+        upper,
     })
 }
 

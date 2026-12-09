@@ -8,7 +8,10 @@ use std::ops::Bound::{self, Unbounded};
 
 use krummi_pager::ValueRule;
 
-use super::key::{KeyColumn, KeyError, KeyRange, MAX_KEY, bound_map, decode_key, range_bounds};
+use super::key::{
+    KeyColumn, KeyError, KeyRange, MAX_KEY, Span, bound_map, decode_key, range_bounds,
+    starts_within,
+};
 use super::value::{ColumnType, Value, normalize};
 
 /// The encoded length of the index columns `columns` of `values`, without encoding them: the length of an entry's
@@ -125,6 +128,31 @@ pub(crate) fn decode_entry_value(
         column.skip(&mut rest)?;
     }
     columns[at].decode(&mut rest)
+}
+
+/// The byte bounds of an interval of an index whose next column, after `prefix`, has `span`: its bounds, as
+/// [`index_range`] takes them, or the values that start with a value (TJ14 of the text and JSON conditions PRD), with
+/// the failures of [`index_range`] for the prefix alone and then, with the next column's position, of a null or a value
+/// of another type.
+pub(crate) fn index_span<'v>(
+    columns: &[KeyColumn],
+    prefix: &[Value<'v>],
+    span: Span<'_, 'v>,
+) -> Result<KeyRange, KeyError> {
+    let start = match span {
+        Span::Bounds(lower, upper) => return index_range(columns, prefix, lower, upper),
+        Span::StartsWith(start) => start,
+    };
+    let k = prefix.len();
+    let whole = index_range(columns, prefix, Unbounded, Unbounded)?;
+    let next = columns.get(k).ok_or(KeyError::Value {
+        column: None,
+        rule: ValueRule::InvalidRange,
+    })?;
+    starts_within(whole, next, start).map_err(|rule| KeyError::Value {
+        column: Some(k),
+        rule,
+    })
 }
 
 /// The byte bounds of an interval of an index (IX9): the values `prefix` for its first k columns, a null asking for

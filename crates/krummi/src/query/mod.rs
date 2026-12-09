@@ -14,6 +14,7 @@ mod diagnose;
 mod exact;
 mod exec;
 mod explain;
+mod extract;
 mod keyset;
 mod limits;
 mod lower;
@@ -28,6 +29,7 @@ mod record;
 mod sort;
 mod spill;
 mod statement;
+mod text;
 mod tree;
 
 pub use access::{QueryTx, TableAccess};

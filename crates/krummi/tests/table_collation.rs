@@ -348,7 +348,7 @@ fn ac_ic9_a_store_of_format_14_is_of_a_previous_format() {
     let [Some(a), Some(b)] = header_copies(&bytes[..2 * PAGE_SIZE]) else {
         panic!("both header copies")
     };
-    assert_eq!((a.format_version, b.format_version), (16, 16));
+    assert_eq!((a.format_version, b.format_version), (17, 17));
     let current = if a.revision >= b.revision { a } else { b };
     write_header_pages(
         &mut bytes[..2 * PAGE_SIZE],
@@ -361,11 +361,11 @@ fn ac_ic9_a_store_of_format_14_is_of_a_previous_format() {
     match Store::open(tmp.path(), &krummi::StoreOptions::default()).err() {
         Some(Error::DifferentFormat {
             found, expected, ..
-        }) => assert_eq!((found, expected), (14, 16)),
+        }) => assert_eq!((found, expected), (14, 17)),
         other => panic!("expected a different format, got {other:?}"),
     }
     assert_eq!(std::fs::read(&data).unwrap(), bytes, "left as it was");
     let new = Store::open_temporary(&krummi::StoreOptions::default()).unwrap();
-    assert_eq!(new.info().format_version, 16);
+    assert_eq!(new.info().format_version, 17);
     let _: &Store = &new;
 }

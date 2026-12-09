@@ -13,17 +13,20 @@ use std::time::Instant;
 
 use krummi_pager::{Detail, ErrorKind, QueryError};
 
+use crate::table::json::JsonValue;
 use crate::table::projection::{ReadAs, RowColumns, from_value};
 use crate::table::value::{ColumnType, Decimal, Value};
-use crate::table::{IndexEntry, TableRow};
+use crate::table::{Collation, IndexEntry, TableRow};
 use crate::{Error, Result};
 
-use super::bind::{BoundAggregate, Pred, ResultColumn};
+use super::bind::{BoundAggregate, Pred, ResultColumn, TextTest};
 use super::compare::{ColumnKind, compare, float, integer};
 use super::exact::{DecimalSum, ExactSum};
+use super::extract::{Extraction, exists};
 use super::limits::{CancelToken, ExecutionBudgets, exceeded, names};
 use super::metrics::Meter;
-use super::model::{AggregateFn, CmpOp};
+use super::model::{AggregateFn, CmpOp, Quantifier};
+use super::text;
 
 /// The value of a parameter in an execution: a scalar, or the list of an `in` (`None` when the list is null), sorted
 /// and without repeated values (CU7).
@@ -352,6 +355,52 @@ pub(crate) enum Columns {
     Table(Arc<RowColumns>),
     /// Index entries: the entry's position of each schema position, `usize::MAX` for one the entry lacks.
     Entry(Vec<usize>),
+    /// Rows read as `base` reads them, whose positions past the table's columns are the statement's extractions
+    /// ([`extract`](super::extract)).
+    Extended(Arc<Extended>),
+}
+
+/// How rows with extractions hold them: at the positions from `width` on, computed from their JSON columns.
+#[derive(Debug)]
+pub(crate) struct Extended {
+    pub base: Columns,
+    pub width: usize,
+    pub extractions: Arc<[Extraction]>,
+}
+
+impl Extended {
+    #[inline]
+    fn value<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
+        // The row of the aggregates is read by the positions of the result, whatever their number.
+        if at < self.width || matches!(row, RawRow::Aggregate(_)) {
+            return self.base.value(row, at);
+        }
+        // A sort that spilled kept the extractions its projection reads; it kept null where it had none to keep, and
+        // a null extraction is null computed again.
+        if let RawRow::Owned(values) = row
+            && let Some(value) = values.get(at).filter(|v| **v != Value::Null)
+        {
+            return value.reborrow();
+        }
+        let x = &self.extractions[at - self.width];
+        match x.col {
+            Some(col) => x.apply(self.value(row, col)),
+            // The property of a multi-entry index is in the entry the row is (TJ14).
+            None => self.base.value(row, at),
+        }
+    }
+}
+
+/// `columns`, reading also the `extractions` past the table's `width` columns; as they are without extractions.
+pub(crate) fn extended(columns: Columns, width: usize, extractions: &Arc<[Extraction]>) -> Columns {
+    if extractions.is_empty() || matches!(columns, Columns::Extended(_)) {
+        return columns;
+    }
+    Columns::Extended(Arc::new(Extended {
+        base: columns,
+        width,
+        extractions: Arc::clone(extractions),
+    }))
 }
 
 /// How rows of owned values ([`RawRow::Owned`], [`RawRow::Aggregate`]) are read: [`Columns::value`] reads them by their
@@ -363,6 +412,7 @@ impl Columns {
     #[inline]
     pub(crate) fn value<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
         match (self, row) {
+            (Columns::Extended(extended), _) => extended.value(row, at),
             (Columns::Table(columns), RawRow::Table(row)) => columns.value(row, at),
             (Columns::Entry(_), RawRow::Table(row)) => row.value(at).expect("a live column"),
             (Columns::Entry(map), RawRow::Entry(entry)) => {
@@ -384,6 +434,9 @@ impl Columns {
         at: usize,
     ) -> Option<T::Output<'r>> {
         match (self, row) {
+            (Columns::Extended(extended), _) if at < extended.width => {
+                extended.base.read::<T>(row, at)
+            }
             (Columns::Table(columns), RawRow::Table(row)) => columns.read::<T>(row, at),
             (Columns::Entry(map), RawRow::Entry(entry)) => {
                 entry.read::<T>(map[at]).expect("a column of the entry")
@@ -397,36 +450,165 @@ impl Columns {
     #[inline]
     pub(crate) fn held<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
         match (self, row) {
+            (Columns::Extended(extended), _) if at < extended.width => extended.base.held(row, at),
             (Columns::Entry(map), RawRow::Entry(entry)) => {
                 entry.value_held(map[at]).expect("a column of the entry")
             }
             _ => self.value(row, at),
         }
     }
+
+    /// The value at `at` in the `where` of a quantifier whose element is `element`: an element operand's from the
+    /// element (TJ11), without a copy; any other as [`value`](Self::value) gives it.
+    #[inline]
+    pub(crate) fn value_in<'r>(
+        &self,
+        row: &'r RawRow<'_>,
+        at: usize,
+        element: Option<JsonValue<'r>>,
+    ) -> Value<'r> {
+        if let Columns::Extended(extended) = self
+            && !matches!(row, RawRow::Aggregate(_))
+            && let Some(x) =
+                (at.checked_sub(extended.width)).and_then(|i| extended.extractions.get(i))
+            && x.elem
+        {
+            return x.of_element(element);
+        }
+        self.value(row, at)
+    }
+
+    /// How these columns read the table's columns, without the extractions.
+    pub(crate) fn unextended(&self) -> &Columns {
+        match self {
+            Columns::Extended(extended) => &extended.base,
+            other => other,
+        }
+    }
 }
 
-/// The predicate of an execution, with its parameters' values and the list of each `in` (CU8).
+/// The predicate of an execution, with its parameters' values, the list of each `in` (CU8) and its `like` patterns.
 pub(crate) struct Predicate<'a> {
     pub pred: &'a Pred,
     pub kinds: &'a [ColumnKind],
     pub args: &'a [Arg],
     pub lists: &'a [Option<Vec<Value<'static>>>],
+    pub patterns: &'a Patterns,
+}
+
+/// The `like` patterns of a predicate, each tokenized once for the collation of its operand by the operator that
+/// evaluates it, at its first read: kept in the execution's memory budget (CS8) until that operator is dropped, when
+/// the cursor ends or is dropped.
+#[derive(Default)]
+pub(crate) struct Patterns {
+    /// The parameter and collation of each pattern, and its tokens.
+    patterns: Vec<(usize, Collation, text::Pattern)>,
+    held: Option<Held>,
+}
+
+impl Patterns {
+    /// The patterns of the `like` of `pred` whose parameter in `args` is not null, kept for the work of the node at
+    /// `path`: passing the memory budget fails here (CF4 of the one-row cursor PRD).
+    pub(crate) fn new(
+        pred: &Pred,
+        kinds: &[ColumnKind],
+        args: &[Arg],
+        control: &mut Control,
+        path: &str,
+    ) -> Result<Patterns> {
+        let mut patterns = Patterns::default();
+        patterns.add(pred, kinds, args, control, path)?;
+        Ok(patterns)
+    }
+
+    /// Room in `list` for one more pattern: when it is full, the room it grows by, as many places as it has and at
+    /// least four, is kept in `held` before it is reserved, so the budget follows what the list holds (CF4).
+    fn room<T>(
+        list: &mut Vec<T>,
+        held: &mut Held,
+        control: &mut Control,
+        path: &str,
+    ) -> Result<()> {
+        if list.len() < list.capacity() {
+            return Ok(());
+        }
+        let more = list.capacity().max(4);
+        held.reserve(control, (more * std::mem::size_of::<T>()) as u64, path)?;
+        krummi_tx::try_reserve(list, more)
+    }
+
+    fn add(
+        &mut self,
+        pred: &Pred,
+        kinds: &[ColumnKind],
+        args: &[Arg],
+        control: &mut Control,
+        path: &str,
+    ) -> Result<()> {
+        match pred {
+            Pred::Text {
+                op: TextTest::Like,
+                col,
+                param,
+            } => {
+                let collation = kinds[*col].collation;
+                if let Arg::Scalar(Value::String(pattern)) = &args[*param]
+                    && self.get(*param, collation).is_none()
+                {
+                    let held = self.held.get_or_insert_with(|| control.held());
+                    // Its place in the list, kept like its tokens and before them: an empty pattern holds one too.
+                    Self::room(&mut self.patterns, held, control, path)?;
+                    let tokens = text::Pattern::new(collation, pattern, held, control, path)?;
+                    self.patterns.push((*param, collation, tokens));
+                }
+            }
+            Pred::Quantified { condition, .. } | Pred::Not(condition) => {
+                self.add(condition, kinds, args, control, path)?;
+            }
+            Pred::And(preds) | Pred::Or(preds) => {
+                for pred in preds {
+                    self.add(pred, kinds, args, control, path)?;
+                }
+            }
+            Pred::Cmp { .. }
+            | Pred::In { .. }
+            | Pred::Text { .. }
+            | Pred::IsNull { .. }
+            | Pred::Exists { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// The pattern of the parameter `param` tokenized for `collation`.
+    #[inline]
+    fn get(&self, param: usize, collation: Collation) -> Option<&text::Pattern> {
+        (self.patterns.iter())
+            .find(|(p, c, _)| *p == param && *c == collation)
+            .map(|(_, _, pattern)| pattern)
+    }
 }
 
 impl Predicate<'_> {
     /// Whether the predicate is true for `row`; unknown is not true.
     #[inline]
     pub(crate) fn passes(&self, columns: &Columns, row: &RawRow<'_>) -> bool {
-        self.eval(self.pred, columns, row) == Some(true)
+        self.eval(self.pred, columns, row, None) == Some(true)
     }
 
-    fn eval(&self, pred: &Pred, columns: &Columns, row: &RawRow<'_>) -> Option<bool> {
+    /// The value of `pred` for `row`, inside the quantifier whose element is `element`, if any.
+    fn eval<'r>(
+        &self,
+        pred: &Pred,
+        columns: &Columns,
+        row: &'r RawRow<'_>,
+        element: Option<JsonValue<'r>>,
+    ) -> Option<bool> {
         match pred {
             Pred::Cmp { op, col, param } => {
                 let Arg::Scalar(p) = &self.args[*param] else {
                     unreachable!("a scalar parameter")
                 };
-                let v = columns.value(row, *col);
+                let v = columns.value_in(row, *col, element);
                 let ord = compare(&self.kinds[*col], &v, p)?;
                 Some(match op {
                     CmpOp::Eq => ord == Ordering::Equal,
@@ -443,7 +625,7 @@ impl Predicate<'_> {
                 if list.is_empty() {
                     return Some(false);
                 }
-                let v = columns.value(row, *col);
+                let v = columns.value_in(row, *col, element);
                 if v == Value::Null {
                     return None;
                 }
@@ -453,12 +635,60 @@ impl Predicate<'_> {
                         .is_ok(),
                 )
             }
-            Pred::IsNull { col } => Some(columns.value(row, *col) == Value::Null),
-            Pred::Not(arg) => self.eval(arg, columns, row).map(|b| !b),
+            Pred::Text { op, col, param } => {
+                let Arg::Scalar(p) = &self.args[*param] else {
+                    unreachable!("a scalar parameter")
+                };
+                let v = columns.value_in(row, *col, element);
+                let collation = self.kinds[*col].collation;
+                match op {
+                    TextTest::Prefix => text::prefix(collation, &v, p),
+                    TextTest::Like => match p {
+                        Value::Null => None,
+                        _ => text::like(
+                            collation,
+                            &v,
+                            (self.patterns.get(*param, collation))
+                                .expect("tokenized at the first read of its operator"),
+                        ),
+                    },
+                    TextTest::LikePrefix => text::like_prefix(collation, &v, p),
+                }
+            }
+            Pred::IsNull { col } => Some(columns.value_in(row, *col, element) == Value::Null),
+            Pred::Exists { col, path } => Some(exists(columns.value_in(row, *col, element), path)),
+            Pred::Quantified {
+                quantifier,
+                array,
+                condition,
+            } => {
+                // No array is unknown: a null column, a path that is not there or a value of another class (TJ11).
+                let value = columns.value_in(row, *array, element);
+                let Value::Json(json) = &value else {
+                    return None;
+                };
+                let elements = json.document()?.elements()?;
+                // `any` is true at the first element that makes `where` true, `all` false at the first that makes it
+                // false; an unknown one only makes `all` unknown.
+                let decisive = *quantifier == Quantifier::Any;
+                let mut unknown = false;
+                for e in elements {
+                    match self.eval(condition, columns, row, Some(e)) {
+                        Some(b) if b == decisive => return Some(decisive),
+                        Some(_) => {}
+                        None => unknown = true,
+                    }
+                }
+                match quantifier {
+                    Quantifier::Any => Some(false),
+                    Quantifier::All => (!unknown).then_some(true),
+                }
+            }
+            Pred::Not(arg) => self.eval(arg, columns, row, element).map(|b| !b),
             Pred::And(args) => {
                 let mut unknown = false;
                 for arg in args {
-                    match self.eval(arg, columns, row) {
+                    match self.eval(arg, columns, row, element) {
                         Some(false) => return Some(false),
                         None => unknown = true,
                         Some(true) => {}
@@ -469,7 +699,7 @@ impl Predicate<'_> {
             Pred::Or(args) => {
                 let mut unknown = false;
                 for arg in args {
-                    match self.eval(arg, columns, row) {
+                    match self.eval(arg, columns, row, element) {
                         Some(true) => return Some(true),
                         None => unknown = true,
                         Some(false) => {}
@@ -659,6 +889,18 @@ pub mod testing {
         static SORTED: Cell<u64> = const { Cell::new(0) };
         static UNCHECKED: Cell<u64> = const { Cell::new(0) };
         static LONGEST: Cell<u64> = const { Cell::new(0) };
+        /// The steps of the last comparison of a value with a `like` pattern.
+        static LIKE_STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The steps of this thread's last comparison of a value with a `like` pattern (TJ22 and AC-TJ2 of the text and
+    /// JSON conditions PRD): each character of the value compared or skipped, and each `%` read.
+    pub fn like_steps() -> u64 {
+        LIKE_STEPS.get()
+    }
+
+    pub(crate) fn note_like_steps(steps: u64) {
+        LIKE_STEPS.set(steps);
     }
 
     /// The rows the sort of this thread's last execution moved.
@@ -769,7 +1011,51 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::Memory;
+    use std::sync::Arc;
+
+    use super::{Control, ExecutionBudgets, Memory, Patterns};
+    use crate::ErrorKind;
+
+    fn with_memory(memory_bytes: u64) -> Control {
+        let budgets = ExecutionBudgets {
+            memory_bytes,
+            spill_bytes: 0,
+            rows_examined: None,
+            deadline_ms: None,
+            max_lookup_points: u64::MAX,
+        };
+        Control::new(None, budgets, None, Arc::from("/root"))
+    }
+
+    /// Codex `code-07#R1` and its review: the list of an execution's `like` patterns is kept in its memory budget by
+    /// the room it grows by, before reserving it, and a place in that room costs nothing more.
+    #[test]
+    fn the_patterns_list_keeps_the_room_it_grows_by_before_reserving_it() {
+        let entry = std::mem::size_of::<[u64; 4]>() as u64;
+        let mut control = with_memory(u64::MAX);
+        let mut held = control.held();
+        let mut list: Vec<[u64; 4]> = Vec::new();
+        for n in 0..9u64 {
+            Patterns::room(&mut list, &mut held, &mut control, "/root").unwrap();
+            list.push([n; 4]);
+            let room = if n < 4 {
+                4
+            } else if n < 8 {
+                8
+            } else {
+                16
+            };
+            assert_eq!(list.capacity() as u64, room, "{n}");
+            assert_eq!(control.memory(), room * entry, "{n}");
+        }
+        // A budget one byte short of the first room fails before reserving anything.
+        let mut control = with_memory(4 * entry - 1);
+        let mut held = control.held();
+        let mut list: Vec<[u64; 4]> = Vec::new();
+        let error = Patterns::room(&mut list, &mut held, &mut control, "/root").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
+        assert_eq!(list.capacity(), 0);
+    }
 
     /// The count kept before an operator shares it carries over to the shared cell, and what the operator gives back
     /// through it is what the execution then reads.

@@ -277,6 +277,7 @@ pub fn invalid_size(error: Error, folder: Option<&Path>) -> (SizeSubject, u64, u
             max,
             table,
             index,
+            element: None,
         } => {
             assert_eq!(f, folder_of(folder));
             assert_eq!((table, index), (None, None));

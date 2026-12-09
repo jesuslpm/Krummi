@@ -144,6 +144,11 @@ removes the difference between the old and new sets of element tuples. Rules: ev
 same array step (two different arrays would give their cross product); an element without one of the members
 contributes `NULL` for it, as typed extraction does; ordinary columns may lead the index (`tenant_id` first).
 
+*Annotation of 2026-12-08 from the text and JSON conditions PRD
+([queries-text-json.prd.md](../../prd/krummi/queries/queries-text-json.prd.md), 17.3, TJ21):* the multi-entry index
+gives one entry per distinct combination, is not unique, and the plan that uses it rechecks the whole condition (TJ14,
+TJ16, TJ17), instead of giving the exact rows without a recheck.
+
 ## Inverted indexes
 
 ### Terms

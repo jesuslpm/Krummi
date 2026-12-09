@@ -158,6 +158,11 @@ authoritative):*
 - *N10: different schema also covers query documents and statements whose identities do not match the catalog, and
   invalid value also covers bound values that do not meet their parameter's declaration (CS10).*
 
+*Annotation of 2026-12-08 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3; Spanish original): N7: an index definition can
+have an `elements` part over a JSON column (TJ16); a JSON column still cannot be an ordinary column of the key; a prefix
+of a plan longer than a key is not an error (TJ14).*
+
 ### Starting state
 
 Verified on 2026-11-09 in the code, in the PRDs of the ancestors and in the design documents:

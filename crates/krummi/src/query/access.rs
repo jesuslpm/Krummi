@@ -2,13 +2,14 @@
 //! key, its ranges, its indexes' rows and entries, its row count and its estimates.
 
 use std::borrow::Cow;
-use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::table::key::Span;
 use crate::table::value::Value;
 use crate::table::{
-    Condition, Estimate, IndexEntry, Look, ReadTable, RefillRows, TableRow, TableSchema, WriteTable,
+    Condition, EntryCondition, Estimate, IndexEntry, Look, ReadTable, RefillRows, TableRow,
+    TableSchema, WriteTable,
 };
 use crate::{ReadTransaction, Result, WriteTransaction};
 
@@ -81,54 +82,41 @@ pub trait TableAccess<'t> {
     fn schema(&self) -> Result<Cow<'_, TableSchema>>;
     fn row_count(&self) -> Result<u64>;
     fn get(&self, key: &[Value<'_>]) -> Result<Option<TableRow<'t>>>;
-    fn range(
-        &self,
-        prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
-        reverse: bool,
-    ) -> Result<Rows<'t>>;
+    fn range(&self, prefix: &[Value<'_>], span: Span<'_, '_>, reverse: bool) -> Result<Rows<'t>>;
+    /// The rows of an interval of an index; of a multi-entry index too, which only the queries read (TJ14 of the text
+    /// and JSON conditions PRD), a row for each of its entries in the interval.
     fn index_rows(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Rows<'t>>;
+    /// The entries of an interval of an index, of a multi-entry index too, with its properties past its columns.
     fn index_entries(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Entries<'t>>;
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate>;
+    /// The estimate of the rows whose `column` starts with `start` (TJ15 of the text and JSON conditions PRD).
+    fn estimate_prefix(&self, column: &str, start: &Value<'_>) -> Result<Estimate>;
     /// The rows an equality on `column` with an unknown value meets on average (PE12 of the plans and explain PRD).
     fn average_rows(&self, column: &str) -> Result<f64>;
+    /// The estimate of the entries of the multi-entry index `index` that meet `condition` (TJ23 of the text and JSON
+    /// conditions PRD).
+    fn estimate_entries(&self, index: &str, condition: &EntryCondition<'_>) -> Result<Estimate>;
     /// Goes on with `look` at an interval of an index.
     fn look_at_index(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
         look: &mut Look,
     ) -> Result<()>;
-}
-
-/// Bounds as the scans take them.
-struct Bounds<'a, 'v>(Bound<&'a Value<'v>>, Bound<&'a Value<'v>>);
-
-impl<'v> std::ops::RangeBounds<Value<'v>> for Bounds<'_, 'v> {
-    fn start_bound(&self) -> Bound<&Value<'v>> {
-        self.0
-    }
-    fn end_bound(&self) -> Bound<&Value<'v>> {
-        self.1
-    }
 }
 
 fn rows<'t, I: RefillRows<'t> + 't>(scan: I, reverse: bool) -> Rows<'t> {
@@ -164,61 +152,53 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
     fn get(&self, key: &[Value<'_>]) -> Result<Option<TableRow<'t>>> {
         self.tx.get_row(&self.table, key)
     }
-    fn range(
-        &self,
-        prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
-        reverse: bool,
-    ) -> Result<Rows<'t>> {
-        let scan = self
-            .tx
-            .range_rows(&self.table, prefix, Bounds(lower, upper))?;
+    fn range(&self, prefix: &[Value<'_>], span: Span<'_, '_>, reverse: bool) -> Result<Rows<'t>> {
+        let scan = self.tx.range_rows_in(&self.table, prefix, span)?;
         Ok(rows(scan, reverse))
     }
     fn index_rows(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Rows<'t>> {
-        let scan = self
-            .tx
-            .index_rows(&self.table, index, prefix, Bounds(lower, upper))?;
+        let scan = (self.tx).index_rows_in(&self.table, index, prefix, span, true)?;
         Ok(rows(scan, reverse))
     }
     fn index_entries(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Entries<'t>> {
         let scan = self
             .tx
-            .index_entries(&self.table, index, prefix, Bounds(lower, upper))?;
+            .scan_index_entries(&self.table, index, prefix, span, true)?;
         Ok(entries(scan, reverse))
     }
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
         self.tx.estimate(&self.table, condition)
     }
+    fn estimate_prefix(&self, column: &str, start: &Value<'_>) -> Result<Estimate> {
+        self.tx.estimate_prefix(&self.table, column, start)
+    }
     fn average_rows(&self, column: &str) -> Result<f64> {
         self.tx.average_rows(&self.table, column)
+    }
+    fn estimate_entries(&self, index: &str, condition: &EntryCondition<'_>) -> Result<Estimate> {
+        self.tx.estimate_entries(&self.table, index, condition)
     }
     fn look_at_index(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
         look: &mut Look,
     ) -> Result<()> {
-        let bounds = Bounds(lower, upper);
-        (self.tx).look_at_index(&self.table, index, prefix, bounds, reverse, look)
+        (self.tx).look_at_index_in(&self.table, index, prefix, span, reverse, look)
     }
 }
 
@@ -281,61 +261,53 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
     fn get(&self, key: &[Value<'_>]) -> Result<Option<TableRow<'t>>> {
         self.tx.get_row(&self.table, key)
     }
-    fn range(
-        &self,
-        prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
-        reverse: bool,
-    ) -> Result<Rows<'t>> {
-        let scan = self
-            .tx
-            .range_rows(&self.table, prefix, Bounds(lower, upper))?;
+    fn range(&self, prefix: &[Value<'_>], span: Span<'_, '_>, reverse: bool) -> Result<Rows<'t>> {
+        let scan = self.tx.range_rows_in(&self.table, prefix, span)?;
         Ok(rows(scan, reverse))
     }
     fn index_rows(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Rows<'t>> {
-        let scan = self
-            .tx
-            .index_rows(&self.table, index, prefix, Bounds(lower, upper))?;
+        let scan = (self.tx).index_rows_in(&self.table, index, prefix, span, true)?;
         Ok(rows(scan, reverse))
     }
     fn index_entries(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
     ) -> Result<Entries<'t>> {
         let scan = self
             .tx
-            .index_entries(&self.table, index, prefix, Bounds(lower, upper))?;
+            .scan_index_entries(&self.table, index, prefix, span, true)?;
         Ok(entries(scan, reverse))
     }
     fn estimate(&self, condition: &Condition<'_>) -> Result<Estimate> {
         self.tx.estimate(&self.table, condition)
     }
+    fn estimate_prefix(&self, column: &str, start: &Value<'_>) -> Result<Estimate> {
+        self.tx.estimate_prefix(&self.table, column, start)
+    }
     fn average_rows(&self, column: &str) -> Result<f64> {
         self.tx.average_rows(&self.table, column)
+    }
+    fn estimate_entries(&self, index: &str, condition: &EntryCondition<'_>) -> Result<Estimate> {
+        self.tx.estimate_entries(&self.table, index, condition)
     }
     fn look_at_index(
         &self,
         index: &str,
         prefix: &[Value<'_>],
-        lower: Bound<&Value<'_>>,
-        upper: Bound<&Value<'_>>,
+        span: Span<'_, '_>,
         reverse: bool,
         look: &mut Look,
     ) -> Result<()> {
-        let bounds = Bounds(lower, upper);
-        (self.tx).look_at_index(&self.table, index, prefix, bounds, reverse, look)
+        (self.tx).look_at_index_in(&self.table, index, prefix, span, reverse, look)
     }
 }
 

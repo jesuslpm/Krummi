@@ -6,7 +6,7 @@
 //! As in a [`Query`](super::Query), every reference keeps the JSON Pointer of the document it came from and its place in
 //! the reading order, for the errors (CU19).
 
-use super::model::{Aggregate, ColumnRef, Expr, Limit, Param, ParamRef, Place, SortKey};
+use super::model::{Aggregate, ColumnRef, Expr, Limit, Param, ParamRef, Place, Projected, SortKey};
 
 /// A plan: `plan/1` without its kind and version.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +17,9 @@ pub struct Plan {
     pub params: Vec<Param>,
     /// The root operator.
     pub root: Operator,
+    /// Whether it reads a multi-entry index (TJ14 of the text and JSON conditions PRD), which Krummi learns when it
+    /// prepares it, or writes it from a query's path, and which makes it a `plan/1.1`: false as a reader reads it.
+    pub multi_entry: bool,
 }
 
 /// An entry of `refs` (PE2): a table with its identity, its schema state and version, and the identities of the
@@ -75,7 +78,7 @@ pub enum Op {
         input: Box<Operator>,
     },
     Project {
-        columns: Vec<ColumnRef>,
+        columns: Vec<Projected>,
         input: Box<Operator>,
     },
     Sort {
@@ -169,7 +172,8 @@ impl ScanDir {
     }
 }
 
-/// An interval of a scan (PE6). A missing member is an empty list: an interval without members is the whole key.
+/// An interval of a scan (PE6). A missing member is an empty list, or `None`: an interval without members is the whole
+/// key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Range {
     /// The values of the first columns of the key, one per element.
@@ -178,8 +182,41 @@ pub struct Range {
     pub lower: Vec<RangeBound>,
     /// The upper bounds of the next column; the narrowest one counts.
     pub upper: Vec<RangeBound>,
+    /// The `string` or `bytes` parameter that the values of the next column start with (TJ14 of the text and JSON
+    /// conditions PRD).
+    pub prefix: Option<ParamRef>,
+    /// The `string` pattern whose literal part, up to its first unescaped wildcard, the values of the next column start
+    /// with (TJ14).
+    pub like_prefix: Option<ParamRef>,
     /// Where the interval is.
     pub at: Place,
+}
+
+impl Range {
+    /// The interval without members at `at`: the whole key.
+    pub fn whole(at: Place) -> Range {
+        Range {
+            eq: Vec::new(),
+            lower: Vec::new(),
+            upper: Vec::new(),
+            prefix: None,
+            like_prefix: None,
+            at,
+        }
+    }
+
+    /// Whether the interval has no members, so it is the whole key.
+    pub fn is_whole(&self) -> bool {
+        self.eq.is_empty() && !self.bounds()
+    }
+
+    /// Whether the interval bounds the column after its `eq`: by `lower`, `upper`, `prefix` or `like_prefix`.
+    pub fn bounds(&self) -> bool {
+        !self.lower.is_empty()
+            || !self.upper.is_empty()
+            || self.prefix.is_some()
+            || self.like_prefix.is_some()
+    }
 }
 
 /// An element of `eq`: a parameter of the column's type or a list of them, or the nulls of the column.
@@ -202,12 +239,15 @@ impl Plan {
     pub fn param_refs(&self) -> Vec<&ParamRef> {
         fn expr<'p>(e: &'p Expr, out: &mut Vec<&'p ParamRef>) {
             match e {
-                Expr::Cmp { value, .. } | Expr::In { values: value, .. } => out.push(value),
-                Expr::IsNull { .. } => {}
+                Expr::Cmp { value, .. }
+                | Expr::Text { value, .. }
+                | Expr::In { values: value, .. } => out.push(value),
+                Expr::IsNull { .. } | Expr::Exists { .. } => {}
                 Expr::And { args, .. } | Expr::Or { args, .. } => {
                     args.iter().for_each(|a| expr(a, out))
                 }
                 Expr::Not { arg, .. } => expr(arg, out),
+                Expr::Quantified { condition, .. } => expr(condition, out),
             }
         }
         fn walk<'p>(o: &'p Operator, out: &mut Vec<&'p ParamRef>) {
@@ -219,6 +259,7 @@ impl Plan {
                             EqValue::IsNull(_) => None,
                         }));
                         out.extend(range.lower.iter().chain(&range.upper).map(|b| &b.value));
+                        out.extend(range.prefix.iter().chain(&range.like_prefix));
                     }
                 }
                 Op::Filter { predicate, .. } => expr(predicate, out),

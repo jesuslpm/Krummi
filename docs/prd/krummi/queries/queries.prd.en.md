@@ -124,6 +124,14 @@ limits the points of a plan and the elements of the `in` lists is called `max_lo
 CS4: explaining fails with `too_deep` when the explanation would exceed the JSON nesting ceiling, so no explanation
 Krummi writes exceeds that ceiling (PE27).*
 
+*Annotations of 2026-12-08 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](queries-text-json.prd.md), 17.3; Spanish original):*
+
+- *CS3 and CS4: there are `json` parameters (TJ10); the versions of TJ19. CS1: the operands of 17.3 are paths with
+  `path`, `read` and `elem`.*
+- *CS3 and the "Fixes" cell of 17.3: the names of the case-sensitive and case-insensitive text operations are the same,
+  `prefix` and `like`, with the collation of the operand; there is no `cs_like` (TJ4).*
+
 ### Starting state
 
 Verified on 2026-11-28 in the code, in the PRDs of the ancestry and in the design documents. *Annotation of

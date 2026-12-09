@@ -60,6 +60,10 @@ una columna cuando sus formas plegadas son iguales byte a byte.
 *Anotación del 2026-11-28 desde las consultas ([queries.prd.md](../queries/queries.prd.md)): Fuera de alcance,
 «Una operación de búsqueda por prefijo de texto, `LIKE` o «empieza por»: módulo 17»: la cubre 17.3 de las consultas.*
 
+*Anotación del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3): Fuera de alcance: el prefijo de texto y `LIKE`
+los cubre 17.3 (TJ2–TJ4).*
+
 ### Estado de partida
 
 Verificado el 2026-11-23 en el código y en los PRD de los ascendientes y hermanos:

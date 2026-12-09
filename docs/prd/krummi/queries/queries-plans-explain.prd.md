@@ -75,6 +75,12 @@ De los códigos de 17.1, valen para los planes, con su significado y su ruta: `m
 con su columna). No valen `invalid_chain`, `invalid_bind` ni `unknown_column`: en un plan, un nombre de `cols` que no
 está en `refs` es `invalid_refs`, y uno que la entrada de su operador no da, `unavailable_column`.
 
+*Anotación del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](queries-text-json.prd.md), 17.3): PE2, PE3, PE4, PE5, PE6, PE8, PE12, PE14, PE16, PE17 (los
+parámetros `json` ya no siguen fuera), PE18, PE22 y la tabla de códigos: los intervalos `prefix` y `like_prefix`,
+`index_scan` sobre un índice multientrada, `key_union` de una entrada, las columnas de `top_k` con extracciones, los
+contadores, las estimaciones y las versiones (TJ14, TJ15, TJ18, TJ19, TJ23).*
+
 ### Estado de partida
 
 Verificado el 2026-12-06 en el código y en los documentos de diseño:

@@ -102,12 +102,13 @@ use krummi_tree::{Interval, LastLeaf, PageSource};
 use super::catalog::{ReadTable, WriteTable};
 use super::collation::Collation;
 use super::index_key::{decode_entry, entry_len, index_key_len, uniqueness_range, write_entry};
+use super::json::{JsonRead, JsonStep, MAX_PATH_STEPS, path_text};
 use super::key::{Direction, KeyColumn, KeyRange, MAX_KEY, Nulls};
 use super::row::{MAX_ROW, RowColumn, RowLayout};
 use super::rows::{At, Reader, Versions};
 use super::schema::{Different, Invalid, TableSchema};
 use super::sort::{Sorted, Sorter};
-use super::value::{ColumnType, Value, key_text};
+use super::value::{ColumnType, Value, check_type, key_text};
 use crate::{Folder, ReadTransaction, WriteTransaction};
 
 /// The most indexes of a table (IX1).
@@ -153,17 +154,93 @@ impl IndexKey {
     }
 }
 
+/// A property of the elements of a multi-entry index (TJ16 of the text and JSON conditions PRD): its path from the
+/// element, of 0 to 128 steps (none is the element itself), its typed read (TJ6), and its direction and the order of its
+/// nulls, ascending with the nulls first unless it says otherwise (IX1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ElementKey {
+    pub elem: Vec<JsonStep>,
+    pub read: JsonRead,
+    pub direction: Direction,
+    pub nulls: Nulls,
+}
+
+impl ElementKey {
+    /// The property at `elem` read as `read`, ascending, with its nulls first.
+    pub fn new(elem: Vec<JsonStep>, read: JsonRead) -> ElementKey {
+        ElementKey {
+            elem,
+            read,
+            direction: Direction::Ascending,
+            nulls: Nulls::First,
+        }
+    }
+
+    /// The property descending.
+    pub fn descending(self) -> ElementKey {
+        ElementKey {
+            direction: Direction::Descending,
+            ..self
+        }
+    }
+
+    /// The property with its nulls last.
+    pub fn nulls_last(self) -> ElementKey {
+        ElementKey {
+            nulls: Nulls::Last,
+            ..self
+        }
+    }
+
+    /// The property as a message writes it: its path, its read, its direction and its null order.
+    fn text(&self) -> String {
+        let (elem, read) = (path_text(&self.elem), self.read.text());
+        format!("{elem} {read} {} {}", self.direction, self.nulls)
+    }
+}
+
+/// The `elements` of a multi-entry index as the application defines them (TJ16): a JSON column, a path of 0 to 128
+/// steps to an array in it, and 1 to 32 properties of each element of the array, which follow the index's ordinary key
+/// columns in its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexElements {
+    pub column: String,
+    pub path: Vec<JsonStep>,
+    pub keys: Vec<ElementKey>,
+}
+
+impl IndexElements {
+    /// The properties `keys` of the elements of the array at `path` in the column `column`.
+    pub fn new(
+        column: impl Into<String>,
+        path: Vec<JsonStep>,
+        keys: Vec<ElementKey>,
+    ) -> IndexElements {
+        IndexElements {
+            column: column.into(),
+            path,
+            keys,
+        }
+    }
+}
+
 /// The definition of an index, as the application gives it to [`WriteTransaction::create_index`] (IX1): a name of 1
 /// to 1,024 bytes, unique within its table; whether it is unique; its key, 1 to 32 distinct columns, none a vector,
 /// in the order the index sorts by; and its included columns, distinct and not in the key, in the order given. Primary
 /// key columns may be in the key; among the included columns they are accepted and do nothing, since every entry holds
 /// the whole primary key: the stored definition leaves them out.
+///
+/// With `elements`, it is a multi-entry index (TJ16 of the text and JSON conditions PRD): its key is 0 to 31 ordinary
+/// columns followed by the properties of the elements of a JSON array, 32 columns at most in all, and each row has one
+/// entry per distinct combination of its ordinary columns and the properties of one of its elements. It is never
+/// unique; its JSON column may be among its included columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexDefinition {
     pub name: String,
     pub unique: bool,
     pub key: Vec<IndexKey>,
     pub included: Vec<String>,
+    pub elements: Option<IndexElements>,
 }
 
 impl IndexDefinition {
@@ -174,6 +251,7 @@ impl IndexDefinition {
             unique: false,
             key,
             included: Vec::new(),
+            elements: None,
         }
     }
 
@@ -189,6 +267,14 @@ impl IndexDefinition {
     pub fn with_included(self, columns: &[&str]) -> IndexDefinition {
         IndexDefinition {
             included: columns.iter().map(|name| (*name).to_owned()).collect(),
+            ..self
+        }
+    }
+
+    /// The index with the elements `elements`: a multi-entry index (TJ16).
+    pub fn with_elements(self, elements: IndexElements) -> IndexDefinition {
+        IndexDefinition {
+            elements: Some(elements),
             ..self
         }
     }
@@ -221,6 +307,19 @@ pub struct SchemaIndex {
     pub unique: bool,
     pub key: Vec<SchemaIndexKey>,
     pub included: Vec<SchemaIndexColumn>,
+    /// The elements of a multi-entry index (TJ16), whose properties follow its key columns in its key; `None` for an
+    /// ordinary index.
+    pub elements: Option<SchemaElements>,
+}
+
+/// The elements of a multi-entry index, as Describe gives them (TJ16): the identity and name of its JSON column, the
+/// path to the array and the properties of its elements, in key order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaElements {
+    pub id: u64,
+    pub name: String,
+    pub path: Vec<JsonStep>,
+    pub keys: Vec<ElementKey>,
 }
 
 /// A key column of an index, as Describe gives it: the column's identity and name, and its direction and null order
@@ -243,7 +342,14 @@ pub struct SchemaIndexColumn {
 impl SchemaIndex {
     /// Whether the index has the column of identity `id`, in its key or among its included columns.
     pub(crate) fn uses(&self, id: u64) -> bool {
-        self.key.iter().any(|key| key.id == id) || self.included.iter().any(|c| c.id == id)
+        self.key.iter().any(|key| key.id == id)
+            || self.included.iter().any(|c| c.id == id)
+            || self.elements.as_ref().is_some_and(|e| e.id == id)
+    }
+
+    /// Whether it is a multi-entry index (TJ16).
+    pub fn is_multi_entry(&self) -> bool {
+        self.elements.is_some()
     }
 
     /// Names `name` the column of identity `id`, which a rename gave it (IX5).
@@ -254,12 +360,22 @@ impl SchemaIndex {
         for column in self.included.iter_mut().filter(|c| c.id == id) {
             column.name = name.to_owned();
         }
+        if let Some(elements) = self.elements.as_mut().filter(|e| e.id == id) {
+            elements.name = name.to_owned();
+        }
     }
 
-    /// Whether the index has the key of `other`: the same columns in the same order, with the same directions and
-    /// null orders (IX3).
-    fn same_key(&self, other: &[SchemaIndexKey]) -> bool {
-        self.key.len() == other.len()
+    /// Whether the index has the key of `other`, with `elements`: the same columns in the same order, with the same
+    /// directions and null orders, and the same elements: the column, the path and each property with its read, its
+    /// direction and its null order, the complete key of a multi-entry index (IX3, TJ16).
+    fn same_key(&self, other: &[SchemaIndexKey], elements: Option<&SchemaElements>) -> bool {
+        let same_elements = match (&self.elements, elements) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a.id, &a.path, &a.keys) == (b.id, &b.path, &b.keys),
+            _ => false,
+        };
+        same_elements
+            && self.key.len() == other.len()
             && (self.key.iter().zip(other))
                 .all(|(a, b)| (a.id, a.direction, a.nulls) == (b.id, b.direction, b.nulls))
     }
@@ -268,7 +384,10 @@ impl SchemaIndex {
 /// The index that `definition` adds to `schema`, with a placeholder identity, or the first rule of IX3 it breaks, in
 /// IX3's order and, within a rule, at the first column in the order the definition gives them (its key, then its
 /// included columns); a repeated column is the first that repeats an earlier one. The rules are checked on the
-/// definition as given, before the primary key columns among its included ones are left out.
+/// definition as given, before the primary key columns among its included ones are left out. The rules of the elements
+/// of a multi-entry index (TJ16) come after IX3's on its ordinary columns and before a key equal to another index's,
+/// which compares the complete key: no properties, more than 32 key columns in all, a column that does not exist or is
+/// not JSON, a path of more than 128 steps, a `decimal` read outside its limits, and unique.
 ///
 /// `adding` is false for Create if not exists over the index of its name with the same definition (IX2): then another
 /// index is one of another name, and the number of indexes and the size of the schema do not change.
@@ -284,7 +403,7 @@ pub(super) fn check_definition(
             index: Some(definition.name.clone()),
         })
     };
-    if definition.key.is_empty() {
+    if definition.key.is_empty() && definition.elements.is_none() {
         return fail(SchemaRule::NoIndexKey, None);
     }
     let mut columns = Vec::with_capacity(definition.key.len() + definition.included.len());
@@ -307,14 +426,54 @@ pub(super) fn check_definition(
         return fail(SchemaRule::TooManyIndexKeyColumns, None);
     }
     // The primary key, or a prefix of it in an index that is not unique, in its order and ascending: whatever its
-    // nulls and included columns, it would only repeat the rows tree (a unique prefix is a constraint).
+    // nulls and included columns, it would only repeat the rows tree (a unique prefix is a constraint). A multi-entry
+    // index never is: its properties widen its key (TJ16).
     let primary = schema.key_ids();
     let along_primary = k <= primary.len()
+        && definition.elements.is_none()
         && (definition.key.iter().zip(&columns).zip(primary))
             .all(|((key, column), id)| key.direction == Direction::Ascending && column.id == *id);
     if along_primary && (k == primary.len() || !definition.unique) {
         return fail(SchemaRule::RedundantIndexKey, None);
     }
+    let elements = match &definition.elements {
+        None => None,
+        Some(elements) => {
+            let column = Some(elements.column.as_str());
+            if elements.keys.is_empty() {
+                return fail(SchemaRule::NoElementKeys, column);
+            }
+            if k + elements.keys.len() > MAX_INDEX_KEY {
+                return fail(SchemaRule::TooManyIndexKeyColumns, None);
+            }
+            let Some(found) = schema.column(&elements.column) else {
+                return fail(SchemaRule::ColumnNotFound, column);
+            };
+            if found.ty != ColumnType::Json {
+                return fail(SchemaRule::ElementsNotJson, column);
+            }
+            let paths =
+                std::iter::once(&elements.path).chain(elements.keys.iter().map(|k| &k.elem));
+            if paths.into_iter().any(|path| path.len() > MAX_PATH_STEPS) {
+                return fail(SchemaRule::ElementPathTooLong, column);
+            }
+            if let Some(Err(rule)) = (elements.keys.iter())
+                .map(|key| check_type(&key.read.ty()))
+                .find(std::result::Result::is_err)
+            {
+                return fail(rule, column);
+            }
+            if definition.unique {
+                return fail(SchemaRule::UniqueMultiEntryIndex, None);
+            }
+            Some(SchemaElements {
+                id: found.id,
+                name: found.name.clone(),
+                path: elements.path.clone(),
+                keys: elements.keys.clone(),
+            })
+        }
+    };
     let key: Vec<SchemaIndexKey> = (definition.key.iter().zip(&columns))
         .map(|(key, column)| SchemaIndexKey {
             id: column.id,
@@ -324,7 +483,7 @@ pub(super) fn check_definition(
         })
         .collect();
     let same_key = (schema.indexes().iter())
-        .any(|other| other.name != definition.name && other.same_key(&key));
+        .any(|other| other.name != definition.name && other.same_key(&key, elements.as_ref()));
     if same_key {
         return fail(SchemaRule::SameIndexKey, None);
     }
@@ -343,6 +502,7 @@ pub(super) fn check_definition(
                 name: column.name.clone(),
             })
             .collect(),
+        elements,
     };
     // E5's schema too large, with the definition as it is stored, naming the index and no column.
     if adding && schema.stored_len() + index.stored_len() > MAX_EXTRA {
@@ -353,8 +513,10 @@ pub(super) fn check_definition(
 
 /// Whether `definition`, given to Create if not exists, is the definition of `index`, the table's index of its name,
 /// once the primary key columns among its included ones are left out (IX2), or its first difference: the uniqueness;
-/// the key columns position by position (the column, its direction and its nulls), then their number; and the
-/// included columns position by position, then their number.
+/// the key columns position by position (the column, its direction and its nulls), then their number; the included
+/// columns position by position, then their number; and the elements of a multi-entry index (TJ16): whether it has
+/// them, their column, their path, their properties position by position (the path, the read, the direction and the
+/// nulls), then their number.
 pub(super) fn compare_definition(
     schema: &TableSchema,
     index: &SchemaIndex,
@@ -424,12 +586,58 @@ pub(super) fn compare_definition(
             count(index.included.len()),
         );
     }
+    let elements = |column: Option<&str>| {
+        column.map_or_else(
+            || "no elements".to_owned(),
+            |c| format!("elements of {c:?}"),
+        )
+    };
+    let (given, found) = match (&definition.elements, &index.elements) {
+        (None, None) => return Ok(()),
+        (Some(given), Some(found)) if given.column == found.name => (given, found),
+        (given, found) => {
+            return different(
+                SchemaDifference::IndexElements,
+                elements(given.as_ref().map(|g| g.column.as_str())),
+                elements(found.as_ref().map(|f| f.name.as_str())),
+            );
+        }
+    };
+    if given.path != found.path {
+        return different(
+            SchemaDifference::IndexElements,
+            format!("path {}", path_text(&given.path)),
+            format!("path {}", path_text(&found.path)),
+        );
+    }
+    let property = |at: usize, key: &ElementKey| format!("{} at position {}", key.text(), at + 1);
+    for (at, (given, found)) in given.keys.iter().zip(&found.keys).enumerate() {
+        if given != found {
+            return different(
+                SchemaDifference::IndexElements,
+                property(at, given),
+                property(at, found),
+            );
+        }
+    }
+    let properties = |n: usize| match n {
+        1 => "1 property".to_owned(),
+        n => format!("{n} properties"),
+    };
+    if given.keys.len() != found.keys.len() {
+        return different(
+            SchemaDifference::IndexElements,
+            properties(given.keys.len()),
+            properties(found.keys.len()),
+        );
+    }
     Ok(())
 }
 
 /// How the entries of an index are made from the rows of its table's current schema, and read back.
 pub(super) struct EntryLayout {
-    /// The index's key columns as their elements are encoded, in key order.
+    /// The index's key columns as their elements are encoded, in key order: those of an ordinary index, or the
+    /// ordinary columns of a multi-entry index followed by the properties of its elements (TJ16).
     pub(super) key: Vec<KeyColumn>,
     /// The place in schema order of each key column, in key order, and of each included column, in their order.
     key_places: Vec<usize>,
@@ -448,7 +656,106 @@ pub(super) struct EntryLayout {
     pub(super) included: Option<RowLayout>,
     /// The types of the primary key columns, in key order, which end every entry's key.
     pub(super) primary: Vec<ColumnType>,
+    /// The elements of a multi-entry index (TJ16), whose properties follow its ordinary columns in its key.
+    elements: Option<ElementsLayout>,
 }
+
+/// How a multi-entry index reads the elements of a row (TJ16): the place in schema order of its JSON column, the path
+/// to the array, and the path and read of each property.
+struct ElementsLayout {
+    place: usize,
+    path: Vec<JsonStep>,
+    properties: Vec<(Vec<JsonStep>, JsonRead)>,
+}
+
+/// The entries of a row in a multi-entry index (TJ16), in the index's order and without repeats: each one's key is
+/// `prefix`, then one of `parts`, then `primary`, and every one has `value`. The elements of the ordinary columns and
+/// the primary key, the same in all of them, are held once, so that the entries of a row take memory in proportion to
+/// the row; [`MultiEntry::entries`] reserves all of it in the transaction's fallible way (P13).
+#[derive(PartialEq, Eq)]
+pub(super) struct RowEntries {
+    prefix: Vec<u8>,
+    parts: Vec<Vec<u8>>,
+    primary: Vec<u8>,
+    pub(super) value: Vec<u8>,
+}
+
+impl RowEntries {
+    /// How many entries it has.
+    pub(super) fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// The length of the key of its entry at `at`.
+    pub(super) fn key_len(&self, at: usize) -> usize {
+        self.prefix.len() + self.parts[at].len() + self.primary.len()
+    }
+
+    /// The key of its entry at `at`, in `key`.
+    pub(super) fn key_into(&self, at: usize, key: &mut Vec<u8>) {
+        key.clear();
+        key.extend_from_slice(&self.prefix);
+        key.extend_from_slice(&self.parts[at]);
+        key.extend_from_slice(&self.primary);
+    }
+
+    /// The positions of the entries that `old` has and `new` does not, of those that `new` has and `old` does not, and
+    /// of those both have, each pair of positions in `old` and in `new` (TJ16: a write applies the difference); a row
+    /// without entries is `None`. With other ordinary columns, no entry is in both. The lists are reserved in `tx`'s
+    /// fallible way, for every entry of `old` and `new` (IX2, P13).
+    pub(super) fn difference<S: PageSource + ?Sized>(
+        tx: &S,
+        old: Option<&RowEntries>,
+        new: Option<&RowEntries>,
+    ) -> Result<Difference> {
+        let (old_len, new_len) = (
+            old.map_or(0, RowEntries::len),
+            new.map_or(0, RowEntries::len),
+        );
+        let (mut removed, mut added, mut both) = (Vec::new(), Vec::new(), Vec::new());
+        krummi_tree::reserve(tx, &mut removed, old_len)?;
+        krummi_tree::reserve(tx, &mut added, new_len)?;
+        let (old, new) = match (old, new) {
+            (Some(old), Some(new))
+                if (&old.prefix, &old.primary) == (&new.prefix, &new.primary) =>
+            {
+                (old, new)
+            }
+            _ => {
+                removed.extend(0..old_len);
+                added.extend(0..new_len);
+                return Ok((removed, added, both));
+            }
+        };
+        krummi_tree::reserve(tx, &mut both, old_len.min(new_len))?;
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() || j < new.len() {
+            match (old.parts.get(i), new.parts.get(j)) {
+                (Some(a), Some(b)) if a == b => {
+                    both.push((i, j));
+                    i += 1;
+                    j += 1;
+                }
+                (Some(a), Some(b)) if a < b => {
+                    removed.push(i);
+                    i += 1;
+                }
+                (Some(_), None) => {
+                    removed.push(i);
+                    i += 1;
+                }
+                _ => {
+                    added.push(j);
+                    j += 1;
+                }
+            }
+        }
+        Ok((removed, added, both))
+    }
+}
+
+/// The positions of the entries a write removes, adds and keeps, as [`RowEntries::difference`] gives them.
+pub(super) type Difference = (Vec<usize>, Vec<usize>, Vec<(usize, usize)>);
 
 impl EntryLayout {
     /// The layout of the entries of `index`, an index of `schema`.
@@ -459,10 +766,16 @@ impl EntryLayout {
                 .column_position(id)
                 .expect("a live column of the index")
         };
-        let elements = (index.key.iter().map(|key| key.id)).chain(schema.key_ids().iter().copied());
+        // The primary key's elements follow the properties of a multi-entry index's elements, whose texts no entry
+        // keeps: a query reads them from the row (TJ14).
+        let properties = index.elements.as_ref().map_or(0, |e| e.keys.len());
+        let primary_at = index.key.len() + properties;
+        let elements = (index.key.iter().map(|key| key.id).enumerate()).chain(
+            (schema.key_ids().iter().copied().enumerate()).map(|(i, id)| (primary_at + i, id)),
+        );
         let mut originals = Vec::new();
         let mut original_places: Vec<usize> = Vec::new();
-        for (at, id) in elements.enumerate() {
+        for (at, id) in elements {
             if !matches!(column(id).collation, Some(Collation::Ci | Collation::CiAi)) {
                 continue;
             }
@@ -500,6 +813,25 @@ impl EntryLayout {
             original_places,
             included: (!included.is_empty()).then(|| RowLayout::new(0, included)),
             primary: (schema.key_ids().iter()).map(|id| column(*id).ty).collect(),
+            elements: index.elements.as_ref().map(|elements| ElementsLayout {
+                place: place(elements.id),
+                path: elements.path.clone(),
+                properties: (elements.keys.iter())
+                    .map(|key| (key.elem.clone(), key.read))
+                    .collect(),
+            }),
+        }
+    }
+
+    /// The layout as a row write makes the entries of a row: one for an ordinary index, or those of the elements of a
+    /// multi-entry index (TJ16).
+    pub(super) fn kind(&self) -> Kind<'_> {
+        match &self.elements {
+            None => Kind::Ordinary(Ordinary(self)),
+            Some(elements) => Kind::MultiEntry(MultiEntry {
+                layout: self,
+                elements,
+            }),
         }
     }
 
@@ -516,8 +848,17 @@ impl EntryLayout {
         Some(read())
     }
 
-    /// The key columns of `index`, an index of `schema`, as their elements are encoded, in key order.
+    /// The key columns of `index`, an index of `schema`, as their elements are encoded, in key order: the properties of
+    /// a multi-entry index's elements, after its ordinary columns, with the type and the collation of their read, and
+    /// nulls (TJ16).
     pub(super) fn key_columns(schema: &TableSchema, index: &SchemaIndex) -> Vec<KeyColumn> {
+        let properties = (index.elements.iter().flat_map(|e| &e.keys)).map(|key| KeyColumn {
+            ty: key.read.ty(),
+            direction: key.direction,
+            nulls: key.nulls,
+            nullable: true,
+            collation: key.read.collation(),
+        });
         (index.key.iter())
             .map(|key| {
                 let column = schema
@@ -531,6 +872,7 @@ impl EntryLayout {
                     collation: column.collation.unwrap_or_default(),
                 }
             })
+            .chain(properties)
             .collect()
     }
 
@@ -560,69 +902,28 @@ impl EntryLayout {
         self.key_places.iter().map(|&i| value(i)).collect()
     }
 
-    /// The entry of the row whose live column at place `i`, in schema order, has `value(i)` and whose encoded primary
-    /// key is `primary`, with the values a read of the row gives (E11). Gives [`TooLarge::Entry`] for an entry over the
-    /// maximum of a key (IX10), then [`TooLarge::Included`] for included columns over the maximum of a row: defaults
-    /// added after a row was written can give it, and so can a row near the maximum, whose included columns each take
-    /// a null flag that the row may not have. Its key and its value are reserved in `tx`'s fallible way, so that memory
-    /// the system does not give fails with out of memory and T11 (IX2, P13) instead of ending the process.
-    ///
-    /// # Panics
-    ///
-    /// For a value its key column cannot hold, which only a malformed row gives (IX12, L2).
-    pub(super) fn entry<'v, S: PageSource + ?Sized>(
+    /// The value of an entry of the row whose live column at place `i` has `value(i)`: its included columns and the
+    /// original texts of its `ci` and `ci_ai` key columns, empty without either; [`TooLarge::Included`] over the
+    /// maximum of a row. Reserved, with the navigation indexes (D1) of its JSON values, in `tx`'s fallible way (IX2,
+    /// P13).
+    fn included_value<'v, S: PageSource + ?Sized>(
         &self,
         tx: &S,
-        value: impl Fn(usize) -> Value<'v>,
-        primary: &[u8],
-    ) -> Result<std::result::Result<RowEntry, TooLarge>> {
-        let index_values = self.key_values(&value);
-        let len = entry_len(&self.key, &index_values, primary);
-        if len > MAX_KEY {
-            return Ok(Err(TooLarge::Entry(len)));
-        }
-        let included = match &self.included {
-            None => None,
-            Some(included) => {
-                let places = self.included_places.iter().copied();
-                let originals = self.original_places.iter().copied();
-                let values: Vec<Value<'v>> = places.chain(originals).map(&value).collect();
-                let len = included.encoded_len(&values);
-                if len > MAX_ROW {
-                    return Ok(Err(TooLarge::Included(len)));
-                }
-                Some((included, values, len))
-            }
-        };
+        value: &impl Fn(usize) -> Value<'v>,
+    ) -> Result<std::result::Result<Vec<u8>, TooLarge>> {
         let mut entry_value = Vec::new();
-        if let Some((included, values, len)) = included {
-            krummi_tree::reserve(tx, &mut entry_value, len)?;
-            included.encode_into(&values, &mut entry_value);
+        if let Some(included) = &self.included {
+            let places = self.included_places.iter().copied();
+            let originals = self.original_places.iter().copied();
+            let values: Vec<Value<'v>> = places.chain(originals).map(value).collect();
+            let encoding = included.try_prepare(tx, &values)?;
+            if encoding.len() > MAX_ROW {
+                return Ok(Err(TooLarge::Included(encoding.len())));
+            }
+            krummi_tree::reserve(tx, &mut entry_value, encoding.len())?;
+            included.encode_prepared(&values, &encoding, &mut entry_value);
         }
-        let has_null = index_values.iter().any(|v| matches!(v, Value::Null));
-        let prefix = (!has_null).then(|| index_key_len(&self.key, &index_values));
-        Ok(Ok(RowEntry {
-            key: self.encode(tx, &index_values, primary, len)?,
-            prefix,
-            value: entry_value,
-        }))
-    }
-
-    /// The key of the entry of a stored row, as [`EntryLayout::entry`] gives it, to remove the entry.
-    ///
-    /// # Panics
-    ///
-    /// For a value its key column cannot hold or an entry over the maximum of a key, which only a malformed row gives
-    /// (IX12, L2).
-    pub(super) fn entry_key<'v, S: PageSource + ?Sized>(
-        &self,
-        tx: &S,
-        value: impl Fn(usize) -> Value<'v>,
-        primary: &[u8],
-    ) -> Result<Vec<u8>> {
-        let index_values = self.key_values(&value);
-        let len = entry_len(&self.key, &index_values, primary);
-        self.encode(tx, &index_values, primary, len)
+        Ok(Ok(entry_value))
     }
 
     /// The key of the entry of `index_values` and `primary`, of `len` bytes ([`entry_len`]), reserved in `tx`'s
@@ -656,6 +957,189 @@ impl EntryLayout {
     }
 }
 
+/// How a row write makes the entries of a row in an index, by the kind of its layout ([`EntryLayout::kind`]), so that
+/// no write makes the entry of an ordinary index for a multi-entry one, or the other way round (TJ16).
+pub(super) enum Kind<'l> {
+    /// An ordinary index: one entry per row.
+    Ordinary(Ordinary<'l>),
+    /// A multi-entry index: one entry per distinct combination of the row's ordinary columns and its elements.
+    MultiEntry(MultiEntry<'l>),
+}
+
+/// The layout of an ordinary index, whose rows have one entry each.
+pub(super) struct Ordinary<'l>(&'l EntryLayout);
+
+/// The layout of a multi-entry index, with its elements (TJ16).
+pub(super) struct MultiEntry<'l> {
+    layout: &'l EntryLayout,
+    elements: &'l ElementsLayout,
+}
+
+impl Ordinary<'_> {
+    /// The entry of the row whose live column at place `i`, in schema order, has `value(i)` and whose encoded primary
+    /// key is `primary`, with the values a read of the row gives (E11). Gives [`TooLarge::Entry`] for an entry over the
+    /// maximum of a key (IX10), then [`TooLarge::Included`] for included columns over the maximum of a row: defaults
+    /// added after a row was written can give it, and so can a row near the maximum, whose included columns each take
+    /// a null flag that the row may not have. Its key and its value are reserved in `tx`'s fallible way, so that memory
+    /// the system does not give fails with out of memory and T11 (IX2, P13) instead of ending the process.
+    ///
+    /// # Panics
+    ///
+    /// For a value its key column cannot hold, which only a malformed row gives (IX12, L2).
+    pub(super) fn entry<'v, S: PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        value: impl Fn(usize) -> Value<'v>,
+        primary: &[u8],
+    ) -> Result<std::result::Result<RowEntry, TooLarge>> {
+        let layout = self.0;
+        let index_values = layout.key_values(&value);
+        let len = entry_len(&layout.key, &index_values, primary);
+        if len > MAX_KEY {
+            return Ok(Err(TooLarge::Entry(len)));
+        }
+        let entry_value = match layout.included_value(tx, &value)? {
+            Ok(included) => included,
+            Err(fault) => return Ok(Err(fault)),
+        };
+        let has_null = index_values.iter().any(|v| matches!(v, Value::Null));
+        let prefix = (!has_null).then(|| index_key_len(&layout.key, &index_values));
+        Ok(Ok(RowEntry {
+            key: layout.encode(tx, &index_values, primary, len)?,
+            prefix,
+            value: entry_value,
+        }))
+    }
+
+    /// The key of the entry of a stored row, as [`Ordinary::entry`] gives it, to remove the entry.
+    ///
+    /// # Panics
+    ///
+    /// For a value its key column cannot hold or an entry over the maximum of a key, which only a malformed row gives
+    /// (IX12, L2).
+    pub(super) fn entry_key<'v, S: PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        value: impl Fn(usize) -> Value<'v>,
+        primary: &[u8],
+    ) -> Result<Vec<u8>> {
+        let layout = self.0;
+        let index_values = layout.key_values(&value);
+        let len = entry_len(&layout.key, &index_values, primary);
+        layout.encode(tx, &index_values, primary, len)
+    }
+}
+
+impl MultiEntry<'_> {
+    /// The entries of the row whose live column at place `i`, in schema order, has `value(i)` and whose encoded primary
+    /// key is `primary` in a multi-entry index (TJ16): one per distinct combination of its ordinary columns and the
+    /// properties of one of the elements of its array, equal combinations being those whose keys are equal (N5). A
+    /// property that is absent, JSON's `null` or of another class is null (JS7), and so is one with steps of an element
+    /// that is not an object; a row whose column is null, whose path is absent or not an array, or whose array is empty
+    /// has none. Gives [`TooLarge::Element`] for the first element, in the array's order, whose entry is over the
+    /// maximum of a key (IX10), then [`TooLarge::Included`] as [`Ordinary::entry`]. Everything it holds is reserved in
+    /// `tx`'s fallible way, the list of the elements' parts as it doubles, so that memory the system does not give
+    /// fails with out of memory and T11 instead of ending the process (IX2, P13).
+    ///
+    /// # Panics
+    ///
+    /// For a value its key column cannot hold, which only a malformed row gives (IX12, L2).
+    pub(super) fn entries<'v, S: PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        value: impl Fn(usize) -> Value<'v>,
+        primary: &[u8],
+    ) -> Result<std::result::Result<RowEntries, TooLarge>> {
+        let (prefix, parts) = match self.key_parts(tx, &value, primary.len())? {
+            Ok(keys) => keys,
+            Err(fault) => return Ok(Err(fault)),
+        };
+        let value = match self.layout.included_value(tx, &value)? {
+            Ok(included) => included,
+            Err(fault) => return Ok(Err(fault)),
+        };
+        let mut row_primary = Vec::new();
+        krummi_tree::reserve(tx, &mut row_primary, primary.len())?;
+        row_primary.extend_from_slice(primary);
+        Ok(Ok(RowEntries {
+            prefix,
+            parts,
+            primary: row_primary,
+            value,
+        }))
+    }
+
+    /// The key columns of the index's entries: its ordinary columns, then the properties of its elements.
+    pub(super) fn key(&self) -> &[KeyColumn] {
+        &self.layout.key
+    }
+
+    /// The keys of the entries of the row as [`entries`](Self::entries) gives them, without their primary key, which
+    /// takes `primary` bytes: the elements of the ordinary columns, the same in every entry, and those of the properties
+    /// of each entry, in the index's order and without repeats. Reads only the row's ordinary key columns and its JSON
+    /// column, so that a sample computes the entries as a write does (TJ23). Gives [`TooLarge::Element`] as
+    /// [`entries`](Self::entries).
+    ///
+    /// # Panics
+    ///
+    /// For a value its key column cannot hold, which only a malformed row gives (IX12, L2).
+    pub(super) fn key_parts<'v, S: PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        value: &impl Fn(usize) -> Value<'v>,
+        primary: usize,
+    ) -> Result<std::result::Result<EntryKeys, TooLarge>> {
+        let (layout, elements) = (self.layout, self.elements);
+        let malformed =
+            || -> ! { panic!("a malformed row gives a value its index column cannot hold") };
+        let ordinary = layout.key_values(value);
+        let k = ordinary.len();
+        let mut prefix = Vec::new();
+        krummi_tree::reserve(tx, &mut prefix, index_key_len(&layout.key[..k], &ordinary))?;
+        write_entry(&layout.key[..k], &ordinary, &[], &mut prefix).unwrap_or_else(|_| malformed());
+        let columns = &layout.key[k..];
+        let mut parts = Vec::new();
+        let column = value(elements.place);
+        let document = match &column {
+            Value::Json(json) => json.document(),
+            _ => None,
+        };
+        let array = document.and_then(|doc| doc.at_path(&elements.path));
+        if let Some(items) = array.and_then(|array| array.elements()) {
+            let mut values = Vec::new();
+            krummi_tree::reserve(tx, &mut values, columns.len())?;
+            for (position, item) in items.enumerate() {
+                values.clear();
+                values.extend(
+                    (elements.properties.iter()).map(|(elem, read)| read.read(item.at_path(elem))),
+                );
+                let len = index_key_len(columns, &values);
+                let entry = prefix.len() + len + primary;
+                if entry > MAX_KEY {
+                    let position = u32::try_from(position).unwrap_or(u32::MAX);
+                    return Ok(Err(TooLarge::Element(entry, position)));
+                }
+                let mut part = Vec::new();
+                krummi_tree::reserve(tx, &mut part, len)?;
+                write_entry(columns, &values, &[], &mut part).unwrap_or_else(|_| malformed());
+                // One part per element until the repeats go: memory in proportion to the row.
+                if parts.len() == parts.capacity() {
+                    let doubled = parts.len().max(8);
+                    krummi_tree::reserve(tx, &mut parts, doubled)?;
+                }
+                parts.push(part);
+            }
+        }
+        parts.sort_unstable();
+        parts.dedup();
+        Ok(Ok((prefix, parts)))
+    }
+}
+
+/// The keys of a row's entries in a multi-entry index without their primary key ([`MultiEntry::key_parts`]): the
+/// elements of its ordinary columns, the same in every entry, and those of each entry's properties.
+pub(super) type EntryKeys = (Vec<u8>, Vec<Vec<u8>>);
+
 /// The entry of a row in an index: its key, the length of its uniqueness prefix (the key columns; `None` when one of
 /// them is null, since such an entry never collides, N7) and its value.
 pub(super) struct RowEntry {
@@ -668,6 +1152,8 @@ pub(super) struct RowEntry {
 pub(super) enum TooLarge {
     /// The entry's key: its key columns and the primary key, over the maximum of a key.
     Entry(usize),
+    /// The key of the entry of an element of a multi-entry index, with the element's position in its array (TJ16).
+    Element(usize, u32),
     /// Its included columns, over the maximum of a row.
     Included(usize),
 }
@@ -702,16 +1188,19 @@ impl Folder<'_> {
     /// The error of an entry of the index `index` of `table` that passes its maximum (IX10): its key, with the
     /// index-entry subject, or its included columns, with the size of a row.
     pub(super) fn entry_too_large(self, table: &str, index: &str, fault: TooLarge) -> Error {
+        let entry = |received: usize, element: Option<u32>| Error::InvalidSize {
+            folder: self.owned(),
+            what: SizeSubject::IndexEntry,
+            received: received as u64,
+            min: 1,
+            max: MAX_KEY as u64,
+            table: Some(table.into()),
+            index: Some(index.into()),
+            element,
+        };
         match fault {
-            TooLarge::Entry(received) => Error::InvalidSize {
-                folder: self.owned(),
-                what: SizeSubject::IndexEntry,
-                received: received as u64,
-                min: 1,
-                max: MAX_KEY as u64,
-                table: Some(table.into()),
-                index: Some(index.into()),
-            },
+            TooLarge::Entry(received) => entry(received, None),
+            TooLarge::Element(received, position) => entry(received, Some(position)),
             TooLarge::Included(len) => self
                 .check_size(SizeSubject::Row, len, 0, MAX_ROW)
                 .expect_err("over the maximum of a row"),
@@ -758,14 +1247,18 @@ impl<'s> WriteTransaction<'s> {
     /// definition is another, naming the first difference (see [`SchemaDifference::IndexUniqueness`], [`SchemaDifference::IndexKey`] and
     /// [`SchemaDifference::IndexIncluded`]); with [`Error::InvalidSchema`] for a definition that breaks a rule of IX3,
     /// the first in this order: no key columns, a column that does not exist, a vector in the key, a repeated column,
-    /// more than 32 key columns, a key that is the primary key or, not unique, an ascending prefix of it, the key of
-    /// another index, more than 64 indexes, and a schema too large for its catalog entry (see [`SchemaRule`]); with the
+    /// more than 32 key columns, a key that is the primary key or, not unique, an ascending prefix of it, the rules of
+    /// the elements of a multi-entry index (no properties, more than 32 key columns in all, a column that does not
+    /// exist or is not JSON, a path of more than 128 steps, a `decimal` read outside its limits, unique; TJ16), the key
+    /// of another index (for a multi-entry index, its complete key), more than 64 indexes, and a schema too large for
+    /// its catalog entry (see [`SchemaRule`]); with the
     /// failures of reading the table's pages, damage included, and in a store on disk those of creating, writing or
     /// reading the files of the sort in the subfolder `krummi.sort`, where entries past the sort's memory go (access,
     /// disk full, out of memory or I/O, an I/O failure writing them also making the store refuse writes until it is
     /// reopened, T12), the first that happens; then, after reading every row, with
     /// [`Error::InvalidSize`] for an entry of more than 2,048 bytes ([`SizeSubject::IndexEntry`]: the key columns and
-    /// the primary key in their stored form), the first row's in the order of the primary key; and last, for a unique
+    /// the primary key in their stored form), the first row's in the order of the primary key (in a multi-entry index,
+    /// that of its first element whose entry is too large, with its position in the array); and last, for a unique
     /// index, with [`Error::DuplicateKey`] for two rows with the same values in its key columns, none of them null:
     /// the second of the first two in the index's order. None of these allocates a page (IX11). Reading the files of
     /// the sort while the index is written, and writing its pages, can fail too, as the transaction's failures (T11).
@@ -778,6 +1271,9 @@ impl<'s> WriteTransaction<'s> {
         self.folder.check_index_name(&definition.name)?;
         for column in definition.columns() {
             self.folder.check_column_name(column)?;
+        }
+        if let Some(elements) = &definition.elements {
+            self.folder.check_column_name(&elements.column)?;
         }
         let Some(build) = self.plan_index(table, definition, mode)? else {
             return Ok(());
@@ -928,15 +1424,45 @@ impl<'s> WriteTransaction<'s> {
             if too_large.is_some() {
                 continue;
             }
-            match layout.entry(&self.inner, |i| row.value(i).expect("a live column"), key)? {
-                Ok(entry) => sorter.push(&self.inner, entry)?,
-                Err(fault) => {
-                    too_large = Some(self.folder.entry_too_large(
-                        &build.table,
-                        &build.index.name,
-                        fault,
-                    ));
-                }
+            let value = |i| row.value(i).expect("a live column");
+            let fault = match layout.kind() {
+                // One entry per distinct combination of the row (TJ16), each with the row's value.
+                Kind::MultiEntry(multi) => match multi.entries(&self.inner, value, key)? {
+                    Ok(entries) => {
+                        for at in 0..entries.len() {
+                            let mut entry = RowEntry {
+                                key: Vec::new(),
+                                prefix: None,
+                                value: Vec::new(),
+                            };
+                            krummi_tree::reserve(&self.inner, &mut entry.key, entries.key_len(at))?;
+                            entries.key_into(at, &mut entry.key);
+                            krummi_tree::reserve(
+                                &self.inner,
+                                &mut entry.value,
+                                entries.value.len(),
+                            )?;
+                            entry.value.extend_from_slice(&entries.value);
+                            sorter.push(&self.inner, entry)?;
+                        }
+                        None
+                    }
+                    Err(fault) => Some(fault),
+                },
+                Kind::Ordinary(ordinary) => match ordinary.entry(&self.inner, value, key)? {
+                    Ok(entry) => {
+                        sorter.push(&self.inner, entry)?;
+                        None
+                    }
+                    Err(fault) => Some(fault),
+                },
+            };
+            if let Some(fault) = fault {
+                too_large = Some(self.folder.entry_too_large(
+                    &build.table,
+                    &build.index.name,
+                    fault,
+                ));
             }
         }
         if let Some(error) = too_large {

@@ -492,13 +492,20 @@ impl Reader {
             .collect()
     }
 
-    /// The row of `values`, one per live column, in the current version, after checking its size (E18).
-    fn encode(&self, values: &[Value<'_>]) -> std::result::Result<Vec<u8>, Fault> {
-        let len = self.layout.encoded_len(values);
-        if len > MAX_ROW {
-            return Err(Fault::Size(SizeSubject::Row, len));
+    /// The row of `values`, one per live column, in the current version, after checking its size (E18). Its
+    /// navigation indexes (D1) are built in `tx`'s fallible way (P13, T11).
+    fn encode<S: PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        values: &[Value<'_>],
+    ) -> Result<std::result::Result<Vec<u8>, Fault>> {
+        let encoding = self.layout.try_prepare(tx, values)?;
+        if encoding.len() > MAX_ROW {
+            return Ok(Err(Fault::Size(SizeSubject::Row, encoding.len())));
         }
-        Ok(self.layout.encode(values))
+        let mut row = Vec::new();
+        self.layout.encode_prepared(values, &encoding, &mut row);
+        Ok(Ok(row))
     }
 
     /// The encoded primary key of `key`, its values in key order, to read or delete a row: a key with fewer values
@@ -1136,6 +1143,17 @@ impl<'t> TableRow<'t> {
         }
     }
 
+    /// Every page of the row's value run, counted from the run's first page: `None` when the row is not in a run (a
+    /// sample that reads the run whole and checked counts them, TJ23 of the text and JSON conditions PRD).
+    pub(crate) fn run_all_pages(&self) -> Option<RangeInclusive<usize>> {
+        match &self.stored {
+            Stored::Row { bytes, .. } if self.in_run() => {
+                Some(0..=(PAGE_HEADER_SIZE + bytes.len() - 1) / PAGE_SIZE)
+            }
+            _ => None,
+        }
+    }
+
     /// The value of the live column `name`.
     pub fn get(&self, name: &str) -> Option<Value<'t>> {
         self.reader.position(name).and_then(|i| self.value(i))
@@ -1596,7 +1614,9 @@ impl WriteTransaction<'_> {
                 return Ok(Written::NotFound);
             }
             let values = reader.fill(values).map_err(|fault| fail(self, fault))?;
-            let encoded = reader.encode(&values).map_err(|fault| fail(self, fault))?;
+            let encoded = reader
+                .encode(&self.inner, &values)?
+                .map_err(|fault| fail(self, fault))?;
             let steps = match &indexes {
                 None => Vec::new(),
                 // An insert or update knows that the key is not there.
@@ -1677,7 +1697,9 @@ impl WriteTransaction<'_> {
                 if merged.iter().zip(&old).all(|(new, old)| new.same(old)) {
                     return Ok(Written::Unchanged);
                 }
-                let encoded = reader.encode(&merged).map_err(|fault| fail(self, fault))?;
+                let encoded = reader
+                    .encode(&self.inner, &merged)?
+                    .map_err(|fault| fail(self, fault))?;
                 let (steps, vectors) = match &indexes {
                     None => (Vec::new(), Vec::new()),
                     Some(indexes) => {

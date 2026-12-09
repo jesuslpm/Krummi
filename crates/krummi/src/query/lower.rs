@@ -17,12 +17,15 @@
 use std::sync::Arc;
 
 use crate::table::TableSchema;
+use crate::table::key::KeyColumn;
 
-use super::bind::{Bound as BoundQuery, BoundAggregate, BoundColumn, BoundKey, BoundOutput, Pred};
+use super::bind::{
+    Bound as BoundQuery, BoundAggregate, BoundColumn, BoundKey, BoundOutput, Pred, TextTest,
+};
 use super::bind_plan::{BoundEq, BoundNode, BoundOp, BoundPlan, BoundRange, BoundScan};
 use super::compare::ColumnKind;
 use super::model::{CmpOp, NodePaths};
-use super::plan::{Access, Candidates, Keyed, Point, entry_map, key_columns};
+use super::plan::{Access, Candidates, Keyed, Point, entry_map, key_columns, property_columns};
 use super::tree::Template;
 
 /// A slot of an execution's lists: the parameter whose list it holds and the kind it is normalized for (CU7).
@@ -34,9 +37,9 @@ pub(crate) struct Slot {
 
 /// The list slots of a bound plan's filters, in their numbering: the kind of each `in`'s column in its filter's input.
 pub(crate) fn filter_slots(plan: &BoundPlan) -> Vec<Slot> {
-    fn walk(op: &BoundOp, out: &mut Vec<Option<Slot>>) {
+    fn walk(op: &BoundOp, plan: &BoundPlan, out: &mut Vec<Option<Slot>>) {
         if let BoundNode::Filter { predicate, input } = &op.node {
-            fn ins(pred: &Pred, input: &BoundOp, out: &mut Vec<Option<Slot>>) {
+            fn ins(pred: &Pred, input: &BoundOp, plan: &BoundPlan, out: &mut Vec<Option<Slot>>) {
                 match pred {
                     Pred::In {
                         col, param, list, ..
@@ -46,24 +49,29 @@ pub(crate) fn filter_slots(plan: &BoundPlan) -> Vec<Slot> {
                         }
                         out[*list] = Some(Slot {
                             param: *param,
-                            kind: input.output[*col].kind,
+                            kind: plan.kind(input, *col),
                         });
                     }
-                    Pred::Not(arg) => ins(arg, input, out),
-                    Pred::And(args) | Pred::Or(args) => {
-                        args.iter().for_each(|a| ins(a, input, out))
+                    Pred::Not(arg) | Pred::Quantified { condition: arg, .. } => {
+                        ins(arg, input, plan, out)
                     }
-                    Pred::Cmp { .. } | Pred::IsNull { .. } => {}
+                    Pred::And(args) | Pred::Or(args) => {
+                        args.iter().for_each(|a| ins(a, input, plan, out))
+                    }
+                    Pred::Cmp { .. }
+                    | Pred::Text { .. }
+                    | Pred::IsNull { .. }
+                    | Pred::Exists { .. } => {}
                 }
             }
-            ins(predicate, input, out);
+            ins(predicate, input, plan, out);
         }
         for input in inputs(op) {
-            walk(input, out);
+            walk(input, plan, out);
         }
     }
     let mut out = vec![None; plan.lists];
-    walk(&plan.root, &mut out);
+    walk(&plan.root, plan, &mut out);
     out.into_iter()
         .map(|s| s.expect("a slot of each in"))
         .collect()
@@ -97,6 +105,38 @@ pub(crate) struct Interval {
     pub lists: Vec<usize>,
 }
 
+/// The positions in the rows of the properties of the elements of a multi-entry index that `scan`, over the index at
+/// `index`, reads, in key order: its key's columns after the index's ordinary ones (TJ14 of the text and JSON
+/// conditions PRD); none for another index or the primary key.
+pub(crate) fn properties(
+    scan: &BoundScan,
+    index: Option<usize>,
+    schema: &TableSchema,
+) -> Vec<usize> {
+    let Some(ix) = index.map(|i| &schema.indexes()[i]) else {
+        return Vec::new();
+    };
+    let count = ix.elements.as_ref().map_or(0, |e| e.keys.len());
+    (scan.key[ix.key.len()..ix.key.len() + count].iter())
+        .map(|k| k.column)
+        .collect()
+}
+
+/// The key columns of the primary key, or of the index at `index` with the properties of a multi-entry index's
+/// elements at `properties`, as [`key_columns`] and [`property_columns`] give them.
+pub(crate) fn scan_key_columns(
+    columns: &[BoundColumn],
+    schema: &TableSchema,
+    index: Option<usize>,
+    properties: &[usize],
+) -> Vec<(usize, KeyColumn)> {
+    let mut key = key_columns(columns, schema, index);
+    if let Some(i) = index {
+        key.extend(property_columns(schema, i, properties));
+    }
+    key
+}
+
 /// A scan of a plan: the index it reads and its intervals translated, their lists in slots from `slots`. `covering`
 /// says whether an index scan reads its entries (else the rows through them).
 pub(crate) fn intervals(
@@ -107,12 +147,16 @@ pub(crate) fn intervals(
     covering: bool,
     slots: &mut Vec<Slot>,
 ) -> Vec<Interval> {
-    let key = key_columns(columns, schema, index);
-    let unique = index.is_none_or(|i| schema.indexes()[i].unique);
+    let properties = properties(scan, index, schema);
+    let key = scan_key_columns(columns, schema, index, &properties);
+    let path_kind = PathKind {
+        unique: index.is_none_or(|i| schema.indexes()[i].unique),
+        multi_entry: !properties.is_empty(),
+    };
     let name = index.map(|i| (i, schema.indexes()[i].name.as_str()));
     let covering = index
         .filter(|_| covering)
-        .map(|i| entry_map(columns, schema, i));
+        .map(|i| entry_map(columns, schema, i, &properties));
     scan.ranges
         .iter()
         .map(|range| {
@@ -121,7 +165,7 @@ pub(crate) fn intervals(
                 scan,
                 &key,
                 name,
-                unique,
+                path_kind,
                 covering.clone(),
                 columns,
                 slots,
@@ -130,17 +174,40 @@ pub(crate) fn intervals(
         .collect()
 }
 
+/// The kind of the path of a scan's intervals.
+#[derive(Debug, Clone, Copy)]
+struct PathKind {
+    /// Whether it is a unique index's or the primary key's.
+    unique: bool,
+    /// Whether it is a multi-entry index's (TJ14 of the text and JSON conditions PRD).
+    multi_entry: bool,
+}
+
+/// An interval of `scan` over `key`, through a path of the kind `path_kind`.
 #[allow(clippy::too_many_arguments)]
 fn interval(
     range: &BoundRange,
     scan: &BoundScan,
-    key: &[(usize, crate::table::key::KeyColumn)],
+    key: &[(usize, KeyColumn)],
     index: Option<(usize, &str)>,
-    unique: bool,
+    path_kind: PathKind,
     covering: Option<Vec<usize>>,
     columns: &[BoundColumn],
     slots: &mut Vec<Slot>,
 ) -> Interval {
+    // The kind and the nulls of the key column at `i`, at `col` of the rows: a table's column, or past them a property
+    // of the elements of a multi-entry index, which its key column describes.
+    let kind = |i: usize, col: usize| match columns.get(col) {
+        Some(c) => (c.kind, c.nullable),
+        None => {
+            let (_, k) = &key[i];
+            let kind = ColumnKind {
+                ty: k.ty,
+                collation: k.collation,
+            };
+            (kind, k.nullable)
+        }
+    };
     let mut leaves = Vec::new();
     let mut prefix = Vec::new();
     let mut consumed = Vec::new();
@@ -161,7 +228,7 @@ fn interval(
                 let slot = slots.len();
                 slots.push(Slot {
                     param,
-                    kind: columns[col].kind,
+                    kind: kind(i, col).0,
                 });
                 lists.push(slot);
                 let path = range.path.clone();
@@ -175,7 +242,7 @@ fn interval(
             }
             BoundEq::IsNull => {
                 // A column without nulls has no entry with one (PE6).
-                empty |= !columns[col].nullable;
+                empty |= !kind(i, col).1;
                 (Pred::IsNull { col }, Point::Null)
             }
         };
@@ -186,7 +253,15 @@ fn interval(
         }
         leaves.push(leaf);
     }
+    // The column the bounds and the text member test. Binding rejects them when `eq` fixes the whole scan key, its
+    // index's columns and the primary key's after them (PE6), so `scan.key[next]` exists whenever they do; only a
+    // column of the index's own key (`next < key.len()`) bounds the interval, a later one stays a leaf.
     let next = range.eq.len();
+    debug_assert!(
+        next < scan.key.len()
+            || (range.lower.is_empty() && range.upper.is_empty() && range.text.is_none()),
+        "binding leaves a column for the bounds"
+    );
     let (mut lower, mut upper) = (Vec::new(), Vec::new());
     for (bounds, is_lower) in [(&range.lower, true), (&range.upper, false)] {
         for b in bounds {
@@ -208,15 +283,36 @@ fn interval(
             });
         }
     }
+    // The start of the values of the next column (TJ14): a `like_prefix` holds those that start with its pattern's
+    // literal part, which its leaf tests.
+    let mut text = None;
+    if let Some(t) = range.text {
+        let op = if t.like {
+            TextTest::LikePrefix
+        } else {
+            TextTest::Prefix
+        };
+        if next < key.len() {
+            consumed.push(leaves.len());
+            text = Some(t);
+        }
+        leaves.push(Pred::Text {
+            op,
+            col: scan.key[next].column,
+            param: t.param,
+        });
+    }
     let whole = consumed.len() == leaves.len();
     let keyed = (!empty).then(|| {
         Keyed::new(
             index,
-            unique,
+            path_kind.unique,
+            path_kind.multi_entry,
             key.to_vec(),
             prefix,
             lower,
             upper,
+            text,
             scan.backward,
             covering,
             consumed,
@@ -325,10 +421,28 @@ pub(crate) fn remap(pred: &Pred, positions: &[usize]) -> Pred {
             list: *list,
             path: path.clone(),
         },
+        Pred::Text { op, col, param } => Pred::Text {
+            op: *op,
+            col: positions[*col],
+            param: *param,
+        },
         Pred::IsNull { col } => Pred::IsNull {
             col: positions[*col],
         },
+        Pred::Exists { col, path } => Pred::Exists {
+            col: positions[*col],
+            path: path.clone(),
+        },
         Pred::Not(arg) => Pred::Not(Box::new(remap(arg, positions))),
+        Pred::Quantified {
+            quantifier,
+            array,
+            condition,
+        } => Pred::Quantified {
+            quantifier: *quantifier,
+            array: positions[*array],
+            condition: Box::new(remap(condition, positions)),
+        },
         Pred::And(args) => Pred::And(args.iter().map(|a| remap(a, positions)).collect()),
         Pred::Or(args) => Pred::Or(args.iter().map(|a| remap(a, positions)).collect()),
     }
@@ -346,6 +460,10 @@ pub(crate) fn remap_keys(keys: &[BoundKey], positions: &[usize]) -> Vec<BoundKey
 
 /// `plan` lowered onto a query's stages over `schema`, when its shape is one of a query's (see the module).
 pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
+    // A plan with extractions runs in the general executor, which reads them past the table's columns.
+    if !plan.extractions.is_empty() {
+        return None;
+    }
     let mut paths = NodePaths {
         scan: String::new(),
         filter: None,
@@ -453,7 +571,7 @@ pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
     );
     let Interval { leaves, keyed, .. } = interval.pop().expect("one interval");
     let keyed = keyed?;
-    let unbounded = range.eq.is_empty() && range.lower.is_empty() && range.upper.is_empty();
+    let unbounded = range.is_whole();
     let access = if index.is_none() && unbounded {
         Access::FullScan {
             reverse: scan.backward,
@@ -521,6 +639,7 @@ fn query(
         index_state: plan.index_state,
         columns: plan.columns.clone(),
         kinds: plan.columns.iter().map(|c| c.kind).collect(),
+        extractions: Arc::default(),
         predicate,
         lists,
         output,

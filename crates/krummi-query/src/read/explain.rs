@@ -80,13 +80,15 @@ impl Reader<'_> {
     pub(crate) fn explanation(&mut self, node: &Node) -> Option<(ExplainDoc, Option<Vec<Node>>)> {
         const MEMBERS: &[&str] = &["krummi", "plan", "query", "args", "diagnostics"];
         let top = self.object(node, "", MEMBERS, &["krummi", "plan", "diagnostics"])?;
-        let kind_ok = self.kind(&top, Kind::Explain).is_some();
-        let plan = top.get("plan").and_then(|n| self.plan(n, "/plan"));
+        let version = self.kind(&top, Kind::Explain);
+        let kind_ok = version.is_some();
+        let holder = version.map(|v| (Kind::Explain, v));
+        let plan = (top.get("plan")).and_then(|n| self.held(holder, |r| r.plan(n, "/plan")));
         // The plan and the query are each a document of their own: each counts its nodes in its budget.
         let query = top.get("query").map(|n| {
             let (nodes, too_many) = (self.nodes, self.too_many);
             (self.nodes, self.too_many) = (0, false);
-            let query = self.query(n, "/query");
+            let query = self.held(holder, |r| r.query(n, "/query"));
             (self.nodes, self.too_many) = (nodes, too_many || self.too_many);
             query
         });
@@ -109,9 +111,13 @@ impl Reader<'_> {
             None => None,
         };
         let plan = plan?;
+        let declared_plan = (top.get("plan").and_then(crate::krummi_member))
+            .unwrap_or_default()
+            .to_owned();
         kind_ok.then_some((
             ExplainDoc {
                 plan,
+                declared_plan,
                 query,
                 args: None,
                 search_truncated: truncated,

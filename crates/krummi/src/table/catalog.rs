@@ -872,17 +872,29 @@ impl<'s> WriteTransaction<'s> {
     /// root each (E3, IX4).
     fn empty_table(&mut self, name: &str, found: Found) -> Result<WriteTable<'s>> {
         let handle = self.join(name, found)?;
-        let (old, mut index_roots, mut vector_roots) = {
+        let (old, mut index_roots, mut vector_roots, multi_entry) = {
             let state = self.tables.get_mut().get(handle.id).expect("joined");
             (
                 state.rows_root,
                 state.index_roots.clone(),
                 state.vector_roots.clone(),
+                (state.schema.indexes().iter())
+                    .map(|index| index.is_multi_entry())
+                    .collect::<Vec<bool>>(),
             )
         };
         krummi_tree::free_all(&mut self.inner, old)?;
         let root = krummi_tree::create(&mut self.inner)?;
-        for index_root in &mut index_roots {
+        // The entries of each multi-entry index, which are not one per row (TJ16): counted before they go.
+        let mut entries = vec![None; index_roots.len()];
+        for ((index_root, multi), count) in
+            index_roots.iter_mut().zip(multi_entry).zip(&mut entries)
+        {
+            if multi {
+                let mut n = 0;
+                krummi_tree::for_each(&self.inner, *index_root, &mut |_, _| n += 1)?;
+                *count = Some(n);
+            }
             krummi_tree::free_all(&mut self.inner, *index_root)?;
             *index_root = krummi_tree::create(&mut self.inner)?;
         }
@@ -903,8 +915,8 @@ impl<'s> WriteTransaction<'s> {
         let rows = state.count;
         state.pending.rows(Rows::Deleted, rows);
         state.pending.primary += rows;
-        for index in state.schema.indexes() {
-            state.pending.index(index.id, rows);
+        for (index, count) in state.schema.indexes().iter().zip(entries) {
+            state.pending.index(index.id, count.unwrap_or(rows));
         }
         state.stats.add(state.count);
         state.stats.emptied = state.stats.counter;

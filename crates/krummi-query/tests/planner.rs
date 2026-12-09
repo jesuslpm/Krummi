@@ -5,9 +5,11 @@
 
 mod support;
 
+use krummi::table::json::{Json, JsonRead, JsonStep};
 use krummi::table::value::{ColumnType, Value};
 use krummi::{
-    Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode,
+    Column, ElementKey, IndexDefinition, IndexElements, IndexKey, IndexMode, Schema, Store,
+    StoreOptions, TableMode,
 };
 use krummi_query::{ExecuteOptions, Statement};
 use support::{rows, s};
@@ -835,4 +837,65 @@ fn an_index_in_the_order_of_the_table_is_read_up_to_a_third_of_the_rows() {
 #[test]
 fn an_index_in_the_order_of_a_table_of_large_rows_is_read_up_to_a_third_of_them() {
     check_the_order_of_the_indexes(3_500);
+}
+
+/// A multi-entry index (TJ16), whose entries are one per distinct element and none for a row without elements, is not
+/// an alternative of the planner until it reads one (TJ17): an equality on its ordinary column reads the table, and
+/// gives each row once.
+#[test]
+fn a_multi_entry_index_is_not_a_path_of_the_planner_yet() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("a", ColumnType::I32),
+            Column::new("doc", ColumnType::Json),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    let elements = IndexElements::new(
+        "doc",
+        vec![JsonStep::Name("tags".into())],
+        vec![ElementKey::new(Vec::new(), JsonRead::I64)],
+    );
+    let multi = IndexDefinition::new("mx", vec![IndexKey::new("a")]).with_elements(elements);
+    write
+        .create_index(&table, &multi, IndexMode::CreateNew)
+        .unwrap();
+    for id in 0..200_i64 {
+        let doc = if id % 3 == 0 {
+            r#"{"tags":[]}"#
+        } else {
+            r#"{"tags":[1,2,3]}"#
+        };
+        let row = [
+            ("id", Value::I64(id)),
+            ("a", Value::I32((id % 4) as i32)),
+            ("doc", Value::Json(Json::new(doc))),
+        ];
+        write.insert_row(&table, &row).unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(
+        &read,
+        query(
+            r#"{"type":"i32"}"#,
+            r#"{"op":"sort","keys":[{"col":"a"},{"col":"id"}],"input":{"op":"filter","predicate":{"op":"eq","col":"a","value":{"param":0}},"input":{"op":"scan"}}}"#,
+        ),
+    )
+    .unwrap();
+    drop(read);
+    let mut args = statement.args();
+    args.set(0, Value::I32(1)).unwrap();
+    let (all, _) = considered(&store, &statement, &args);
+    assert!(all.iter().all(|c| !c.contains("mx")), "{all:?}");
+    assert_eq!(
+        every_alternative_agrees(&store, &statement, &args, true),
+        50
+    );
 }

@@ -79,6 +79,12 @@ CU24: there are seven document kinds.*
 table: the `in_list` budget is called `max_lookup_points`, with the same default value and the same maximum; `in_list`
 is no longer accepted (PE26).*
 
+*Annotation of 2026-12-08 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](queries-text-json.prd.md), 17.3; Spanish original): CU3, CU4, CU5, CU6 (the form of `json`
+values), CU7, CU8, CU9, CU10, CU12, CU14 (the order of admission), CU20 (`store/1.1` and the multi-entry indexes), the
+written form and the table of codes: the operations, operands, parameters, normalization, written form and codes of
+TJ2–TJ13 and TJ18; `eq` and `in` are admitted over `json` (TJ8).*
+
 ### Forms of values
 
 | Type | Form Krummi writes | Also accepts | Rejects (everything else; for example) |

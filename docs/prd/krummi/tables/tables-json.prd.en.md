@@ -76,6 +76,17 @@ authoritative): the requirements this PRD and the tables leave to module 17 (pat
 index, typed reads, the bench load that filters by a path) are covered by 17.3 of the queries; the indexes on
 expressions and which other classes of index over JSON enter, by 17.6.*
 
+*Annotations of 2026-12-08 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3; Spanish original):*
+
+- *JS10: the sampling reads the JSON columns that multi-entry indexes use, for their statistics (TJ23); the JSON column
+  still has no statistics of its own.*
+- *JS4 and its reserved bit: W37 asked for D1 on Windows (TJ20), and D1 was built (TJ24): a JSON value with some
+  container over 256 bytes is stored with its normalized text followed by its navigation index, marked with the header's
+  reserved bit; if the text with its index does not fit in the row, it is stored without it.*
+- *Out of scope: equality by meaning, paths, quantifiers and typed read in queries are covered by 17.3; statistics of
+  paths without an index, by 17.6.*
+
 ### Starting state
 
 Verified on 2026-11-21 in the code, in the PRDs of the ancestors and siblings and in the design documents:

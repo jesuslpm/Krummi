@@ -1,12 +1,15 @@
 //! Navigation of a normalized JSON document (JS6) and the typed reads of its values (JS7).
 //!
 //! The text is trusted (JS5): it is scanned with no recursion, every value skipped by counting brackets outside
-//! strings, so that a damaged text gives wrong values but never overflows the stack, panics on a slice or loops.
+//! strings, so that a damaged text gives wrong values but never overflows the stack, panics on a slice or loops. A
+//! document stored with its navigation index (D1, TJ24) jumps through it to a property or a position of its large
+//! containers, with the same results ([`super::nav_index`]).
 
 use std::borrow::Cow;
 
 use krummi_pager::{Error, Result, ValueRule};
 
+use super::nav_index::Entry;
 use super::{number, time};
 use crate::table::value::{ColumnType, Decimal, check_type};
 
@@ -22,10 +25,35 @@ pub enum JsonKind {
 }
 
 /// A JSON value inside a normalized document (JS6): the document itself or any value it contains. Its text is the
-/// fragment of the document's normalized text that forms it, borrowed without a copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// fragment of the document's normalized text that forms it, borrowed without a copy. Two values are equal when their
+/// texts are, whether or not they navigate through an index.
+#[derive(Clone, Copy)]
 pub struct JsonValue<'a> {
     text: &'a str,
+    /// Its entry in the navigation index (D1) of its document, when it is a container that has one.
+    entry: Option<Entry<'a>>,
+}
+
+impl PartialEq for JsonValue<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for JsonValue<'_> {}
+
+impl std::hash::Hash for JsonValue<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
+}
+
+impl std::fmt::Debug for JsonValue<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonValue")
+            .field("text", &self.text)
+            .finish()
+    }
 }
 
 /// The properties of an object in stored order: each name, decoded as a string read as text (JS7), and its value.
@@ -46,7 +74,24 @@ impl<'a> JsonValue<'a> {
     /// The value whose normalized text is `text`. The text is trusted: navigating a text that is not normalized may
     /// return wrong values or panic, never overflow the stack or loop (JS5, L2).
     pub(crate) fn new(text: &'a str) -> Self {
-        JsonValue { text }
+        JsonValue { text, entry: None }
+    }
+
+    /// The document whose normalized text is `text`, stored with the navigation index `index` (D1) or without one. An
+    /// index whose root does not span the text is not used.
+    pub(crate) fn stored(text: &'a str, index: Option<&'a [u8]>) -> Self {
+        JsonValue {
+            text,
+            entry: index.and_then(|index| Entry::root(text, index)),
+        }
+    }
+
+    /// The container whose text is `text`, with its entry in its document's navigation index.
+    pub(super) fn indexed(text: &'a str, entry: Entry<'a>) -> Self {
+        JsonValue {
+            text,
+            entry: Some(entry),
+        }
     }
 
     /// Its class.
@@ -90,6 +135,12 @@ impl<'a> JsonValue<'a> {
     /// The value of the property with this name, compared with the decoded names (JS2); `None` when it is absent or
     /// this is not an object.
     pub fn get(&self, name: &str) -> Option<JsonValue<'a>> {
+        if let Some(entry) = self.entry
+            && self.kind() == JsonKind::Object
+            && let Some(found) = entry.member(self.text, name)
+        {
+            return found;
+        }
         self.members()?
             .find(|(member, _)| member == name)
             .map(|(_, value)| value)
@@ -104,6 +155,12 @@ impl<'a> JsonValue<'a> {
 
     /// The element at `index`, from 0; `None` when it is absent or this is not an array.
     pub fn element(&self, index: usize) -> Option<JsonValue<'a>> {
+        if let Some(entry) = self.entry
+            && self.kind() == JsonKind::Array
+            && let Some(found) = entry.element(self.text, index)
+        {
+            return found;
+        }
         self.elements()?.nth(index)
     }
 
@@ -278,7 +335,7 @@ fn array_index(step: &str) -> Option<usize> {
 /// an object or an array at the bracket that closes it, counting the brackets outside strings, and any other value at
 /// the first `,`, `:`, `}` or `]`. A text that ends first gives its length. Every position returned is a character
 /// boundary: the text's end, or that of an ASCII byte.
-fn value_end(bytes: &[u8], start: usize) -> usize {
+pub(super) fn value_end(bytes: &[u8], start: usize) -> usize {
     let mut depth = 0usize;
     let mut i = start;
     while let Some(&byte) = bytes.get(i) {
@@ -303,7 +360,7 @@ fn value_end(bytes: &[u8], start: usize) -> usize {
 
 /// The position after the string whose opening quote is at `start`: after its closing quote, skipping each escaped
 /// byte, or the text's length when it is not closed.
-fn string_end(bytes: &[u8], start: usize) -> usize {
+pub(super) fn string_end(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 1;
     while let Some(&byte) = bytes.get(i) {
         match byte {

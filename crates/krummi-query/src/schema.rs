@@ -1,10 +1,18 @@
-//! The JSON Schemas of the kinds of documents of 17.1 (CU20 of the single-table queries PRD; U6 of design document
-//! 11) and of `plan/1`, `execution/1.1`, `explain/1`, `result/1` and `comparison/1` (17.2), draft 2020-12, for
-//! generators and documentation. They describe the grammar and the members; Krummi's validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading order are
-//! not in them. They are not distributed as files.
+//! The JSON Schemas of the kinds of documents (CU20 of the single-table queries PRD; U6 of design document 11; PE17;
+//! TJ19 of the text and JSON conditions PRD), each of its current version: `query/1.1`, `plan/1.1`, `execution/1.2`,
+//! `explain/1.1`, `store/1.1`, `result/1` and `comparison/1`, draft 2020-12, for generators and documentation. A document
+//! of an earlier version is valid against the schema of its kind too. They describe the grammar and the members; Krummi's
+//! validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading
+//! order are not in them. Nor are most rules of versions: a schema takes any `1.N`, a later one too, which the reader
+//! rejects, and takes the constructs of the current version in a document of an earlier one, such as a `prefix` in a
+//! `query/1`, which the reader also rejects (TJ19). It ties to a version only what a document holds and a store's
+//! multi-entry indexes: an `execution/1` holds a query of 17.1, an `execution/1.1` a query or a plan of 17.1 and 17.2,
+//! an `explain/1` a plan and a query of 17.2, and only a `store/1.1` or later has an index with `elements`. They are not
+//! distributed as files.
 
-/// The kinds that have a JSON Schema. `Execution` describes `execution/1.1`, whose statement is a query or a plan;
-/// a document of `execution/1` is valid against it too, with a query (PE22).
+/// The kinds that have a JSON Schema. `Execution` describes `execution/1.2`, whose statement is a query or a plan; a
+/// document of `execution/1` is valid against it too, with a query of 17.1, and one of `execution/1.1` with a query or
+/// a plan of 17.1 and 17.2 (PE22, TJ19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentKind {
     Query,
@@ -19,7 +27,7 @@ pub enum DocumentKind {
 }
 
 /// The names of the scalar types of parameters, in both the declarations and the elements of lists.
-const SCALARS: &str = r#"["bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "string", "bytes", "date", "time", "timestamp", "duration", "uuid", "ulid"]"#;
+const SCALARS: &str = r#"["bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "string", "bytes", "date", "time", "timestamp", "duration", "uuid", "ulid", "json"]"#;
 
 /// The shared definitions of the query documents, with `@SCALARS@` in place of the list of scalar types: parameters,
 /// references, expressions and nodes.
@@ -43,17 +51,47 @@ const QUERY_DEFS: &str = r##""param_type": {
           "required": ["type", "precision", "scale"], "additionalProperties": false}
       ]
     },
+    "path": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"oneOf": [{"type": "string"},
+      {"type": "integer", "minimum": 0, "maximum": 4294967295}]}},
+    "elem": {"type": "array", "maxItems": 128, "items": {"oneOf": [{"type": "string"},
+      {"type": "integer", "minimum": 0, "maximum": 4294967295}]}},
+    "operand": {"oneOf": [{"required": ["col"], "not": {"required": ["elem"]}}, {"required": ["elem"],
+      "not": {"anyOf": [{"required": ["col"]}, {"required": ["path"]}]}}]},
+    "read": {
+      "oneOf": [
+        {"type": "object", "properties": {"type": {"const": "string"}, "collation": {"enum": ["binary", "ci", "ci_ai"]}},
+          "required": ["type"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"enum": ["bool", "i64", "u64", "f64", "date", "timestamp"]}},
+          "required": ["type"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"const": "decimal"}, "precision": {"type": "integer", "minimum": 1,
+          "maximum": 38}, "scale": {"type": "integer", "minimum": 0, "maximum": 38}},
+          "required": ["type", "precision", "scale"], "additionalProperties": false}
+      ]
+    },
     "ref": {"type": "object", "properties": {"param": {"type": "integer", "minimum": 0}}, "required": ["param"],
       "additionalProperties": false},
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     "expr": {
       "oneOf": [
-        {"type": "object", "properties": {"op": {"enum": ["eq", "lt", "le", "gt", "ge"]}, "col": {"type": "string"},
-          "value": {"$ref": "#/$defs/ref"}}, "required": ["op", "col", "value"], "additionalProperties": false},
+        {"type": "object", "properties": {"op": {"enum": ["eq", "lt", "le", "gt", "ge", "prefix", "like"]},
+          "col": {"type": "string"}, "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"},
+          "read": {"$ref": "#/$defs/read"}, "value": {"$ref": "#/$defs/ref"}}, "required": ["op", "value"],
+          "allOf": [{"$ref": "#/$defs/operand"}], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "in"}, "col": {"type": "string"},
-          "values": {"$ref": "#/$defs/ref"}}, "required": ["op", "col", "values"], "additionalProperties": false},
-        {"type": "object", "properties": {"op": {"const": "is_null"}, "col": {"type": "string"}},
-          "required": ["op", "col"], "additionalProperties": false},
+          "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
+          "values": {"$ref": "#/$defs/ref"}}, "required": ["op", "values"], "allOf": [{"$ref": "#/$defs/operand"}],
+          "additionalProperties": false},
+        {"type": "object", "properties": {"op": {"const": "is_null"}, "col": {"type": "string"},
+          "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"}},
+          "required": ["op"], "allOf": [{"$ref": "#/$defs/operand"}], "additionalProperties": false},
+        {"type": "object", "properties": {"op": {"const": "exists"}, "col": {"type": "string"},
+          "elem": {"$ref": "#/$defs/elem", "minItems": 1}, "path": {"$ref": "#/$defs/path"}}, "required": ["op"],
+          "oneOf": [{"required": ["col", "path"], "not": {"required": ["elem"]}}, {"required": ["elem"],
+            "not": {"anyOf": [{"required": ["col"]}, {"required": ["path"]}]}}],
+          "additionalProperties": false},
+        {"type": "object", "properties": {"op": {"enum": ["any", "all"]}, "col": {"type": "string"},
+          "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"}, "where": {"$ref": "#/$defs/expr"}},
+          "required": ["op", "where"], "allOf": [{"$ref": "#/$defs/operand"}], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"enum": ["and", "or"]}, "args": {"type": "array",
           "items": {"$ref": "#/$defs/expr"}, "minItems": 2}}, "required": ["op", "args"], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "not"}, "arg": {"$ref": "#/$defs/expr"}},
@@ -61,11 +99,18 @@ const QUERY_DEFS: &str = r##""param_type": {
       ]
     },
     "sort_keys": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
-      "col": {"type": "string"}, "desc": {"type": "boolean"}, "nulls": {"enum": ["first", "last"]}},
+      "col": {"type": "string"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
+      "desc": {"type": "boolean"}, "nulls": {"enum": ["first", "last"]}},
       "required": ["col"], "additionalProperties": false}},
     "aggregates": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
       "fn": {"enum": ["count", "min", "max", "sum", "avg"]}, "col": {"type": "string"},
+      "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
       "as": {"type": "string", "minLength": 1}}, "required": ["fn", "as"], "additionalProperties": false}},
+    "columns": {"type": "array", "minItems": 1, "items": {"oneOf": [{"type": "string"},
+      {"type": "object", "properties": {"col": {"type": "string"}, "path": {"$ref": "#/$defs/path"},
+        "read": {"$ref": "#/$defs/read"}, "as": {"type": "string", "minLength": 1}},
+        "required": ["col", "as"], "anyOf": [{"required": ["path"]}, {"required": ["read"]}],
+        "additionalProperties": false}]}},
     "names": {"type": "array", "items": {"type": "string"}},
     "nonempty_names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
     "scan": {"type": "object", "properties": {"op": {"const": "scan"}}, "required": ["op"],
@@ -96,7 +141,7 @@ const QUERY_DEFS: &str = r##""param_type": {
     "root": {
       "oneOf": [
         {"$ref": "#/$defs/below_project"},
-        {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/nonempty_names"},
+        {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/columns"},
           "input": {"$ref": "#/$defs/below_project"}},
           "required": ["op", "columns", "input"], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "aggregate"}, "aggregates": {"$ref": "#/$defs/aggregates"}, "input": {"$ref": "#/$defs/below_output"}},
@@ -139,7 +184,8 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
       "additionalProperties": false}},
     "interval": {"type": "object", "properties": {
       "eq": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/eq_value"}},
-      "lower": {"$ref": "#/$defs/bounds"}, "upper": {"$ref": "#/$defs/bounds"}}, "additionalProperties": false},
+      "lower": {"$ref": "#/$defs/bounds"}, "upper": {"$ref": "#/$defs/bounds"},
+      "prefix": {"$ref": "#/$defs/ref"}, "like_prefix": {"$ref": "#/$defs/ref"}}, "additionalProperties": false},
     "ranges": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/interval"}},
     "dir": {"enum": ["forward", "backward"]},
     "operator": {
@@ -156,7 +202,7 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
         {"type": "object", "properties": {"op": {"const": "filter"}, "predicate": {"$ref": "#/$defs/expr"},
           "input": {"$ref": "#/$defs/operator"}}, "required": ["op", "predicate", "input"],
           "additionalProperties": false},
-        {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/nonempty_names"},
+        {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/columns"},
           "input": {"$ref": "#/$defs/operator"}}, "required": ["op", "columns", "input"],
           "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "sort"}, "keys": {"$ref": "#/$defs/sort_keys"},
@@ -171,7 +217,10 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
         {"type": "object", "properties": {"op": {"const": "top_k"}, "keys": {"$ref": "#/$defs/sort_keys"},
           "k": {"$ref": "#/$defs/ref"}, "offset": {"$ref": "#/$defs/ref"}, "input": {"$ref": "#/$defs/operator"}},
           "required": ["op", "keys", "k", "input"], "additionalProperties": false},
-        {"type": "object", "properties": {"op": {"enum": ["key_union", "key_intersect"]}, "inputs": {"type": "array",
+        {"type": "object", "properties": {"op": {"const": "key_union"}, "inputs": {"type": "array",
+          "minItems": 1, "items": {"$ref": "#/$defs/operator"}}}, "required": ["op", "inputs"],
+          "additionalProperties": false},
+        {"type": "object", "properties": {"op": {"const": "key_intersect"}, "inputs": {"type": "array",
           "minItems": 2, "items": {"$ref": "#/$defs/operator"}}}, "required": ["op", "inputs"],
           "additionalProperties": false}
       ]
@@ -269,12 +318,12 @@ pub fn json_schema(kind: DocumentKind) -> String {
     let defs = QUERY_DEFS.replace("@SCALARS@", SCALARS);
     match kind {
         DocumentKind::Plan => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/plan/1",
-  "title": "plan/1", "$ref": "#/$defs/plan", "$defs": {{{defs}, {PLAN_DEFS}}}}}"##
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/plan/1.1",
+  "title": "plan/1.1", "$ref": "#/$defs/plan", "$defs": {{{defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Explain => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/explain/1",
-  "title": "explain/1", "type": "object",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/explain/1.1",
+  "title": "explain/1.1", "type": "object",
   "properties": {{
     "krummi": {{"type": "string", "pattern": "^explain/1(\\.(0|[1-9][0-9]*))?$"}},
     "plan": {{"$ref": "#/$defs/plan"}},
@@ -283,15 +332,18 @@ pub fn json_schema(kind: DocumentKind) -> String {
     "diagnostics": {{"$ref": "#/$defs/diagnostics"}}
   }},
   "required": ["krummi", "plan", "diagnostics"], "additionalProperties": false,
+  "anyOf": [{{"properties": {{"krummi": {{"pattern": "^explain/1\\.[1-9][0-9]*$"}}}}}},
+    {{"properties": {{"plan": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}},
+      "query": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}}}}}}],
   "$defs": {{{EXPLAIN_DEFS}, {defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Query => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/query/1",
-  "title": "query/1", "$ref": "#/$defs/query", "$defs": {{{defs}}}}}"##
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/query/1.1",
+  "title": "query/1.1", "$ref": "#/$defs/query", "$defs": {{{defs}}}}}"##
         ),
         DocumentKind::Execution => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/execution/1.1",
-  "title": "execution/1.1", "type": "object",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/execution/1.2",
+  "title": "execution/1.2", "type": "object",
   "properties": {{
     "krummi": {{"type": "string", "pattern": "^execution/1(\\.(0|[1-9][0-9]*))?$"}},
     "statement": {{"oneOf": [{{"$ref": "#/$defs/query"}}, {{"$ref": "#/$defs/plan"}}]}},
@@ -302,20 +354,37 @@ pub fn json_schema(kind: DocumentKind) -> String {
       "max_lookup_points": {{"$ref": "#/$defs/u64"}}}}, "additionalProperties": false}}
   }},
   "required": ["krummi", "statement", "args"], "additionalProperties": false,
-  "anyOf": [{{"properties": {{"statement": {{"$ref": "#/$defs/query"}}}}}},
-    {{"properties": {{"krummi": {{"pattern": "^execution/1\\.[1-9][0-9]*$"}}}}}}],
+  "allOf": [{{"anyOf": [{{"properties": {{"statement": {{"$ref": "#/$defs/query"}}}}}},
+      {{"properties": {{"krummi": {{"pattern": "^execution/1\\.[1-9][0-9]*$"}}}}}}]}},
+    {{"anyOf": [{{"properties": {{"statement": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}}}}}},
+      {{"properties": {{"krummi": {{"pattern": "^execution/1\\.([2-9]|[1-9][0-9]+)$"}}}}}}]}}],
   "$defs": {{"u64": {{"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}, {defs}, {PLAN_DEFS}}}}}"##
         ),
-        DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1",
-  "title": "store/1", "type": "object",
+        DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1.1",
+  "title": "store/1.1", "type": "object",
   "properties": {
-    "krummi": {"const": "store/1"},
+    "krummi": {"type": "string", "pattern": "^store/1(\\.(0|[1-9][0-9]*))?$"},
     "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}}
   },
   "required": ["krummi", "tables"], "additionalProperties": false,
+  "anyOf": [{"properties": {"krummi": {"pattern": "^store/1\\.[1-9][0-9]*$"}}},
+    {"properties": {"tables": {"items": {"properties": {"indexes": {"items": {"not": {"required": ["elements"]}}}}}}}}],
   "$defs": {
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     @COLUMN_TYPE@
+    "path": {"type": "array", "maxItems": 128, "items": {"oneOf": [{"type": "string"},
+      {"type": "integer", "minimum": 0, "maximum": 4294967295}]}},
+    "elements": {
+      "type": "object",
+      "properties": {
+        "col": {"type": "string"}, "path": {"$ref": "#/$defs/path"},
+        "keys": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "object", "properties": {
+          "elem": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/column_type"}, "desc": {"type": "boolean"},
+          "nulls": {"enum": ["first", "last"]}}, "required": ["elem", "read", "desc", "nulls"],
+          "additionalProperties": false}}
+      },
+      "required": ["col", "path", "keys"], "additionalProperties": false
+    },
     "table": {
       "type": "object",
       "properties": {
@@ -329,6 +398,7 @@ pub fn json_schema(kind: DocumentKind) -> String {
           "id": {"$ref": "#/$defs/identity"}, "unique": {"type": "boolean"}, "keys": {"type": "array", "items": {
           "type": "object", "properties": {"col": {"type": "string"}, "desc": {"type": "boolean"},
           "nulls": {"enum": ["first", "last"]}}, "required": ["col", "desc", "nulls"], "additionalProperties": false}},
+          "elements": {"$ref": "#/$defs/elements"},
           "include": {"type": "array", "items": {"type": "string"}}},
           "required": ["name", "id", "unique", "keys", "include"], "additionalProperties": false}},
         "vector_indexes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"},

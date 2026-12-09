@@ -8,6 +8,7 @@
 pub mod cli;
 pub mod data;
 pub mod engines;
+pub mod json_data;
 pub mod measure;
 pub mod orchestrator;
 pub mod protocol;

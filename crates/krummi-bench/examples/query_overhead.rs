@@ -17,14 +17,20 @@
 //!
 //! And, also without a direct reference, the whole rows of a list of keys (`id in ?`), in W26's order, with 1, 10 and 100
 //! keys in each execution (`--solo lista-1`, `lista-10` and `lista-100`): W26 and W33 read the same rows one by one.
+//!
+//! And the JSON path loads W36 and W37 (TJ20 of the text and JSON queries PRD, `--solo W36` or `W37`), on their own
+//! store with the table of documents and the floor's table of texts, first: each against its direct operation, the
+//! ratio of its threshold, and against the floor, the scan of the same texts in a `string` column. The stores go in
+//! the subfolders `json` and `tablas` of the new folder.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use krummi::table::value::Value;
 use krummi::{Store, StoreOptions};
+use krummi_bench::json_data::{self, PATH_VALUE};
 use krummi_bench::table_data::{self, ID_LEN, KeyKind};
-use krummi_bench::worker::tables;
+use krummi_bench::worker::{json_paths, tables};
 use krummi_bench::workload::{Load, Scale, params};
 use krummi_query::{ExecuteOptions, Statement, Ulid};
 
@@ -120,6 +126,71 @@ fn by_list(
     Ok(rows)
 }
 
+/// The JSON path loads, which `--solo` may name.
+const JSON_LOADS: [Load; 2] = [Load::W36, Load::W37];
+
+/// Times the JSON path loads that `wanted` names on a new store at `folder` with `rows` rows: each statement, its direct
+/// operation and the floor, which must read the keys and texts the table holds; prints a table of the rates and ratios.
+fn json_path_loads(
+    folder: &std::path::Path,
+    rows: u64,
+    runs: usize,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let store = Store::open(folder, &StoreOptions::default()).map_err(|e| e.to_string())?;
+    let bytes = json_paths::load(&store, rows, true)?;
+    let (floor_s, _) = best(runs, || {
+        let (count, read) = json_paths::floor(&store)?;
+        if read != bytes {
+            return Err(format!("el suelo leyó {read} bytes de {bytes}"));
+        }
+        Ok(count)
+    })?;
+    let floor = rows as f64 / floor_s;
+    println!(
+        "| Carga | Directa (filas/s) | Consulta (filas/s) | Suelo (filas/s) | Razón | Razón al suelo |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|");
+    for load in JSON_LOADS {
+        if !wanted(&load.id()) {
+            continue;
+        }
+        let name = json_data::property(load.number());
+        let expected = json_data::expected_keys(name, rows);
+        let checked = |keys: (u64, u64)| {
+            if keys == expected {
+                Ok(rows)
+            } else {
+                Err(format!(
+                    "{} dio {keys:?} y se esperaba {expected:?}",
+                    load.id()
+                ))
+            }
+        };
+        let statement = json_paths::prepare(&store, json_paths::statement_of(load))?;
+        let (direct_s, _) = best(runs, || {
+            checked(json_paths::direct(&store, name, PATH_VALUE)?)
+        })?;
+        let (query_s, _) = best(runs, || {
+            checked(json_paths::query_keys(
+                &store,
+                &statement,
+                Value::I64(PATH_VALUE),
+            )?)
+        })?;
+        let (direct, query) = (rows as f64 / direct_s, rows as f64 / query_s);
+        println!(
+            "| {} / directa | {direct:.0} | {query:.0} | {floor:.0} | {:.2} | {:.2} |",
+            load.id(),
+            query / direct,
+            query / floor
+        );
+        drop(statement);
+    }
+    println!();
+    store.close().map_err(|e| e.to_string())
+}
+
 /// The best of `runs` timings of `f`, in seconds.
 fn best(runs: usize, mut f: impl FnMut() -> Result<u64>) -> Result<(f64, u64)> {
     let mut seconds = f64::INFINITY;
@@ -147,6 +218,8 @@ fn main() -> Result<()> {
                     "W33",
                     "W34",
                     "W35",
+                    "W36",
+                    "W37",
                     "cubierta",
                     "estimada",
                     "estimada-nueva",
@@ -171,10 +244,22 @@ fn main() -> Result<()> {
         }
     }
     let wanted = |load: &str| only.as_deref().is_none_or(|o| o == load);
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    if JSON_LOADS.iter().any(|l| wanted(&l.id())) {
+        let rows = params(Load::W36, scale).entries;
+        json_path_loads(&folder.join("json"), rows, runs, wanted)?;
+    }
+    if only
+        .as_deref()
+        .is_some_and(|o| JSON_LOADS.iter().any(|l| l.id() == o))
+    {
+        return Ok(());
+    }
     let n = params(Load::W33, scale).entries;
     let ranges = params(Load::W34, scale);
     let ts_ranges = params(Load::W35, scale);
-    let store = Store::open(&folder, &StoreOptions::default()).map_err(|e| e.to_string())?;
+    let store =
+        Store::open(folder.join("tablas"), &StoreOptions::default()).map_err(|e| e.to_string())?;
     tables::load_indexed(&store, n)?;
     let keys = ulid_keys(table_data::order(table_data::W26, n));
     let starts = ulid_keys(table_data::range_starts(n, ranges.ranges));

@@ -1,7 +1,8 @@
 //! Building, saving and reading the statistics of a table's columns (ST1, ST7, ST8, ST16 of the statistics PRD).
 //!
-//! A build reads the rows of one snapshot and gives the statistics of the table's columns that are not vectors, with
-//! the snapshot's row count and modification counter. Saving keeps, per column, the statistics of the latest
+//! A build reads the rows of one snapshot and gives the statistics of the table's columns that are not vectors nor JSON,
+//! and of its indexes' prefixes, those of a multi-entry index over its entries (TJ23 of the text and JSON conditions
+//! PRD), with the snapshot's row count and modification counter. Saving keeps, per column, the statistics of the latest
 //! snapshot: it drops a build of a column that no longer exists, of a table that is no longer the same or was emptied
 //! after the build's snapshot, and one older than the statistics already saved (ST6, N8).
 
@@ -11,6 +12,8 @@ use std::time::Duration;
 
 use super::catalog::{ReadTable, WriteTable};
 use super::estimate::Target;
+use super::index::{EntryLayout, Kind};
+use super::ivf::Rng;
 use super::key::KeyColumn;
 use super::rows::{StoredLen, TableRow, Versions};
 use super::schema::{SchemaColumn, TableSchema, TableStats};
@@ -21,6 +24,11 @@ use super::value::{ColumnType, Value};
 use crate::{
     Error, Folder, ReadTransaction, Result, SchemaDifference, SchemaRule, Store, WriteTransaction,
 };
+use krummi_tx::try_reserve;
+
+#[cfg(test)]
+#[path = "statistics_tests.rs"]
+mod tests;
 
 /// The statistics of a column as a transaction sees them (ST16), in a copy of the application's.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +90,9 @@ pub(crate) struct Built {
     pub epoch: u64,
     /// The pages of value runs it read, for the test hook of ST14.
     pub pages: u64,
+    /// The rows whose value of each column it read, by column identity, for the test hook of TJ22 of the text and JSON
+    /// conditions PRD.
+    pub columns_read: Vec<(u64, u64)>,
 }
 
 impl Built {
@@ -131,13 +142,186 @@ pub(crate) fn stats_column<'c>(
     Ok(column)
 }
 
-/// Builds the statistics of the columns of `schema` (only `only` when given) from `rows`, the rows of a snapshot that
-/// has `count` rows and the modification counter `counter`.
+/// A uniform sample of at most `cap` of the items offered, with the count of all of them (reservoir sampling, Vitter's
+/// algorithm R), from a deterministic generator.
+struct Reservoir {
+    cap: usize,
+    kept: Vec<Vec<u8>>,
+    seen: u64,
+    rng: Rng,
+}
+
+impl Reservoir {
+    fn new(cap: usize, seed: u64) -> Reservoir {
+        Reservoir {
+            cap,
+            kept: Vec::new(),
+            seen: 0,
+            rng: Rng::new(seed),
+        }
+    }
+
+    /// Counts an item of `len` bytes and keeps it, written by `write`, when the sample takes it; it fails with out of
+    /// memory when the system does not give the memory of keeping it (P13).
+    fn offer(&mut self, len: usize, write: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        self.seen += 1;
+        let at = if self.kept.len() < self.cap {
+            self.kept.len()
+        } else {
+            // The item replaces one kept with probability cap / seen.
+            match usize::try_from(self.rng.below(self.seen)) {
+                Ok(at) if at < self.cap => at,
+                _ => return Ok(()),
+            }
+        };
+        let mut item = Vec::new();
+        try_reserve(&mut item, len)?;
+        write(&mut item);
+        if at == self.kept.len() {
+            try_reserve(&mut self.kept, 1)?;
+            self.kept.push(item);
+        } else {
+            self.kept[at] = item;
+        }
+        Ok(())
+    }
+
+    /// The items offered.
+    fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    /// The items kept.
+    fn into_kept(self) -> Vec<Vec<u8>> {
+        self.kept
+    }
+}
+
+/// What a build gathers for a multi-entry index (TJ23 of the text and JSON conditions PRD): the entries of the rows
+/// read, computed as a write computes them, a uniform sample of at most [`stats::ENTRIES`] of them, and their count.
+struct EntryGathers {
+    index: u64,
+    layout: EntryLayout,
+    /// The places in schema order of the columns its entries are computed from: its ordinary key columns and its JSON
+    /// column.
+    places: Vec<usize>,
+    entries: Reservoir,
+}
+
+/// The multi-entry indexes of `schema`, each with what a build gathers for it.
+fn entry_gathers(schema: &TableSchema) -> Vec<EntryGathers> {
+    let place = |id: u64| {
+        schema
+            .column_position(id)
+            .expect("an index names live columns")
+    };
+    (schema.indexes().iter())
+        .filter_map(|index| {
+            let elements = index.elements.as_ref()?;
+            let layout = EntryLayout::new(schema, index);
+            let places = (index.key.iter().map(|k| place(k.id)))
+                .chain(std::iter::once(place(elements.id)))
+                .collect();
+            Some(EntryGathers {
+                index: index.id,
+                layout,
+                places,
+                entries: Reservoir::new(stats::ENTRIES, index.id),
+            })
+        })
+        .collect()
+}
+
+impl EntryGathers {
+    /// Counts the entries of `row`, which a write gives it, unless reading it panics, which leaves the row out (ST1).
+    fn add<S: krummi_tree::PageSource + ?Sized>(
+        &mut self,
+        tx: &S,
+        row: &TableRow<'_>,
+    ) -> Result<()> {
+        let Kind::MultiEntry(multi) = self.layout.kind() else {
+            unreachable!("a multi-entry index")
+        };
+        let parts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The primary key adds nothing to the entries' properties; a stored row's entries fit with it (IX10).
+            let value = |i| row.value(i).unwrap_or(Value::Null);
+            multi.key_parts(tx, &value, 0)
+        }));
+        let parts = match parts {
+            Ok(parts) => parts?,
+            Err(_) => return Ok(()),
+        };
+        // A stored row's entries are never over the maximum of a key: a write checked them.
+        let Ok((prefix, parts)) = parts else {
+            return Ok(());
+        };
+        for part in &parts {
+            // Memory the system does not give fails a write as any of its operations (ST7, T11).
+            self.entries
+                .offer(prefix.len() + part.len(), |entry| {
+                    entry.extend_from_slice(&prefix);
+                    entry.extend_from_slice(part);
+                })
+                .map_err(|error| tx.fail(error))?;
+        }
+        Ok(())
+    }
+
+    /// The statistics of the index's prefixes of 1 key column up to all, in that order, from the entries kept, of
+    /// `read` rows of a snapshot of `rows` rows and counter `counter`, or `None` once `cancel` says so. The prefixes
+    /// are copied in `tx`'s fallible way (P13, T11).
+    fn finish<S: krummi_tree::PageSource + ?Sized>(
+        self,
+        tx: &S,
+        rows: u64,
+        read: u64,
+        counter: u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<ColumnStats>>> {
+        let Kind::MultiEntry(multi) = self.layout.kind() else {
+            unreachable!("a multi-entry index")
+        };
+        let key = multi.key();
+        // The first column's values as the statistics of a column keep them, folded by its collation (IC8).
+        let element = KeyColumn {
+            collation: key[0].collation,
+            ..KeyColumn::primary(key[0].ty)
+        };
+        let mut first = Gather::of(element);
+        let mut combinations: Vec<Gather> = (2..=key.len()).map(|_| Gather::of(element)).collect();
+        let seen = self.entries.seen();
+        let kept = self.entries.into_kept();
+        let counts = (seen, kept.len() as u64);
+        for entry in kept {
+            let mut rest = &entry[..];
+            for (at, column) in key.iter().enumerate() {
+                let Some(value) = column.decode(&mut rest) else {
+                    break;
+                };
+                if at == 0 {
+                    first.add(&value);
+                } else {
+                    let len = entry.len() - rest.len();
+                    combinations[at - 1].add_element(krummi_tree::copy(tx, &entry[..len])?);
+                }
+            }
+        }
+        Ok((std::iter::once(first).chain(combinations).enumerate())
+            .map(|(at, gather)| gather.finish_entries(rows, read, counts, counter, at == 0, cancel))
+            .collect())
+    }
+}
+
+/// Builds the statistics of the columns of `schema` (only `only` when given) from `rows`, the rows of a snapshot of
+/// `tx` that has `count` rows and the modification counter `counter`, and those of its indexes' prefixes when every
+/// column is asked for: the entries of a multi-entry index are computed from its columns, read whole (TJ23 of the text
+/// and JSON conditions PRD).
 #[expect(
     clippy::too_many_arguments,
     reason = "what a build reads: the table, its schema, the snapshot's counts and the cancel check"
 )]
-pub(crate) fn build<'r>(
+pub(crate) fn build<'r, S: krummi_tree::PageSource + ?Sized>(
+    tx: &S,
     table: u64,
     name: &str,
     schema: &TableSchema,
@@ -155,8 +339,9 @@ pub(crate) fn build<'r>(
     let prefixes: Vec<(u64, Vec<(usize, KeyColumn)>)> = if only.is_some() {
         Vec::new()
     } else {
+        // A multi-entry index's statistics are of its entries, not its rows (TJ23): [`EntryGathers`] builds them.
         (schema.indexes().iter())
-            .filter(|index| index.key.len() >= 2)
+            .filter(|index| index.key.len() >= 2 && !index.is_multi_entry())
             .map(|index| {
                 let key = (index.key.iter())
                     .map(|k| {
@@ -187,27 +372,38 @@ pub(crate) fn build<'r>(
                 .collect()
         })
         .collect();
+    let mut entry_indexes = if only.is_some() {
+        Vec::new()
+    } else {
+        entry_gathers(schema)
+    };
     let mut read = 0;
     let mut pages_read = 0;
+    let mut columns_read = vec![0u64; schema.columns().len()];
+    let cancelled = || Built {
+        table,
+        name: name.to_owned(),
+        columns: Vec::new(),
+        prefixes: Vec::new(),
+        epoch: 0,
+        pages: 0,
+        columns_read: Vec::new(),
+    };
     for row in rows {
         if cancel() {
             // The caller drops a cancelled build: no gathering is finished.
-            return Ok(Built {
-                table,
-                name: name.to_owned(),
-                columns: Vec::new(),
-                prefixes: Vec::new(),
-                epoch: 0,
-                pages: 0,
-            });
+            return Ok(cancelled());
         }
         let row = row?;
         read += 1;
         // The pages of a row stored in a run that this build reads: those before its values, and those of every column
-        // read.
+        // read; and which columns it read.
         let mut pages: Vec<usize> = Vec::new();
-        let mut touch =
-            |position: usize| pages.extend(row.run_pages(position).into_iter().flatten());
+        let mut seen = vec![false; columns_read.len()];
+        let mut touch = |position: usize| {
+            pages.extend(row.run_pages(position).into_iter().flatten());
+            seen[position] = true;
+        };
         // A row read by the pages it uses, without the run's checksum, may be malformed: each column is classified
         // before it is read, a large value or a malformed one counts as large and is not read, and a read that panics
         // leaves only that column or prefix out (ST1: a damaged run never ends in a panic). The guards need unwinding:
@@ -258,6 +454,19 @@ pub(crate) fn build<'r>(
                 touch(*position);
             }
         }
+        // The columns a multi-entry index's entries are computed from, its JSON column whole: a sample that has such an
+        // index reads a row in a run whole and checked (TJ23).
+        for gathers in &entry_indexes {
+            for &position in &gathers.places {
+                touch(position);
+            }
+        }
+        if !entry_indexes.is_empty() {
+            pages.extend(row.run_all_pages().into_iter().flatten());
+        }
+        for (count, seen) in columns_read.iter_mut().zip(seen) {
+            *count += u64::from(seen);
+        }
         if let Some(metadata) = row.run_metadata_pages() {
             // What comes before the values is read for every row: the header, the fixed part and the offsets.
             pages.extend(metadata);
@@ -297,16 +506,11 @@ pub(crate) fn build<'r>(
                 }
             }
         }
+        for gathers in &mut entry_indexes {
+            gathers.add(tx, &row)?;
+        }
     }
     // Each gathering finishes only while the build is not cancelled (R12 of the code review).
-    let cancelled = || Built {
-        table,
-        name: name.to_owned(),
-        columns: Vec::new(),
-        prefixes: Vec::new(),
-        epoch: 0,
-        pages: 0,
-    };
     let mut columns = Vec::with_capacity(wanted.len());
     for ((_, column), gather) in wanted.iter().zip(gathers) {
         match gather.finish(count, read, counter, cancel) {
@@ -324,6 +528,21 @@ pub(crate) fn build<'r>(
             }
         }
     }
+    // A multi-entry index's prefixes of 1 column up to all, of its entries (TJ23).
+    for gathers in entry_indexes {
+        let index = gathers.index;
+        let Some(prefixes) = gathers.finish(tx, count, read, counter, cancel)? else {
+            return Ok(cancelled());
+        };
+        for (at, stats) in prefixes.into_iter().enumerate() {
+            let k = u8::try_from(at + 1).expect("at most 32 key columns");
+            finished.push(((index, k), Arc::new(stats)));
+        }
+    }
+    let columns_read = (schema.columns().iter().zip(columns_read))
+        .filter(|(_, count)| *count > 0)
+        .map(|(column, count)| (column.id, count))
+        .collect();
     Ok(Built {
         table,
         name: name.to_owned(),
@@ -331,6 +550,7 @@ pub(crate) fn build<'r>(
         prefixes: finished,
         epoch: 0,
         pages: pages_read,
+        columns_read,
     })
 }
 
@@ -426,6 +646,11 @@ fn index_statistics(
             found: "no index".into(),
         });
     };
+    // The statistics of a multi-entry index are of its entries, which this read does not give (TJ23 of the text and
+    // JSON conditions PRD).
+    if found.is_multi_entry() {
+        return Ok(None);
+    }
     let mut prefixes = Vec::new();
     for k in 2..=found.key.len() {
         let columns = u8::try_from(k).expect("at most 32 key columns");
@@ -468,18 +693,31 @@ fn index_statistics(
 }
 
 /// The rows of a sample of the rows tree `at` of more than 30,000 rows: whole leaves reached at random from `seed`,
-/// about 30,000 rows, decoded by `reader`, until `cancel` says so (ST1, ST10).
+/// about 30,000 rows, decoded by `reader`, until `cancel` says so (ST1, ST10). With `checked`, a row in a value run is
+/// read whole, checking the run (G6), as the entries of a multi-entry index need it (TJ23 of the text and JSON
+/// conditions PRD): damage of the run is the row's failure.
 pub(crate) fn sampled_rows<'t, S: krummi_tree::PageSource + ?Sized>(
     tx: &'t S,
     reader: &'t Arc<super::rows::Reader>,
     at: super::rows::At<'_>,
     seed: u64,
-    whole: bool,
+    (whole, checked): (bool, bool),
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<Result<TableRow<'t>>>> {
     let mut versions = Versions::default();
     let mut rows = Vec::new();
-    let mut visit = |key, bytes| {
+    let mut visit = |key: &'t [u8], bytes: &'t [u8]| {
+        let bytes = if checked && bytes.len() > krummi_tree::max_inline_value(key.len()) {
+            match krummi_tree::get(tx, at.rows_root, key) {
+                Ok(found) => found.unwrap_or(bytes),
+                Err(error) => {
+                    rows.push(Err(error));
+                    return Ok(!cancel());
+                }
+            }
+        } else {
+            bytes
+        };
         rows.push(reader.decode(
             tx,
             super::rows::At { ..at },
@@ -496,6 +734,12 @@ pub(crate) fn sampled_rows<'t, S: krummi_tree::PageSource + ?Sized>(
         krummi_tree::sample_leaves(tx, at.rows_root, WHOLE, seed, &mut visit)?;
     }
     Ok(rows)
+}
+
+/// Whether a build of the statistics of `schema`, of its column `only` when given, computes the entries of a
+/// multi-entry index, so that it reads rows in runs whole and checked (TJ23).
+fn reads_entries(schema: &TableSchema, only: Option<u64>) -> bool {
+    only.is_none() && schema.indexes().iter().any(|index| index.is_multi_entry())
 }
 
 /// The number of key columns of the index `index` among `indexes`, or 0.
@@ -575,6 +819,7 @@ impl ReadTransaction<'_> {
         let mut built = self.build_rows(table, only, count, cancel)?;
         built.stamp(self.inner.snapshot_txid());
         self.store.statistics.read_pages(built.pages);
+        self.store.statistics.read_columns(&built);
         Ok(built)
     }
 
@@ -596,10 +841,11 @@ impl ReadTransaction<'_> {
             reader,
             table.at(),
             self.store.statistics.seed(),
-            count <= WHOLE,
+            (count <= WHOLE, reads_entries(&table.schema, only)),
             cancel,
         )?;
         build(
+            &self.inner,
             table.id,
             &table.name,
             &table.schema,
@@ -707,10 +953,11 @@ impl WriteTransaction<'_> {
             &reader,
             at,
             self.store.statistics.seed(),
-            count <= WHOLE,
+            (count <= WHOLE, reads_entries(schema, only)),
             &|| false,
         )?;
         let mut built = build(
+            &self.inner,
             table.id,
             name,
             schema,
@@ -722,6 +969,7 @@ impl WriteTransaction<'_> {
         )?;
         built.stamp(epoch);
         self.store.statistics.read_pages(built.pages);
+        self.store.statistics.read_columns(&built);
         Ok(built)
     }
 
@@ -739,8 +987,12 @@ impl WriteTransaction<'_> {
                 return Ok(());
             }
             let columns: Vec<u64> = state.schema.columns().iter().map(|c| c.id).collect();
+            // A multi-entry index's key goes on with its properties (TJ23).
             let indexes: Vec<(u64, usize)> = (state.schema.indexes().iter())
-                .map(|index| (index.id, index.key.len()))
+                .map(|index| {
+                    let properties = index.elements.as_ref().map_or(0, |e| e.keys.len());
+                    (index.id, index.key.len() + properties)
+                })
                 .collect();
             (state.stats, columns, indexes)
         };

@@ -219,7 +219,7 @@ impl<'t> KeySet<'t> {
 
 /// The value of the column at `at` of `row` as an owned value: null for a column an index entry does not hold.
 fn owned(columns: &Columns, row: &RawRow<'_>, at: usize) -> Value<'static> {
-    match (columns, row) {
+    match (columns.unextended(), row) {
         (Columns::Entry(map), RawRow::Entry(_)) if map[at] == usize::MAX => Value::Null,
         _ => columns.value(row, at).into_owned(),
     }

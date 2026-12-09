@@ -235,6 +235,18 @@ pub enum SchemaRule {
     /// An index key that is the whole primary key or, in an index that is not unique, a prefix of it, with its
     /// columns in the same order and all ascending.
     RedundantIndexKey,
+    /// A multi-entry index without properties of its elements (TJ16 of the text and JSON conditions PRD; the rules of
+    /// a multi-entry index's `elements` follow in its order, after those of its ordinary columns: more than 32 key
+    /// columns in all is [`SchemaRule::TooManyIndexKeyColumns`], a column that does not exist is
+    /// [`SchemaRule::ColumnNotFound`] and a `decimal` read outside its limits is [`SchemaRule::DecimalOutOfLimits`]).
+    NoElementKeys,
+    /// The elements of a multi-entry index in a column that is not JSON (TJ16).
+    ElementsNotJson,
+    /// A path to the array of a multi-entry index, or the path of a property of its elements, of more than 128 steps
+    /// (TJ16).
+    ElementPathTooLong,
+    /// A unique multi-entry index (TJ16).
+    UniqueMultiEntryIndex,
     /// An index key equal to another index's of the table: the same columns in the same order, with the same
     /// directions and null orders.
     SameIndexKey,
@@ -255,6 +267,9 @@ pub enum SchemaRule {
     /// A JSON column named by an estimate, a read of statistics or analyze: JSON columns have no statistics (JS10 of
     /// the JSON columns PRD).
     JsonColumn,
+    /// A multi-entry index traversed through the tables API, which does not read one (IX8 of the secondary indexes
+    /// PRD, TJ16 of the text and JSON conditions PRD): it is read with the queries.
+    MultiEntryIndex,
     /// A schema whose stored form, with its column names, default values and index definitions, passes 256 MiB
     /// (decided 2026-11-11; the index definitions count since the secondary indexes PRD).
     SchemaTooLarge,
@@ -297,6 +312,10 @@ pub enum SchemaDifference {
     VectorIndexColumn,
     /// The metric of a vector index (VI1 of the vector indexes PRD).
     VectorIndexMetric,
+    /// The `elements` of a multi-entry index (TJ16 of the text and JSON conditions PRD): whether it has them, their
+    /// column, their path, a property at a position (its path, its read, its direction and its null order), or the
+    /// number of their properties.
+    IndexElements,
 }
 
 /// An engine error. The texts of the data that only the errors of secondary indexes carry are boxed (`Box<str>`), as
@@ -344,7 +363,9 @@ pub enum Error {
     /// See [`ErrorKind::InvalidSize`]. `folder` is `None` for a temporary store; sizes are in bytes and `min` and
     /// `max` are inclusive. `table` and `index` name the index whose entry is too large ([`SizeSubject::IndexEntry`],
     /// IX10 of the secondary indexes PRD) or whose scan has a prefix that does not fit ([`SizeSubject::Prefix`], IX9);
-    /// both are `None` for every other error.
+    /// both are `None` for every other error. `element` is the position, from 0, in the array of a multi-entry index of
+    /// the first element whose entry is too large (TJ16 of the text and JSON conditions PRD), `None` for every other
+    /// error.
     InvalidSize {
         folder: Option<PathBuf>,
         what: SizeSubject,
@@ -353,6 +374,7 @@ pub enum Error {
         max: u64,
         table: Option<Box<str>>,
         index: Option<Box<str>>,
+        element: Option<u32>,
     },
     /// See [`ErrorKind::DifferentTreeType`]. `folder` is `None` for a temporary store.
     DifferentTreeType {
@@ -555,6 +577,7 @@ impl Error {
                 max,
                 table,
                 index,
+                element,
             } => Error::InvalidSize {
                 folder: folder.clone(),
                 what: *what,
@@ -563,6 +586,7 @@ impl Error {
                 max: *max,
                 table: table.clone(),
                 index: index.clone(),
+                element: *element,
             },
             Error::DifferentTreeType {
                 folder,
@@ -742,8 +766,12 @@ impl fmt::Display for Error {
                 max,
                 table,
                 index,
+                element,
             } => {
                 write!(f, "invalid {what} size in ")?;
+                if let Some(element) = element {
+                    write!(f, "element {element} of the array of ")?;
+                }
                 if let (Some(table), Some(index)) = (table, index) {
                     write!(f, "index {index:?} of table {table:?} of ")?;
                 }
@@ -1020,6 +1048,12 @@ fn schema_rule_text(rule: SchemaRule) -> &'static str {
         SchemaRule::RedundantIndexKey => {
             "an index key that is the primary key or, not unique, a prefix of it"
         }
+        SchemaRule::NoElementKeys => "a multi-entry index without properties",
+        SchemaRule::ElementsNotJson => {
+            "the elements of a multi-entry index in a column that is not JSON"
+        }
+        SchemaRule::ElementPathTooLong => "a path of a multi-entry index of more than 128 steps",
+        SchemaRule::UniqueMultiEntryIndex => "a unique multi-entry index",
         SchemaRule::SameIndexKey => "an index key equal to another index's",
         SchemaRule::VectorIndexColumn => {
             "a vector index over a column that is not a vector of f32, f16 or i8"
@@ -1029,6 +1063,7 @@ fn schema_rule_text(rule: SchemaRule) -> &'static str {
         SchemaRule::TooManyIndexes => "more than 64 indexes",
         SchemaRule::VectorColumn => "a vector column, which has no statistics",
         SchemaRule::JsonColumn => "a JSON column, which has no statistics",
+        SchemaRule::MultiEntryIndex => "a multi-entry index, which is read with the queries",
         SchemaRule::SchemaTooLarge => "the schema with its names and defaults would pass 256 MiB",
     }
 }
@@ -1050,6 +1085,7 @@ fn difference_text(difference: SchemaDifference) -> &'static str {
         SchemaDifference::IndexKind => "kind of index",
         SchemaDifference::VectorIndexColumn => "vector column",
         SchemaDifference::VectorIndexMetric => "metric",
+        SchemaDifference::IndexElements => "elements",
     }
 }
 
@@ -1181,6 +1217,7 @@ mod tests {
             max: 8,
             table: None,
             index: None,
+            element: None,
         };
         assert_eq!(
             size.to_string(),
@@ -1230,11 +1267,29 @@ mod tests {
             max: 2048,
             table: Some("t".into()),
             index: Some("ix".into()),
+            element: None,
         };
         assert_eq!(
             size.to_string(),
             "invalid index entry size in index \"ix\" of table \"t\" of temporary store: 2049 bytes, but it must \
              have 1 to 2048"
+        );
+        // The entry of an element of a multi-entry index names its position in the array (TJ16 of the text and JSON
+        // conditions PRD).
+        let element = Error::InvalidSize {
+            folder: None,
+            what: SizeSubject::IndexEntry,
+            received: 2049,
+            min: 1,
+            max: 2048,
+            table: Some("t".into()),
+            index: Some("ix".into()),
+            element: Some(3),
+        };
+        assert_eq!(
+            element.to_string(),
+            "invalid index entry size in element 3 of the array of index \"ix\" of table \"t\" of temporary store: \
+             2049 bytes, but it must have 1 to 2048"
         );
         let exists = Error::TreeAlreadyExists {
             folder: None,
@@ -1302,6 +1357,7 @@ mod tests {
             max: 2048,
             table: Some("t".into()),
             index: Some("ix".into()),
+            element: None,
         };
         assert_eq!(
             prefix.to_string(),

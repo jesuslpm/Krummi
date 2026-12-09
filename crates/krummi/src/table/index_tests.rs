@@ -664,13 +664,8 @@ fn a_collated_column_keeps_its_original_text_once() {
     assert_eq!(layout.original_places, [0], "one slot for the column");
     // R2-001 of the RDD review: an element that is not collated has no original; a value that does not decode is
     // told apart from it, so that a read panics as on any malformed entry (IX12).
-    let mut value = Vec::new();
     let row = [Value::String("Ana".into())];
-    layout
-        .included
-        .as_ref()
-        .unwrap()
-        .encode_into(&row, &mut value);
+    let value = layout.included.as_ref().unwrap().encode(&row);
     assert_eq!(
         layout.original(0, &value),
         Some(Some(Value::String("Ana".into())))

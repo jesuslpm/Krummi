@@ -71,8 +71,9 @@ use krummi_pager::{ColumnRead, Error, Result, SchemaDifference, ValueRule};
 
 use super::catalog::{ReadTable, WriteTable};
 use super::json::Json;
+use super::json::stored_parts;
 use super::key::key_value;
-use super::row::{FixedSlot, RowLayout, Slot, json_text, read_stored, slot_array};
+use super::row::{FixedSlot, RowLayout, Slot, read_stored, slot_array};
 use super::rows::{Fault, OldVersion, Reader, SchemaId, Stored, TableRow, needs_stored};
 use super::schema::Different;
 use super::value::{ColumnType, Decimal, Value};
@@ -1064,9 +1065,9 @@ read_as! {
         Cow::Borrowed(&b[..vector.value_len()])
     };
     JsonDocument, "json", ColumnType::Json, Json<'t>, Json, |v| v, |_: &ColumnType, b: &'t [u8]| {
-        Json::normalized(Cow::Borrowed(
-            json_text(b).expect("a malformed row: a JSON value of another form or not UTF-8"),
-        ))
+        let (body, index_len) =
+            stored_parts(b).expect("a malformed row: a JSON value of another form or not UTF-8");
+        Json::stored(body, index_len)
     };
 }
 

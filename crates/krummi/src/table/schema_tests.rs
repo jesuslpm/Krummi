@@ -195,6 +195,7 @@ fn with_indexes() -> TableSchema {
                 key(10, "id", Direction::Ascending, Nulls::First),
             ],
             included: vec![],
+            elements: None,
         },
         SchemaIndex {
             id: 21,
@@ -205,6 +206,7 @@ fn with_indexes() -> TableSchema {
                 id: 12,
                 name: "n".into(),
             }],
+            elements: None,
         },
     ];
     schema
@@ -484,5 +486,195 @@ fn schema_changes_and_identities_with_vector_indexes() {
     assert!(walked.contains(&40) && walked.contains(&42));
     for len in 0..bytes.len() {
         assert_eq!(stored_identities(&bytes[..len], |_| {}), None, "{len}");
+    }
+}
+
+/// [`with_indexes`] with a JSON column `doc` and two multi-entry indexes over it (TJ16): `z_multi`, on `n` descending
+/// with its nulls last, including `doc`, with a path of names and positions up to the greatest and a property of each
+/// read, the longest path among them; and `zz_multi0`, with no ordinary column, no path and one property.
+fn with_multi_entry_indexes() -> TableSchema {
+    let mut schema = with_indexes();
+    schema.columns.push(SchemaColumn {
+        id: 13,
+        name: "doc".into(),
+        ty: ColumnType::Json,
+        nullable: true,
+        default: None,
+        collation: None,
+    });
+    let name = |text: &str| JsonStep::Name(text.to_owned());
+    let key = |elem: Vec<JsonStep>, read, direction, nulls| ElementKey {
+        elem,
+        read,
+        direction,
+        nulls,
+    };
+    let (up, down) = (Direction::Ascending, Direction::Descending);
+    let (first, last) = (Nulls::First, Nulls::Last);
+    schema.indexes.push(SchemaIndex {
+        id: 22,
+        name: "z_multi".into(),
+        unique: false,
+        key: vec![SchemaIndexKey {
+            id: 12,
+            name: "n".into(),
+            direction: down,
+            nulls: last,
+        }],
+        included: vec![SchemaIndexColumn {
+            id: 13,
+            name: "doc".into(),
+        }],
+        elements: Some(SchemaElements {
+            id: 13,
+            name: "doc".into(),
+            path: vec![
+                name("a\u{e9}\u{1F600}"),
+                JsonStep::Position(u32::MAX),
+                JsonStep::Position(0),
+            ],
+            keys: vec![
+                key(Vec::new(), JsonRead::String(Collation::CiAi), down, last),
+                key(
+                    vec![name("")],
+                    JsonRead::Decimal {
+                        precision: 38,
+                        scale: 5,
+                    },
+                    up,
+                    first,
+                ),
+                key(
+                    vec![JsonStep::Position(7); MAX_PATH_STEPS],
+                    JsonRead::Timestamp,
+                    up,
+                    last,
+                ),
+                key(vec![name("x")], JsonRead::U64, down, first),
+                key(vec![name("x")], JsonRead::F64, down, first),
+                key(vec![name("x")], JsonRead::Date, down, first),
+                key(vec![name("x")], JsonRead::Bool, down, first),
+                key(
+                    vec![name("x")],
+                    JsonRead::String(Collation::Binary),
+                    up,
+                    first,
+                ),
+                key(vec![name("x")], JsonRead::String(Collation::Ci), up, first),
+            ],
+        }),
+    });
+    schema.indexes.push(SchemaIndex {
+        id: 23,
+        name: "zz_multi0".into(),
+        unique: false,
+        key: Vec::new(),
+        included: Vec::new(),
+        elements: Some(SchemaElements {
+            id: 13,
+            name: "doc".into(),
+            path: Vec::new(),
+            keys: vec![key(Vec::new(), JsonRead::I64, up, first)],
+        }),
+    });
+    schema
+}
+
+/// IX14, G6 (TJ16): the definition of a multi-entry index decodes as it was encoded, with the length that the size
+/// check counts; one that Krummi would never write is damage of the catalog page, through the model or through its
+/// bytes; and no change of one byte, nor a cut, makes the decoding panic.
+#[test]
+fn a_multi_entry_index_decodes_as_it_was_encoded_and_its_damage_is_detected() {
+    let schema = with_multi_entry_indexes();
+    let roots = [30, 31, 32, 33];
+    let good = schema.encode(5, &roots, &[], TableStats::default());
+    assert_eq!(good.len(), schema.stored_len());
+    assert_eq!(
+        TableSchema::decode(1, &good),
+        Some((
+            schema.clone(),
+            5,
+            roots.to_vec(),
+            vec![],
+            TableStats::default()
+        ))
+    );
+    type Break = fn(&mut TableSchema);
+    let broken: [(&str, Break); 8] = [
+        ("elements of a column that is not JSON", |s| {
+            s.indexes[2].elements.as_mut().unwrap().id = 11
+        }),
+        ("elements of a missing column", |s| {
+            s.indexes[2].elements.as_mut().unwrap().id = 99
+        }),
+        ("no properties", |s| {
+            s.indexes[2].elements.as_mut().unwrap().keys.clear()
+        }),
+        ("unique", |s| s.indexes[2].unique = true),
+        ("33 properties", |s| {
+            let e = s.indexes[3].elements.as_mut().unwrap();
+            e.keys = vec![e.keys[0].clone(); 33];
+        }),
+        ("33 key columns with the ordinary one", |s| {
+            let e = s.indexes[2].elements.as_mut().unwrap();
+            e.keys = vec![e.keys[0].clone(); 32];
+        }),
+        ("a decimal precision over its limit", |s| {
+            s.indexes[2].elements.as_mut().unwrap().keys[1].read = JsonRead::Decimal {
+                precision: 40,
+                scale: 5,
+            }
+        }),
+        ("a decimal scale over its precision", |s| {
+            s.indexes[2].elements.as_mut().unwrap().keys[1].read = JsonRead::Decimal {
+                precision: 5,
+                scale: 6,
+            }
+        }),
+    ];
+    for (label, break_it) in broken {
+        let mut broken = with_multi_entry_indexes();
+        break_it(&mut broken);
+        let bytes = broken.encode(5, &roots, &[], TableStats::default());
+        assert_eq!(TableSchema::decode(1, &bytes), None, "{label}");
+    }
+    for at in 0..good.len() {
+        for flip in [1u8, 0x80, 0xff] {
+            let mut bytes = good.clone();
+            bytes[at] ^= flip;
+            let _ = TableSchema::decode(1, &bytes);
+        }
+    }
+    for cut in 0..good.len() {
+        assert_eq!(TableSchema::decode(1, &good[..cut]), None, "{cut}");
+    }
+    // The flags of `zz_multi0`, after its name and the root of its tree: 2 is a multi-entry index; unique, none and
+    // unknown flags are damage.
+    let name = b"zz_multi0";
+    let flags = good.windows(name.len()).position(|w| w == name).unwrap() + name.len() + 8;
+    assert_eq!(good[flags], 2);
+    for bad in [0u8, 1, 3, 4, 6, 0x82] {
+        let mut bytes = good.clone();
+        bytes[flags] = bad;
+        assert_eq!(TableSchema::decode(1, &bytes), None, "flags {bad}");
+    }
+    // The elements of `zz_multi0`, the end of the indexes part: the column's identity, no path, one property with no
+    // steps, its type (`i64`), its collation and its flags.
+    let blob = [&13u64.to_le_bytes()[..], &[0, 1, 0, 4, 0, 0]].concat();
+    let at = good.windows(blob.len()).position(|w| w == blob).unwrap();
+    for (label, offset, byte, damage) in [
+        ("an unknown collation", 12, 3u8, true),
+        ("a ci collation of an i64", 12, 1, true),
+        ("a ci_ai collation of an i64", 12, 2, true),
+        ("unknown key flags", 13, 4, true),
+        ("descending with nulls last", 13, 3, false),
+        ("no properties", 9, 0, true),
+        ("a path of 129 steps", 8, 129, true),
+        ("an f32, not a read", 11, 9, true),
+        ("a json, not a read", 11, 21, true),
+    ] {
+        let mut bytes = good.clone();
+        bytes[at + offset] = byte;
+        assert_eq!(TableSchema::decode(1, &bytes).is_none(), damage, "{label}");
     }
 }

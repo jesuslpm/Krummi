@@ -562,3 +562,70 @@ fn average_rows_of_a_column_without_statistics_fails_without_panicking() {
     );
     assert_eq!(read.average_rows(&table, "n").unwrap(), 10.0);
 }
+
+/// RDD T7 `R4-sample-expect-panic` (TJ23 of the text and JSON conditions PRD): a sample without the statistics of a
+/// multi-entry index's prefix, as a cancelled build would give, which no estimate's sample is, estimates the table's
+/// rows, as a planning budget spent before any prefix, instead of panicking.
+#[test]
+fn an_estimate_of_entries_without_the_prefix_in_its_sample_gives_the_tables_rows() {
+    use crate::table::json::{JsonRead, JsonStep};
+    use crate::table::value::{ColumnType, Value};
+    let store = crate::Store::open_temporary(&crate::StoreOptions::default()).unwrap();
+    let schema = crate::Schema::new(
+        vec![
+            crate::Column::new("id", ColumnType::I64).not_null(),
+            crate::Column::new("doc", ColumnType::Json),
+        ],
+        &["id"],
+    );
+    let mut write = store.write().unwrap();
+    let table = write
+        .open_table_with("t", crate::TableMode::CreateNew(&schema))
+        .unwrap();
+    let index =
+        crate::IndexDefinition::new("by_p", Vec::new()).with_elements(crate::IndexElements::new(
+            "doc",
+            vec![JsonStep::Name("lines".to_owned())],
+            vec![crate::ElementKey::new(
+                vec![JsonStep::Name("p".to_owned())],
+                JsonRead::I64,
+            )],
+        ));
+    write
+        .create_index(&table, &index, crate::IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let table = read.open_table("t").unwrap();
+    let source = super::Source {
+        lookup: &|_| Ok((None, false)),
+        sample: &|| {
+            Ok(crate::table::statistics::Built {
+                table: table.id,
+                name: "t".to_owned(),
+                columns: Vec::new(),
+                prefixes: Vec::new(),
+                epoch: 0,
+                pages: 0,
+                columns_read: Vec::new(),
+            })
+        },
+    };
+    let value = [Value::I64(1)];
+    for condition in [
+        super::EntryCondition::All,
+        super::EntryCondition::Average(1),
+        super::EntryCondition::Values {
+            prefix: &value,
+            lower: std::ops::Bound::Unbounded,
+            upper: std::ops::Bound::Unbounded,
+            start: None,
+        },
+    ] {
+        let estimate =
+            super::estimate_entries(&table.schema, "by_p", 40, table.stats, &condition, &source)
+                .unwrap();
+        assert_eq!(estimate.rows, 40.0);
+        assert!(!estimate.stale);
+    }
+}

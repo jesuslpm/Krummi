@@ -64,6 +64,10 @@ column when their folded forms are equal byte by byte.
 authoritative): Out of scope, a text prefix search, `LIKE` or "starts with" (module 17): covered by 17.3 of the
 queries.*
 
+*Annotation of 2026-12-08 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3; Spanish original): Out of scope: the text prefix
+and `LIKE` are covered by 17.3 (TJ2–TJ4).*
+
 ### Starting state
 
 Verified on 2026-11-23 in the code and in the PRDs of the ancestors and siblings:

@@ -108,6 +108,11 @@ directivas de estimación del documento de diseño 15.*
 - *ST14 (amplía): los ganchos de EC8.*
 - *ST16: lee las compartidas y falla con su clase si falla la lectura de las guardadas (EC1, EC5).*
 
+*Anotación del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3): ST1, ST3 y ST17: los índices multientrada
+tienen estadísticas de sus entradas, también de un prefijo de una columna, construidas en el mismo muestreo, que lee sus
+columnas JSON enteras y comprobadas (TJ23).*
+
 ### Estado de partida
 
 Verificado el 2026-11-19 en el código y en los documentos de diseño:

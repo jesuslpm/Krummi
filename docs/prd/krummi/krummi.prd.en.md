@@ -181,6 +181,10 @@ authoritative):*
   `memchr` 2.8.3 and `zmij` 1.0.23. `crates/krummi-query/tests/dependencies.rs` checks it (AC-CS9). The execution of
   17.1 added it.*
 
+*Annotation of 2026-12-08 to D7 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](queries/queries-text-json.prd.md), 17.3; Spanish original): the format version becomes `17`
+(TJ19).*
+
 ### Starting state
 
 Verified on 2026-10-22 against the repository and against the public Voron code in the RavenDB repository:

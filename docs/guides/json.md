@@ -155,6 +155,12 @@ not canonical: `{"a":1,"b":2}` and `{"b":2,"a":1}`, or `{"n":1}` and `{"n":1.0}`
 a row (at most 256 MiB) counts the normalized text, so an indented document that is too large as given is admitted
 when its normalized text fits.
 
+A document with an object or array whose text is longer than 256 bytes is stored with a navigation index after its
+text: the position of each property and element of those containers, which `get`, `element` and `pointer` jump
+through (see [Costs](#costs)). The index counts for the row's size, but never makes a document fail: when the row
+does not fit with it, the document is stored without it. It changes nothing that is read: the text, navigation, typed
+reads, equality and the queries' results are the same with and without it.
+
 ```rust
 use krummi::table::json::Json;
 use krummi::table::value::{ColumnType, Value};
@@ -521,6 +527,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The queries compare JSON by **meaning** instead (`eq` and `in` with a `json` parameter): objects with the same
+properties in any order, arrays with equal elements in the same order, numbers by their exact value and strings after
+decoding their escapes, so `{"a":1,"b":2}` equals `{"b":2,"a":1.0}` there. That equality does not change the one of
+the tables above ([queries](queries.md#json-extractions-path-read-and-exists)).
+
+## Queries on JSON columns
+
+A query reads the value at a **path** of a document and can read it as a Krummi type with the rules of
+[reading values as Krummi types](#reading-values-as-krummi-types): an operand `{"col": "doc", "path": ["a", 0], "read":
+{"type": "i64"}}` filters, sorts, projects and aggregates like an `i64` column, and is null where the path finds
+nothing, the value is JSON's `null` or does not read as that type. `exists` tells JSON's `null` from a missing
+property. The [queries guide](queries.md#json-extractions-path-read-and-exists) has the rules and an example.
+
+To query **arrays**, the quantifiers `any` and `all` test a condition on each element of the array at a path: inside
+their `where`, an operand `{"elem": ["p"], "read": {"type": "string"}}` reads a path from the element, and `"elem": []`
+is the element itself. `{"op": "any", "col": "doc", "path": ["lines"], "where": ...}` is true when one element meets
+the whole condition, `all` when every element does (also on an empty array), and both are unknown when the path finds no
+array. A quantifier inside `where` takes an array of the element with `elem`. The
+[queries guide](queries.md#quantifiers-any-and-all) has the rules and an example.
+
 ## What JSON columns cannot do
 
 | Not allowed | Error |
@@ -531,8 +557,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | changing a column's type to or from `json` | `Error::InvalidSchema`, `SchemaRule::UnsupportedChange` |
 
 A JSON column can be an included column of an index, whose entries then return the document without reading the row
-([indexes](indexes.md)). Krummi has no indexes on paths inside a document and no queries over them: read the
-documents and navigate them.
+([indexes](indexes.md)). A [multi-entry index](indexes.md#multi-entry-indexes) indexes the elements of an array
+inside a document, reading each element's properties as described in [reading values as Krummi types](#reading-values-as-krummi-types);
+the tables API does not traverse one (`SchemaRule::MultiEntryIndex`), and the queries do not read one yet.
 
 ```rust
 use krummi::table::value::ColumnType;
@@ -573,9 +600,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Writing** validates and normalizes the document in one pass over its text, plus sorting each object's property
   names to find repeats: O(n log n) at worst.
 - **Reading** the whole document costs no copy: `json.text()` borrows the page.
-- **Navigating walks the text.** A document is stored as its normalized text, with no index of its properties, so
-  `get`, `element`, `pointer` and `len` scan the text from the start of the object or array: reading a late property,
-  or an element late in a large array, walks every value before it. To read several properties of one object, iterate
+- **Writing a large document** also builds its navigation index, in one more pass over its text, which stops as soon
+  as the index can no longer fit in the row. The index holds one entry per object or array longer than 256 bytes, with
+  three positions per property and two per element, of 2 bytes each when the text and its index are under 64 KiB, else
+  4; the stored value grows by the index and 4 bytes.
+- **Navigating jumps through large containers and walks small ones.** In an object or array whose text is longer than
+  256 bytes, `get` finds a property by a binary search of its sorted names and `element` an element by its position,
+  without scanning the values before it; the value found is then read from its text. In smaller ones, and in a
+  document stored without its index, `get`, `element` and `pointer` scan the text from the start of the object or
+  array. `len`, `members()` and `elements()` always scan. To read several properties of one small object, iterate
   `members()` once instead of calling `get` for each.
 - **Typed reads** borrow their text when they can: `as_text` and the names of `members()` copy only a string with
   escapes; numbers are read without expanding their exponents.

@@ -84,11 +84,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `DifferentTreeType` | The name exists with another kind (`found`) than the one requested (`requested`): a normal tree opened as a multi-value tree, a fixed-size tree with another value length, a table opened as a tree, and so on. | Use the opening of its kind; `tree_kind` tells it. | [Trees](trees.md) |
 | `TreeNotFound` | The tree, table or sequence does not exist, or a handle refers to one its write transaction deleted. | Create it, or open it with a mode that creates it. | [Trees](trees.md) |
 | `TreeAlreadyExists` | A tree, table or sequence with that name exists (with `CreateNew`, or a rename without overwrite), or an index with that name in its table (`index`). | Open it instead, or choose another name. | [Trees](trees.md), [Indexes](indexes.md) |
-| `InvalidValue` | A value breaks a rule of its column or of its operation (`rule`, a `ValueRule`). Or a value of a query breaks one (an `Error::Query` with its path): a value of `args` not in a form of its type, a null `count` or `offset` of a `limit` or `k` or `offset` of a plan's `top_k`, or an aggregate that overflows. | Fix the value; see `ValueRule` below. | [Rows](rows.md), [Data types](data-types.md) |
+| `InvalidValue` | A value breaks a rule of its column or of its operation (`rule`, a `ValueRule`). Or a value of a query breaks one (an `Error::Query` with its path): a value of `args` not in a form of its type, a null `count` or `offset` of a `limit` or `k` or `offset` of a plan's `top_k`, a `like` pattern with a `\` that is not followed by `%`, `_` or `\` (at its expression, or at its interval for a plan's `like_prefix`, with the pattern in `found`), or an aggregate that overflows. | Fix the value; see `ValueRule` below. | [Rows](rows.md), [Data types](data-types.md) |
 | `DuplicateKey` | A row with that primary key already exists, or a row repeats the values of a unique index (`index`, `index_key`). | Use `update_row` or `upsert_row`, or another key. | [Rows](rows.md), [Indexes](indexes.md) |
 | `DifferentSchema` | A schema or index definition given to open or create does not match what the table has, or a row names a column the table does not have (`difference`, `expected`, `found`); or a query's `bind` or a plan's `refs` pins an identity the catalog no longer has (an `Error::Query` with the path of the pinned value). | Compare with `describe_table`, and change the schema with its operations. | [Tables](tables.md) |
 | `InvalidSchema` | A schema, a change to it, or an index definition breaks a rule (`rule`, a `SchemaRule`). | Fix the schema; see `SchemaRule` below. | [Tables](tables.md), [Indexes](indexes.md) |
-| `InvalidDocument` | A query document is not well-formed JSON, or breaks the grammar, the members, the types or the invariants of its kind and version (an `Error::Query` with its `code` and `path`, under `/statement` in an execution document). A plan has codes of its own: `invalid_refs` (a `refs` not in its form, or with other columns or indexes than the plan uses), `too_many_ranges` (more intervals than the `ranges` budget), `invalid_range` (an interval with more `eq` values than its key has columns, or bounds when `eq` fixes the whole key), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an input that does not give the table's primary key). An explanation being rewritten has `invalid_diagnostics` when its `nodes` are not one entry per operator of its plan, in preorder and with its pointer. A document of a kind the call does not take, also a `result/1` or `comparison/1` Krummi wrote, is `unsupported_version`. | Fix the document at its path. | [Queries](queries.md#errors) |
+| `InvalidDocument` | A query document is not well-formed JSON, or breaks the grammar, the members, the types or the invariants of its kind and version (an `Error::Query` with its `code` and `path`, under `/statement` in an execution document). A plan has codes of its own: `invalid_refs` (a `refs` not in its form, or with other columns or indexes than the plan uses), `too_many_ranges` (more intervals than the `ranges` budget), `invalid_range` (an interval with more `eq` values than its key has columns, bounds, `prefix` or `like_prefix` when `eq` fixes the whole key, or `prefix` or `like_prefix` beside `lower`, `upper` or the other), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an input that does not give the table's primary key). An explanation being rewritten has `invalid_diagnostics` when its `nodes` are not one entry per operator of its plan, in preorder and with its pointer. A `path` into a JSON column has `invalid_path` when a step is not a name or a position from 0 to 4294967295 (at that step, with the step in `found`), or when it has no steps or more than 128 (at `path`, with its number of steps in `found`; an `elem` of a quantifier takes 0 to 128, and 1 to 128 in an `exists`). An operand has `misplaced_elem` when it has `elem` outside the `where` of a quantifier `any` or `all`, or next to `col` or `path`, or when a quantifier inside `where` has `col` instead of `elem` (with the member that goes there in `expected` and the one that does not in `found`). A document of a kind the call does not take, also a `result/1` or `comparison/1` Krummi wrote, is `unsupported_version`, and so is a `plan/1` whose `index_scan` reads a multi-entry index (at `/krummi`, `expected` `plan/1.1`); its `cols` can name only the index's ordinary columns, its included columns and those of the primary key (`unavailable_column`). | Fix the document at its path. | [Queries](queries.md#errors) |
 | `LimitExceeded` | An execution of a query used up a budget: its memory, its spill, its rows examined or the elements of an `in` list, or, in a plan, the points of a scan. Only that execution fails; a write it runs in can still commit. An explanation with execution keeps the failure in its document instead of failing. A comparison of the queries whose results, and what comparing them holds, pass the reference's `memory_bytes` fails too, without a path. | Raise the budget for that execution, or narrow the query. | [Queries](queries.md#budgets-and-cancellation) |
 | `Cancelled` | An execution of a query was cancelled with its `CancelToken`. | Nothing: it is what was asked. | [Queries](queries.md#budgets-and-cancellation) |
 
@@ -140,7 +140,9 @@ After an `Io` failure when writing, the store also refuses every write until it 
 ## Sizes: `SizeSubject`
 
 `Error::InvalidSize` says what is out of size (`what`), the size it received and the allowed range, `min` to `max`
-inclusive, in bytes. For an index entry or a prefix of an index scan, `table` and `index` name the index.
+inclusive, in bytes. For an index entry or a prefix of an index scan, `table` and `index` name the index. For an entry
+of a multi-entry index, `element` gives the position, from 0, of the array element whose entry is out of size; it is
+`None` for every other size.
 
 | `SizeSubject` | What it is | Allowed |
 |---|---|---|
@@ -152,7 +154,7 @@ inclusive, in bytes. For an index entry or a prefix of an index scan, `table` an
 | `PrimaryKey` | The primary key of a row, or a bound of a range of it, in its stored form | 1 to 2,048 |
 | `Row` | A row in its stored form, or the included columns of an index entry | up to 256 MiB |
 | `IndexName` | An index name, in bytes of UTF-8 | 1 to 1,024 |
-| `IndexEntry` | An entry of a secondary index: its key columns and the row's primary key, in their stored form | 1 to 2,048 |
+| `IndexEntry` | An entry of a secondary index: its key columns (with the properties of an element in a multi-entry index) and the row's primary key, in their stored form | 1 to 2,048 |
 
 ```rust
 use krummi::{Error, OpenMode, SizeSubject, Store, StoreOptions};
@@ -283,11 +285,16 @@ reported, and within it the first column in schema order.
 | `VectorIndexKey` | A vector or JSON column in the key of an index. |
 | `RepeatedIndexColumn` | A column given more than once in an index definition. |
 | `TooManyIndexKeyColumns` | An index key of more than 32 columns. |
-| `RedundantIndexKey` | An index key that is the whole primary key or, in an index that is not unique, a prefix of it, in the same order and all ascending. |
+| `RedundantIndexKey` | An index key that is the whole primary key or, in an index that is not unique, a prefix of it, in the same order and all ascending. A multi-entry index is never redundant. |
+| `NoElementKeys` | A multi-entry index without properties of its elements (`column` names the JSON column). |
+| `ElementsNotJson` | The elements of a multi-entry index in a column that is not JSON. |
+| `ElementPathTooLong` | A path to the array of a multi-entry index, or the path of a property, of more than 128 steps. |
+| `UniqueMultiEntryIndex` | A unique multi-entry index. |
 | `SameIndexKey` | An index key equal to another index's of the table. |
 | `TooManyIndexes` | More than 64 indexes in a table. |
 | `VectorColumn` | A vector column named by an estimate, a read of statistics or analyze: vectors have no statistics. |
 | `JsonColumn` | A JSON column named by an estimate, a read of statistics or analyze: JSON columns have no statistics. |
+| `MultiEntryIndex` | A multi-entry index traversed through the tables API (`index_rows`, `index_entries`), which does not read one. |
 | `SchemaTooLarge` | A schema whose stored form, with its names, defaults and index definitions, passes 256 MiB. |
 
 `Error::DifferentSchema` (for a table) and `Error::DifferentIndex` (for an index, same kind) give the `difference`,
@@ -305,6 +312,7 @@ with `expected` (what you gave) and `found` (what the table has) as text.
 | `IndexUniqueness` | Whether an index is unique. |
 | `IndexKey` | A key column of an index at a position (its column, direction and null order), or the number of key columns. |
 | `IndexIncluded` | An included column of an index at a position, or the number of included columns. |
+| `IndexElements` | The elements of a multi-entry index: whether it has them, their JSON column, the path to the array, or a property at a position (its path, read, direction and null order), or the number of properties. |
 | `MissingIndex` | An index that the table does not have, named by a scan of an index. |
 
 See [Tables](tables.md) and [Secondary indexes](indexes.md).

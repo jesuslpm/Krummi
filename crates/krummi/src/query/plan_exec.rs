@@ -6,15 +6,15 @@
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use krummi_pager::{Detail, ErrorKind, QueryError};
-
 use crate::Result;
 use crate::table::TableSchema;
 use crate::table::projection::RowColumns;
 use crate::table::value::Value;
 
 use super::access::{QueryTx, TableAccess};
-use super::bind::{Bound as BoundQuery, BoundOutput, Pred};
+use super::bind::{
+    Bound as BoundQuery, BoundOutput, Pred, ValueCheck, check_values, pattern_checks,
+};
 use super::bind_plan::{
     BoundEq, BoundNode, BoundOp, BoundPlan, bind_plan, open_plan_table, single_ref,
 };
@@ -140,9 +140,12 @@ fn checks(op: &BoundOp, next: &mut usize, out: &mut Vec<Check>) {
                         slot: *list,
                         path: path.clone(),
                     }),
-                    Pred::Not(arg) => ins(arg, out),
+                    Pred::Not(arg) | Pred::Quantified { condition: arg, .. } => ins(arg, out),
                     Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| ins(a, out)),
-                    Pred::Cmp { .. } | Pred::IsNull { .. } => {}
+                    Pred::Cmp { .. }
+                    | Pred::Text { .. }
+                    | Pred::IsNull { .. }
+                    | Pred::Exists { .. } => {}
                 }
             }
             ins(predicate, out);
@@ -224,7 +227,10 @@ impl CompiledPlan {
                     schema_state: bound.schema_state,
                     index_state: bound.index_state,
                     columns: bound.columns.clone(),
-                    kinds: bound.columns.iter().map(|c| c.kind).collect(),
+                    kinds: (bound.columns.iter().map(|c| c.kind))
+                        .chain(bound.extractions.iter().map(|x| x.kind()))
+                        .collect(),
+                    extractions: Arc::clone(&bound.extractions),
                     predicate: None,
                     lists: 0,
                     output: BoundOutput::Rows {
@@ -401,6 +407,7 @@ impl CompiledPlan {
             table: Rc::clone(&table),
             rows: Arc::clone(&self.rows),
             kinds: Arc::clone(&bound.kinds),
+            extractions: Arc::clone(&bound.extractions),
             values: Rc::new(Values { args: kept, lists }),
             budgets,
             spill: spill.clone(),
@@ -454,18 +461,11 @@ pub(crate) enum PlanRows {
     Source,
 }
 
-/// A `count`, `offset` or `k` of the plan, which an execution cannot give as null (PE8).
-#[derive(Debug)]
-struct NullCheck {
-    param: usize,
-    path: Box<str>,
-    message: &'static str,
-}
-
-/// The parameters of `count` and `offset` of each `limit` and of `k` and `offset` of each `top_k`, in the order they
-/// appear in the document.
-fn null_checks(plan: &Plan, prefix: &str) -> Vec<NullCheck> {
-    fn walk(o: &Operator, prefix: &str, out: &mut Vec<(u32, NullCheck)>) {
+/// The values an execution of `plan` admits before its budgets, in the order they appear in the document (PE8, TJ18):
+/// the parameters of `count` and `offset` of each `limit` and of `k` and `offset` of each `top_k`, which cannot be null,
+/// and the patterns of the `like` expressions of its filters.
+fn value_checks(plan: &Plan, prefix: &str) -> Vec<ValueCheck> {
+    fn walk(o: &Operator, prefix: &str, out: &mut Vec<(u32, ValueCheck)>) {
         let (refs, message) = match &o.op {
             Op::Limit { limit, .. } => (
                 [limit.count.as_ref(), limit.offset.as_ref()],
@@ -477,12 +477,28 @@ fn null_checks(plan: &Plan, prefix: &str) -> Vec<NullCheck> {
             _ => ([None, None], ""),
         };
         for r in refs.into_iter().flatten() {
-            let check = NullCheck {
+            let check = ValueCheck::NotNull {
                 param: r.index,
                 path: format!("{prefix}{}", o.at.path).into(),
                 message,
             };
             out.push((r.at.order, check));
+        }
+        match &o.op {
+            Op::Filter { predicate, .. } => pattern_checks(predicate, prefix, out),
+            // The pattern of a `like_prefix`, at its interval (TJ18).
+            Op::TableScan(scan) | Op::IndexScan(scan) => {
+                for range in &scan.ranges {
+                    if let Some(p) = &range.like_prefix {
+                        let check = ValueCheck::Pattern {
+                            param: p.index,
+                            path: format!("{prefix}{}", range.at.path).into(),
+                        };
+                        out.push((p.at.order, check));
+                    }
+                }
+            }
+            _ => {}
         }
         for input in o.op.inputs() {
             walk(input, prefix, out);
@@ -499,7 +515,7 @@ fn null_checks(plan: &Plan, prefix: &str) -> Vec<NullCheck> {
 pub(crate) struct PlanStatement {
     pub plan: Arc<Plan>,
     prefix: Box<str>,
-    nulls: Vec<NullCheck>,
+    checks: Vec<ValueCheck>,
     compiled: Mutex<Arc<CompiledPlan>>,
 }
 
@@ -516,8 +532,12 @@ impl PlanStatement {
         let table = open_plan_table(tx, single_ref(&plan, prefix)?, prefix)?;
         let compiled = CompiledPlan::new(&plan, &*table.schema()?, prefix)?;
         drop(table);
+        let plan = Plan {
+            multi_entry: compiled.bound.multi_entry,
+            ..plan
+        };
         Ok(PlanStatement {
-            nulls: null_checks(&plan, prefix),
+            checks: value_checks(&plan, prefix),
             plan: Arc::new(plan),
             prefix: prefix.into(),
             compiled: Mutex::new(Arc::new(compiled)),
@@ -554,17 +574,9 @@ impl PlanStatement {
         Ok((table, compiled))
     }
 
-    /// Fails an execution whose `count`, `offset` or `k` is null (PE8).
-    pub(crate) fn check_nulls(&self, values: &[Option<Arg>]) -> Result<()> {
-        for check in &self.nulls {
-            if matches!(values[check.param], Some(Arg::Scalar(Value::Null))) {
-                return Err(QueryError::new(ErrorKind::InvalidValue, check.message)
-                    .at(check.path.to_string())
-                    .found(Detail::Null)
-                    .into());
-            }
-        }
-        Ok(())
+    /// Fails an execution whose `count`, `offset` or `k` is null, or whose `like` pattern is invalid (PE8, TJ18).
+    pub(crate) fn check_values(&self, values: &[Option<Arg>]) -> Result<()> {
+        check_values(&self.checks, values)
     }
 
     /// Executes the plan in `tx` with `values`, every one set, and `budgets` (CU14, PE8): binds it again for another
@@ -582,7 +594,7 @@ impl PlanStatement {
     ) -> Result<Cursor<'t>> {
         let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx)?;
-        self.check_nulls(values)?;
+        self.check_values(values)?;
         let (kept, lists) = compiled.admit(values, Some(budgets.max_lookup_points))?;
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());

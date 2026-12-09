@@ -91,7 +91,7 @@ fn ac_cu9_the_codes_of_the_structure_phase() {
     // `plan/1` is prepared since 17.2 (PE1): its document is read as a plan, in `plans.rs`.
     for kind in [
         "query/2",
-        "query/1.1",
+        "query/1.2",
         "explain/1",
         "store/1",
         "query",
@@ -372,4 +372,48 @@ fn ac_cs7_versions_of_the_reader_an_earlier_document_a_removed_construct_and_a_l
         assert_eq!(error.query().unwrap().code, Some(C::UnsupportedVersion));
         assert!(krummi_query::prepare(&read, with_in.replace("query/1", "query/1.2")).is_ok());
     });
+}
+
+/// A repeated plain column in the sort keys or in the projection keeps the texts of 17.1: only an extraction of 17.3
+/// says "operand" or "result column" (review finding `R3-sort-key-duplicate-message` of the text and JSON conditions run).
+#[test]
+fn ac_cu9_a_repeated_plain_column_keeps_its_sort_and_projection_texts() {
+    let sorted = fails(&query(
+        "",
+        &format!(
+            r#"{{"op":"sort","keys":[{{"col":"n"}},{{"col":"n","desc":true}}],"input":{SCAN}}}"#
+        ),
+    ));
+    let q = sorted.query().unwrap();
+    assert_eq!(q.code, Some(C::DuplicateName));
+    assert_eq!(q.path.as_deref(), Some("/root/keys/1/col"));
+    assert_eq!(
+        q.expected,
+        Some(Detail::text("a column that no other sort key has"))
+    );
+    assert_eq!(q.found, Some(Detail::text("n")));
+    assert!(
+        sorted
+            .to_string()
+            .contains("the sort key column n is repeated"),
+        "{sorted}"
+    );
+    let projected = fails(&query(
+        "",
+        &format!(r#"{{"op":"project","columns":["n","n"],"input":{SCAN}}}"#),
+    ));
+    let q = projected.query().unwrap();
+    assert_eq!(q.code, Some(C::DuplicateName));
+    assert_eq!(q.path.as_deref(), Some("/root/columns/1"));
+    assert_eq!(
+        q.expected,
+        Some(Detail::text("a column not projected before"))
+    );
+    assert_eq!(q.found, Some(Detail::text("n")));
+    assert!(
+        projected
+            .to_string()
+            .contains("the column n is projected twice"),
+        "{projected}"
+    );
 }

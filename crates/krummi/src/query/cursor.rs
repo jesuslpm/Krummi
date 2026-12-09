@@ -16,7 +16,7 @@ use crate::{Error, Result};
 use super::access::TableAccess;
 use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
 use super::compare::ColumnKind;
-use super::exec::{Accumulator, Arg, Columns, Control, Predicate, RawRow};
+use super::exec::{Accumulator, Arg, Columns, Control, Patterns, Predicate, RawRow};
 use super::plan::{LookupKeys, Source};
 use super::record::{Ended, Outcome, Recorder};
 use super::sort::{Sorter, SpillPlace};
@@ -97,6 +97,8 @@ pub struct Cursor<'t> {
     bound: Arc<Bound>,
     args: Vec<Arg>,
     lists: Vec<Option<Vec<Value<'static>>>>,
+    /// The `like` patterns of the predicate, tokenized at the first read.
+    patterns: Patterns,
     kinds: Arc<[ColumnKind]>,
     /// How the source's rows hold the table's columns.
     columns: Columns,
@@ -155,11 +157,11 @@ pub(crate) struct Execution<'t> {
 fn sort_keys(keys: &[BoundKey], bound: &Bound) -> Vec<(usize, KeyColumn)> {
     keys.iter()
         .map(|key| {
-            let column = &bound.columns[key.col];
+            let kind = &bound.kinds[key.col];
             (
                 key.col,
                 KeyColumn {
-                    ty: column.kind.ty,
+                    ty: kind.ty,
                     direction: if key.desc {
                         Direction::Descending
                     } else {
@@ -167,7 +169,7 @@ fn sort_keys(keys: &[BoundKey], bound: &Bound) -> Vec<(usize, KeyColumn)> {
                     },
                     nulls: key.nulls,
                     nullable: true,
-                    collation: column.kind.collation,
+                    collation: kind.collation,
                 },
             )
         })
@@ -246,6 +248,7 @@ impl<'t> Cursor<'t> {
             bound,
             args: exec.args,
             lists: exec.lists,
+            patterns: Patterns::default(),
             kinds,
             columns: exec.columns,
             filter: exec.filter,
@@ -391,6 +394,12 @@ impl<'t> Cursor<'t> {
         } else {
             self.started = true;
             self.control.check()?;
+            if let Some(pred) = self.bound.predicate.as_ref().filter(|_| self.filter) {
+                let paths = &self.bound.paths;
+                let path = paths.filter.as_deref().unwrap_or(&paths.scan);
+                self.patterns =
+                    Patterns::new(pred, &self.kinds, &self.args, &mut self.control, path)?;
+            }
         }
         // The stages apart: what the others need must not weigh on the stream, whose reads are the most frequent.
         match self.stage {
@@ -417,6 +426,7 @@ impl<'t> Cursor<'t> {
                 kinds: &self.kinds,
                 args: &self.args,
                 lists: &self.lists,
+                patterns: &self.patterns,
             });
         // Each row is read in the place of the previous one (`Source::next_into`), which a table row takes without
         // building another; the execution examines only the rows it needs (CF3).
@@ -496,6 +506,7 @@ impl<'t> Cursor<'t> {
                 kinds: &self.kinds,
                 args: &self.args,
                 lists: &self.lists,
+                patterns: &self.patterns,
             });
         let passes = |columns: &Columns, row: &RawRow<'_>| {
             predicate.as_ref().is_none_or(|p| p.passes(columns, row))

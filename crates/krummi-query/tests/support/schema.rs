@@ -1,7 +1,7 @@
 //! A small JSON Schema validator for the tests, of the keywords Krummi's schemas use: `$ref` to `#/$defs/...`,
 //! `type`, `properties`, `required`, `additionalProperties` (a boolean or a schema), `items`, `minItems`, `enum`,
-//! `const`, `oneOf`, `anyOf`, `pattern` (only the anchored forms Krummi's schemas have), `minLength`, `maxItems`,
-//! `minimum` and `maximum`. It says whether a document is valid, not why.
+//! `const`, `oneOf`, `anyOf`, `allOf`, `not`, `pattern` (only the anchored forms Krummi's schemas have), `minLength`,
+//! `maxItems`, `minimum` and `maximum`. It says whether a document is valid, not why.
 
 #![allow(dead_code)]
 
@@ -57,6 +57,16 @@ fn check(root: &Value, schema: &Value, v: &Value) -> bool {
     }
     if let Some(any) = s.get("anyOf").and_then(Value::as_array)
         && !any.iter().any(|o| check(root, o, v))
+    {
+        return false;
+    }
+    if let Some(all) = s.get("allOf").and_then(Value::as_array)
+        && !all.iter().all(|o| check(root, o, v))
+    {
+        return false;
+    }
+    if let Some(not) = s.get("not")
+        && check(root, not, v)
     {
         return false;
     }
@@ -130,6 +140,9 @@ fn check(root: &Value, schema: &Value, v: &Value) -> bool {
     true
 }
 
+/// The end of the pattern of a kind's versions from 1.1 on.
+const FROM_1_1: &str = "/1\\.[1-9][0-9]*$";
+
 /// The anchored patterns of Krummi's schemas: a hexadecimal identity, a decimal `u64`, and the kinds and versions.
 fn pattern(p: &str, text: &str) -> bool {
     let digits = |t: &str| {
@@ -143,10 +156,23 @@ fn pattern(p: &str, text: &str) -> bool {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         }
         "^(0|[1-9][0-9]*)$" => digits(text),
-        // An execution of a version from 1.1 on, which may have a plan.
-        "^execution/1\\.[1-9][0-9]*$" => text
+        // A document of its kind from version 1.1 on: an execution, which may have a plan; an explanation, which may
+        // hold a plan and a query of 17.3; a store, which may have a multi-entry index (TJ19).
+        // It assumes every pattern ending in FROM_1_1 is `^` and a plain kind name before it, with no alternation.
+        _ if p.ends_with(FROM_1_1) => {
+            let kind = &p[1..p.len() - FROM_1_1.len()];
+            (text.strip_prefix(kind))
+                .and_then(|t| t.strip_prefix("/1."))
+                .is_some_and(|minor| digits(minor) && minor != "0")
+        }
+        // An execution from 1.2 on, which may hold a statement of 17.3 (TJ19).
+        "^execution/1\\.([2-9]|[1-9][0-9]+)$" => text
             .strip_prefix("execution/1.")
-            .is_some_and(|minor| digits(minor) && minor != "0"),
+            .is_some_and(|minor| digits(minor) && minor != "0" && minor != "1"),
+        // A statement of 1.0, which any execution and explanation holds.
+        "^(query|plan)/1(\\.0)?$" => {
+            matches!(text, "query/1" | "query/1.0" | "plan/1" | "plan/1.0")
+        }
         _ => {
             let kind = p
                 .strip_prefix('^')

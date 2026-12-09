@@ -191,6 +191,7 @@ fn execute(
         versions,
         metrics: measured.metrics,
         sizes: measured.sizes,
+        sides: measured.sides,
         changed_options: report::changed_options(engines),
     };
     write_report(report, &run.render()).map_err(|e| {

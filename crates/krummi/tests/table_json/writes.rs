@@ -315,7 +315,7 @@ fn ac_js9_an_update_with_the_same_normalized_text_is_identical() {
 
 /// The longest value of `n` bytes, `value(n)`, that a row of `table`, an `i64` key and one nullable column, admits:
 /// the largest `n` whose row's stored size is within the maximum (E18), found by a binary search.
-fn longest(
+pub(super) fn longest(
     write: &WriteTransaction<'_>,
     table: &WriteTable<'_>,
     value: impl Fn(usize) -> Value<'static>,
@@ -331,7 +331,7 @@ fn longest(
 }
 
 /// A document of `n` bytes, `n` >= 2: a string of `a`s.
-fn string_document(n: usize) -> String {
+pub(super) fn string_document(n: usize) -> String {
     let mut text = String::with_capacity(n);
     text.push('"');
     text.extend(std::iter::repeat_n('a', n - 2));

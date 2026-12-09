@@ -241,7 +241,7 @@ fn cases(store: &Store) -> Vec<(&'static str, String, Shape)> {
             invalid(
                 C::UnsupportedVersion,
                 "/krummi",
-                t("plan/1 at most"),
+                t("plan/1.1 at most"),
                 t("plan/2"),
             ),
         ),
@@ -1372,10 +1372,10 @@ fn an_operator_without_op_reports_as_a_query_node_does() {
 fn rewriting_an_execution_with_a_malformed_version_fails_as_an_execution() {
     // A krummi text that starts with execution/ is read as an execution, as in 17.1; any other is read as a query.
     for (krummi, expected) in [
-        ("execution/x", "execution/1.1 at most"),
-        ("execution/1.", "execution/1.1 at most"),
-        ("execution/9.0", "execution/1.1 at most"),
-        ("execution", "query/1 at most"),
+        ("execution/x", "execution/1.2 at most"),
+        ("execution/1.", "execution/1.2 at most"),
+        ("execution/9.0", "execution/1.2 at most"),
+        ("execution", "query/1.1 at most"),
     ] {
         let doc = format!(r#"{{"krummi":"{krummi}","statement":{{}},"args":[]}}"#);
         let error = krummi_query::rewrite(&doc).err().unwrap();
@@ -1385,4 +1385,43 @@ fn rewriting_an_execution_with_a_malformed_version_fails_as_an_execution() {
             "{krummi}"
         );
     }
+}
+
+/// A `plan/1` cannot read a multi-entry index (TJ14): its `index_scan` fails with `unsupported_version` at `/krummi`,
+/// which only the catalog tells, once its `refs` have the index's ordinary columns, its JSON column and the primary key.
+#[test]
+fn a_plan_1_does_not_read_a_multi_entry_index() {
+    use krummi::table::json::{JsonRead, JsonStep};
+    use krummi::{ElementKey, IndexElements};
+    let store = plans_fixture();
+    let mut write = store.write().unwrap();
+    let table = write.open_table("c").unwrap();
+    let elements = IndexElements::new(
+        "doc",
+        vec![JsonStep::Name("tags".into())],
+        vec![ElementKey::new(Vec::new(), JsonRead::I64)],
+    );
+    let multi = IndexDefinition::new("mx", vec![IndexKey::new("country")]).with_elements(elements);
+    write
+        .create_index(&table, &multi, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    let doc = plan_doc(
+        &store,
+        &["country", "doc", "id"],
+        &["mx"],
+        "[]",
+        r#"{"op":"index_scan","index":"mx","ranges":[{}],"dir":"forward","cols":["id"]}"#,
+    );
+    let (class, code, path, expected, found) = fails(&store, &doc);
+    assert_eq!(
+        (class, code, path.as_deref(), expected, found),
+        (
+            ErrorKind::InvalidDocument,
+            Some(C::UnsupportedVersion),
+            Some("/krummi"),
+            t("plan/1.1"),
+            t("plan/1"),
+        )
+    );
 }

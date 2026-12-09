@@ -202,7 +202,9 @@ cargo run --release -p krummi-bench -- --ravendb work/ravendb-7.2.7 [--carpeta <
 ```
 
 `--carpeta` is where it creates the stores (the system's temporary folder by default) and `--informe` the report's
-file (`banco-<fecha>-<hora>.md` in the current folder by default). `--reducido` divides the quantities by about 100,
+file (`banco-<fecha>-<hora>.md` in the current folder by default). In a complete run the JSON path loads W36 and W37
+write two tables of 1,000,000 documents of about 4 KiB each, about 8 GB of documents, before they measure: leave that
+much free space in `--carpeta`. `--reducido` divides the quantities by about 100,
 measures once and evaluates no threshold: it checks that the benchmark works, and CI runs it on both systems. A
 complete run is meant for the maintainer's machine before a release, with the machine otherwise idle.
 `--solo-krummi-voron` measures only Krummi and Voron, which is enough for the thresholds and takes about half an hour

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use krummi_pager::{Detail, DocumentCode, ErrorKind, QueryError};
 
 use crate::table::TableSchema;
+use crate::table::json::Json;
 use crate::table::projection::{ReadAs, RowColumns, other_type, out_of_range};
 use crate::table::value::{
     DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIME_MAX, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
@@ -16,9 +17,12 @@ use crate::table::value::{
 use crate::{Error, Result};
 
 use super::access::{QueryTx, TableAccess};
-use super::bind::{Bound, BoundOutput, Pred, ResultColumn, bind, check_bind};
+use super::bind::{
+    Bound, BoundOutput, Pred, ResultColumn, ValueCheck, bind, check_bind, check_values,
+    value_checks,
+};
 use super::cursor::{Cursor, Execution, RowsFrom};
-use super::exec::{Arg, Columns, Control, RawRow, cancelled, normalize_list};
+use super::exec::{Arg, Columns, Control, RawRow, cancelled, extended, normalize_list};
 use super::explain::{
     Admitted, Call, Chosen, Explain, ExplainCheck, Explanation, explain_plan, explain_query,
 };
@@ -155,6 +159,9 @@ enum Kind {
         /// must still have to bind it again (CS5), whatever the catalogs it was bound to since added.
         pinned: (u64, Vec<(String, u64)>),
         compiled: Mutex<Arc<Compiled>>,
+        /// The values its executions admit before their budgets, in the order of its document (TJ18): its own, as the
+        /// compiled query is shared by the queries of its shape, whatever the order of their members.
+        checks: Vec<ValueCheck>,
     },
     Plan(PlanStatement),
 }
@@ -212,7 +219,7 @@ fn check_refs(query: &Query, prefix: &str) -> Result<()> {
             Expr::And { args, .. } | Expr::Or { args, .. } => {
                 args.iter().try_for_each(|a| walk(a, n, bad))
             }
-            Expr::Not { arg, .. } => walk(arg, n, bad),
+            Expr::Not { arg, .. } | Expr::Quantified { condition: arg, .. } => walk(arg, n, bad),
             _ => Ok(()),
         }
     }
@@ -258,6 +265,7 @@ impl Statement {
             prefix: prefix.into(),
             kind: Kind::Query {
                 pinned: (compiled.bound.table_id, compiled.bound.used.clone()),
+                checks: value_checks(&query, prefix),
                 query: Arc::new(query),
                 compiled: Mutex::new(compiled),
             },
@@ -297,7 +305,8 @@ impl Statement {
         }
     }
 
-    /// The plan it was prepared from, as given; `None` for a query.
+    /// The plan it was prepared from, as given but for [`Plan::multi_entry`], which preparing it learns; `None` for a
+    /// query.
     pub fn plan(&self) -> Option<&Plan> {
         match &self.kind {
             Kind::Query { .. } => None,
@@ -536,10 +545,11 @@ impl Statement {
                 query,
                 pinned,
                 compiled,
+                checks,
             } => {
                 let (table, compiled) = self.compiled_for(tx, query, pinned, compiled)?;
                 let admitted = match values {
-                    Some(values) => Some(admit(&compiled.bound, values, budgets)?),
+                    Some(values) => Some(admit(&compiled.bound, checks, values, budgets)?),
                     None => None,
                 };
                 if cancelled_now() {
@@ -551,7 +561,7 @@ impl Statement {
             Kind::Plan(statement) => {
                 let (table, compiled) = statement.compiled_for(tx)?;
                 if let Some(values) = values {
-                    statement.check_nulls(values)?;
+                    statement.check_values(values)?;
                     compiled.admit(values, Some(budgets.max_lookup_points))?;
                 }
                 if cancelled_now() {
@@ -608,12 +618,13 @@ impl Statement {
     ) -> Result<Cursor<'t>> {
         self.check_args(tx, args)?;
         let budgets = tx.queries().budgets(&options.limits)?;
-        let (query, pinned, slot) = match &self.kind {
+        let (query, pinned, slot, checks) = match &self.kind {
             Kind::Query {
                 query,
                 pinned,
                 compiled,
-            } => (query, pinned, compiled),
+                checks,
+            } => (query, pinned, compiled, checks),
             Kind::Plan(statement) => {
                 let values = &args.values;
                 let Some(recording) = recording else {
@@ -639,7 +650,7 @@ impl Statement {
         let deadline = budgets.deadline();
         let (table, compiled) = self.compiled_for(tx, query, pinned, slot)?;
         let bound = &compiled.bound;
-        let (kept, in_values) = admit(bound, &args.values, budgets)?;
+        let (kept, in_values) = admit(bound, checks, &args.values, budgets)?;
         if options.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(cancelled());
         }
@@ -757,24 +768,17 @@ fn normalized_bound(query: &Query, pinned: &(u64, Vec<(String, u64)>)) -> Query 
     normalized
 }
 
-/// Admits the values of an execution of `bound` (CU14): fails a null `count` or `offset` (invalid value) and an `in`
-/// list longer than the budget (limit exceeded), and gives the scalars and each list normalized for its column (CU7)
-/// in its slot.
-fn admit(bound: &Bound, args: &[Option<Arg>], budgets: ExecutionBudgets) -> Result<Admitted> {
+/// Admits the values of an execution of `bound` (CU14): fails a null `count` or `offset` and an invalid `like` pattern
+/// (invalid value, in the order of the document, TJ18), then an `in` list longer than the budget (limit exceeded), and
+/// gives the scalars and each list normalized for its column (CU7) in its slot.
+fn admit(
+    bound: &Bound,
+    checks: &[ValueCheck],
+    args: &[Option<Arg>],
+    budgets: ExecutionBudgets,
+) -> Result<Admitted> {
     let values = |p: usize| args[p].as_ref().expect("set");
-    if let BoundOutput::Rows { count, offset, .. } = &bound.output {
-        for p in [count, offset].into_iter().flatten() {
-            if matches!(values(*p), Arg::Scalar(Value::Null)) {
-                return Err(QueryError::new(
-                    ErrorKind::InvalidValue,
-                    "count and offset cannot be null",
-                )
-                .at(bound.paths.limit.clone().unwrap_or_default())
-                .found(Detail::Null)
-                .into());
-            }
-        }
-    }
+    check_values(checks, args)?;
     let mut lists = Vec::new();
     if let Some(pred) = &bound.predicate {
         in_lists(pred, &mut lists);
@@ -798,7 +802,9 @@ fn admit(bound: &Bound, args: &[Option<Arg>], budgets: ExecutionBudgets) -> Resu
     };
     for (col, param, slot, _) in &lists {
         if let Arg::List(Some(list)) = values(*param) {
-            in_values[*slot] = Some(normalize_list(&bound.columns[*col].kind, list.clone()));
+            // `col` is a position of the bound query, which can be an extraction or an element operand past the
+            // table's columns: its kind is in `bound.kinds`, never in `bound.columns`.
+            in_values[*slot] = Some(normalize_list(&bound.kinds[*col], list.clone()));
         }
     }
     // The execution reads its lists in `in_values`.
@@ -944,6 +950,8 @@ impl Stages<'_> {
                 true,
             ),
         };
+        // The rows also hold the query's extractions, past the table's columns.
+        let columns = extended(columns, bound.columns.len(), &bound.extractions);
         let sorts =
             !ordered && matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
         let exec = Execution {
@@ -1076,17 +1084,18 @@ fn clear_orders(query: &mut Query) {
     fn expr(e: &mut Expr) {
         match e {
             Expr::Cmp { col, value, at, .. }
+            | Expr::Text { col, value, at, .. }
             | Expr::In {
                 col,
                 values: value,
                 at,
             } => {
-                col.at.order = 0;
+                col.col.at.order = 0;
                 value.at.order = 0;
                 at.order = 0;
             }
-            Expr::IsNull { col, at } => {
-                col.at.order = 0;
+            Expr::IsNull { col, at } | Expr::Exists { col, at } => {
+                col.col.at.order = 0;
                 at.order = 0;
             }
             Expr::And { args, at } | Expr::Or { args, at } => {
@@ -1096,6 +1105,16 @@ fn clear_orders(query: &mut Query) {
             Expr::Not { arg, at } => {
                 at.order = 0;
                 expr(arg);
+            }
+            Expr::Quantified {
+                array,
+                condition,
+                at,
+                ..
+            } => {
+                array.col.at.order = 0;
+                at.order = 0;
+                expr(condition);
             }
         }
     }
@@ -1116,7 +1135,7 @@ fn clear_orders(query: &mut Query) {
             project,
         } => {
             for k in sort.iter_mut().flatten() {
-                k.col.at.order = 0;
+                k.col.col.at.order = 0;
             }
             if let Some(limit) = limit {
                 for r in [&mut limit.count, &mut limit.offset].into_iter().flatten() {
@@ -1124,7 +1143,10 @@ fn clear_orders(query: &mut Query) {
                 }
             }
             for c in project.iter_mut().flatten() {
-                c.at.order = 0;
+                c.col.col.at.order = 0;
+                if let Some((_, at)) = &mut c.alias {
+                    at.order = 0;
+                }
             }
         }
         Output::Aggregate(aggregates) => {
@@ -1132,7 +1154,7 @@ fn clear_orders(query: &mut Query) {
                 a.at.order = 0;
                 a.name_at.order = 0;
                 if let Some(c) = &mut a.col {
-                    c.at.order = 0;
+                    c.col.at.order = 0;
                 }
             }
         }
@@ -1196,9 +1218,9 @@ fn in_lists(pred: &Pred, out: &mut Vec<(usize, usize, usize, Box<str>)>) {
             list,
             path,
         } => out.push((*col, *param, *list, path.clone())),
-        Pred::Not(arg) => in_lists(arg, out),
+        Pred::Not(arg) | Pred::Quantified { condition: arg, .. } => in_lists(arg, out),
         Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| in_lists(a, out)),
-        Pred::Cmp { .. } | Pred::IsNull { .. } => {}
+        Pred::Cmp { .. } | Pred::Text { .. } | Pred::IsNull { .. } | Pred::Exists { .. } => {}
     }
 }
 
@@ -1251,9 +1273,10 @@ impl Args {
             Some(values) => Some(
                 values
                     .into_iter()
-                    .map(|v| match v {
+                    // JSON's `null` is the parameter's null (TJ10), which an element never is.
+                    .map(|v| match check_value(ty, v)? {
                         Value::Null => Err("null".to_owned()),
-                        v => check_value(ty, v),
+                        v => Ok(v),
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|found| invalid_arg(at, ty, found))?,
@@ -1335,6 +1358,21 @@ pub fn check_value(
         | (ScalarType::Bytes, v @ Value::Bytes(_))
         | (ScalarType::Uuid, v @ Value::Uuid(_))
         | (ScalarType::Ulid, v @ Value::Ulid(_)) => v.into_owned(),
+        // A JSON value in its normalized text (JS4), which compares by its meaning (TJ9, TJ10). JSON's `null` is the
+        // parameter's null: no parameter holds JSON's `null` (TJ10).
+        (ScalarType::Json, Value::Json(json)) => {
+            let text = match json.text() {
+                Some(text) => text.to_owned(),
+                None => crate::table::json::normalize(json.as_bytes()).map_err(|fault| {
+                    format!("a JSON text that is not valid at byte {}", fault.position)
+                })?,
+            };
+            if text == "null" {
+                Value::Null
+            } else {
+                Value::Json(Json::normalized(text.into()))
+            }
+        }
         (ScalarType::F32, Value::F32(v)) => Value::F32(if v.is_nan() { f32::NAN } else { v + 0.0 }),
         (ScalarType::F64, Value::F64(v)) => Value::F64(if v.is_nan() { f64::NAN } else { v + 0.0 }),
         (ScalarType::Date, Value::Date(d)) if (DATE_MIN..=DATE_MAX).contains(&d) => Value::Date(d),

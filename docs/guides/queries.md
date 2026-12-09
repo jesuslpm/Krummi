@@ -93,8 +93,272 @@ Comparisons use the order of the column's type (N5): `-0` equals `+0`, every NaN
 of a `ci` or `ci_ai` column compares by its folded form, and a `uuid` column by its order. A null on either side makes a
 comparison unknown, and a filter keeps only the rows its predicate makes true (three-valued logic, as in SQL).
 
+### Text conditions: `prefix` and `like`
+
+Two more expressions compare a text with a parameter (from `query/1.1` and `plan/1.1`):
+
+- `{"op": "prefix", "col": ..., "value": {"param": i}}` is true when the column's value **starts with** the parameter:
+  on a `string` column with a `string` parameter, or on a `bytes` column, byte by byte, with a `bytes` parameter. The
+  empty prefix is true on every value that is not null, and a prefix longer than every value matches none, without an
+  error.
+- `{"op": "like", "col": ..., "value": {"param": i}}` is true when the column's value, a `string`, **matches the
+  pattern** of a `string` parameter from start to end: `%` matches any sequence of zero or more characters, `_`
+  exactly one, and any other character itself. `\` is the escape: `\%`, `\_` and `\\` are a literal `%`, `_` and `\`;
+  a `\` before any other character or at the end of the pattern makes it invalid, so that every pattern has one
+  meaning.
+
+Both compare with the **column's collation**, as `eq` does: the folded form of the value starts with, or matches, the
+folded form of the parameter. With the prefix `Jose`, a `binary` column matches `Jose` and `Josefa`; a `ci` column
+also `JOSE` and `josefa`; a `ci_ai` column also `José` and `JOSÉ`. A character is one Unicode scalar of the folded
+form: `like` folds the value whole and the pattern literal run by literal run (the text between two wildcards), so in a
+`ci` column `stra_e` does not match `Straße` (folded `strasse`) and `stra__e` does. A null on either side makes them
+unknown, and `not` of one stays as it is when Krummi normalizes the predicate. Comparing a value with a pattern costs
+at most in proportion to the product of their lengths, whatever the pattern. The fluent API has `col(..).prefix(..)`
+and `col(..).like(..)`:
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Collation, Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::fluent::{col, table};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("name", ColumnType::String).with_collation(Collation::Ci),
+        ],
+        &["id"],
+    );
+    let people = write.open_table_with("people", TableMode::CreateNew(&schema))?;
+    for (id, name) in [(1, "Josefa"), (2, "JOSE"), (3, "Straße"), (4, "Ana")] {
+        write.insert_row(&people, &[("id", Value::I64(id)), ("name", Value::String(name.into()))])?;
+    }
+    write.commit()?;
+    let ids = |query: krummi_query::fluent::QueryBuilder| -> Result<Vec<Value<'static>>, krummi::Error> {
+        let read = store.read()?;
+        let mut cursor = query.project(["id"]).run(&read, &Default::default())?;
+        let mut ids = Vec::new();
+        while let Some(row) = cursor.next()? {
+            ids.push(row.value(0).unwrap().into_owned());
+        }
+        Ok(ids)
+    };
+    assert_eq!(ids(table("people").filter(col("name").prefix("jose")))?, [Value::I64(1), Value::I64(2)]);
+    assert_eq!(ids(table("people").filter(col("name").like("stra__e")))?, [Value::I64(3)]);
+    assert_eq!(
+        table("people").filter(col("name").like("a%")).document(),
+        r#"{"krummi":"query/1.1","table":"people","params":[{"type":"string"}],"root":{"op":"filter","predicate":{"op":"like","col":"name","value":{"param":0}},"input":{"op":"scan"}}}"#
+    );
+    Ok(())
+}
+```
+
+`prefix` on another type, `like` on anything but `string`, or a parameter of another type fails with `type_mismatch`.
+An invalid pattern is a value, not part of the document: it fails when the execution is admitted, with invalid value,
+the path of its `like` expression, the pattern in `found` and `\ followed by %, _ or \` in `expected`, even over an
+empty table and without a cursor; also when explaining with values. It is checked with the null `count`, `offset` and
+`k`, in the order the document has them, and before the budgets.
+
+With the values, the planner may read a `prefix` as an interval of the primary key or of an index whose next key column
+is that column, and a `like` as the interval of its pattern's literal part, up to its first unescaped wildcard, with
+the `like` checked again over its rows; it chooses by cost, as for any other path. An explanation estimates a `prefix`
+with the values as the interval of the values that start with it, and a `like` without unescaped wildcards as an
+equality, or whose only one is a final `%` as a prefix, all with `estimated`; any other `like`, and every one without
+values, counts the rows of its input with `upper_bound`.
+
+### JSON extractions: `path`, `read` and `exists`
+
+From `query/1.1` and `plan/1.1`, an operand on a `json` column can take a **path** into the document and a typed
+**read** of the value there (TJ5–TJ8):
+
+- `"path": [...]` is a list of 1 to 128 steps, each a property name (a string, compared after decoding its escapes) or
+  an array position from 0 to 4294967295 (an integer without sign, fraction or exponent: `-0`, `1.0` and `1e0` are not
+  positions). A step on something that is not an object or an array, a missing property or a position past the end
+  finds nothing, and so do the steps after it. `"path": []` is an invalid document: leave `path` out for the whole
+  value.
+- `"read": {"type": ...}` reads the value as `string` (with `"collation"` `binary`, `ci` or `ci_ai`, `binary` when left
+  out and always written), `bool`, `i64`, `u64`, `f64`, `decimal` (with `precision` and `scale`), `date` or
+  `timestamp`, with the rules of the typed reads of JSON values (see the JSON guide). Without `read` the extraction is
+  JSON. `read` also works without `path`, on the whole value.
+
+The extraction is **null** when the column is null, the path finds nothing, the value there is JSON's `null`, or, with
+`read`, the value is of another class or does not fit the type; it is never an error. With `read`, an extraction takes
+everything a column of its type takes: comparisons, `in`, `is_null`, `prefix` and `like` on a `string`, sort keys,
+`count`, `min`, `max`, and `sum` and `avg` on numbers. Without `read` it takes what a `json` column takes: `eq` and `in`
+with `json` parameters, `is_null`, the projection and `count`. `{"op": "exists", "col": ..., "path": [...]}` is true when
+the path is there, even when its value is JSON's `null`, and false otherwise, also on a null column: it is never
+unknown, so with `is_null` on the same path an application tells JSON's `null` from a missing property.
+
+A `json` parameter (`{"type": "json"}`, also as the element of a list for `in`) holds any JSON value, embedded in
+`args` as it is and written in its normalized text, without spaces; a `null` is the parameter's null, not JSON's
+`null`. `eq` and `in` on JSON compare **by meaning**: objects with the same properties in any order, arrays with equal
+elements in the same order, numbers by their exact value (`1`, `1.0`, `1e0` and `10e-1` are equal) and strings after
+decoding their escapes. So `eq` and `in` with a `json` parameter also work on a `json` column without a path.
+
+An item of `columns` can be `{"col", "path", "read", "as"}`, with `path` or `read` and the name `as` of its result
+column, of the type of its read or `json`, always nullable; a sort key can be `{"col", "path", "read", "desc", "nulls"}`
+with a `read`, and an aggregate `{"fn", "col", "path", "read", "as"}`. Two sort keys on the same operand, or a repeated
+`as`, are `duplicate_name`. The planner applies conditions on extractions as residual filters, with an `upper_bound`
+estimate. The fluent API has `col(..).path(..)`, `.read(..)`, `.exists()` and `.named(..)`, and a JSON value of the
+tables is a `json` constant:
+
+```rust
+use krummi::table::json::{Json, JsonRead};
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Collation, Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::fluent::{Constant, asc, col, table};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![Column::new("id", ColumnType::I64).not_null(), Column::new("doc", ColumnType::Json)],
+        &["id"],
+    );
+    let t = write.open_table_with("orders", TableMode::CreateNew(&schema))?;
+    for (id, doc) in [(1, r#"{"city":"Oslo","total":30}"#), (2, r#"{"city":"oslo","total":12.0,"note":null}"#),
+        (3, r#"{"city":"Lima"}"#)] {
+        write.insert_row(&t, &[("id", Value::I64(id)), ("doc", Value::Json(Json::new(doc)))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let rows = |query: krummi_query::fluent::QueryBuilder| -> Result<Vec<String>, krummi::Error> {
+        let mut cursor = query.run(&read, &Default::default())?;
+        let mut out = Vec::new();
+        while let Some(row) = cursor.next()? {
+            let values: Vec<String> = row.values().iter().map(krummi_query::value_text).collect();
+            out.push(values.join(","));
+        }
+        Ok(out)
+    };
+    let city = col("doc").path(["city"]).read(JsonRead::String(Collation::Ci));
+    let query = table("orders")
+        .filter(city.clone().eq("OSLO"))
+        .sort([asc(col("doc").path(["total"]).read(JsonRead::F64))])
+        .project([col("doc").path(["total"]).read(JsonRead::I64).named("total")]);
+    assert_eq!(rows(query.clone())?, [r#""12""#, r#""30""#]);
+    assert_eq!(
+        query.document(),
+        r#"{"krummi":"query/1.1","table":"orders","params":[{"type":"string"}],"root":{"op":"project","columns":[{"col":"doc","path":["total"],"read":{"type":"i64"},"as":"total"}],"input":{"op":"sort","keys":[{"col":"doc","path":["total"],"read":{"type":"f64"},"desc":false,"nulls":"first"}],"input":{"op":"filter","predicate":{"op":"eq","col":"doc","path":["city"],"read":{"type":"string","collation":"ci"},"value":{"param":0}},"input":{"op":"scan"}}}}}"#
+    );
+    // `exists` tells JSON's null from a missing property; a JSON constant compares by meaning.
+    assert_eq!(rows(table("orders").filter(col("doc").path(["note"]).exists()).project(["id"]))?, [r#""2""#]);
+    let same = Constant::try_from(Value::Json(Json::new(r#"{"total":30.0,"city":"Oslo"}"#)))?;
+    assert_eq!(rows(table("orders").filter(col("doc").eq(same)).project(["id"]))?, [r#""1""#]);
+    Ok(())
+}
+```
+
+A step that is not a name or a position, an empty path or one of more than 128 steps fails with `invalid_path`; a
+`path` that is not a list with `wrong_kind`; an item of `columns` without `path` and `read`, or without `as`, or an
+`exists` without `path`, with `missing_member`; a `read` of another type with `invalid_type`, and an unknown collation
+with `invalid_option`. `path` or `read` on a column that is not JSON, `exists` with `read`, an operation the
+extraction's type does not take, or a parameter that does not match it fails with `type_mismatch`.
+
+### Quantifiers: `any` and `all`
+
+From `query/1.1` and `plan/1.1`, `{"op": "any", "col": ..., "path": [...], "where": ...}` and the same with `"all"` test
+a condition on each element of an array in a JSON column (TJ11), with `path` optional up to the array. Inside `where`,
+an operand on the element is written with **`elem`**, a list of 0 to 128 steps from the element, instead of `col` and
+`path`: `"elem": []` is the element itself (each tag of an array of texts), and `read` works on it as on an extraction.
+`where` can also use the row's columns with `col` and `path`. A quantifier inside `where` takes its array with `elem`
+instead of `col` and `path`, and the `elem` operands of its own `where` are relative to its own element. `exists` takes
+`elem` with at least one step.
+
+The results follow three-valued logic. `any` is true when some element makes `where` true and false when none does;
+an element whose `where` is unknown does not count. `all` is false when some element makes `where` false; otherwise
+unknown when some element makes it unknown; otherwise true. On an empty array `any` is false and `all` true. One
+element has to meet the whole condition: `any` of `p = 'A' and c > 5` does not match a row whose `A` line has 2 and
+another line 9. When there is **no array** (a null column, a path that finds nothing, or a value that is not an array),
+both are unknown, like any null extraction; `exists` on the path asks for those rows. `not` of a quantifier is its
+negation in three-valued logic, never rewritten as the other quantifier. The planner applies a quantifier as a residual
+filter, with an `upper_bound` estimate, and reads the elements in place, without copying them. An `any` over the array
+of a [multi-entry index](indexes.md#multi-entry-indexes) can also read that index (see [the planner](#the-planner)).
+
+In the normalized form the quantifiers go after the leaves of an `and` or an `or`: the `any` first and then the `all`,
+each with its `not` right behind, ordered by their array operand and then by their normalized `where`; `elem` operands
+go before `col` ones. A quantifier writes its members as `op`, `col` or `elem`, `path`, then `where`, and a leaf on the
+element writes `elem` where a column's leaf writes `col`. The explanation shows `any(doc["lines"]: elem["c"]::i64 > $0)`.
+The fluent API has `any(array, condition)`, `all(array, condition)` and `elem(steps)`, an operand that takes `.read(..)`
+and the conditions of a column:
+
+```rust
+use krummi::table::json::{Json, JsonRead};
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Collation, Column, Schema, Store, StoreOptions, TableMode};
+use krummi_query::fluent::{all, any, col, elem, table};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![Column::new("id", ColumnType::I64).not_null(), Column::new("doc", ColumnType::Json)],
+        &["id"],
+    );
+    let t = write.open_table_with("orders", TableMode::CreateNew(&schema))?;
+    for (id, doc) in [
+        (1, r#"{"lines":[{"p":"A","c":2},{"p":"B","c":9}],"tags":["x"]}"#),
+        (2, r#"{"lines":[{"p":"A","c":9}],"tags":[]}"#),
+        (3, r#"{"lines":[]}"#),
+    ] {
+        write.insert_row(&t, &[("id", Value::I64(id)), ("doc", Value::Json(Json::new(doc)))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let ids = |query: krummi_query::fluent::QueryBuilder| -> Result<Vec<String>, krummi::Error> {
+        let mut cursor = query.run(&read, &Default::default())?;
+        let mut out = Vec::new();
+        while let Some(row) = cursor.next()? {
+            out.push(krummi_query::value_text(&row.values()[0]));
+        }
+        Ok(out)
+    };
+    // One line has to be an `A` with more than 5.
+    let big_a = any(
+        col("doc").path(["lines"]),
+        elem(["p"]).read(JsonRead::String(Collation::Binary)).eq("A").and(elem(["c"]).read(JsonRead::I64).gt(5i64)),
+    );
+    let query = table("orders").filter(big_a).project(["id"]);
+    assert_eq!(ids(query.clone())?, [r#""2""#]);
+    assert_eq!(
+        query.document(),
+        r#"{"krummi":"query/1.1","table":"orders","params":[{"type":"string"},{"type":"i64"}],"root":{"op":"project","columns":["id"],"input":{"op":"filter","predicate":{"op":"any","col":"doc","path":["lines"],"where":{"op":"and","args":[{"op":"eq","elem":["p"],"read":{"type":"string","collation":"binary"},"value":{"param":0}},{"op":"gt","elem":["c"],"read":{"type":"i64"},"value":{"param":1}}]}},"input":{"op":"scan"}}}}"#
+    );
+    // `all` is true on an empty array and unknown without one: row 3 has no `tags`.
+    let all_x = all(col("doc").path(["tags"]), elem::<&str>([]).read(JsonRead::String(Collation::Binary)).eq("x"));
+    assert_eq!(ids(table("orders").filter(all_x).project(["id"]))?, [r#""1""#, r#""2""#]);
+    Ok(())
+}
+```
+
+An `elem` outside a quantifier's `where`, an `elem` next to `col` or `path`, or a quantifier inside `where` with `col`
+fails with `misplaced_elem` at the operand, with the member that goes there in `expected` and the one that does not in
+`found`. An `elem` of more than 128 steps, or an empty one in an `exists`, fails with `invalid_path`; an `elem` that is
+not a list with `wrong_kind`; a quantifier without `col` or `where` with `missing_member`; and a quantifier on a column
+that is not JSON with `type_mismatch`. The `nodes` and `depth` budgets count each quantifier and its `where`.
+
+### Versions
+
+Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix`, `like`, an
+extraction or a quantifier is `query/1.1` (a plan with them, a `prefix` or `like_prefix` interval, a `key_union` of
+one input or an `index_scan` of a multi-entry index `plan/1.1`, an explanation `explain/1.1`, and an execution of
+either `execution/1.2`), and a query
+without them stays `query/1`, byte for byte. A document that says an earlier version and uses them fails as a reader
+of that version would: a `query/1` or `plan/1` with `prefix`, `like`, `exists`, `any` or `all` fails with `unknown_op`, with
+`path`, `read` or `elem` (or, in a `plan/1` interval, `prefix` or `like_prefix`) with `unknown_member`, with an object in
+`columns` with `wrong_kind`, with a `json` parameter with `invalid_type` and with a `key_union` of one input with
+`invalid_arity`; a `plan/1` that reads a multi-entry index, which only the catalog tells, fails when it is prepared or
+validated with `unsupported_version` at `/krummi` (`expected` `plan/1.1`); and an `execution/1` or `execution/1.1`
+whose statement is `query/1.1` or `plan/1.1` fails with `unsupported_version` at `/statement/krummi`. `rewrite` has no
+catalog to tell a multi-entry index from another: a plan with an `index_scan`, alone, as an execution's statement or
+in an explanation, keeps its declared version unless its constructs need a later one, so a `plan/1.1` that reads a
+multi-entry index stays `plan/1.1` and a `plan/1` stays `plan/1`.
+
 A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
-`string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`) or a list of one for `in`. It matches a
+`string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`), `json` from `query/1.1`, or a list of one
+for `in`. It matches a
 column of its own type and, between numbers, any column of its family, comparing exact values: an integer parameter
 with any integer column, a float with any float column, a decimal with any decimal. `300` against a `u8` column is
 greater than every row's value.
@@ -135,20 +399,45 @@ and exactly those indexes. Identities are 16 lowercase hexadecimal digits, as in
 | Operator | Members | Gives |
 |---|---|---|
 | `table_scan` | `table`, `ranges`, `dir`, `cols` | Its `cols`, reading the table by its primary key. |
-| `index_scan` | `index`, `ranges`, `dir`, `cols` | Its `cols`, from the index key, its included columns and the primary key. |
+| `index_scan` | `index`, `ranges`, `dir`, `cols` | Its `cols`, from the index key, its included columns and the primary key; of a multi-entry index, a row for each of its entries. |
 | `key_lookup` | `table`, `cols`, `input` | Its `cols`, the row of each primary key its input gives. |
 | `filter`, `sort`, `limit` | as in a query, and `input` | The columns of their input. |
 | `project` | `columns`, `input` | Its `columns`. |
 | `aggregate` | `aggregates`, `input` | One column per aggregate, named by its `as`, even when a column of the table has that name. |
 | `top_k` | `keys`, `k`, `offset` (optional), `input` | Its keys, then the primary key columns that are not keys. |
-| `key_union`, `key_intersect` | `inputs` (two or more) | The primary key. |
+| `key_union` | `inputs` (one or more; two or more in `plan/1`) | The primary key. |
+| `key_intersect` | `inputs` (two or more) | The primary key. |
 
-`ranges` is a non-empty list of intervals `{"eq", "lower", "upper"}`, the three optional and none empty: `eq` fixes the
-first columns of the key (the index key followed by the primary key, or the primary key), each with a parameter, a list
-parameter or `{"is_null": true}`; `lower` and `upper` bound the next column with `{"value", "inclusive"}`. `dir` is
+`ranges` is a non-empty list of intervals `{"eq", "lower", "upper", "prefix", "like_prefix"}`, all optional and none
+empty: `eq` fixes the first columns of the key (the index key followed by the primary key, or the primary key), each
+with a parameter, a list parameter or `{"is_null": true}`; `lower` and `upper` bound the next column with
+`{"value", "inclusive"}`. In `plan/1.1`, instead of `lower` and `upper`, `prefix` (`{"param": i}` of a `string` or
+`bytes` parameter) or `like_prefix` (`{"param": i}` of a `string` pattern), never both, keep the values of the next
+column that start with the parameter, or with the pattern's literal part up to its first unescaped wildcard (empty when
+it starts with one), folded with that column's collation: `{"prefix":{"param":0}}`, or after fixing a column
+`{"eq":[{"param":1}],"like_prefix":{"param":2}}`. They leave out the nulls; a null parameter, or a prefix longer than
+any key, matches no entry, without an error. The column must be a `string`, or a `bytes` with `prefix` and a `bytes`
+parameter; another column or parameter fails with `type_mismatch` at the member. An interval with `prefix` or
+`like_prefix` and also `lower`, `upper` or the other, or whose `eq` fixes the whole key, fails with `invalid_range`. A
+`like_prefix` pattern is checked when the execution is admitted, as a `like` one, at the path of its interval. `dir` is
 `"forward"` or `"backward"`. `cols` may be empty in a scan, not in a lookup. Each operator resolves the names it uses
 among the columns its input gives; the input of `key_lookup` and `top_k`, and each input of `key_union` and
 `key_intersect`, must give the whole primary key, read from the table.
+
+In `plan/1.1` an `index_scan` can read a [multi-entry index](indexes.md#multi-entry-indexes). Its key is its ordinary
+columns, then the properties of its elements, each of the type of its `read`, then the primary key: `eq` and the
+bounds take parameters of those types, and a `ci` property compares by its folded form. Its `cols` can only name its
+ordinary columns, its included columns and those of the primary key (another is `unavailable_column`), never a
+property, and it gives a row for each entry in its intervals, so a row of the table comes once for each of its
+entries; a `key_union` of that one scan gives each row once. Its `refs` have its ordinary columns, its JSON column and
+its included columns. The plan still needs a `filter` with the condition to be exact: Krummi does not check it. The
+explanation estimates its intervals from the [statistics of its entries](statistics.md#what-krummi-keeps), in entries,
+which may be more than the table's rows: with values, `estimated`, but `upper_bound` when a bound, `prefix` or
+`like_prefix` is on a key column after the first, which leaves every entry of the equalities before it; without them,
+an equality by the average entries of
+a value, `average`, `is_null` alone by the entries of nulls, `estimated`, and bounds or an `in` list every entry,
+`upper_bound`; the whole index, every entry, `estimated`. A `key_union` of one input gives at most the table's rows,
+with its input's confidence.
 
 Validating a plan checks its `refs` against the catalog, as a `bind`: a table, column or index that no longer has its
 identity, or a schema change, fails with different schema at the pinned value, with `expected` the pinned identity and
@@ -201,13 +490,68 @@ A plan gives the rows its operators say, in the order they say: a scan gives eac
 intervals once, in the order of the entries in its `dir`, even when the intervals overlap or come unordered; a null in
 `eq` or in a bound matches no entry, and a null or empty list leaves its interval without points. `top_k` gives the
 `k` rows after `offset` in the order of its keys, ties broken by the primary key ascending; `key_union` and
-`key_intersect` give each primary key once, in ascending order. Sorts, `top_k`, `key_union` and `key_intersect` spill
+`key_intersect` give each primary key once, in ascending order, so a `key_union` of one input removes the keys its
+input repeats. Sorts, `top_k`, `key_union` and `key_intersect` spill
 past their memory as a query's sort does. An `aggregate` of `count` alone over a `table_scan` of the whole table counts
 its rows without reading them. A `key_lookup` that does not find the row of a key its input gave fails with damaged:
 in a snapshot, an index entry always has its row. A plan that has the shape of a query runs as that query would on the
 same path, with its speed: also a `key_lookup` over the `key_union` of two or more scans, or the `key_intersect` of two,
 each with one interval, under a query's filter, sort, limit, aggregates and projection, which reads its keys through the
 same key set a query's union or intersection spills to.
+
+A `prefix` interval reads an index only where its values start with the parameter, folded with the column's
+collation:
+
+```rust
+use krummi::table::value::{ColumnType, Value};
+use krummi::{Collation, Column, IndexDefinition, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("name", ColumnType::String).with_collation(Collation::Ci),
+        ],
+        &["id"],
+    );
+    let t = write.open_table_with("t", TableMode::CreateNew(&schema))?;
+    let ix = IndexDefinition::new("ix_name", vec![IndexKey::new("name")]);
+    write.create_index(&t, &ix, IndexMode::CreateNew)?;
+    for (id, name) in [(1, "Jose"), (2, "JOSEFA"), (3, "Juan"), (4, "josé")] {
+        write.insert_row(&t, &[("id", Value::I64(id)), ("name", Value::String(name.into()))])?;
+    }
+    write.commit()?;
+    let read = store.read()?;
+    let t = read.describe_table("t")?;
+    let id = |v: u64| format!("{v:016x}");
+    let plan = format!(
+        r#"{{"krummi":"plan/1.1","refs":[{{"table":"t","id":"{}","schema_state":"{}","schema_version":{},"columns":{{"id":"{}","name":"{}"}},"indexes":{{"ix_name":"{}"}}}}],"params":[{{"type":"string"}}],"root":{{"op":"index_scan","index":"ix_name","ranges":[{{"prefix":{{"param":0}}}}],"dir":"forward","cols":["id"]}}}}"#,
+        id(t.table_id()),
+        id(t.schema_state()),
+        t.version(),
+        id(t.column("id").unwrap().id),
+        id(t.column("name").unwrap().id),
+        id(t.index("ix_name").unwrap().id),
+    );
+    assert_eq!(krummi_query::rewrite(&plan)?, plan);
+
+    // `jose` in `ci`: `Jose` and `JOSEFA`, in the order of the index; `josé` has an accent.
+    let statement = krummi_query::prepare(&read, &plan)?;
+    let mut args = statement.args();
+    args.set(0, Value::String("jose".into()))?;
+    let mut cursor = statement.execute(&read, &args, &Default::default())?;
+    let mut ids = Vec::new();
+    while let Some(row) = cursor.next()? {
+        if let Some(Value::I64(id)) = row.value(0) {
+            ids.push(id);
+        }
+    }
+    assert_eq!(ids, [1, 2]);
+    Ok(())
+}
+```
 
 An `execution/1.1` document can carry a plan as its `statement`; an `"execution/1"` one with a plan fails with
 `unsupported_version` at `/statement/krummi`. Krummi writes each document with the lowest version that has what it
@@ -249,7 +593,13 @@ interval, the one row of an `aggregate`), `estimated` (from the statistics with 
 `is_null` by its fraction of nulls and an equality on the whole primary key or a one-column unique index),
 `average` (without values, from the average frequency of the equality's columns) and `upper_bound` (not estimated:
 the rows of the input, or the whole table). An operator's is the weakest of its own and its inputs'. Without values,
-an equality that is not exact takes the average frequency, and a range or an `in` list is an upper bound.
+an equality that is not exact takes the average frequency, and a range, a `prefix` or `like_prefix` interval or an `in`
+list is an upper bound. A filter estimates its predicate with the values when the statistics estimate each condition
+in it (a `prefix`, and a `like` as in [Text conditions](#text-conditions-prefix-and-like)), the fewest rows of an
+`and`, the sum of an `or`, and for a `not` the rows its argument makes false, with `estimated`: those whose column is
+neither null nor true, none with a null value, which makes a condition unknown, and `not (a and b)` as `not a or not b`;
+otherwise, also with a condition on an extraction, `exists`, `all` or `any`, it counts the rows of its input with
+`upper_bound`.
 
 With execution, each entry also has the `rows` the operator gave, `completed`, its `time_us` with its inputs,
 `memory_bytes`, the most its own structures kept, and `spill_bytes`, what it wrote to disk; `execution` has its
@@ -281,7 +631,8 @@ instrumentation an ordinary one does not have.
 
 `krummi_query::explain_text(document)` gives an explanation as text for people: a header with the kind, the table,
 `search truncated` when it was, and, executed, the outcome and the totals; then one line per operator in preorder,
-indented by its depth, with its arguments (each parameter as its value, else its name or `$i`), `est` with its
+indented by its depth, with its arguments (a scan's intervals in brackets, such as `[= $1 and like_prefix $2]`, and
+each parameter as its value, else its name or `$i`), `est` with its
 confidence and, executed, `act` with the rows, `*` when not completed, its time, and its memory and spill when not
 zero. Its layout is not a contract, and Krummi does not read it:
 
@@ -388,7 +739,7 @@ way, with the `count` and `offset` of its `limit` and the `k` and `offset` of it
 the document, and with the **points** of each scan: the values its `eq` lists fix, one per combination of their values
 after removing repeated ones, summed over its intervals with lists, may not pass the `max_lookup_points` budget (limit
 exceeded, at the scan). An interval without lists counts no points, even though it is read at one point: it is not a
-lookup by lists. So with a `max_lookup_points` of 0 a plan whose scans have no lists runs, like the plan an explanation
+lookup by lists; nor do `prefix` and `like_prefix`, which start at a key in both directions. So with a `max_lookup_points` of 0 a plan whose scans have no lists runs, like the plan an explanation
 of a query without lists wrote. The planner never chooses a path with more points than `max_lookup_points` for a query.
 A statement in a write transaction sees the changes the write made before it.
 
@@ -501,8 +852,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The planner chooses by cost, with the estimates of the statistics, between reading by the primary key, by an index
 (also by its entries alone, when they hold every column the query needs), the union of the paths of an `or`, the
 intersection of two indexes, or the whole table; it avoids the sort when a path already gives the order asked for. An
-equality on the whole primary key always reads by it. Every path gives the same result, as the query's semantics fix
-it. A table without statistics is sampled the first time an execution needs an estimate, and that execution waits for
+equality on the whole primary key always reads by it. For an `any` of the top-level `and` over the array of a
+[multi-entry index](indexes.md#multi-entry-indexes) (the same column and path; an `any` without `path` and an index
+without one are the same), whose `where`, or one branch of its `and`, bounds the index's first property by its order
+(`eq`, `in`, `is_null`, the order comparisons, `prefix` or a `like` with a literal part, with the same `read` and
+collation), and whose other leaves fix the index's ordinary columns, it considers reading the entries, each row once,
+and checks the whole condition again: the result is the full scan's. `all`, `not any` and an `any` that does not bound
+the first property do not read it. The rows examined count each entry read with its row. Such a path costs its
+entries and their rows, estimated from the statistics of the index's entries with the values, as an equality, an
+interval or a prefix of its first column, or an equality on a prefix of two or more; a bound on a later key column,
+which has no statistics of its own, leaves its prefix's entries. So the planner reads the index for a value in few rows
+and the table for one in many. Every path gives the same result, as the query's semantics fix it. A table without statistics is sampled the first time an execution needs an estimate, and that execution waits for
 the sample.
 
 ## Budgets and cancellation
@@ -701,15 +1061,21 @@ is not JSON has a line and a column instead. In an execution document the statem
 (`/candidate/statement/root/columns/0`). The first failure wins, by phase (syntax, structure, binding, types and,
 for plans, invariants) and, within one, by the order in which the document is read. Plans have codes of their own:
 `invalid_refs` (a `refs` not in the form or with other columns or indexes than the plan uses, or a name not in it),
-`too_many_ranges`, `invalid_range` (an interval with more `eq` values than its key has columns, or with bounds when
-`eq` fixes the whole key), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an
-input that does not give the primary key from the table); rewriting an explanation, `invalid_diagnostics` (a `node`
+`too_many_ranges`, `invalid_range` (an interval with more `eq` values than its key has columns, with bounds, `prefix`
+or `like_prefix` when `eq` fixes the whole key, or with `prefix` or `like_prefix` beside `lower`, `upper` or the other,
+with `lower and upper, prefix or like_prefix, one of them` in `expected` and the members it has, such as
+`lower and prefix`, in `found`), `unavailable_column` (a column the input of its operator does not give) and `missing_key` (an
+input that does not give the primary key from the table). A `path` into a JSON column fails with `invalid_path` at
+the step that is not a name or a position from 0 to 4294967295, or at `path` when it has no steps or more than 128 (at
+`elem` when it has more than 128, or none in an `exists`), and an `elem` out of its place with `misplaced_elem`. When
+rewriting an explanation, `invalid_diagnostics` (a `node`
 that is not the pointer of the operator at its place, at that `node`, or not one entry per operator, at `nodes`). A
 call given a kind of document it does not take fails with `unsupported_version` at `/krummi`. An execution's failure
 has the path of the node whose work failed: the `scan` for the rows examined and a failure reading the store, the
 `sort` for its memory and its spill, the `in` expression for its list. In a plan, the scan or the `key_lookup` for the
 rows examined, a damage or a failure reading the store; the `sort`, `top_k`, `key_union` or `key_intersect` for its
-memory and its spill; the scan for its points; the `limit` or `top_k` for a null `count`, `k` or `offset`.
+memory and its spill; the scan for its points; the `limit` or `top_k` for a null `count`, `k` or `offset`; the `like`
+expression for an invalid pattern.
 `krummi_query::error_object(&error)` writes the error as the JSON object of the queries:
 
 ```rust
@@ -815,13 +1181,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Function | Gives |
 |---|---|
-| `krummi_query::describe_store(&tx)` | The `store/1` description: each table with its identity, schema version and state, columns, primary key, indexes and vector indexes. |
+| `krummi_query::describe_store(&tx)` | The store description, `store/1`, or `store/1.1` when a table has a multi-entry index: each table with its identity, schema version and state, columns, primary key, indexes (with the `elements` of a multi-entry index) and vector indexes. |
 | `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or a plan in Krummi's form, or its error, without executing it. |
-| `krummi_query::rewrite(document)` | A `query/1`, `plan/1`, `execution/1`, `execution/1.1` or `explain/1` document in Krummi's form, not normalized. |
-| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of `query/1`, `plan/1`, `execution/1.1` (which also describes `execution/1`), `explain/1`, `store/1`, `result/1` or `comparison/1`. |
+| `krummi_query::rewrite(document)` | A query, plan, execution or explanation document of any version in Krummi's form, not normalized, written with the lowest version that has its constructs. |
+| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of the current version of a kind: `query/1.1`, `plan/1.1`, `execution/1.2` (which also describes `execution/1` and `execution/1.1`), `explain/1.1`, `store/1.1`, `result/1` or `comparison/1`. |
 | `krummi_query::explain(&tx, &statement, how)` | The `explain/1` document of a statement, without values, with values or executed ([Explaining](#explaining)). |
 | `krummi_query::explain_text(document)` | An `explain/1` document as text for people. |
-| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, or of an `execution/1.1` one, whose statement may be a plan. |
+| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, of an `execution/1.1` one, whose statement may be a plan, or of an `execution/1.2` one, whose statement may be `query/1.1` or `plan/1.1`. |
 | `krummi_query::execute_bounded(&tx, document, max_rows, &options)` | The `result/1` document of an execution document, with at most `max_rows` rows, from 0 to 10,000 ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 | `krummi_query::compare(&tx, candidate, reference, &options)` | The `comparison/1` document of a candidate execution document against a reference query ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 

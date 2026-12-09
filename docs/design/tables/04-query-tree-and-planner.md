@@ -133,6 +133,10 @@ Notes:
 - Three-valued logic is a question for the PRD (see question 11): a comparison with NULL is not true, so `NOT (x = 1)` does not return rows where `x` is NULL unless the tree says `IS NULL` too.
 - Reserved tags (decided): `Join`, `GroupBy`, and a general `Extension(tag, len, bytes)` that V1 rejects. The version byte plus length-prefixed nodes allow new node kinds without a new format.
 
+*Annotation of 2026-12-08 from the text and JSON conditions PRD
+([queries-text-json.prd.md](../../prd/krummi/queries/queries-text-json.prd.md), 17.3, TJ21):* `prefix` follows the
+collation of its operand and does not always compare bytes, and there is no `ci_prefix` (TJ4).
+
 ### Wire format
 
 ```text

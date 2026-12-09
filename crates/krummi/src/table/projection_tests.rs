@@ -64,7 +64,8 @@ pub(super) fn bad_text_query_reads(
             output: Output::Rows {
                 sort: None,
                 limit: None,
-                project,
+                project: project
+                    .map(|p| p.into_iter().map(crate::query::Projected::column).collect()),
             },
         },
     };

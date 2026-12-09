@@ -19,8 +19,10 @@ use krummi_tree::catalog::MAX_EXTRA;
 use super::collation::Collation;
 use super::distance::VectorMetric;
 use super::index::{
-    MAX_INDEX_KEY, MAX_INDEX_NAME, MAX_INDEXES, SchemaIndex, SchemaIndexColumn, SchemaIndexKey,
+    ElementKey, MAX_INDEX_KEY, MAX_INDEX_NAME, MAX_INDEXES, SchemaElements, SchemaIndex,
+    SchemaIndexColumn, SchemaIndexKey,
 };
+use super::json::{JsonRead, JsonStep, MAX_PATH_STEPS};
 use super::key::{Direction, Nulls};
 use super::row::{RowColumn, RowLayout};
 use super::vector_index::{SchemaVectorIndex, VectorRoots};
@@ -1128,6 +1130,11 @@ impl<'b> Reader<'b> {
         let included_count = usize::from(self.u16()?);
         let included = self.take(included_count * 8)?;
         let condition = self.bytes()?;
+        let elements = if flags & ELEMENTS != 0 {
+            Some(self.bytes()?)
+        } else {
+            None
+        };
         Some(RawIndex {
             id,
             name,
@@ -1136,13 +1143,16 @@ impl<'b> Reader<'b> {
             key: (key_count, key),
             included: (included_count, included),
             condition,
+            elements,
         })
     }
 
     /// An index of a schema in the catalog (see [`TableSchema::encode`]) and the root of its tree, for a table with the
     /// live `columns` and the primary key `key`: a name of 1 to 1,024 bytes; 1 to 32 key columns and the included
     /// ones, all live and distinct, no key column a vector and no included column a primary key column (the rules of
-    /// IX1 and IX3 that Krummi never writes broken); and no condition.
+    /// IX1 and IX3 that Krummi never writes broken); no condition; and, for a multi-entry index, which is not unique,
+    /// elements in a live JSON column with paths of at most 128 steps and 1 to 32 properties, 32 key columns in all,
+    /// each read of a type of TJ6 within its limits (TJ16).
     fn index(&mut self, columns: &[SchemaColumn], key: &[u64]) -> Option<(SchemaIndex, u64)> {
         let RawIndex {
             id,
@@ -1152,15 +1162,22 @@ impl<'b> Reader<'b> {
             key: (key_count, key_bytes),
             included: (included_count, included_bytes),
             condition,
+            elements,
         } = self.raw_index()?;
         let name = std::str::from_utf8(name).ok()?;
         if !(1..=MAX_INDEX_NAME).contains(&name.len()) {
             return None;
         }
-        if flags & !UNIQUE != 0 {
+        if flags & !(UNIQUE | ELEMENTS) != 0 || flags == UNIQUE | ELEMENTS {
             return None;
         }
-        if !(1..=MAX_INDEX_KEY).contains(&key_count) {
+        let elements = match elements {
+            Some(bytes) => Some(Reader(bytes).elements(columns)?),
+            None => None,
+        };
+        let properties = elements.as_ref().map_or(0, |e| e.keys.len());
+        let least = usize::from(elements.is_none());
+        if !(least..=MAX_INDEX_KEY).contains(&key_count) || key_count + properties > MAX_INDEX_KEY {
             return None;
         }
         let mut r = Reader(key_bytes);
@@ -1216,8 +1233,84 @@ impl<'b> Reader<'b> {
             unique: flags & UNIQUE != 0,
             key: index_key,
             included,
+            elements,
         };
         Some((index, root))
+    }
+
+    /// The elements of a multi-entry index (see [`SchemaIndex::encode_elements`]), for a table with the live `columns`:
+    /// a live JSON column, paths of at most 128 steps, and 1 to 32 properties, each read of a type of TJ6 within its
+    /// limits, with no bytes after them.
+    fn elements(mut self, columns: &[SchemaColumn]) -> Option<SchemaElements> {
+        let id = self.u64()?;
+        let column = columns.iter().find(|c| c.id == id)?;
+        if column.ty != ColumnType::Json {
+            return None;
+        }
+        let path = self.path()?;
+        let count = usize::from(self.u8()?);
+        if !(1..=MAX_INDEX_KEY).contains(&count) {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            let elem = self.path()?;
+            let ty = self.ty()?;
+            let collation = match self.u8()? {
+                0 => Collation::Binary,
+                1 => Collation::Ci,
+                2 => Collation::CiAi,
+                _ => return None,
+            };
+            let read = JsonRead::of(ty, collation)?;
+            if ty != ColumnType::String && collation != Collation::Binary {
+                return None;
+            }
+            let flags = self.u8()?;
+            if flags & !(DESCENDING | NULLS_LAST) != 0 {
+                return None;
+            }
+            keys.push(ElementKey {
+                elem,
+                read,
+                direction: if flags & DESCENDING != 0 {
+                    Direction::Descending
+                } else {
+                    Direction::Ascending
+                },
+                nulls: if flags & NULLS_LAST != 0 {
+                    Nulls::Last
+                } else {
+                    Nulls::First
+                },
+            });
+        }
+        if !self.is_empty() {
+            return None;
+        }
+        Some(SchemaElements {
+            id,
+            name: column.name.clone(),
+            path,
+            keys,
+        })
+    }
+
+    /// A path of at most 128 steps, each a tag (0 for a name, 1 for a position) and its name or its position.
+    fn path(&mut self) -> Option<Vec<JsonStep>> {
+        let count = usize::from(self.u8()?);
+        if count > MAX_PATH_STEPS {
+            return None;
+        }
+        let mut path = Vec::with_capacity(count);
+        for _ in 0..count {
+            path.push(match self.u8()? {
+                0 => JsonStep::Name(std::str::from_utf8(self.bytes()?).ok()?.to_owned()),
+                1 => JsonStep::Position(u32::from_le_bytes(self.take(4)?.try_into().ok()?)),
+                _ => return None,
+            });
+        }
+        Some(path)
     }
 
     fn is_empty(&self) -> bool {
@@ -1285,6 +1378,8 @@ struct RawIndex<'b> {
     key: (usize, &'b [u8]),
     included: (usize, &'b [u8]),
     condition: &'b [u8],
+    /// The elements of a multi-entry index (see [`SchemaIndex::encode_elements`]).
+    elements: Option<&'b [u8]>,
 }
 
 /// A live column as a table's catalog entry stores it, borrowing the entry's bytes.
@@ -1379,6 +1474,8 @@ impl TableStats {
 
 /// The flag of a unique index, in the catalog.
 const UNIQUE: u8 = 1;
+/// The flag of a multi-entry index, whose elements follow its condition (TJ16 of the text and JSON conditions PRD).
+const ELEMENTS: u8 = 2;
 /// The flags of an index key column: descending, and with its nulls last.
 const DESCENDING: u8 = 1;
 const NULLS_LAST: u8 = 2;
@@ -1387,7 +1484,63 @@ impl SchemaIndex {
     /// The bytes that [`TableSchema::encode`] writes for the index: its identity, name, root, flags, key columns,
     /// included columns and the reserved condition of a partial index (IX3: the definition as it is stored).
     pub(crate) fn stored_len(&self) -> usize {
-        8 + 4 + self.name.len() + 8 + 1 + 1 + 9 * self.key.len() + 2 + 8 * self.included.len() + 4
+        let elements = self.encode_elements().map_or(0, |bytes| 4 + bytes.len());
+        8 + 4
+            + self.name.len()
+            + 8
+            + 1
+            + 1
+            + 9 * self.key.len()
+            + 2
+            + 8 * self.included.len()
+            + 4
+            + elements
+    }
+
+    /// The bytes of the elements of a multi-entry index (TJ16), `None` for an ordinary index: the identity of its
+    /// column, the path to the array, the number of properties and, for each, its path, the type of its read, the
+    /// collation byte (0 `binary`, 1 `ci`, 2 `ci_ai`) and its flags (descending, nulls last). A path is its number of
+    /// steps, then each step's tag (0 for a name, 1 for a position) and its name, or its position in 4 bytes.
+    fn encode_elements(&self) -> Option<Vec<u8>> {
+        let elements = self.elements.as_ref()?;
+        let path = |w: &mut Writer, path: &[JsonStep]| {
+            w.u8(u8::try_from(path.len()).expect("at most 128 steps"));
+            for step in path {
+                match step {
+                    JsonStep::Name(name) => {
+                        w.u8(0);
+                        w.bytes(name.as_bytes());
+                    }
+                    JsonStep::Position(position) => {
+                        w.u8(1);
+                        w.0.extend(position.to_le_bytes());
+                    }
+                }
+            }
+        };
+        let mut w = Writer(Vec::new());
+        w.u64(elements.id);
+        path(&mut w, &elements.path);
+        w.u8(u8::try_from(elements.keys.len()).expect("at most 32 properties"));
+        for key in &elements.keys {
+            path(&mut w, &key.elem);
+            w.ty(&key.read.ty());
+            w.u8(match key.read.collation() {
+                Collation::Binary => 0,
+                Collation::Ci => 1,
+                Collation::CiAi => 2,
+            });
+            w.u8(if key.direction == Direction::Descending {
+                DESCENDING
+            } else {
+                0
+            } | if key.nulls == Nulls::Last {
+                NULLS_LAST
+            } else {
+                0
+            });
+        }
+        Some(w.0)
     }
 }
 
@@ -1436,8 +1589,9 @@ impl TableSchema {
     /// the version, the schema state, the live columns in schema order (identity, name, type, flags, default), the
     /// identities of the primary key columns in key order, the index state and the indexes in the order of their
     /// names, each with its identity, name, the root of its tree (`index_roots`, in the same order), flags (unique),
-    /// key columns (identity, direction and null order), included columns (identity) and the condition of a partial
-    /// index, reserved and always empty (IX1, IX14 of the secondary indexes PRD), then the statistics part (`stats`,
+    /// key columns (identity, direction and null order), included columns (identity), the condition of a partial
+    /// index, reserved and always empty (IX1, IX14 of the secondary indexes PRD), and, for a multi-entry index (flag
+    /// 2), its elements (TJ16 of the text and JSON conditions PRD), then the statistics part (`stats`,
     /// ST13 of the statistics PRD), and last the vector indexes in the order of their names, each with its identity,
     /// name, column, metric and its roots (`vector_roots`, in the same order; VI1 of the vector indexes PRD).
     ///
@@ -1488,7 +1642,12 @@ impl TableSchema {
             w.u64(index.id);
             w.bytes(index.name.as_bytes());
             w.u64(*root);
-            w.u8(if index.unique { UNIQUE } else { 0 });
+            w.u8(if index.unique { UNIQUE } else { 0 }
+                | if index.elements.is_some() {
+                    ELEMENTS
+                } else {
+                    0
+                });
             w.u8(u8::try_from(index.key.len()).expect("at most 32 key columns"));
             for column in &index.key {
                 w.u64(column.id);
@@ -1506,6 +1665,9 @@ impl TableSchema {
             }
             // The condition of a partial index (N7), which no index has yet.
             w.bytes(&[]);
+            if let Some(elements) = index.encode_elements() {
+                w.bytes(&elements);
+            }
         }
         w.u64(stats.counter);
         w.u64(stats.root);

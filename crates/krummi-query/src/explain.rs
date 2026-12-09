@@ -4,10 +4,11 @@
 use std::fmt::Write;
 
 use krummi::query::{
-    ArgRef, Args, CmpOp, EqValue, Explanation, Expr, NodeDiagnostics, Op, Operator, ParamRef, Plan,
-    Query, Range, SortKey,
+    ArgRef, Args, CmpOp, EqValue, Explanation, Expr, NodeDiagnostics, Op, Operand, Operator,
+    ParamRef, Plan, Query, Range, SortKey,
 };
 use krummi::table::Nulls;
+use krummi::table::json::{JsonRead, JsonStep};
 use krummi::table::value::Value;
 
 use crate::values::{self, string};
@@ -18,6 +19,8 @@ use crate::write;
 /// (none without values) and its diagnostics.
 pub(crate) struct ExplainDoc {
     pub plan: Plan,
+    /// The `krummi` its plan declares, when it was read from a document; empty for an explanation of a statement.
+    pub declared_plan: String,
     pub query: Option<Query>,
     pub args: Option<Vec<String>>,
     pub search_truncated: bool,
@@ -73,6 +76,7 @@ impl ExplainDoc {
         let d = explanation.diagnostics;
         ExplainDoc {
             plan: explanation.plan,
+            declared_plan: String::new(),
             query: explanation.query,
             args,
             search_truncated: d.search_truncated,
@@ -104,11 +108,21 @@ pub(crate) fn list_text(list: Option<&[Value<'_>]>) -> String {
 
 /// Writes `doc` in Krummi's form: the members in the order of PE9 and PE11, without spaces.
 pub(crate) fn document(doc: &ExplainDoc) -> String {
+    document_at(doc, write::plan_release(&doc.plan))
+}
+
+/// Writes `doc` with its plan at the release `plan_release`, and itself at the lowest release that has its plan's and
+/// its query's (TJ19).
+pub(crate) fn document_at(doc: &ExplainDoc, plan_release: usize) -> String {
+    let query = doc
+        .query
+        .as_ref()
+        .map_or(version::FIRST, write::query_release);
     let mut out = format!(
         "{{\"krummi\":{},\"plan\":",
-        string(&version::written(Kind::Explain, (1, 0)))
+        string(&version::written(Kind::Explain, plan_release.max(query)))
     );
-    write::write_plan(&mut out, &doc.plan);
+    write::write_plan(&mut out, &doc.plan, plan_release);
     if let Some(query) = &doc.query {
         out.push_str(",\"query\":");
         write::write_query(&mut out, query);
@@ -241,11 +255,7 @@ fn operator_lines(doc: &ExplainDoc, op: &Operator, depth: usize, out: &mut Vec<(
         Op::TableScan(scan) | Op::IndexScan(scan) => {
             let _ = write!(line, " {}", scan.source.name);
             // A range without members is the whole key: the line shows only the narrower ones.
-            for r in scan
-                .ranges
-                .iter()
-                .filter(|r| !r.eq.is_empty() || !r.lower.is_empty() || !r.upper.is_empty())
-            {
+            for r in scan.ranges.iter().filter(|r| !r.is_whole()) {
                 let _ = write!(line, " {}", range(doc, r));
             }
             let _ = write!(line, " {} {}", scan.dir.name(), names(&scan.cols));
@@ -256,7 +266,15 @@ fn operator_lines(doc: &ExplainDoc, op: &Operator, depth: usize, out: &mut Vec<(
         Op::Filter { predicate, .. } => {
             let _ = write!(line, " {}", expr(doc, predicate));
         }
-        Op::Project { columns, .. } => line.push_str(&format!(" {}", names(columns))),
+        Op::Project { columns, .. } => {
+            let list: Vec<String> = (columns.iter())
+                .map(|c| match &c.alias {
+                    Some((name, _)) => format!("{} as {name}", operand(&c.col)),
+                    None => c.col.col.name.clone(),
+                })
+                .collect();
+            let _ = write!(line, " ({})", list.join(", "));
+        }
         Op::Sort { keys, .. } => line.push_str(&format!(" by {}", sort_keys(keys))),
         Op::Limit { limit, .. } => {
             if let Some(c) = &limit.count {
@@ -269,7 +287,7 @@ fn operator_lines(doc: &ExplainDoc, op: &Operator, depth: usize, out: &mut Vec<(
         Op::Aggregate { aggregates, .. } => {
             let list: Vec<String> = (aggregates.iter())
                 .map(|a| {
-                    let col = a.col.as_ref().map_or("*", |c| c.name.as_str());
+                    let col = a.col.as_ref().map_or("*".to_owned(), operand);
                     format!("{}({col}) as {}", a.func.name(), a.name)
                 })
                 .collect();
@@ -319,6 +337,11 @@ fn range(doc: &ExplainDoc, r: &Range) -> String {
             parts.push(format!("{op} {}", param(doc, &b.value)));
         }
     }
+    for (name, p) in [("prefix", &r.prefix), ("like_prefix", &r.like_prefix)] {
+        if let Some(p) = p {
+            parts.push(format!("{name} {}", param(doc, p)));
+        }
+    }
     format!("[{}]", parts.join(" and "))
 }
 
@@ -332,10 +355,14 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
                 CmpOp::Gt => ">",
                 CmpOp::Ge => ">=",
             };
-            format!("{} {sign} {}", col.name, param(doc, value))
+            format!("{} {sign} {}", operand(col), param(doc, value))
         }
-        Expr::In { col, values, .. } => format!("{} in {}", col.name, param(doc, values)),
-        Expr::IsNull { col, .. } => format!("{} is null", col.name),
+        Expr::In { col, values, .. } => format!("{} in {}", operand(col), param(doc, values)),
+        Expr::Text { op, col, value, .. } => {
+            format!("{} {} {}", operand(col), op.name(), param(doc, value))
+        }
+        Expr::IsNull { col, .. } => format!("{} is null", operand(col)),
+        Expr::Exists { col, .. } => format!("exists {}", operand(col)),
         Expr::And { args, .. } | Expr::Or { args, .. } => {
             let join = if matches!(e, Expr::And { .. }) {
                 " and "
@@ -346,7 +373,53 @@ fn expr(doc: &ExplainDoc, e: &Expr) -> String {
             format!("({})", list.join(join))
         }
         Expr::Not { arg, .. } => format!("not {}", expr(doc, arg)),
+        Expr::Quantified {
+            quantifier,
+            array,
+            condition,
+            ..
+        } => format!(
+            "{}({}: {})",
+            quantifier.name(),
+            operand(array),
+            expr(doc, condition)
+        ),
     }
+}
+
+/// An operand as the text shows it: the column, or `elem` for an element operand, then each step of its path in
+/// brackets, a name as a JSON string, and `::` and the type of its read, such as `doc["tags"][0]::string(ci)` (TJ14).
+/// The fluent API also names the default result column of an aggregate over an extraction with this text, so changing
+/// it renames those columns.
+pub(crate) fn operand(o: &Operand) -> String {
+    let mut out = if o.elem {
+        "elem".to_owned()
+    } else {
+        o.col.name.clone()
+    };
+    for step in o.path.iter().flatten() {
+        match step {
+            JsonStep::Name(name) => {
+                let _ = write!(out, "[{}]", string(name));
+            }
+            JsonStep::Position(position) => {
+                let _ = write!(out, "[{position}]");
+            }
+        }
+    }
+    match o.read {
+        Some(JsonRead::String(collation)) => {
+            let _ = write!(out, "::string({collation})");
+        }
+        Some(JsonRead::Decimal { precision, scale }) => {
+            let _ = write!(out, "::decimal({precision},{scale})");
+        }
+        Some(read) => {
+            let _ = write!(out, "::{}", read.ty());
+        }
+        None => {}
+    }
+    out
 }
 
 fn sort_keys(keys: &[SortKey]) -> String {
@@ -358,7 +431,7 @@ fn sort_keys(keys: &[SortKey]) -> String {
             } else {
                 "last"
             };
-            format!("{} {dir} nulls {nulls}", k.col.name)
+            format!("{} {dir} nulls {nulls}", operand(&k.col))
         })
         .collect();
     list.join(", ")

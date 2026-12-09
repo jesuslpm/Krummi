@@ -395,7 +395,7 @@ fn ac_vi9_the_changes_of_the_table() {
 }
 
 /// AC-VI14 (the format, VI14): a store of format 15, written before the vector indexes, is of a previous format and
-/// this engine does not open it, leaving it as it was; a new store has format 16.
+/// this engine does not open it, leaving it as it was; a new store has format 17.
 #[test]
 fn ac_vi14_a_store_of_format_15_is_of_a_previous_format() {
     let tmp = tempfile::tempdir().unwrap();
@@ -414,7 +414,7 @@ fn ac_vi14_a_store_of_format_15_is_of_a_previous_format() {
     let [Some(a), Some(b)] = header_copies(&bytes[..2 * PAGE_SIZE]) else {
         panic!("both header copies")
     };
-    assert_eq!((a.format_version, b.format_version), (16, 16));
+    assert_eq!((a.format_version, b.format_version), (17, 17));
     let current = if a.revision >= b.revision { a } else { b };
     write_header_pages(
         &mut bytes[..2 * PAGE_SIZE],
@@ -427,7 +427,7 @@ fn ac_vi14_a_store_of_format_15_is_of_a_previous_format() {
     match Store::open(tmp.path(), &StoreOptions::default()).err() {
         Some(Error::DifferentFormat {
             found, expected, ..
-        }) => assert_eq!((found, expected), (15, 16)),
+        }) => assert_eq!((found, expected), (15, 17)),
         other => panic!("expected a different format, got {other:?}"),
     }
     assert_eq!(std::fs::read(&data).unwrap(), bytes, "left as it was");

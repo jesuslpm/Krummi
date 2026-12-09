@@ -115,6 +115,13 @@ left empty, because query executions may spill there at the same time.*
 scans and entries read and written of each index count in the usage counters of the store; an interval of a plan can
 also fix with `eq` primary-key columns after those of the index.*
 
+*Annotation of 2026-12-08 from the text and JSON conditions of the queries
+([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3; Spanish original): IX1, IX2, IX3 (the JSON
+column of `elements` can be among the included ones, and repeated and redundant keys compare the full key), IX6, IX7
+(one entry per distinct combination), IX8 (does not traverse a multi-entry index), IX9, IX10 and IX11 (the data and the
+effect of an entry that is too large): an index definition can have an `elements` part over a JSON column (TJ16); a JSON
+column still cannot be an ordinary column of the key; a prefix of a plan longer than a key is not an error (TJ14).*
+
 ### Starting state
 
 Verified on 2026-11-16 in the code and in the design documents:

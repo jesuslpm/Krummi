@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use krummi::query::{
     Aggregate, AggregateFn, ArgRef, Args, ColumnRef, Expr, NameRef, Op, Operator, Origin, Output,
-    Pinned, Place, Plan, PrepareLimits, Query, QueryTx, Range, ResultColumn, Role, Row, Scan,
-    ScanDir, SortKey, Statement, TableRef,
+    Pinned, Place, Plan, PrepareLimits, Projected, Query, QueryTx, Range, ResultColumn, Role, Row,
+    Scan, ScanDir, SortKey, Statement, TableRef,
 };
 use krummi::table::collation::fold;
 use krummi::table::value::Value;
@@ -67,13 +67,16 @@ pub fn compare(
     let q = crate::prepare_execution(tx, reference, options).map_err(|e| under(e, "/reference"))?;
     // The check above found a query; a plan here, which it cannot have missed, fails the same way rather than panic.
     let Some(query) = q.statement.query().cloned() else {
-        return Err(plan_reference(&version::written(Kind::Plan, (1, 0))));
+        return Err(plan_reference(&version::written(
+            Kind::Plan,
+            version::FIRST,
+        )));
     };
     let shape = Shape::of(tx, &query)?;
     let r = Statement::prepare_plan(tx, shape.plan.clone(), "", &PrepareLimits::default())
         .map_err(|e| shape.reference_error(e))?;
     let r_args = copied_args(&r, &q.args)?;
-    let keys = Keys::of(&query, &r.columns(), shape.width);
+    let keys = Keys::of(&query, &shape);
     let budget = tx.queries().limits().execution(&q.options.limits)?;
     let mut budget = Budget {
         limit: budget.memory_bytes,
@@ -211,11 +214,15 @@ fn candidate_error(error: Error) -> Result<Difference> {
 }
 
 /// The reference plan of a query and how it maps to the query: R's operators and the paths of the query's nodes they
-/// stand for, and how many of R's columns are the query's result (R adds the sort keys the query does not project).
+/// stand for, how many of R's columns are the query's result (R adds the sort keys the query does not project), and
+/// where R's columns have the sort keys.
 struct Shape {
     plan: Plan,
     paths: Vec<(String, String)>,
     width: usize,
+    /// The positions among R's columns of the query's sort keys, in their order: found where R puts them, not by
+    /// their names, which a result column of the query may share.
+    sort: Vec<usize>,
 }
 
 impl Shape {
@@ -228,6 +235,7 @@ impl Shape {
         // The layers above the scan, from the top, with the path of the query's node each stands for.
         let mut layers: Vec<(Op, Option<String>)> = Vec::new();
         let mut width = schema.columns().len();
+        let mut sort_at = Vec::new();
         let pending = || Box::new(pending_input());
         match &query.chain.output {
             Output::Aggregate(aggregates) => {
@@ -235,19 +243,49 @@ impl Shape {
                 layers.push((aggregate(aggregates), nodes.aggregate.clone()));
             }
             Output::Rows { sort, project, .. } => {
-                if let Some(project) = project {
-                    width = project.len();
-                    let mut columns = project.clone();
-                    for key in sort.iter().flatten() {
-                        if !columns.iter().any(|c| c.name == key.col.name) {
-                            columns.push(key.col.clone());
-                        }
+                let keys = sort.as_deref().unwrap_or_default();
+                // Rows without `project` project every column, and the extractions they sort by after them.
+                let every = || {
+                    let place = || Place::new("", 0);
+                    (schema.columns().iter())
+                        .map(|c| {
+                            Projected::column(ColumnRef {
+                                name: c.name.clone(),
+                                at: place(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let extracted = keys.iter().any(|k| k.col.is_extraction());
+                if project.is_some() || extracted {
+                    let mut columns = project.clone().unwrap_or_else(every);
+                    width = columns.len();
+                    for (i, key) in keys.iter().enumerate() {
+                        let at = key_position(&columns, key).unwrap_or_else(|| {
+                            columns.push(match key.col.is_extraction() {
+                                true => Projected {
+                                    col: key.col.clone(),
+                                    alias: Some((sort_key_name(i), key.col.col.at.clone())),
+                                },
+                                false => Projected::column(key.col.col.clone()),
+                            });
+                            columns.len() - 1
+                        });
+                        sort_at.push(at);
                     }
                     let op = Op::Project {
                         columns,
                         input: pending(),
                     };
                     layers.push((op, nodes.project.clone()));
+                } else {
+                    // R's columns are the table's, and the query's keys are columns of it: binding checked them, so a
+                    // key that is not one would misplace every later key.
+                    sort_at.extend(keys.iter().map(|k| {
+                        (schema.columns().iter())
+                            .position(|c| c.name == k.col.col.name)
+                            .expect("a sort key of a bound query is a column of its table")
+                    }));
                 }
                 if let Some(keys) = sort {
                     let op = Op::Sort {
@@ -273,12 +311,7 @@ impl Shape {
                     name: query.table.clone(),
                     at: scan_place(),
                 },
-                ranges: vec![Range {
-                    eq: Vec::new(),
-                    lower: Vec::new(),
-                    upper: Vec::new(),
-                    at: scan_place(),
-                }],
+                ranges: vec![Range::whole(scan_place())],
                 dir: ScanDir::Forward,
                 cols: (schema.columns().iter())
                     .map(|c| ColumnRef {
@@ -325,8 +358,14 @@ impl Shape {
             }],
             params: query.params.clone(),
             root,
+            multi_entry: false,
         };
-        Ok(Shape { plan, paths, width })
+        Ok(Shape {
+            plan,
+            paths,
+            width,
+            sort: sort_at,
+        })
     }
 
     /// A failure of R, with the path of one of R's operators in place of that of the query's node it stands for, under
@@ -433,26 +472,34 @@ struct Keys {
     width: usize,
 }
 
+/// The position among `columns` of the one `key` sorts by: the same column, or the same extraction.
+fn key_position(columns: &[Projected], key: &SortKey) -> Option<usize> {
+    columns.iter().position(|p| match &p.alias {
+        Some(_) => key.col.is_extraction() && p.col.same(&key.col),
+        None => !key.col.is_extraction() && p.col.col.name == key.col.col.name,
+    })
+}
+
+/// The name of the column the reference plan adds for its sort key `i`, an extraction that the query does not project.
+/// It only labels R's column: a result column of the query may have the same name, since any name of 1 to 1,024 bytes
+/// is valid, and the comparison finds the key by its position ([`Shape::sort`]). The leading NUL only makes a clash
+/// unlikely in R's own output; it guarantees nothing.
+fn sort_key_name(i: usize) -> String {
+    format!("\0sort key {i}")
+}
+
 impl Keys {
-    fn of(query: &Query, r_columns: &[ResultColumn], width: usize) -> Keys {
+    fn of(query: &Query, shape: &Shape) -> Keys {
         let folded = match &query.chain.output {
             Output::Aggregate(aggregates) => (aggregates.iter())
                 .map(|a| matches!(a.func, AggregateFn::Min | AggregateFn::Max))
                 .collect(),
             Output::Rows { .. } => Vec::new(),
         };
-        let sort = match &query.chain.output {
-            Output::Rows {
-                sort: Some(keys), ..
-            } => (keys.iter())
-                .filter_map(|k: &SortKey| r_columns.iter().position(|c| c.name == k.col.name))
-                .collect(),
-            _ => Vec::new(),
-        };
         Keys {
             folded,
-            sort,
-            width,
+            sort: shape.sort.clone(),
+            width: shape.width,
         }
     }
 

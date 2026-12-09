@@ -12,9 +12,11 @@ pub(crate) use plan::places;
 
 use krummi::query::{
     Aggregate, AggregateFn, Bind, Chain, CmpOp, ColumnRef, DocumentBudgets, Expr, Filter, Limit,
-    NameRef, Output, Param, ParamRef, ParamType, Place, Query, ScalarType, SortKey,
+    NameRef, Operand, Output, Param, ParamRef, ParamType, Place, Projected, Quantifier, Query,
+    ScalarType, SortKey, TextOp,
 };
-use krummi::table::Nulls;
+use krummi::table::json::{JsonRead, JsonStep, MAX_PATH_STEPS};
+use krummi::table::{Collation, Nulls};
 use krummi::{Detail, DocumentCode, Error, QueryError};
 
 use crate::json::{self, Json, Node, SyntaxError};
@@ -22,6 +24,12 @@ use crate::version::{self, Kind, Version};
 
 /// The most bytes of a table name in UTF-8 (B4), and of a column name (E18).
 const MAX_NAME: usize = 1024;
+
+/// The operations of an expression, in the order `unknown_op` names those the document's version has.
+const OPERATIONS: [&str; 15] = [
+    "eq", "lt", "le", "gt", "ge", "in", "prefix", "like", "is_null", "exists", "any", "all", "and",
+    "or", "not",
+];
 
 /// An error of the document, with the place in the reading order of the value it is about, which decides which wins.
 struct Fault {
@@ -36,6 +44,13 @@ pub(crate) struct Reader<'b> {
     nodes: u64,
     /// Whether a node or expression passed the `nodes` budget already, so that it is reported once.
     too_many: bool,
+    /// The kind and version of the document being read, whose constructs it may have (TJ19).
+    declared: (Kind, Version),
+    /// The kind and version of the document that holds the one about to be read, if any: an execution its statement,
+    /// an explanation its plan and its query.
+    holder: Option<(Kind, Version)>,
+    /// Whether the expression being read is inside the `where` of a quantifier, where element operands go (TJ11).
+    in_where: bool,
 }
 
 /// The syntax error of a document as an invalid document error.
@@ -119,6 +134,9 @@ impl<'b> Reader<'b> {
             budgets,
             nodes: 0,
             too_many: false,
+            declared: (Kind::Query, version::reader(Kind::Query)),
+            holder: None,
+            in_where: false,
         }
     }
 
@@ -356,13 +374,32 @@ impl Reader<'_> {
         );
     }
 
-    /// The `krummi` member of a document: its kind, accepted here, and a version the reader knows, which it gives.
+    /// The `krummi` member of a document: its kind, accepted here, and a version the reader knows, which it gives. The
+    /// constructs the rest of the document may have are those of that version, or of the reader's when it has none.
+    /// A version later than its holder's release holds fails as a reader of that release would (TJ19).
     fn kind(&mut self, top: &Members<'_>, accepted: Kind) -> Option<Version> {
+        self.declared = (accepted, version::reader(accepted));
         let node = top.get("krummi")?;
         let path = top.at("krummi");
         let t = self.string(node, &path)?;
         match version::check(t, accepted) {
-            Ok(version) => Some(version),
+            Ok(version) => {
+                self.declared = (accepted, version);
+                let most = (self.holder).and_then(|(outer, v)| version::holds(outer, v, accepted));
+                if let Some(most) = most.filter(|most| version > *most) {
+                    let (outer, _) = self.holder.expect("a holder");
+                    self.fault(
+                        node.order,
+                        DocumentCode::UnsupportedVersion,
+                        &path,
+                        text(&format!("{} at most", version::text(accepted, most))),
+                        Some(Detail::Text(t.into())),
+                        format!("this {} document cannot hold a {t} document", outer.name()),
+                    );
+                    return None;
+                }
+                Some(version)
+            }
             Err(why) => {
                 self.fault(
                     node.order,
@@ -375,6 +412,28 @@ impl Reader<'_> {
                 None
             }
         }
+    }
+
+    /// Reads a document with `f` as one that the document of `holder` holds.
+    pub(crate) fn held<T>(
+        &mut self,
+        holder: Option<(Kind, Version)>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = std::mem::replace(&mut self.holder, holder);
+        let read = f(self);
+        self.holder = outer;
+        read
+    }
+
+    /// The operations the document being read may have, as `unknown_op` names them.
+    fn operations(&self) -> String {
+        let (kind, version) = self.declared;
+        let known: Vec<&str> = (OPERATIONS.iter().copied())
+            .filter(|op| version::has(kind, version, op))
+            .collect();
+        let (last, rest) = known.split_last().expect("operations");
+        format!("{} or {last}", rest.join(", "))
     }
 
     /// A construct that a version of the reader removed (CU23's hook).
@@ -576,12 +635,20 @@ impl Reader<'_> {
             }
             allowed
         };
+        // `json` parameters are of the versions that have them (TJ10, TJ19).
+        let (kind, version) = self.declared;
+        let json = version::has(kind, version, "json");
         let invalid = |this: &mut Self, why: &str| {
+            let expected = if json {
+                "a type of a parameter: those of the columns but vectors, or a list of them"
+            } else {
+                "a type of a parameter: those of the columns but vectors and JSON, or a list of them"
+            };
             this.fault(
                 node.order,
                 DocumentCode::InvalidType,
                 path,
-                text("a type of a parameter: those of the columns but vectors and JSON, or a list of them"),
+                text(expected),
                 text(why),
                 format!("invalid type descriptor at {path}: {why}"),
             );
@@ -621,7 +688,8 @@ impl Reader<'_> {
                 }
             }
             name => {
-                let Some(ty) = ScalarType::simple(name) else {
+                let simple = ScalarType::simple(name).filter(|t| json || *t != ScalarType::Json);
+                let Some(ty) = simple else {
                     let why = match name {
                         "vector" | "json" => format!("{name} parameters do not exist"),
                         "list" => "a list of lists".to_owned(),
@@ -670,6 +738,201 @@ impl Reader<'_> {
         };
         refs.columns.push(col.clone());
         Some(col)
+    }
+
+    /// The operand of `o`: its `col`, and its `path` and `read` when it has them (TJ5, TJ6); or, where
+    /// `min_elem_steps` is `Some` (inside a quantifier's `where`, with the least number of steps an `elem` may have
+    /// there), its `elem` and `read` (TJ11). Where it is `None`, an `elem` is an unknown member, which `o`'s check of
+    /// its members notes.
+    fn operand(
+        &mut self,
+        o: &Members<'_>,
+        refs: &mut Refs,
+        min_elem_steps: Option<usize>,
+    ) -> Option<Operand> {
+        let read = o.get("read").map(|r| self.read(r, &o.at("read")));
+        if let (Some(min_elem), Some(elem)) = (min_elem_steps, o.get("elem")) {
+            let operand = self.element(o, elem, min_elem);
+            return Some(Operand {
+                read: read.map_or(Some(None), |r| r.map(Some))?,
+                ..operand?
+            });
+        }
+        let col = o
+            .get("col")
+            .and_then(|c| self.column(c, &o.at("col"), refs));
+        let path = o.get("path").map(|p| self.path(p, &o.at("path"), 1));
+        Some(Operand {
+            col: col?,
+            path: path.map_or(Some(None), |p| p.map(Some))?,
+            read: read.map_or(Some(None), |r| r.map(Some))?,
+            elem: false,
+        })
+    }
+
+    /// The element operand of `o`, whose `elem` is `node`, without its read: only inside a quantifier's `where`, and
+    /// without `col` and `path`, else `misplaced_elem` (TJ11, TJ18).
+    fn element(&mut self, o: &Members<'_>, node: &Node, min: usize) -> Option<Operand> {
+        let at = o.at("elem");
+        let mut placed = true;
+        if !self.in_where {
+            self.misplaced(node.order, &at, "col", "elem");
+            placed = false;
+        }
+        for member in ["col", "path"] {
+            if let Some(next) = o.get(member) {
+                self.misplaced(next.order, &o.at(member), "elem", member);
+                placed = false;
+            }
+        }
+        let steps = self.path(node, &at, min)?;
+        placed.then(|| Operand {
+            col: ColumnRef {
+                name: String::new(),
+                at: Place::new(at, node.order),
+            },
+            path: Some(steps),
+            read: None,
+            elem: true,
+        })
+    }
+
+    /// A `misplaced_elem` at `path`: the member `expected` belongs there, not `found` (TJ18).
+    fn misplaced(&mut self, order: u32, path: &str, expected: &str, found: &str) {
+        self.fault(
+            order,
+            DocumentCode::MisplacedElem,
+            path,
+            text(expected),
+            text(found),
+            format!("{found} is misplaced at {path}, where {expected} goes"),
+        );
+    }
+
+    /// A `path` or an `elem`: a list of `min` to 128 steps, each a name or a position from 0 to 4294967295 (TJ5,
+    /// TJ11).
+    fn path(&mut self, node: &Node, path: &str, min: usize) -> Option<Vec<JsonStep>> {
+        let items = self.array(node, path)?;
+        if items.len() < min || items.len() > MAX_PATH_STEPS {
+            self.fault(
+                node.order,
+                DocumentCode::InvalidPath,
+                path,
+                text(&format!("{min} to {MAX_PATH_STEPS} steps")),
+                text(&format!("{} steps", items.len())),
+                format!("the path at {path} has {} steps", items.len()),
+            );
+        }
+        let mut steps = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let step = match &item.value {
+                Json::String(name) => Some(JsonStep::Name(name.clone())),
+                Json::Number(t) if t.bytes().all(|b| b.is_ascii_digit()) => {
+                    t.parse().ok().map(JsonStep::Position)
+                }
+                _ => None,
+            };
+            match step {
+                Some(step) => steps.push(step),
+                None => {
+                    let found = crate::json_text(item);
+                    self.fault(
+                        item.order,
+                        DocumentCode::InvalidPath,
+                        &format!("{path}/{i}"),
+                        text("a name or a position from 0 to 4294967295"),
+                        Some(Detail::Text(found.as_str().into())),
+                        format!(
+                            "the step {found} of the path at {path} is not a name or a position"
+                        ),
+                    );
+                }
+            }
+        }
+        (steps.len() == items.len()).then_some(steps)
+    }
+
+    /// A `read`: the descriptor of a type of TJ6, with the collation of a text, `binary` when it has none.
+    fn read(&mut self, node: &Node, path: &str) -> Option<JsonRead> {
+        let Json::Object(members) = &node.value else {
+            self.wrong_kind(node, path, "a type descriptor");
+            return None;
+        };
+        let ty = members.iter().find(|(n, _)| n == "type").map(|(_, v)| v);
+        let ty = match ty {
+            Some(t) => self.string(t, &format!("{path}/type"))?,
+            None => {
+                self.object(node, path, &["type"], &["type"]);
+                return None;
+            }
+        };
+        let invalid = |this: &mut Self, why: &str| {
+            this.fault(
+                node.order,
+                DocumentCode::InvalidType,
+                path,
+                text("a type of a read: string, bool, i64, u64, f64, decimal, date or timestamp"),
+                text(why),
+                format!("invalid read at {path}: {why}"),
+            );
+            None
+        };
+        match ty {
+            "string" => {
+                let o = self.object(node, path, &["type", "collation"], &["type"])?;
+                let Some(c) = o.get("collation") else {
+                    return Some(JsonRead::String(Collation::Binary));
+                };
+                let c_at = o.at("collation");
+                let collation = match self.string(c, &c_at)? {
+                    "binary" => Collation::Binary,
+                    "ci" => Collation::Ci,
+                    "ci_ai" => Collation::CiAi,
+                    other => {
+                        self.fault(
+                            c.order,
+                            DocumentCode::InvalidOption,
+                            &c_at,
+                            text("binary, ci or ci_ai"),
+                            Some(Detail::Text(other.into())),
+                            format!("unknown collation {other}"),
+                        );
+                        return None;
+                    }
+                };
+                Some(JsonRead::String(collation))
+            }
+            "decimal" => {
+                let o = self.object(
+                    node,
+                    path,
+                    &["type", "precision", "scale"],
+                    &["type", "precision", "scale"],
+                )?;
+                let p = self.integer(o.get("precision")?, &o.at("precision"))?;
+                let s = self.integer(o.get("scale")?, &o.at("scale"))?;
+                if !(1..=38).contains(&p) || s > p {
+                    return invalid(self, &format!("decimal({p}, {s})"));
+                }
+                Some(JsonRead::Decimal {
+                    precision: p as u8,
+                    scale: s as u8,
+                })
+            }
+            name => {
+                let read = match name {
+                    "bool" => JsonRead::Bool,
+                    "i64" => JsonRead::I64,
+                    "u64" => JsonRead::U64,
+                    "f64" => JsonRead::F64,
+                    "date" => JsonRead::Date,
+                    "timestamp" => JsonRead::Timestamp,
+                    other => return invalid(self, &format!("{other} is not a type of a read")),
+                };
+                self.object(node, path, &["type"], &["type"])?;
+                Some(read)
+            }
+        }
     }
 
     fn bind(&mut self, node: &Node, path: &str) -> Option<Bind> {
@@ -880,18 +1143,55 @@ impl Reader<'_> {
         let op = self.string(op_node, &op_at)?;
         let at = Place::new(path, node.order);
         let cmp = CmpOp::from_name(op);
-        let (allowed, required): (&[&str], &[&str]) = match op {
-            _ if cmp.is_some() => (&["op", "col", "value"], &["op", "col", "value"]),
-            "in" => (&["op", "col", "values"], &["op", "col", "values"]),
-            "is_null" => (&["op", "col"], &["op", "col"]),
-            "and" | "or" => (&["op", "args"], &["op", "args"]),
-            "not" => (&["op", "arg"], &["op", "arg"]),
+        let (kind, version) = self.declared;
+        let text_op = TextOp::from_name(op).filter(|_| version::has(kind, version, op));
+        let quantifier = Quantifier::from_name(op).filter(|_| version::has(kind, version, op));
+        // The members `path` and `read` of an operand, `elem`, and `exists`, are of the versions that have them (TJ19).
+        let extractions = version::has(kind, version, "path");
+        let elems = version::has(kind, version, "elem");
+        // An operand with `elem` has no `col` to require, nor a `path` for `exists` (TJ11); one with neither is
+        // missing `elem` inside a quantifier's `where` when it is a quantifier, else `col`.
+        let element = elems && members.iter().any(|(n, _)| n == "elem");
+        let col = match (element, self.in_where && quantifier.is_some()) {
+            (true, _) => None,
+            (false, true) => Some("elem"),
+            (false, false) => Some("col"),
+        };
+        let leaf = |members: &[&'static str]| -> Vec<&'static str> {
+            let mut out = vec!["op", "col"];
+            if elems {
+                out.push("elem");
+            }
+            if extractions {
+                out.extend(["path", "read"]);
+            }
+            out.extend_from_slice(members);
+            out
+        };
+        let required = |members: &[&'static str]| -> Vec<&'static str> {
+            let mut out = vec!["op"];
+            out.extend(col);
+            out.extend(members.iter().filter(|m| !(element && **m == "path")));
+            out
+        };
+        let (allowed, required): (Vec<&str>, Vec<&str>) = match op {
+            _ if cmp.is_some() || text_op.is_some() => (leaf(&["value"]), required(&["value"])),
+            "in" => (leaf(&["values"]), required(&["values"])),
+            "is_null" => (leaf(&[]), required(&[])),
+            "exists" if version::has(kind, version, "exists") => (leaf(&[]), required(&["path"])),
+            _ if quantifier.is_some() => (
+                vec!["op", "col", "elem", "path", "where"],
+                required(&["where"]),
+            ),
+            "and" | "or" => (vec!["op", "args"], vec!["op", "args"]),
+            "not" => (vec!["op", "arg"], vec!["op", "arg"]),
             other => {
+                let operations = self.operations();
                 self.fault(
                     op_node.order,
                     DocumentCode::UnknownOp,
                     &op_at,
-                    text("eq, lt, le, gt, ge, in, is_null, and, or or not"),
+                    text(&operations),
                     Some(Detail::Text(other.into())),
                     format!("unknown operation {other}"),
                 );
@@ -899,7 +1199,10 @@ impl Reader<'_> {
             }
         };
         self.removed(op_node, &op_at, op);
-        let o = self.object(node, path, allowed, required)?;
+        let o = self.object(node, path, &allowed, &required)?;
+        if let Some(quantifier) = quantifier {
+            return self.quantified(quantifier, &o, at, depth, refs);
+        }
         Some(match op {
             "and" | "or" => {
                 let args_at = o.at("args");
@@ -940,11 +1243,12 @@ impl Reader<'_> {
                 }
             }
             _ => {
-                let col = o
-                    .get("col")
-                    .and_then(|c| self.column(c, &o.at("col"), refs));
+                // An `elem` of an `exists` has at least one step (TJ7).
+                let min_elem = usize::from(op == "exists");
+                let col = self.operand(&o, refs, elems.then_some(min_elem));
                 match op {
                     "is_null" => Expr::IsNull { col: col?, at },
+                    "exists" => Expr::Exists { col: col?, at },
                     "in" => {
                         let values = o
                             .get("values")
@@ -959,15 +1263,48 @@ impl Reader<'_> {
                         let value = o
                             .get("value")
                             .and_then(|v| self.param_ref(v, &o.at("value"), refs));
-                        Expr::Cmp {
-                            op: cmp.expect("a comparison"),
-                            col: col?,
-                            value: value?,
-                            at,
+                        let (col, value) = (col?, value?);
+                        match text_op {
+                            Some(op) => Expr::Text { op, col, value, at },
+                            None => Expr::Cmp {
+                                op: cmp.expect("a comparison"),
+                                col,
+                                value,
+                                at,
+                            },
                         }
                     }
                 }
             }
+        })
+    }
+
+    /// An `any` or an `all` (TJ11): its array, a `col` with an optional `path` or, inside another quantifier's
+    /// `where`, an `elem`; and its `where`, inside which element operands go.
+    fn quantified(
+        &mut self,
+        quantifier: Quantifier,
+        o: &Members<'_>,
+        at: Place,
+        depth: u64,
+        refs: &mut Refs,
+    ) -> Option<Expr> {
+        let array = match (self.in_where, o.get("col")) {
+            (true, Some(c)) => {
+                self.misplaced(c.order, &o.at("col"), "elem", "col");
+                None
+            }
+            _ => self.operand(o, refs, Some(0)),
+        };
+        let outer = std::mem::replace(&mut self.in_where, true);
+        let condition =
+            (o.get("where")).and_then(|w| self.expr(w, &o.at("where"), depth + 1, refs));
+        self.in_where = outer;
+        Some(Expr::Quantified {
+            quantifier,
+            array: array?,
+            condition: Box::new(condition?),
+            at,
         })
     }
 
@@ -977,13 +1314,17 @@ impl Reader<'_> {
         let mut ok = true;
         for (i, item) in items.iter().enumerate() {
             let at = format!("{path}/{i}");
-            let Some(o) = self.object(item, &at, &["col", "desc", "nulls"], &["col"]) else {
+            let (kind, version) = self.declared;
+            let allowed: &[&str] = if version::has(kind, version, "path") {
+                &["col", "path", "read", "desc", "nulls"]
+            } else {
+                &["col", "desc", "nulls"]
+            };
+            let Some(o) = self.object(item, &at, allowed, &["col"]) else {
                 ok = false;
                 continue;
             };
-            let col = o
-                .get("col")
-                .and_then(|c| self.column(c, &o.at("col"), refs));
+            let col = self.operand(&o, refs, None);
             let desc = match o.get("desc") {
                 None => Some(false),
                 Some(Node {
@@ -1016,14 +1357,20 @@ impl Reader<'_> {
             };
             match (col, desc, nulls) {
                 (Some(col), Some(desc), Some(nulls)) => {
-                    if out.iter().any(|k: &SortKey| k.col.name == col.name) {
+                    if out.iter().any(|k: &SortKey| k.col.same(&col)) {
+                        let (what, key) = if col.is_extraction() {
+                            ("an operand", "sort key")
+                        } else {
+                            ("a column", "sort key column")
+                        };
+                        let name = &col.col;
                         self.fault(
-                            col.at.order,
+                            name.at.order,
                             DocumentCode::DuplicateName,
-                            &col.at.path,
-                            text("a column that no other sort key has"),
-                            Some(Detail::Text(col.name.as_str().into())),
-                            format!("the sort key column {} is repeated", col.name),
+                            &name.at.path,
+                            text(&format!("{what} that no other sort key has")),
+                            Some(Detail::Text(name.name.as_str().into())),
+                            format!("the {key} {} is repeated", name.name),
                         );
                     }
                     out.push(SortKey { col, desc, nulls });
@@ -1034,8 +1381,97 @@ impl Reader<'_> {
         ok.then_some(out)
     }
 
-    fn columns(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<ColumnRef>> {
-        self.names(node, path, refs, false, "projected")
+    /// The `columns` of a projection (CU9, TJ13): names of columns, and in the versions with extractions also objects
+    /// `{"col", "path", "read", "as"}` with `path`, `read` or both, each result column with a name of its own.
+    fn columns(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<Projected>> {
+        let (kind, version) = self.declared;
+        if !version::has(kind, version, "path") {
+            let names = self.names(node, path, refs, false, "projected")?;
+            return Some(names.into_iter().map(Projected::column).collect());
+        }
+        let items = self.list(node, path, "column")?;
+        let mut out: Vec<Projected> = Vec::new();
+        let mut ok = true;
+        for (i, item) in items.iter().enumerate() {
+            let at = format!("{path}/{i}");
+            let projected = match &item.value {
+                Json::String(_) => self.column(item, &at, refs).map(Projected::column),
+                Json::Object(_) => self.extraction_item(item, &at, refs),
+                _ => {
+                    self.wrong_kind(item, &at, "a column name or an object");
+                    None
+                }
+            };
+            let Some(projected) = projected else {
+                ok = false;
+                continue;
+            };
+            let name = projected.name();
+            if out.iter().any(|p| p.name() == name) {
+                let place = projected
+                    .alias
+                    .as_ref()
+                    .map_or(&projected.col.col.at, |(_, p)| p);
+                let (expected, what) = match &projected.alias {
+                    Some(_) => (
+                        "a name no other result column has",
+                        format!("the result column {name} is repeated"),
+                    ),
+                    None => (
+                        "a column not projected before",
+                        format!("the column {name} is projected twice"),
+                    ),
+                };
+                self.fault(
+                    place.order,
+                    DocumentCode::DuplicateName,
+                    &place.path,
+                    text(expected),
+                    Some(Detail::Text(name.into())),
+                    what,
+                );
+            }
+            out.push(projected);
+        }
+        ok.then_some(out)
+    }
+
+    /// An object of `columns`: an operand with `path`, `read` or both, and the name of its result column, `as`.
+    fn extraction_item(&mut self, item: &Node, at: &str, refs: &mut Refs) -> Option<Projected> {
+        let o = self.object(item, at, &["col", "path", "read", "as"], &["col", "as"])?;
+        if o.get("path").is_none() && o.get("read").is_none() {
+            self.fault(
+                last_order(item),
+                DocumentCode::MissingMember,
+                at,
+                text("path or read"),
+                text("neither"),
+                format!("the column at {at} has neither path nor read"),
+            );
+        }
+        let col = self.operand(&o, refs, None);
+        let alias = (o.get("as")).and_then(|n| self.result_name(n, &o.at("as"), "a result column"));
+        let (col, alias) = (col?, alias?);
+        col.is_extraction().then_some(Projected {
+            col,
+            alias: Some(alias),
+        })
+    }
+
+    /// The name `as` of a result column at `path`: 1 to 1,024 bytes, else `invalid_name`.
+    fn result_name(&mut self, node: &Node, path: &str, what: &str) -> Option<(String, Place)> {
+        let s = self.string(node, path)?;
+        if s.is_empty() || s.len() > MAX_NAME {
+            self.fault(
+                node.order,
+                DocumentCode::InvalidName,
+                path,
+                text("a column name of 1 to 1,024 bytes"),
+                Some(Detail::Text(s.into())),
+                format!("the name of {what} is empty or longer than 1,024 bytes"),
+            );
+        }
+        Some((s.to_owned(), Place::new(path, node.order)))
     }
 
     /// A list of distinct column names; `empty` allows none, and `verb` says what a repeated name is
@@ -1082,7 +1518,13 @@ impl Reader<'_> {
         let mut ok = true;
         for (i, item) in items.iter().enumerate() {
             let at = format!("{path}/{i}");
-            let Some(o) = self.object(item, &at, &["fn", "col", "as"], &["fn", "as"]) else {
+            let (kind, version) = self.declared;
+            let allowed: &[&str] = if version::has(kind, version, "path") {
+                &["fn", "col", "path", "read", "as"]
+            } else {
+                &["fn", "col", "as"]
+            };
+            let Some(o) = self.object(item, &at, allowed, &["fn", "as"]) else {
                 ok = false;
                 continue;
             };
@@ -1102,10 +1544,11 @@ impl Reader<'_> {
                 }
                 func
             });
-            let col = o
-                .get("col")
-                .and_then(|c| self.column(c, &o.at("col"), refs));
-            if func.is_some_and(|f| f != AggregateFn::Count) && o.get("col").is_none() {
+            let col = (o.get("col")).and_then(|_| self.operand(&o, refs, None));
+            let extraction = o.get("path").is_some() || o.get("read").is_some();
+            if (extraction || func.is_some_and(|f| f != AggregateFn::Count))
+                && o.get("col").is_none()
+            {
                 self.fault(
                     last_order(item),
                     DocumentCode::MissingMember,
@@ -1118,27 +1561,18 @@ impl Reader<'_> {
             let name_node = o.get("as");
             let name = name_node.and_then(|n| {
                 let as_at = o.at("as");
-                let s = self.string(n, &as_at)?;
-                if s.is_empty() || s.len() > MAX_NAME {
-                    self.fault(
-                        n.order,
-                        DocumentCode::InvalidName,
-                        &as_at,
-                        text("a column name of 1 to 1,024 bytes"),
-                        Some(Detail::Text(s.into())),
-                        "the name of an aggregate is empty or longer than 1,024 bytes",
-                    );
-                } else if out.iter().any(|a| a.name == s) {
+                let (s, place) = self.result_name(n, &as_at, "an aggregate")?;
+                if !s.is_empty() && s.len() <= MAX_NAME && out.iter().any(|a| a.name == s) {
                     self.fault(
                         n.order,
                         DocumentCode::DuplicateName,
                         &as_at,
                         text("a name no other aggregate has"),
-                        Some(Detail::Text(s.into())),
+                        Some(Detail::Text(s.as_str().into())),
                         format!("the aggregate name {s} is repeated"),
                     );
                 }
-                Some((s.to_owned(), Place::new(as_at, n.order)))
+                Some((s, place))
             });
             match (func, name) {
                 (Some(func), Some((name, name_at)))

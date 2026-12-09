@@ -1,7 +1,8 @@
 //! The Rust worker (task T2): runs one load of one Rust engine and prints the protocol lines of
 //! [`crate::protocol`]. The loads follow design D10 of the execution document; they are generic over
 //! [`engines::Store`], so the five engines run the same code. The table loads W23–W32, which of the Rust engines only
-//! Krummi runs (E21), and the query loads W33–W35, which only Krummi runs (CU22), are in [`tables`].
+//! Krummi runs (E21), and the query loads W33–W35, which only Krummi runs (CU22), are in [`tables`]; the JSON path loads
+//! W36 and W37, which only Krummi runs too (TJ20), in [`json_paths`].
 //!
 //! Every load generates its data, its random orders, its expected sums and its digest before the first repetition,
 //! so no timer covers them (K8). A timer covers the operations of a repetition, from the first to the last commit or
@@ -113,6 +114,7 @@ fn command(args: Vec<OsString>) -> Result<()> {
     }
 }
 
+pub mod json_paths;
 pub mod tables;
 
 fn rust_engine(id: &str) -> Result<Engine> {
@@ -145,6 +147,8 @@ enum Job {
 fn dispatch(engine: Engine, job: Job) -> Result<()> {
     match engine {
         Engine::Krummi => match job {
+            // W36 and W37 are table loads too: their guard goes first.
+            Job::Run(context) if context.load.is_json_path() => json_paths::run(&context),
             Job::Run(context) if context.load.is_table() => tables::run(&context),
             job => execute::<engines::krummi::Store>(job),
         },
@@ -186,7 +190,7 @@ enum Fault {
 }
 
 impl Fault {
-    /// The failure `KRUMMI_BENCH_FAIL` asks of `engine` in `load`, if any; W13 is W12's process.
+    /// The failure `KRUMMI_BENCH_FAIL` asks of `engine` in `load`, if any; W13 is W12's process, W37 W36's.
     fn from_environment(engine: Engine, load: Load) -> Result<Option<Fault>> {
         match std::env::var(FAIL_VARIABLE) {
             Ok(value) => Fault::parse(&value, engine, load),
@@ -209,8 +213,7 @@ impl Fault {
             "exit" => Fault::Exit,
             _ => return Err(invalid()),
         };
-        let same_process = l == load || (l == Load::W13 && load == Load::W12);
-        Ok((e == engine && same_process).then_some(fault))
+        Ok((e == engine && l.process() == load).then_some(fault))
     }
 
     /// Fails as the engine would: through the same causes as a real failure.
@@ -411,6 +414,19 @@ impl Context {
             print(&Line::rep(load, repetition, operations, nanos))?;
         }
         Ok(())
+    }
+
+    /// Prints repetition `repetition` of the measurement `side` beside `load` (TJ20).
+    fn side(
+        &self,
+        repetition: u32,
+        load: Load,
+        side: workload::Side,
+        operations: u64,
+        time: Duration,
+    ) -> Result<()> {
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        print(&Line::side(load, side, repetition, operations, nanos))
     }
 
     /// Runs a modifying load: every repetition on a fresh store, opened before and closed after `body`.
@@ -686,6 +702,7 @@ fn run<E: Store>(cx: &Context) -> Result<()> {
         | Load::W33
         | Load::W34
         | Load::W35 => unreachable!("the table loads run in tables::run"),
+        Load::W36 | Load::W37 => unreachable!("the JSON path loads run in json_paths::run"),
         Load::W14 => {
             let removed = keys(0..n);
             feed_keys(&mut digest, &removed);
@@ -1141,6 +1158,11 @@ mod tests {
         assert!(parse("lmdb:W12:boom").is_err());
         assert!(parse("lmdb:W12").is_err());
         assert!(parse("lmdb:W99:error").is_err());
+        // W37 is measured in W36's process (TJ20).
+        let parse = |v| Fault::parse(v, Engine::Krummi, Load::W36);
+        assert_eq!(parse("krummi:W37:checksum"), Ok(Some(Fault::Checksum)));
+        assert_eq!(parse("krummi:W36:error"), Ok(Some(Fault::Error)));
+        assert_eq!(parse("krummi:W35:error"), Ok(None));
     }
 
     // The Voron program's self-test digest: key(0) then value(3, 100).
