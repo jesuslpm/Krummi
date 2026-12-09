@@ -643,11 +643,14 @@ fn check_prefix(
     Ok(Checked::Range(range.lower, range.upper))
 }
 
-/// Whether `column` is in the primary key or in an index's key, of a table whose schema is `schema`: then each of its
-/// values fits in a key (IX10), and none starts with a `start` longer than a key.
+/// Whether `column` is in the primary key or in the key of an index with an entry for every row, of a table whose
+/// schema is `schema`: then each of its values fits in a key (IX10), and none starts with a `start` longer than a key.
+/// A multi-entry index has no entry for a row without elements (TJ16), so its key bounds nothing.
 fn in_a_key(schema: &TableSchema, column: &SchemaColumn) -> bool {
     schema.primary_key().contains(&column.name.as_str())
-        || (schema.indexes().iter()).any(|index| index.key.iter().any(|k| k.id == column.id))
+        || (schema.indexes().iter())
+            .filter(|index| !index.is_multi_entry())
+            .any(|index| index.key.iter().any(|k| k.id == column.id))
 }
 
 /// The values of `condition` on `column` of `table`, with the failures of ST12: a value of another type or out of

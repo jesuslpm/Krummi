@@ -10,11 +10,12 @@ use std::ops::Bound;
 use krummi::query::{Explain, QueryTx};
 use krummi::table::Condition;
 use krummi::table::collation::fold;
-use krummi::table::json::Json;
+use krummi::table::json::{Json, JsonRead};
 use krummi::table::value::{ColumnType, Value};
 use krummi::{
-    Collation, Column, Detail, DocumentCode as C, ErrorKind, IndexDefinition, IndexKey, IndexMode,
-    Schema, Store, StoreOptions, TableMode, TableUsage, TreeUsage,
+    Collation, Column, Detail, DocumentCode as C, ElementKey, ErrorKind, IndexDefinition,
+    IndexElements, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode, TableUsage,
+    TreeUsage,
 };
 use krummi_query::{DocumentKind, ExecuteOptions, json_schema};
 use support::documents::plan_refs_of;
@@ -1389,19 +1390,45 @@ fn tj15_a_text_filter_on_a_projected_extraction_is_an_upper_bound_of_its_input_s
 #[test]
 fn tj15_a_prefix_longer_than_any_key_keeps_the_large_values_of_an_unindexed_column() {
     // Values have no size limit (ST2), so an unindexed column's prefix past 2,048 bytes is no empty interval.
+    long_prefix_keeps_the_large_values(false);
+}
+
+/// Codex `code-09#R2` (TJ15, TJ16, ST2): a column in the key of a multi-entry index bounds nothing, because a row
+/// without elements has no entry (TJ16) and keeps a value longer than a key: its long prefix keeps the large values.
+#[test]
+fn tj15_a_prefix_longer_than_any_key_keeps_the_large_values_of_a_multi_entry_key_column() {
+    long_prefix_keeps_the_large_values(true);
+}
+
+/// A row whose `s` has 5,000 bytes, with `s` in no key or in the key of a multi-entry index the row has no entry in:
+/// a prefix of 3,000 bytes, and a `like` with it and a trailing `%`, is estimated as the interval it starts.
+fn long_prefix_keeps_the_large_values(multi_entry: bool) {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
     let mut write = store.write().unwrap();
     let schema = Schema::new(
         vec![
             Column::new("id", ColumnType::I64).not_null(),
             Column::new("s", ColumnType::String),
+            Column::new("doc", ColumnType::Json),
         ],
         &["id"],
     );
     let t = write
         .open_table_with("t", TableMode::CreateNew(&schema))
         .unwrap();
-    let row = [("id", Value::I64(1)), ("s", s(&"x".repeat(5_000)))];
+    if multi_entry {
+        let index = IndexDefinition::new("ix", vec![IndexKey::new("s")]).with_elements(
+            IndexElements::new("doc", vec![], vec![ElementKey::new(vec![], JsonRead::I64)]),
+        );
+        write
+            .create_index(&t, &index, IndexMode::CreateNew)
+            .unwrap();
+    }
+    let row = [
+        ("id", Value::I64(1)),
+        ("s", s(&"x".repeat(5_000))),
+        ("doc", Value::Json(Json::new("[]"))),
+    ];
     write.insert_row(&t, &row).unwrap();
     write.commit().unwrap();
     store.analyze("t", None).unwrap();
