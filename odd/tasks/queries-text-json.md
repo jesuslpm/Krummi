@@ -843,3 +843,7 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   - RDD ddcd28bc..0e10bfba reliability,resilience approved review-7ac1546d902c1a78; R3-charge-assumes-exact-growth WARNING inferential: dismissed with evidence, the_patterns_list_keeps_the_room_it_grows_by_before_reserving_it asserts the capacity equals the charged room at every step, so another growth policy fails it; R3-reserve-fail-leaves-charge SUGGESTION: dismissed, Held gives its bytes back when dropped with the failed execution; R3-add-path-untested SUGGESTION: covered end to end by ac_cs6_an_empty_like_pattern_still_fails_a_zero_memory_budget.
   Full checks at `0e10bfba`: fmt and clippy clean; `cargo test --workspace` 109 suites, 1,864 passed, 0 failed, 38
   ignored. Next: follow-ups of `code`, `code-02` and `code-03` with fix range `fd4c8c57..HEAD`.
+- **L68 (2026-12-09):** Codex follow-ups round 3 (14:51:49–15:02:57 UTC), fix range `fd4c8c57..bda19cba`: `code-12`
+  (`code#R1`), `code-13` (`code-02#R2`) and `code-14` (`code-03#R2`), all approved. Every Codex finding is verified
+  resolved except `code-04#R3`, pending the user's product decision (TJ23, a bound after the first key column of a
+  multi-entry index). Three rounds used of ten.

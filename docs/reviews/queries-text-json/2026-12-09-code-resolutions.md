@@ -74,3 +74,9 @@ Review record: [2026-12-09-code-07.md](2026-12-09-code-07.md), wrapper status `f
 Checks at `0e10bfba`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
 `cargo test --workspace` 109 suites, 1,864 passed, 0 failed, 38 ignored. RDD of the fix commits approved (execution
 Log L67).
+
+## 2026-12-09 (verification, round 3)
+
+Review record: [2026-12-09-code-12.md](2026-12-09-code-12.md), wrapper status `approved`, thread `01a25b4a-2133-7ee0-855c-c7f7fa61c6c3`; coordinator gpt-6.1-sol/high, reviewer krummi-review gpt-6.1-sol/high (from the wrapper's telemetry). Fix range `fd4c8c57..bda19cba`.
+
+- R1: verified resolved; no finding open in the report's scope.
