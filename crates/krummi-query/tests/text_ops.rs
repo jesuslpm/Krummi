@@ -877,7 +877,9 @@ fn like_with_memory(
             Ok(None) => break,
             Err(error) => {
                 // A cursor that failed keeps failing as misused, never reaching an untokenized pattern.
-                let again = cursor.next().map(|_| ()).unwrap_err();
+                let again = (cursor.next().map(|_| ())).expect_err(
+                    "a cursor that failed fails again, as misused, without reading a row",
+                );
                 assert_eq!(again.kind(), ErrorKind::Misuse, "{again}");
                 return Err(error);
             }
