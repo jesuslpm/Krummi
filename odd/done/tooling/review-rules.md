@@ -234,3 +234,7 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   checks the error status and that Codex never ran (`1f4916b0`). R3-003: the helper hides the caller's code page:
   dismissed, the wrapper sets UTF-8 output itself (lines 52–54), and the skill now says so. Catalogued: 1463 (R3 of
   `code-06` now `fixed`).
+- **L23** (2026-12-09) — Codex follow-up over `37e1ae16..8779fcce`
+  ([report](../../../docs/reviews/review-rules/2026-12-09-code-08.md)): `approved`, R3 verified resolved, no
+  regressions; chain `code-06` closed. Its JSON `message`, `Ningún hallazgo abierto en el alcance.`, reached the
+  caller as valid UTF-8.

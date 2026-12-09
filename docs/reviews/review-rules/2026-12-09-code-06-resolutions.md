@@ -79,3 +79,18 @@ Fix commits: `1591738e` (messages), `1f4916b0` (tests of the `approved` and `fin
 - Status: claimed fixed, unverified until a follow-up review.
 
 Checks: `pwsh -NoProfile -Command "Invoke-Pester .claude/skills/codex-review/scripts/tests"` 24 passed, 0 failed.
+
+## 2026-12-09 (verification)
+
+Follow-up report: `docs/reviews/review-rules/2026-12-09-code-08.md`, over `37e1ae16..8779fcce`. Its verdict:
+"**approved** — R3 verified resolved; no findings remain open in scope and no correction-caused regressions
+identified."
+
+- R1, R2: keep their verified-resolved status from code-07.
+- R3: "verified resolved".
+
+The chain is closed.
+
+Review record: `docs/reviews/review-rules/2026-12-09-code-08.md`, wrapper status `approved` (no open findings or
+questions), `threadId` `01a25c8a-676e-7e30-8eb9-aef487981329`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
+reviewer `krummi-review` `gpt-6.1-sol` / `high`.

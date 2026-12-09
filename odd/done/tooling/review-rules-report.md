@@ -43,8 +43,9 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
   los mensajes del wrapper, corregido tras tu decisión de pasarlos todos a español (L22)
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code-06.md),
   [seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-07.md),
-  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-06-resolutions.md)). El seguimiento verificó
-  los dos primeros, sin regresiones nuevas.
+  [segundo seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-08.md),
+  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-06-resolutions.md)). Los seguimientos verificaron
+  los tres y la cadena quedó aprobada, sin regresiones.
 - **Revisión de Codex por áreas** (L20, a petición tuya): `Invoke-CodexReview.ps1` acepta `-Paths` para limitar una
   revisión de código a algunas rutas del rango, y la skill `codex-review` (1.1) dice cuándo partir: solo si el
   rango entero no pasa, por áreas del código final y nunca por commits. Desde L22 todos los mensajes del
