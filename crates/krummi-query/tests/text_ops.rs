@@ -893,6 +893,21 @@ fn like_with_memory(
     Ok(ids)
 }
 
+/// Codex `code-07#R1` (CU16, CF4): an empty pattern has no tokens but still takes its place among the execution's
+/// patterns, so a zero budget fails its first read too; a budget that holds it reads the rows.
+#[test]
+fn ac_cs6_an_empty_like_pattern_still_fails_a_zero_memory_budget() {
+    let store = store();
+    for plan in [false, true] {
+        let statement = like_statement(&store, "b", plan);
+        let error = like_with_memory(&store, &statement, "", Some(0)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{plan}: {error}");
+        let error = error.query().unwrap();
+        assert_eq!(error.found, Some(Detail::text("memory_bytes")), "{plan}");
+        like_with_memory(&store, &statement, "", Some(1 << 20)).unwrap();
+    }
+}
+
 #[test]
 fn ac_cs6_the_pattern_of_like_is_kept_in_the_memory_budget_of_its_execution() {
     let store = store();
