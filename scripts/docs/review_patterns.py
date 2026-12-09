@@ -41,6 +41,7 @@ ALLOWED = {
 }
 PATTERN = re.compile(r'[a-z0-9]+(-[a-z0-9]+)+')
 RESIDUAL = 'misc-'
+BOM = b'\xef\xbb\xbf'
 HEADING = re.compile(r'^#+\s')
 RULE_HEADING = re.compile(r'^#+\s+(RR\d+)\b')
 PATTERNS_LINE = re.compile(r'^\s*-\s*Patterns:(.*)$')
@@ -53,9 +54,10 @@ class Unreadable(Exception):
 
 def read_text(path):
     """Returns a UTF-8 file's text without its byte order mark, if any (Windows editors add one)."""
-    data = path.read_bytes()
+    # Strip the mark before decoding, so the error offset and the line count share one buffer.
+    data = path.read_bytes().removeprefix(BOM)
     try:
-        return data.decode('utf-8-sig')
+        return data.decode('utf-8')
     except UnicodeDecodeError as error:
         line = data.count(b'\n', 0, error.start) + 1
         raise Unreadable(f'{path}: línea {line}: no está en UTF-8.') from None

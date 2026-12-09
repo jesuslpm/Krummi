@@ -150,6 +150,14 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('| `unchecked-overflow` | 3 | 4 | RR1 |', out)
 
+    def test_catalog_with_a_bom_names_the_line_of_its_bad_byte(self):
+        # The byte order mark is three bytes the line count must not shift.
+        f = files(self, [])
+        f.catalog.write_bytes(b'\xef\xbb\xbf' + HEADER.encode('utf-8') + b'\n\xff\n')
+        code, out, err = f.run('check')
+        self.assertEqual((code, out), (1, ''))
+        self.assertEqual(err.strip(), f'{f.catalog}: línea 2: no está en UTF-8.')
+
     def test_rules_not_in_utf8_fail_naming_their_line(self):
         f = files(self, THREE_FEATURES)
         f.rules.write_bytes('# Review rules\n\n### RR1 — Café\n'.encode('cp1252'))
