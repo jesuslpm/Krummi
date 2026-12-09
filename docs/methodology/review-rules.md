@@ -169,8 +169,9 @@ written (RR1–RR19: 2026-12-09, 1281 findings); `review_patterns.py report` giv
 ### RR16 — The code does what the spec says
 
 - Patterns: `implementation-differs-from-spec`, `missing-deterministic-order`
-- Rule: check defaults, details and order against the PRD before finishing. Every output order is fully determined,
-  ties included.
+- Rule: check defaults, details and order against the PRD before finishing. A PRD states the order of every
+  output, ties included, or says explicitly that it is unspecified (as tied query rows are); code and tests follow
+  what it says and invent no tie-breaker it does not ask for.
 - Evidence: 5 features, 13 findings. Examples:
   `docs/reviews/tables-schema/2026-11-10-prd.md#R4`;
   `odd/done/tables/tables-collation.md#review-5fc999f939b056fe#1`.
