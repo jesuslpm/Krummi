@@ -17,6 +17,8 @@ they do not follow it themselves.
   - Code, meaning a diff, a branch or a commit range: use the `review-code` skill (`.agents/skills/review-code/SKILL.md`).
 - **Findings, not rewrites.** Each finding names where it is (`path:line`, or the PRD section and criterion ID),
   what is wrong, the evidence, and a severity. A suggestion goes in one line and never becomes a patch.
+- **Review rules.** Check the PRD or the change against `docs/methodology/review-rules.md`, the rules drawn from
+  findings that repeated across features. A breach of a rule is a finding; name the rule ID (`RR1`) in it.
 - **Product decisions belong to the user.** When the PRD does not settle a point, report it as an open question.
   Do not pick an answer for the user.
 - Reply in the language of the request. Quote the PRD's Spanish text verbatim when you cite it.
@@ -142,6 +144,7 @@ Model capabilities and supported efforts were checked on 2026-10-25 against offi
   - No premature abstractions.
   - Performance by design, optimization by measurement.
   - Never trade correctness for any of the above.
+  - Apply the review rules of `docs/methodology/review-rules.md` while writing.
 - **Checks.** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and
   `cargo test --workspace`.
 - **Repository rules.** Code, identifiers, comments and technical docs are in English. CLI messages and PRDs are
@@ -202,5 +205,7 @@ The background is in `docs/methodology/`:
 - `generacion-del-prd.md` covers how a PRD is produced.
 - `agentes-y-modelos.md` covers the agents and models.
 - `parallel-developing.md` and `docs/worktrees.md` cover parallel work in worktrees.
+- `review-rules.md` holds the rules drawn from repeated review findings, and `review-findings.tsv` the catalog of
+  findings they come from.
 - RDD (receipt-driven development, through `gentle-ai review`) is the outside review Claude runs on each commit.
   Your review adds to it and does not replace it.

@@ -45,6 +45,8 @@ These apply to every flow (ODD, SDD, vibe coding) and to any code change.
   requirements.
 - **Preserve correctness.** Never compromise correctness, safety, or established invariants for simplicity, reuse,
   or performance.
+- **Review rules.** Before writing code or a PRD, read `docs/methodology/review-rules.md`: rules drawn from review
+  findings that repeated in three or more features. Apply them while writing, so reviews stop finding them.
 
 ## Before starting any execution (ODD, SDD or vibe coding)
 

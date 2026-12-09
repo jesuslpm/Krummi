@@ -178,7 +178,11 @@ trabajar con agentes.
      script al cambiar de una a otra, porque al final ya no se pueden reconstruir;
    - las líneas añadidas y eliminadas por área;
    - un resumen de un párrafo;
-   - los valores elegidos sin preguntar y los pendientes.
+   - los valores elegidos sin preguntar y los pendientes;
+   - los hallazgos de las revisiones que se repiten. Cada hallazgo de RDD y de Codex se anota en un
+     [catálogo](review-findings.tsv) con un patrón general, y un patrón que aparece en tres o más features se
+     convierte en una [regla](review-rules.md) que Claude aplica al escribir y los revisores comprueban. La
+     idea viene de ASDD: "hallazgo repetido → regla".
 
    Ejemplos: [informe del consultor](../../odd/tasks/crime-query-report.md) e
    [informe del soporte Linux](../../odd/tasks/soporte-linux-report.md).
