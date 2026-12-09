@@ -192,3 +192,23 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   ([report](../../../docs/reviews/review-rules/2026-12-09-code-05.md)): `approved`, R2 verified resolved; the loop
   ends after three rounds. Both RDD chains and the Codex chain of the post-close range are closed; the branch stays
   unmerged and unpushed for the user's review.
+- **L20** (2026-12-09) — User, after a question on reviewing with Codex by slices: "Sí, implementa el parámetro
+  -Paths". `Invoke-CodexReview.ps1` takes `-Paths` with `-Range`: comma-separated Git pathspecs, each inside the
+  repository and matching a change in the range, added to the request as «Revisa solo los cambios en estas rutas,
+  con el resto del código como contexto: …»; a follow-up refuses it, its scope being its chain. The `codex-review`
+  skill (1.1) says to review the whole range in one pass and to split only when that does not go through, by area of
+  the final code with one shared range, never by commits: `queries-text-json`'s six commit slices (L64 of its
+  execution document) reviewed early heads and reported defects later commits had already fixed. Commits
+  `c7d13170`, `b7b312e4`, `97419d52`, `0bb9db59`, `783216aa`; Pester 24 passed. RDD: five reviews, all approved and
+  acknowledged — `review-ae84679027976590` (2 WARNING, 2 SUGGESTION, fixed in `b7b312e4`),
+  `review-50cfbe5e5a6e8bdd` (two lenses on one point about the empty-list test's range, fixed in `97419d52`; a
+  follow-up `-Paths` "accepted silently" dismissed: PowerShell's parameter binding refuses it, now pinned by a
+  test), `review-0dc535bcb55d813e` (the refusal test matched the binder's English text — fixed in `0bb9db59`),
+  `review-976d23825f08d598` (the fixture-free test no longer isolated binding — fixtures restored in `783216aa`; a
+  mutation that lets a follow-up bind `-Paths` makes the test fail) and `review-346d1f2e8800a81b` (two SUGGESTIONs
+  dismissed: `Invoke-Review` sets `FAKE_CODEX_MODE` on every call, `New-TestRepo` creates `docs/reviews/feat`).
+  Codex code review of `9ef2ea78..783216aa` ([report](../../../docs/reviews/review-rules/2026-12-09-code-06.md),
+  [resolutions](../../../docs/reviews/review-rules/2026-12-09-code-06-resolutions.md)): `findings`, R1 minor (an
+  empty `-Paths ''` widened the review to the whole range) and R2 minor (splitting on every comma broke pathspec
+  magic) reproduced with tests and fixed in `26816100`; R3 minor (the new messages are English, against the CLI
+  language rule) pending for the user, since every other message of the wrapper is English. Catalogued: 1458.

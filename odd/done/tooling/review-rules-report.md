@@ -14,7 +14,7 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
   - **Catálogo** ([review-findings.tsv](../../../docs/methodology/review-findings.tsv)): los hallazgos históricos de
     Codex y RDD, uno por fila con su patrón canónico; 1281 hallazgos más los 15 de esta ejecución; tras el cierre, los 132 de `queries-text-json` (L14), los 13 de las
     revisiones RDD y los 2 de la tercera revisión de Codex posteriores (L14–L17) y una fila de `tables-schema` que
-    juntaba dos hallazgos, ahora separados (L17): 1444.
+    juntaba dos hallazgos, ahora separados (L17); y los 14 del parámetro `-Paths` (L20): 1458.
   - **Reglas** ([review-rules.md](../../../docs/methodology/review-rules.md)): RR1–RR19 cubren los 80 patrones
     repetidos en 3 o más features, cada una con su evidencia, y se enlazan desde `CLAUDE.md`, `AGENTS.md` y la
     guía de metodología.
@@ -26,9 +26,9 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
     cierre).
 - **Aceptación:** al cierre, sobre el catálogo real, `review_patterns.py check` daba «Catálogo válido: 1296 hallazgos.» y
   `report` listaba los patrones repetidos sin ninguno marcado `—`. Todas las referencias del catálogo apuntan a
-  ficheros existentes (L8). Tras L17, en Windows: «Catálogo válido: 1444 hallazgos.», ningún patrón sin regla y la
+  ficheros existentes (L8). Tras L20, en Windows: «Catálogo válido: 1458 hallazgos.», ningún patrón sin regla y la
   salida en UTF-8 también por una tubería.
-- **Revisiones y verificación:** trece revisiones RDD aprobadas (más una detenida por presupuesto) y dos cadenas
+- **Revisiones y verificación:** dieciocho revisiones RDD aprobadas (más una detenida por presupuesto) y tres cadenas
   de revisión cruzada con Codex. La primera, sobre el rango hasta el cierre (`dcdf62c`), abrió R1–R3 y las
   verificó resueltas en su segunda ronda
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code.md),
@@ -38,7 +38,14 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code-03.md),
   [seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-04.md),
   [segundo seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-05.md),
-  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-03-resolutions.md)).
+  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-03-resolutions.md)). La tercera, sobre el
+  parámetro `-Paths` (`9ef2ea78..783216aa`, L20), abrió tres hallazgos menores: dos corregidos y uno, el idioma de
+  los mensajes del wrapper, pendiente de tu decisión
+  ([informe](../../../docs/reviews/review-rules/2026-12-09-code-06.md),
+  [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-06-resolutions.md)).
+- **Revisión de Codex por áreas** (L20, a petición tuya): `Invoke-CodexReview.ps1` acepta `-Paths` para limitar una
+  revisión de código a algunas rutas del rango, y la skill `codex-review` (1.1) dice cuándo partir: solo si el
+  rango entero no pasa, por áreas del código final y nunca por commits. Sus tests de Pester: 24, en Windows.
 - **Hallazgos corregidos por el camino:**
   - Al escribir las reglas apareció un fallo del script: una línea `- Patterns:` partida en dos perdía la
     continuación. Se corrigió con test primero.
@@ -66,6 +73,11 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
 | `035140c..34a4e8f` (residual de su área) | readability, reliability | aprobada | SUGGESTION el test del BOM en las reglas no explicaba su recorte: comentario en `436928a`; SUGGESTION ese test cubre algo que el commit no cambia: es el R3-002 anterior, explicado en L17 | `review-7db44149487297bd` |
 | `436928a..45e7529` (R1 de Codex y registros de L17) | readability, reliability | aprobada | SUGGESTION el test nuevo del BOM comparaba `err.strip()`: los cinco tests de error nuevos comparan la salida exacta en `73c3682` | `review-ef3f82a5649c361e` |
 | `45e7529..73c3682` (salida de error exacta) | reliability | aprobada | ninguno | `review-93b66731eeb346b0` |
+| `9ef2ea7..c7d1317` (`-Paths`, L20) | readability, reliability | aprobada | WARNING la skill no decía cómo se acota el seguimiento de un área; SUGGESTION el precedente de L61–L64 sin ruta; WARNING un `-Paths` de solo comas no validaba nada; SUGGESTION sin test de varias rutas: corregidos en `b7b312e` | `review-ae84679027976590` |
+| `c7d1317..b7b312e` (lista vacía y alcance de los seguimientos) | readability, reliability | aprobada | SUGGESTION (dos lentes, el mismo punto) el test de lista vacía usaba un rango vacío: corregido en `97419d5`; SUGGESTION nada impedía `-Paths` en un seguimiento: descartado, PowerShell ya lo rechaza al enlazar parámetros, fijado con un test | `review-50cfbe5e5a6e8bdd` |
+| `b7b312e..97419d5` (tests) | reliability | aprobada | WARNING el test del rechazo dependía del texto en inglés del binder; SUGGESTION preparación sin uso: corregidos en `0bb9db5` | `review-0dc535bcb55d813e` |
+| `97419d5..0bb9db5` (test independiente del idioma) | reliability | aprobada | WARNING el test ya no aislaba el enlace de parámetros: preparación válida repuesta en `783216a`, comprobado con una mutación | `review-976d23825f08d598` |
+| `0bb9db5..783216a` (preparación repuesta) | reliability | aprobada | SUGGESTION `FAKE_CODEX_MODE` sin restaurar; SUGGESTION carpeta de la preparación quizá inexistente: descartados, `Invoke-Review` lo fija en cada llamada y `New-TestRepo` crea la carpeta | `review-346d1f2e8800a81b` |
 
 El commit `bc35e25` (el catálogo, 262 KB de datos) no lo revisó RDD porque no cabe solo en el presupuesto; lo
 cubren `check`, la comprobación de referencias y Codex. Los commits `dcdf62c` y `2a91a71` solo registran
@@ -174,7 +186,7 @@ No hubo previsión de líneas.
 
 ## Resumen
 
-Los errores que las revisiones encuentran una y otra vez ahora se previenen al escribir. Un catálogo con los 1444
+Los errores que las revisiones encuentran una y otra vez ahora se previenen al escribir. Un catálogo con los 1458
 hallazgos de Codex y RDD, cada uno etiquetado con un patrón general, muestra qué errores vuelven en tres o más
 features. Diecinueve reglas cubren los 80 que se repiten: Claude las lee antes de escribir código o un PRD, y
 Codex y RDD las comprueban al revisar. El bucle queda fijo: al cerrar cada ejecución, sus hallazgos entran en el
