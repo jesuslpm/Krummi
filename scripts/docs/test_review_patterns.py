@@ -110,8 +110,8 @@ class CheckTest(unittest.TestCase):
         rows = [row('a', 'misc-correctness', 'r1'), row('a', 'misc-tooling', 'r2', area='correctness')]
         code, _, err = files(self, rows).run('check')
         self.assertEqual(code, 1)
-        self.assertEqual(err.strip(), 'línea 3: pattern «misc-tooling» residual debe ser «misc-correctness», '
-                                      'el de su area.')
+        self.assertEqual(err, 'línea 3: pattern «misc-tooling» residual debe ser «misc-correctness», '
+                              'el de su area.\n')
 
     def test_wrong_header_fails(self):
         f = files(self, [])
@@ -139,7 +139,7 @@ class CheckTest(unittest.TestCase):
                               .encode('cp1252') + b'\n')
         code, out, err = f.run('check')
         self.assertEqual((code, out), (1, ''))
-        self.assertEqual(err.strip(), f'{f.catalog}: línea 3: no está en UTF-8.')
+        self.assertEqual(err, f'{f.catalog}: línea 3: no está en UTF-8.\n')
 
     def test_rules_saved_with_a_bom_still_name_their_first_rule(self):
         # The rules start at their RR1 heading (title and blank line dropped), so a BOM left in place by the
@@ -156,14 +156,14 @@ class CheckTest(unittest.TestCase):
         f.catalog.write_bytes(b'\xef\xbb\xbf' + HEADER.encode('utf-8') + b'\n\xff\n')
         code, out, err = f.run('check')
         self.assertEqual((code, out), (1, ''))
-        self.assertEqual(err.strip(), f'{f.catalog}: línea 2: no está en UTF-8.')
+        self.assertEqual(err, f'{f.catalog}: línea 2: no está en UTF-8.\n')
 
     def test_rules_not_in_utf8_fail_naming_their_line(self):
         f = files(self, THREE_FEATURES)
         f.rules.write_bytes('# Review rules\n\n### RR1 — Café\n'.encode('cp1252'))
         code, out, err = f.run('report')
         self.assertEqual((code, out), (1, ''))
-        self.assertEqual(err.strip(), f'{f.rules}: línea 3: no está en UTF-8.')
+        self.assertEqual(err, f'{f.rules}: línea 3: no está en UTF-8.\n')
 
 
 class ReportTest(unittest.TestCase):
@@ -228,7 +228,7 @@ class ReportTest(unittest.TestCase):
         # A misspelt slug would otherwise read as a run whose findings do not repeat.
         code, out, err = files(self, THREE_FEATURES, RULES).run('report', '--feature', 'queries-txt')
         self.assertEqual((code, out), (1, ''))
-        self.assertEqual(err.strip(), 'La feature «queries-txt» no tiene ningún hallazgo en el catálogo.')
+        self.assertEqual(err, 'La feature «queries-txt» no tiene ningún hallazgo en el catálogo.\n')
 
     def test_heading_that_is_not_a_rule_ends_the_previous_rule(self):
         rules = '### RR1 — A\n\n- Patterns: `other-tag`\n\n## Examples\n\n- Patterns: `unchecked-overflow`\n'
