@@ -60,3 +60,22 @@ a comma before a later `)` was not split, as in `docs,x)y`); Codex reviewed it i
 Review record: `docs/reviews/review-rules/2026-12-09-code-07.md`, wrapper status `findings` (R3 open; no open
 questions), `threadId` `01a25c68-efc2-76a2-bba2-a0134a378b71`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
 reviewer `krummi-review` `gpt-6.1-sol` / `high`.
+
+## 2026-12-09 (R3, after the user's decision)
+
+Fix commits: `1591738e` (messages), `1f4916b0` (tests of the `approved` and `findings` messages).
+
+### R3 — minor: new path-validation messages violate the CLI language rule
+
+- Disposition: fixed.
+- Decision: the user, "Pasa todos los mensajes del wrapper a español". All of the wrapper's messages move to
+  Spanish, not only the three new ones, so the script speaks one language.
+- Fix: every `throw`, problem and status message of `Invoke-CodexReview.ps1` is Spanish, for example
+  `-Paths no indica ninguna ruta.`, `La ruta '../x' debe ser relativa a la raíz del repositorio y estar dentro de
+  él.`, `No hay cambios en <range> bajo '<path>'.`, `Ningún hallazgo abierto en el alcance.` and
+  `Hallazgos abiertos: <n>.`; the JSON `status` values do not change. The Pester helper decodes the wrapper's
+  stdout as UTF-8, the encoding the wrapper sets.
+- Verification: RED, 9 tests failed with the Spanish expectations before the fix; GREEN, 24 passed.
+- Status: claimed fixed, unverified until a follow-up review.
+
+Checks: `pwsh -NoProfile -Command "Invoke-Pester .claude/skills/codex-review/scripts/tests"` 24 passed, 0 failed.

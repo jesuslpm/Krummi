@@ -14,7 +14,7 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
   - **Catálogo** ([review-findings.tsv](../../../docs/methodology/review-findings.tsv)): los hallazgos históricos de
     Codex y RDD, uno por fila con su patrón canónico; 1281 hallazgos más los 15 de esta ejecución; tras el cierre, los 132 de `queries-text-json` (L14), los 13 de las
     revisiones RDD y los 2 de la tercera revisión de Codex posteriores (L14–L17) y una fila de `tables-schema` que
-    juntaba dos hallazgos, ahora separados (L17); los 14 del parámetro `-Paths` (L20) y el de su última revisión RDD (L21): 1459.
+    juntaba dos hallazgos, ahora separados (L17); los 14 del parámetro `-Paths` (L20) y los 5 de sus revisiones RDD posteriores (L21–L22): 1463.
   - **Reglas** ([review-rules.md](../../../docs/methodology/review-rules.md)): RR1–RR19 cubren los 80 patrones
     repetidos en 3 o más features, cada una con su evidencia, y se enlazan desde `CLAUDE.md`, `AGENTS.md` y la
     guía de metodología.
@@ -26,9 +26,9 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
     cierre).
 - **Aceptación:** al cierre, sobre el catálogo real, `review_patterns.py check` daba «Catálogo válido: 1296 hallazgos.» y
   `report` listaba los patrones repetidos sin ninguno marcado `—`. Todas las referencias del catálogo apuntan a
-  ficheros existentes (L8). Tras L21, en Windows: «Catálogo válido: 1459 hallazgos.», ningún patrón sin regla y la
+  ficheros existentes (L8). Tras L22, en Windows: «Catálogo válido: 1463 hallazgos.», ningún patrón sin regla y la
   salida en UTF-8 también por una tubería.
-- **Revisiones y verificación:** diecinueve revisiones RDD aprobadas (más una detenida por presupuesto) y tres cadenas
+- **Revisiones y verificación:** veinte revisiones RDD aprobadas (más una detenida por presupuesto) y tres cadenas
   de revisión cruzada con Codex. La primera, sobre el rango hasta el cierre (`dcdf62c`), abrió R1–R3 y las
   verificó resueltas en su segunda ronda
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code.md),
@@ -40,14 +40,15 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
   [segundo seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-05.md),
   [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-03-resolutions.md)). La tercera, sobre el
   parámetro `-Paths` (`9ef2ea78..783216aa`, L20), abrió tres hallazgos menores: dos corregidos y uno, el idioma de
-  los mensajes del wrapper, pendiente de tu decisión
+  los mensajes del wrapper, corregido tras tu decisión de pasarlos todos a español (L22)
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code-06.md),
   [seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-07.md),
   [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-06-resolutions.md)). El seguimiento verificó
-  los dos corregidos, sin regresiones nuevas.
+  los dos primeros, sin regresiones nuevas.
 - **Revisión de Codex por áreas** (L20, a petición tuya): `Invoke-CodexReview.ps1` acepta `-Paths` para limitar una
   revisión de código a algunas rutas del rango, y la skill `codex-review` (1.1) dice cuándo partir: solo si el
-  rango entero no pasa, por áreas del código final y nunca por commits. Sus tests de Pester: 24, en Windows.
+  rango entero no pasa, por áreas del código final y nunca por commits. Desde L22 todos los mensajes del
+  wrapper están en español. Sus tests de Pester: 24, en Windows.
 - **Hallazgos corregidos por el camino:**
   - Al escribir las reglas apareció un fallo del script: una línea `- Patterns:` partida en dos perdía la
     continuación. Se corrigió con test primero.
@@ -81,6 +82,7 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
 | `97419d5..0bb9db5` (test independiente del idioma) | reliability | aprobada | WARNING el test ya no aislaba el enlace de parámetros: preparación válida repuesta en `783216a`, comprobado con una mutación | `review-976d23825f08d598` |
 | `0bb9db5..783216a` (preparación repuesta) | reliability | aprobada | SUGGESTION `FAKE_CODEX_MODE` sin restaurar; SUGGESTION carpeta de la preparación quizá inexistente: descartados, `Invoke-Review` lo fija en cada llamada y `New-TestRepo` crea la carpeta | `review-346d1f2e8800a81b` |
 | `783216a..c108488` (correcciones de R1 y R2 de Codex y sus registros) | readability, reliability | aprobada | SUGGESTION (dos lentes, el mismo punto) una coma seguida más adelante de `)` no partía la lista, como en `docs,x)y`: corregido en `37e1ae1` | `review-7b07c00a86bbff80` |
+| `c108488..1591738` (comas ante `)`, mensajes en español, registros de L21) | readability, reliability | aprobada | WARNING (dos lentes) los registros seguían dando R3 por pendiente: corregido en los registros de L22; WARNING traducir también los mensajes antiguos podía romper a quien leyera el texto inglés: descartado, nadie lo lee y ahora se fijan los de `approved` y `findings`; SUGGESTION (dos lentes) el caso del paréntesis solo comprobaba el mensaje: corregido en `1f4916b`; SUGGESTION el test fuerza UTF-8: descartado, el wrapper fija esa salida | `review-df3d7e305c3bbba9` |
 
 El commit `bc35e25` (el catálogo, 262 KB de datos) no lo revisó RDD porque no cabe solo en el presupuesto; lo
 cubren `check`, la comprobación de referencias y Codex. Los commits `dcdf62c` y `2a91a71` solo registran
@@ -189,7 +191,7 @@ No hubo previsión de líneas.
 
 ## Resumen
 
-Los errores que las revisiones encuentran una y otra vez ahora se previenen al escribir. Un catálogo con los 1459
+Los errores que las revisiones encuentran una y otra vez ahora se previenen al escribir. Un catálogo con los 1463
 hallazgos de Codex y RDD, cada uno etiquetado con un patrón general, muestra qué errores vuelven en tres o más
 features. Diecinueve reglas cubren los 80 que se repiten: Claude las lee antes de escribir código o un PRD, y
 Codex y RDD las comprueban al revisar. El bucle queda fijo: al cerrar cada ejecución, sus hallazgos entran en el

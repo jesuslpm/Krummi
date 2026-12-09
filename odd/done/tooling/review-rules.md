@@ -221,3 +221,16 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   ([report](../../../docs/reviews/review-rules/2026-12-09-code-07.md)): `findings`, R1 and R2 verified resolved, no
   new regressions; R3 still open, Codex holding that translating the three new messages needs no product decision.
   It stays pending for the user. Catalogued: 1459.
+- **L22** (2026-12-09) — User, on Codex R3: "Pasa todos los mensajes del wrapper a español". `1591738e` translates
+  every message of `Invoke-CodexReview.ps1` (errors, problems, the `approved` and `findings` messages and the
+  telemetry fallback); the JSON `status` values stay as they are. The Pester helper reads the wrapper's stdout as
+  UTF-8, which the wrapper sets, instead of the console code page. RED: 9 tests failed with the Spanish expectations;
+  GREEN: 24 passed. RDD of the last slice `c1084880..1591738e`, readability and reliability:
+  approved and acknowledged, `review-df3d7e305c3bbba9`, six informational findings on four points. R2-001 and R3-002:
+  the records still called R3 pending, being written after the decision: fixed by these records. R3-001: translating
+  the old messages too could break a consumer matching the English text: dismissed, none does (the skill reads
+  `status`; a search for the old texts finds only test names and archived records), and the `approved` and
+  `findings` messages are now pinned. R2-002 and R3-004: the parenthesis case checked only the message: it now
+  checks the error status and that Codex never ran (`1f4916b0`). R3-003: the helper hides the caller's code page:
+  dismissed, the wrapper sets UTF-8 output itself (lines 52–54), and the skill now says so. Catalogued: 1463 (R3 of
+  `code-06` now `fixed`).
