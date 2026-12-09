@@ -97,3 +97,7 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
     are added in `bc35e25` and `6f4e3c7`, before the branch ends.
   - `bc35e25` alone (the catalog, 262 KB of data) is not reviewed by RDD: it exceeds the budget by itself. It is
     checked by `review_patterns.py check`, the ref check of L8 and the Codex review.
+  - `551c3e1..f984a8d` (the fixes above), lenses readability and reliability, lineage `review-ec420ce078c5f9a0`:
+    **approved**, acknowledged. R3-threshold-non-integer-untested SUGGESTION no test reached the non-integer
+    branch of `--threshold` — fixed with a coverage test (`0`, `-2`, `three`, `2.5`), green on the first run as
+    expected: the behavior already existed.

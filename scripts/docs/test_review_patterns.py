@@ -189,13 +189,14 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('| `unchecked-overflow` | 3 | 4 | RR1 |', out)
 
-    def test_threshold_below_one_is_rejected(self):
+    def test_threshold_below_one_or_not_an_integer_is_rejected(self):
         f = files(self, THREE_FEATURES, RULES)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as exit_:
-            review_patterns.main(['report', '--catalog', str(f.catalog), '--threshold', '0'])
-        self.assertEqual(exit_.exception.code, 2)
-        self.assertIn('debe ser un entero mayor que 0', err.getvalue())
+        for value in ['0', '-2', 'three', '2.5']:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as exit_:
+                review_patterns.main(['report', '--catalog', str(f.catalog), '--threshold', value])
+            self.assertEqual(exit_.exception.code, 2, value)
+            self.assertIn(f'«{value}» debe ser un entero mayor que 0', err.getvalue())
 
     def test_missing_rules_document_means_no_rule(self):
         f = files(self, THREE_FEATURES)
