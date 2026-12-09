@@ -140,4 +140,17 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   `review-037429abe0952e6a`: **approved**, acknowledged. R2-001 WARNING this log did not record the rule rewrites
   and the encoding fix — fixed (this entry); R3-001 SUGGESTION the UTF-8 test failed without the fix only on
   Windows — fixed in `8a464262`. Catalogued with L14's RDD finding: 1431 findings. Codex did not review the range
-  after the close (`e06c5d76..HEAD`).
+  after the close (`e06c5d76..16e14b60`).
+- **L16** (2026-12-09) — RDD of the last slice, `771f3a5f..2050d0ef` (the cp1252 test and the records of L15;
+  assessed `medium`, `under_budget`; lenses readability and reliability), lineage `review-8b3f958d778e0a75`:
+  **approved**, acknowledged. R2-001 SUGGESTION the range Codex did not review ended at `HEAD`, which moves after the
+  merge — fixed, it names the last reviewed commit. R3-001 SUGGESTION the in-process UTF-8 test no longer went through the script's
+  entry point and a real pipe — fixed: the test runs the script with `PYTHONIOENCODING=cp1252`, which fails without
+  the fix on every platform (RED against `2ce3885e`'s script, GREEN now), committed as `b1b73789`. RDD of
+  `2050d0ef..b1b73789` (reliability), lineage `review-aabe0a7afc5f32d2`: **approved**, acknowledged. R3-001
+  SUGGESTION the subprocess had no timeout; R3-002 SUGGESTION `strip()` hid extra output — both fixed in `16e14b60`
+  (`timeout=60`, the output compared exactly after turning CRLF into LF). RDD of `b1b73789..16e14b60` (reliability),
+  lineage `review-e4119e40dceff52f`: **approved**, no findings, acknowledged. Every commit of the branch has been
+  through RDD except the record commits. Catalogued: 1435 findings. Checks on Windows: both suites OK (43 and 62
+  tests), `check` and `report` with no pattern lacking a rule, `move_docs.py check` lists the same 157 links broken
+  on `main`.
