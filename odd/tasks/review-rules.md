@@ -39,9 +39,9 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
 
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
-| T1 | S1, S4 | delegated: 4 parallel read-only extraction workers into scratch (writer reason: parallel independent units, ~860 findings), then one normalization worker | done | see L8 |
-| T2 | S1 | inline: `review_patterns.py` + tests | done | `bb58e74`, see L8 |
-| T3 | S1, S2 | inline: `review-rules.md`, links from `CLAUDE.md` and `AGENTS.md` | done | see L8 |
+| T1 | S1, S4 | delegated: 4 parallel read-only extraction workers into scratch (writer reason: parallel independent units, ~860 findings), then one normalization worker | done | `bc35e25` |
+| T2 | S1 | inline: `review_patterns.py` + tests | done | `bb58e74`, `99050fc` |
+| T3 | S1, S2 | inline: `review-rules.md`, links from `CLAUDE.md` and `AGENTS.md` | done | `6f4e3c7` |
 | T4 | S1 | inline: recurring step in the `closing-report` skill | done | `a656e7c` |
 | T5 | — | close: checks, RDD, Codex review, closing report, archive | pending | |
 
@@ -78,3 +78,22 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   to be corrected as runs add to it.
 - **L8** (2026-12-09) — Checks: catalog refs all point to existing files; `move_docs.py check` lists the same 159
   broken links as before the change (pre-existing chicago-crime references), only shifted lines.
+- **L9** (2026-12-09) — Checks: `scripts/docs` and `closing-report/scripts` suites OK; `cargo fmt --all --check`
+  OK; clippy and `cargo test` not run, no Rust file changed. RDD assessment of `f69a9ee..HEAD`: medium,
+  `under_budget`; first blocked by the untracked phase log (no published schema for the selection), so the phase
+  log was committed (`551c3e1`). The whole range stopped with `lens_context_budget_exceeded` (lineage
+  `review-92fbecfcb3d8395f`, no authority created), so it was reviewed in slices, as in earlier runs:
+  - `bc35e25..551c3e1` (rules, links, execution document), lens readability, lineage `review-eb4253749ded3c05`:
+    **approved**, acknowledged. R2-001 WARNING the Commit column pointed to L8, which names no commits — fixed;
+    R2-002 SUGGESTION the evidence counts do not say which catalog they come from — fixed (snapshot named).
+  - `f69a9ee..99050fc` (script, tests, skill step), from a detached checkout of `99050fc`, lenses readability and
+    reliability, lineage `review-9213d857976fe63c`: **approved**, acknowledged. Fixed with tests first (4 RED,
+    then GREEN, 42 tests): `--feature` with no repeated pattern said the whole catalog had none (R2-001 and
+    R3-feature-empty-message); a non-`RR` heading kept the previous rule active (R3-non-rr-heading); a pattern
+    named twice showed its rule twice (R3-duplicate-rule-ids); `--threshold` accepted 0 or less
+    (R3-threshold-unvalidated). Fixed without tests: docstring said "dismissed with evidence" for the
+    `dismissed` disposition (R2-003); test helper renamed `rules_file` (R2-004). Dismissed: step 4 points to a
+    catalog and rules that do not exist (R2-002 and R3-missing-catalog-step) — a slicing artifact, both files
+    are added in `bc35e25` and `6f4e3c7`, before the branch ends.
+  - `bc35e25` alone (the catalog, 262 KB of data) is not reviewed by RDD: it exceeds the budget by itself. It is
+    checked by `review_patterns.py check`, the ref check of L8 and the Codex review.

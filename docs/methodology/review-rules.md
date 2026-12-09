@@ -10,7 +10,8 @@ The idea comes from the learning stage of ASDD in [rsc-harness](https://github.c
 ## Rules
 
 Evidence counts are distinct features and findings in the catalog, without findings dismissed with evidence; the
-examples are refs to the findings themselves.
+examples are refs to the findings themselves. The counts are a snapshot of the catalog taken when the rule was
+written (RR1–RR19: 2026-12-09, 1282 findings); `review_patterns.py report` gives the current count of each pattern.
 
 ### RR1 — A test proves the effect, not that the code ran
 
