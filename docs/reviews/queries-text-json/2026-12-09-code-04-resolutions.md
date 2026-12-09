@@ -58,3 +58,15 @@ Review record: [2026-12-09-code-10.md](2026-12-09-code-10.md), wrapper status `f
 
 - R1 and R2: verified resolved.
 - R3: still open, pending the user's product decision (asked after the loop); no further follow-up runs for it.
+
+## 2026-12-09 (product decision)
+
+### R3 — major: Bounded any conditions do not receive the confidence required by TJ23
+
+- Disposition: fixed in the PRD, by the user's product decision.
+- Fix: the user chose «Anotar TJ23 (Recomendado)». TJ23 of `docs/prd/krummi/queries/queries-text-json.prd.md` (v1.1,
+  and its translation) now says that a bound or a prefix on a key column after the first does not narrow the
+  estimate, which keeps every entry of the key prefix before it, with `"upper_bound"`, because the statistics do not
+  say how that column is spread within each prefix. The implementation already behaves so and keeps its test
+  `ac_tj12_a_bound_after_the_first_key_column_of_a_multi_entry_index_is_an_upper_bound`.
+- Status: claimed fixed, unverified until a follow-up review.

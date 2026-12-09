@@ -847,3 +847,8 @@ quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rul
   (`code#R1`), `code-13` (`code-02#R2`) and `code-14` (`code-03#R2`), all approved. Every Codex finding is verified
   resolved except `code-04#R3`, pending the user's product decision (TJ23, a bound after the first key column of a
   multi-entry index). Three rounds used of ten.
+- **L69 (2026-12-09):** Product question of `code-04#R3`, asked after the loop. User: «Anotar TJ23 (Recomendado)».
+  TJ23 annotated in the PRD (v1.1, 2026-12-09) and its translation: a bound or prefix on a key column after the first
+  keeps every entry of the key prefix before it, with `"upper_bound"`. Code unchanged. The elaboration-time section of
+  the PRD is left as it was: `prd_time.py` measures the whole session, which now holds the implementation too, so its
+  rerun was reverted.
