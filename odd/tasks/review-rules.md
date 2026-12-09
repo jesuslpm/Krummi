@@ -105,5 +105,11 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   ([report](../../docs/reviews/review-rules/2026-12-09-code.md),
   [resolutions](../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)): `findings`, R1 major (RR16 forced
   tie-breakers a PRD leaves unspecified), R2 minor (feature aliases split a run's findings), R3 minor (a pending
-  finding counted twice). All verified and fixed: `319a25a` (R2, R3: the catalog's `feature` is the execution
+  finding counted twice). All three reproduced and fixed, pending Codex's follow-up: `319a25a` (R2, R3: the catalog's `feature` is the execution
   slug, 24 rows renamed, one row removed, 1281 findings), `7b88209` (R1).
+- **L11** (2026-12-09) — RDD of `f984a8d..656cf4d` (coverage test and Codex fixes), lenses readability and
+  reliability, lineage `review-8f0edeff46e0accf`: **approved**, acknowledged. R2-001 SUGGESTION L10 said
+  "verified" for findings that were only reproduced — fixed (this wording). R3-001 SUGGESTION nothing rejects a
+  catalog row that uses a review-folder alias as `feature` — accepted, not changed: telling an alias apart needs
+  the execution that owns each review folder, and links do not give it reliably (`tables` is linked from
+  `tables-statistics`, a follow-up of another feature); step 4 of `closing-report` names the execution slug.
