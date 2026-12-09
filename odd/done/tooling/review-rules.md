@@ -126,3 +126,18 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
   RDD review of `e06c5d76..2ce3885e` (readability, lineage `review-5a41a08d1d00c939`): approved, one SUGGESTION
   (R2-001: the format 17 compatibility row was tagged `breaking-api-change`), fixed by retagging it
   `persisted-format-incompatible`.
+- **L15** (2026-12-09) — Independent review of the branch on Windows, before merging. User: "Corrige los puntos 1, 2, 3
+  y 4 en la rama". Both suites pass on Windows (43 and 62 tests); CRLF copies of the catalog and the rules give the
+  same result. Fixes: (1) `review_patterns.py` printed cp1252 through a Windows pipe, so the table pasted by step 4
+  read `Patr�n`; it now writes stdout and stderr in UTF-8, as `move_docs.py` does (`25dd88d2`, RED on Windows, then
+  made portable in `8a464262`: the test opens the streams as cp1252 on every platform). (2) The catalog's
+  `severity` says how Codex's `major` and `minor` are recorded (`high`, `low`), which `check` alone did not tell.
+  (4) RR8 no longer forbids every panic: input from a caller, a file or the disk returns an error, a broken internal
+  invariant may still assert (RR12, which now says only the code's own data reaches that check), and fallible
+  allocation applies to the engine's crates, not to tests or benchmarks (`771f3a5f`). (3) The closing report is
+  updated with L14 and this entry. RDD of `2ce3885e..771f3a5f` (L14's retag and fixes 1, 2 and 4; assessed `medium`,
+  `under_budget`, reviewed as the last slice; lenses readability and reliability), lineage
+  `review-037429abe0952e6a`: **approved**, acknowledged. R2-001 WARNING this log did not record the rule rewrites
+  and the encoding fix — fixed (this entry); R3-001 SUGGESTION the UTF-8 test failed without the fix only on
+  Windows — fixed in `8a464262`. Catalogued with L14's RDD finding: 1431 findings. Codex did not review the range
+  after the close (`e06c5d76..HEAD`).
