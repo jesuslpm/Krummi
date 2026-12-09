@@ -27,7 +27,8 @@
     pwsh -NoProfile -File .claude/skills/codex-review/scripts/Invoke-CodexReview.ps1 -Range main..feat/x -Paths crates/krummi-query,docs -Feature trees-keys
 
     -Paths limits a code review to the range's changes under those Git pathspecs (relative to the repository root,
-    comma-separated), for a range too large for one review. Each pathspec must match a change in the range.
+    comma-separated; a comma inside pathspec magic such as :(top,literal) stays in its pathspec), for a range too
+    large for one review. Each pathspec must match a change in the range.
 
 .EXAMPLE
     pwsh -NoProfile -File .claude/skills/codex-review/scripts/Invoke-CodexReview.ps1 -FollowUp docs/reviews/trees-keys/2026-10-26-code.md -FixRange 1a2b3c4..HEAD
@@ -132,10 +133,11 @@ function Resolve-Range([string]$Text) {
     $parts | ForEach-Object { (Invoke-Git rev-parse --verify --quiet "$_^{commit}") -join '' }
 }
 
-# Git pathspecs relative to the repository root, given as a list or comma-separated (pwsh -File passes one string).
-# Each must lie inside the repository and match a change in the range, so a misspelt path fails before Codex runs.
+# Git pathspecs relative to the repository root, given as a list or comma-separated (pwsh -File passes one string);
+# a comma inside pathspec magic, as in :(top,literal)path, stays in its pathspec. Each must lie inside the
+# repository and match a change in the range, so a misspelt path fails before Codex runs.
 function Resolve-ReviewPaths([string[]]$Given, [string]$RangeText, [string]$Base, [string]$Head) {
-    $list = @($Given | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $list = @($Given | ForEach-Object { $_ -split ',(?![^(]*\))' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if (-not $list) { throw '-Paths names no path.' }
     foreach ($path in $list) {
         $relative = [IO.Path]::GetRelativePath($Repo, [IO.Path]::GetFullPath($path, $Repo))
@@ -237,7 +239,8 @@ try {
             $kind = 'code'
             $base, $head = Resolve-Range $Range
             $request = "Revisa el código de $Range ($base..$head)."
-            if ($Paths) {
+            # Bound, not truthy: an empty -Paths '' must fail, not widen the review to the whole range.
+            if ($PSBoundParameters.ContainsKey('Paths')) {
                 $quoted = @(Resolve-ReviewPaths $Paths $Range $base $head) | ForEach-Object { "``$_``" }
                 $request += " Revisa solo los cambios en estas rutas, con el resto del código como contexto: " +
                     ($quoted -join ', ') + '.'

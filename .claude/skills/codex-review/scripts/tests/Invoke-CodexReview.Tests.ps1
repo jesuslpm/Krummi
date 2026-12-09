@@ -91,15 +91,22 @@ Describe 'Invoke-CodexReview' {
         $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', ' docs , a.txt', '-Feature', 'feat', '-Repo', $script:Repo)
         $r.Result.status | Should Be 'approved'
         Get-FakeLog | Should Match '(?m)contexto: `docs`, `a\.txt`\.$'
+        # A comma inside pathspec magic belongs to the pathspec, not to the list.
+        Remove-Item -Force $env:FAKE_LOG
+        $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', ':(top,literal)a.txt,docs', '-Feature', 'feat', '-Repo', $script:Repo)
+        $r.Result.status | Should Be 'approved'
+        Get-FakeLog | Should Match '(?m)contexto: `:\(top,literal\)a\.txt`, `docs`\.$'
     }
 
     It 'refuses a -Paths that names no path' {
         Set-Content (Join-Path $script:Repo 'a.txt') 'changed'
         git -C $script:Repo -c user.name=t -c user.email=t@t commit -q -am change
-        $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', ' , ', '-Feature', 'feat', '-Repo', $script:Repo)
-        $r.Result.status | Should Be 'error'
-        $r.Result.message | Should Be '-Paths names no path.'
-        Get-FakeLog | Should Be ''
+        foreach ($empty in ' , ', '') {
+            $r = Invoke-Review 'approved' @('-Range', 'HEAD~1..HEAD', '-Paths', $empty, '-Feature', 'feat', '-Repo', $script:Repo)
+            $r.Result.status | Should Be 'error'
+            $r.Result.message | Should Be '-Paths names no path.'
+            Get-FakeLog | Should Be ''
+        }
     }
 
     It 'refuses -Paths on a follow-up, whose scope is its chain' {
