@@ -142,6 +142,8 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(err.strip(), f'{f.catalog}: línea 3: no está en UTF-8.')
 
     def test_rules_saved_with_a_bom_still_name_their_first_rule(self):
+        # The rules start at their RR1 heading (title and blank line dropped), so a BOM left in place by the
+        # reader would hide that heading and RR1 would cover nothing.
         f = files(self, THREE_FEATURES, RULES.split('\n', 2)[2])
         f.rules.write_bytes(b'\xef\xbb\xbf' + f.rules.read_bytes())
         code, out, _ = f.run('report')
