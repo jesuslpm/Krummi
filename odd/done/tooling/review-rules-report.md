@@ -24,17 +24,17 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
     patrones repetidos con su regla. Tiene 25 tests; la suite de `scripts/docs` (50 tests) y la de
     `closing-report/scripts` (62 tests) pasan en Windows (la de `scripts/docs`, con 42 tests, en Linux antes del
     cierre).
-- **Aceptación:** sobre el catálogo real, `review_patterns.py check` da «Catálogo válido: 1296 hallazgos.» y
-  `report` lista los patrones repetidos sin ninguno marcado `—`. Todas las referencias del catálogo apuntan a
+- **Aceptación:** al cierre, sobre el catálogo real, `review_patterns.py check` daba «Catálogo válido: 1296 hallazgos.» y
+  `report` listaba los patrones repetidos sin ninguno marcado `—`. Todas las referencias del catálogo apuntan a
   ficheros existentes (L8). Tras L17, en Windows: «Catálogo válido: 1444 hallazgos.», ningún patrón sin regla y la
   salida en UTF-8 también por una tubería.
-- **Revisiones y verificación:** once revisiones RDD aprobadas (más una detenida por presupuesto) y dos cadenas
+- **Revisiones y verificación:** trece revisiones RDD aprobadas (más una detenida por presupuesto) y dos cadenas
   de revisión cruzada con Codex. La primera, sobre el rango hasta el cierre (`dcdf62c`), abrió R1–R3 y las
   verificó resueltas en su segunda ronda
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code.md),
   [seguimiento](../../../docs/reviews/review-rules/2026-12-09-code-02.md),
   [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-resolutions.md)). La segunda, sobre lo
-  posterior al cierre (`e06c5d76..436928a2`), abrió dos hallazgos menores, corregidos (L17)
+  posterior al cierre (`e06c5d76..436928a2`), abrió dos hallazgos menores, corregidos (L17, L18)
   ([informe](../../../docs/reviews/review-rules/2026-12-09-code-03.md),
   [resoluciones](../../../docs/reviews/review-rules/2026-12-09-code-03-resolutions.md)).
 - **Hallazgos corregidos por el camino:**
@@ -62,6 +62,8 @@ Rama `feat/review-rules`, hecha en la máquina Linux y revisada en Windows antes
 | `b1b7378..16e14b6` (`timeout` y comparación exacta) | reliability | aprobada | ninguno | `review-e4119e40dceff52f` |
 | `16e14b6..035140c` (puntos 5 y 6 de la revisión en Windows, L17) | readability, reliability | aprobada | WARNING el total del informe seguía en 1435; WARNING el log no recogía los puntos 5 y 6: corregidos en los registros de L17; WARNING la fila de `margin` decía `misc-correctness` con área `concurrency`, y nada lo comprobaba: corregido en `34a4e8f`, `check` exige `misc-<area>`; SUGGESTION sin test de unas reglas con BOM: test añadido | `review-b0b8658ed91c1b0d` |
 | `035140c..34a4e8f` (residual de su área) | readability, reliability | aprobada | SUGGESTION el test del BOM en las reglas no explicaba su recorte: comentario en `436928a`; SUGGESTION ese test cubre algo que el commit no cambia: es el R3-002 anterior, explicado en L17 | `review-7db44149487297bd` |
+| `436928a..45e7529` (R1 de Codex y registros de L17) | readability, reliability | aprobada | SUGGESTION el test nuevo del BOM comparaba `err.strip()`: los cinco tests de error nuevos comparan la salida exacta en `73c3682` | `review-ef3f82a5649c361e` |
+| `45e7529..73c3682` (salida de error exacta) | reliability | aprobada | ninguno | `review-93b66731eeb346b0` |
 
 El commit `bc35e25` (el catálogo, 262 KB de datos) no lo revisó RDD porque no cabe solo en el presupuesto; lo
 cubren `check`, la comprobación de referencias y Codex. Los commits `dcdf62c` y `2a91a71` solo registran
@@ -170,7 +172,7 @@ No hubo previsión de líneas.
 
 ## Resumen
 
-Los errores que las revisiones encuentran una y otra vez ahora se previenen al escribir. Un catálogo con los 1435
+Los errores que las revisiones encuentran una y otra vez ahora se previenen al escribir. Un catálogo con los 1444
 hallazgos de Codex y RDD, cada uno etiquetado con un patrón general, muestra qué errores vuelven en tres o más
 features. Diecinueve reglas cubren los 80 que se repiten: Claude las lee antes de escribir código o un PRD, y
 Codex y RDD las comprueban al revisar. El bucle queda fijo: al cerrar cada ejecución, sus hallazgos entran en el

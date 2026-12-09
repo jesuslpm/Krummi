@@ -32,3 +32,29 @@ adds this file (R2).
 Review record: `docs/reviews/review-rules/2026-12-09-code-03.md`, wrapper status `findings` (R1, R2 open; no open
 questions), `threadId` `01a25c3d-1e40-7863-aa3f-6cce8a778978`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
 reviewer `krummi-review` `gpt-6.1-sol` / `high`.
+
+## 2026-12-09 (verification)
+
+Follow-up [2026-12-09-code-04.md](2026-12-09-code-04.md) over `436928a2..73c36821`, verdict quoted: "**Verdict:
+Changes requested — R2 remains open (minor).**"
+
+- R1: "verified resolved".
+- R2: "Still open, minor": "a reader of the final *Resumen* still reads «Un catálogo con los 1435 hallazgos»".
+
+Review record: `docs/reviews/review-rules/2026-12-09-code-04.md`, wrapper status `findings` (R2 open; no open
+questions), `threadId` `01a25c43-0a4a-7b51-a7e8-d29ce69bf28b`. Telemetry: coordinator `gpt-6.1-sol` / `high`;
+reviewer `krummi-review` `gpt-6.1-sol` / `high`.
+
+## 2026-12-09 (round 2)
+
+Fix commit: the record commit that adds this section (R2).
+
+### R2 — minor: closing report still lists delivered fixes as pending
+
+- Disposition: fixed.
+- Verification: `odd/done/tooling/review-rules-report.md:173` said «Un catálogo con los 1435 hallazgos»;
+  `python -I scripts/docs/review_patterns.py check` gives «Catálogo válido: 1444 hallazgos.».
+- Fix: the *Resumen* says 1444. A search of the report for `1435` and `1436` leaves only the RDD table row that
+  describes the stale total as a finding. The figures 1296 and 1281 that remain describe the catalog at the close
+  and when the rules were written, and say so.
+- Status: claimed fixed, unverified until a follow-up review.

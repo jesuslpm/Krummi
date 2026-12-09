@@ -181,3 +181,10 @@ Estimate: 1 h 30 min – 2 h 30 min. Real start: 2026-12-09 09:34:52 +0000.
     shifted the reported line of a bad byte) reproduced with a test and fixed in `1cfc0f3a`; R2 minor (the closing
     report listed delivered fixes as pending, with stale totals) fixed in these records. Catalogued: 1444 findings.
     Next: RDD of the fix and the records, then Codex's follow-up.
+- **L18** (2026-12-09) — RDD of `436928a2..45e75297` (R1's fix and L17's records; readability, reliability),
+  lineage `review-ef3f82a5649c361e`: **approved**, acknowledged; SUGGESTION the new BOM test compared
+  `err.strip()` — the five new error tests compare the exact stderr in `73c36821`. RDD of `45e75297..73c36821`
+  (reliability), lineage `review-93b66731eeb346b0`: **approved**, no findings, acknowledged. Codex follow-up over
+  `436928a2..73c36821` ([report](../../../docs/reviews/review-rules/2026-12-09-code-04.md)): `findings`, R1
+  verified resolved; R2 still open: the report's *Resumen* still said 1435 findings — fixed (1444) in this entry's
+  record commit, with the two RDD reviews above added to the report. Next: Codex's second follow-up.
