@@ -15,7 +15,8 @@
       discard tag     exp/<n>
 
     Every copy shares the main copy's Engram project: the tracked .engram/config.json names it, and no script
-    runs Engram.
+    runs Engram. This replaces the PRD's one Engram project per copy (AC-W6), by the developer's decision recorded
+    in odd/done/tooling/worktree-shared-engram.md.
 
     The main copy is the one whose .git is a folder; it is the parent of `git rev-parse --git-common-dir`. The
     base of each copy is recorded in the shared repository config as branch.feat/<n>.worktreebase, and every
@@ -42,6 +43,7 @@ $script:Messages = @{
     InvalidName     = "Nombre '{0}' no válido: solo minúsculas, dígitos y guiones simples (por ejemplo, startswith-odd). No se ha creado nada."
     NameTooLong     = "El nombre '{0}' tiene {1} caracteres; el máximo es {2} para que ninguna ruta pase de 259. No se ha creado nada."
     BaseMissing     = "La base '{0}' no existe. Para un ensayo, créala antes con la frase de crear base de ensayo. No se ha creado nada."
+    BaseNoEngram    = "La base '{0}' no tiene .engram/config.json, así que la copia no compartiría el proyecto Engram de la copia principal. Incorpora main en la base y repite. No se ha creado nada."
     AlreadyExists   = "Ya existe {0} '{1}'. No se ha creado nada."
     StepFailed      = "Falló el paso '{0}': {1}. Ya creado: {2}. Corrige la causa y limpia con la frase de eliminar el worktree '{3}'."
     CopyDirty       = 'La copia tiene cambios sin confirmar: {0}. Confírmalos o descártalos antes. No se ha cambiado nada.'

@@ -16,7 +16,8 @@
     copy's Engram project (krummi); creation never runs Engram.
 
     Phase A checks everything and creates nothing: the session is in the main copy, the name is valid and short
-    enough for Windows paths, the base exists, and no branch, folder or registered copy with that name exists. Phase B creates; if a step fails it says which one and what was already created, and never undoes
+    enough for Windows paths, the base exists and tracks .engram/config.json, and no branch, folder or registered
+    copy with that name exists. Phase B creates; if a step fails it says which one and what was already created, and never undoes
     its own steps: Remove-Worktree.ps1 -Name <Name> cleans up.
 
     Exit codes: 0 created; 1 refused or failed.
@@ -67,6 +68,10 @@ if ($session) { Exit-Worktree (Get-WorktreeMessage CopyContext $session) }
 if (-not (Test-ChangeName $Name)) { Exit-Worktree (Get-WorktreeMessage InvalidName $Name) }
 
 if (-not (Test-GitRef -Path $mainRoot -Ref "refs/heads/$Base")) { Exit-Worktree (Get-WorktreeMessage BaseMissing $Base) }
+# The copy shares the Engram project that the base's tracked .engram/config.json names; an older base without it
+# would give the copy another project.
+$engramConfig = Invoke-Git -Path $mainRoot -Arguments @('cat-file', '-e', "refs/heads/${Base}:.engram/config.json")
+if ($engramConfig.ExitCode -ne 0) { Exit-Worktree (Get-WorktreeMessage BaseNoEngram $Base) }
 
 $Root = Resolve-RootPath -Root $Root
 $max = Get-MaxNameLength -MainRoot $mainRoot -Root $Root -Base $Base

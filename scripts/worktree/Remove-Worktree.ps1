@@ -156,10 +156,12 @@ if ($branchExists) {
     $done.Add("la rama '$branch'")
 }
 
-foreach ($folderOfMemory in $memory) {
-    Write-Host "[worktree] eliminar la memoria de Claude Code '$folderOfMemory'..." -ForegroundColor Cyan
-    $blocked = Remove-FolderTree -Path $folderOfMemory
-    if ($blocked) { Exit-Worktree $blocked }
+if ($Discard) {
+    foreach ($folderOfMemory in $memory) {
+        Write-Host "[worktree] eliminar la memoria de Claude Code '$folderOfMemory'..." -ForegroundColor Cyan
+        $blocked = Remove-FolderTree -Path $folderOfMemory
+        if ($blocked) { Exit-Worktree $blocked }
+    }
 }
 
 Write-Host ''

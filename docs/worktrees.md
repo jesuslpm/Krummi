@@ -65,8 +65,8 @@ Say `Crea un worktree para el cambio <n>`, or `Crea un worktree para el cambio <
 than `main`.
 
 1. Everything is checked before anything is created: that the session is in the main copy, that the name is
-   valid and fits the Windows path limit, that the base exists, and that there is no branch, folder or registered
-   copy with that name yet. If anything fails, nothing is created.
+   valid and fits the Windows path limit, that the base exists and tracks `.engram/config.json`, and that there is
+   no branch, folder or registered copy with that name yet. If anything fails, nothing is created.
 2. The branch and the copy are created and the base is recorded.
 3. The copy gets the private files and the `work` folder.
 4. The copy is checked clean for git, and a new editor window opens at its root.
@@ -138,6 +138,8 @@ Close the copy's editor window and its agent session first.
   what uses it and say the same phrase again; repeating is safe.
 - Only the Claude Code memory folder is deleted, never the session history.
 - Discarding never deletes Engram memories: those the copy saved stay in `krummi` with the rest.
+- Copies created before the shared project used their own Engram project `krummi-<n>`, which the scripts no
+  longer touch. `engram projects list` shows them; merge them into `krummi` or delete them by hand.
 
 ## Rehearse the flow and discard the rehearsal
 
@@ -245,6 +247,7 @@ Every message the tools show, verbatim. The placeholders (`<n>`, `<base>`, `<car
 | `Nombre '<n>' no válido: solo minúsculas, dígitos y guiones simples (por ejemplo, startswith-odd). No se ha creado nada.` | The name has characters that are not allowed. Nothing was created. | Choose a name with only lowercase letters, digits and single hyphens. |
 | `El nombre '<n>' tiene <x> caracteres; el máximo es <m> para que ninguna ruta pase de 259. No se ha creado nada.` | The name is too long for the Windows path limit. Nothing was created. | Choose a name of at most `<m>` characters. |
 | `La base '<base>' no existe. Para un ensayo, créala antes con la frase de crear base de ensayo. No se ha creado nada.` | The base does not exist; a base is never created implicitly. Nothing was created. | Check the spelling. For a rehearsal, first say `Crea la base de ensayo <base>`. |
+| `La base '<base>' no tiene .engram/config.json, así que la copia no compartiría el proyecto Engram de la copia principal. Incorpora main en la base y repite. No se ha creado nada.` | The base predates the shared Engram project: a copy of it would save its memories in another project. Nothing was created. | Merge `main` into the base (or start from `main`), then repeat. |
 | `Ya existe <qué> '<valor>'. No se ha creado nada.` | A branch, folder or registered copy with that name already exists. Nothing was created. | Choose another name. If a failed creation left it, clean up with `Elimina el worktree <n>` from the main copy. |
 | `Falló el paso '<paso>': <causa>. Ya creado: <lista>. Corrige la causa y limpia con la frase de eliminar el worktree '<n>'.` | A creation step failed; the message lists what was already created. | Fix the cause, say `Elimina el worktree <n>` in the main copy, then create the copy again. |
 | `La copia tiene cambios sin confirmar: <lista>. Confírmalos o descártalos antes. No se ha cambiado nada.` | The copy has uncommitted changes. Nothing changed. | Commit or discard the listed changes, then ask for the merge again. |

@@ -346,6 +346,7 @@ function Get-MsgCopyContext([string]$Folder) { "Esto se hace desde la copia prin
 $MsgMergeFromMain = 'La fusión se hace desde la copia del cambio, no desde la copia principal. No se ha cambiado nada.'
 function Get-MsgInvalidName([string]$Name) { "Nombre '$Name' no válido: solo minúsculas, dígitos y guiones simples (por ejemplo, startswith-odd). No se ha creado nada." }
 function Get-MsgTooLong([string]$Name, [int]$Length, [int]$Max) { "El nombre '$Name' tiene $Length caracteres; el máximo es $Max para que ninguna ruta pase de 259. No se ha creado nada." }
+function Get-MsgBaseNoEngram([string]$Base) { "La base '$Base' no tiene .engram/config.json, así que la copia no compartiría el proyecto Engram de la copia principal. Incorpora main en la base y repite. No se ha creado nada." }
 function Get-MsgBaseMissing([string]$Base) { "La base '$Base' no existe. Para un ensayo, créala antes con la frase de crear base de ensayo. No se ha creado nada." }
 function Get-MsgExists([string]$What, [string]$Value) { "Ya existe $What '$Value'. No se ha creado nada." }
 function Get-MsgStepFailed([string]$Step, [string]$Cause, [string]$Created, [string]$Name) { "Falló el paso '$Step': $Cause. Ya creado: $Created. Corrige la causa y limpia con la frase de eliminar el worktree '$Name'." }
@@ -541,6 +542,19 @@ try {
         $null = Invoke-GitIn -Path $F1.Main -Arguments @('tag', '-d', "exp/$name")
     }
 
+    Test-Case 'create: a base that does not track .engram/config.json is refused (S1, Codex R1)' {
+        $null = Invoke-GitIn -Path $F1.Main -Arguments @('switch', '-q', '-c', 'sinconfig')
+        try {
+            $null = Invoke-GitIn -Path $F1.Main -Arguments @('rm', '-q', '.engram/config.json')
+            $null = Invoke-GitIn -Path $F1.Main -Arguments @('commit', '-q', '-m', 'an old base without the Engram config')
+        }
+        finally { $null = Invoke-GitIn -Path $F1.Main -Arguments @('switch', '-q', 'main') }
+        $before = Get-State -Fixture $F1
+        $r = New-Copy -Fixture $F1 -Name "$P-kappa" -Base 'sinconfig'
+        Assert-Refused $r (Get-MsgBaseNoEngram 'sinconfig') $before $F1
+        $null = Invoke-GitIn -Path $F1.Main -Arguments @('branch', '-q', '-D', 'sinconfig')
+    }
+
     Test-Case 'create, remove and rehearsal operations are refused from a copy (AC-W14)' {
         $before = Get-State -Fixture $F1
         $copyScripts = Join-Path $copy1 'scripts\worktree'
@@ -659,8 +673,10 @@ try {
         Assert-True (Test-SharedMemory -Token $token -Cwd $F2.Main) 'could not save the shared memory'
         $claude = New-ClaudeMemory -Fixture $F2 -Folder $mcopy1
         $mainTip = Get-Sha -Path $F2.Main -Ref 'refs/heads/main'
-        $r = Remove-Copy -Fixture $F2 -Name $m1
+        $fake = New-FakeEngram -Label 'remove'
+        $r = Remove-Copy -Fixture $F2 -Name $m1 -Environment @{ PATH = "$fake;$env:PATH" }
         Assert-Exit $r 0
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fake 'engram-ran'))) 'the removal ran Engram'
         Assert-True (-not (Test-Path -LiteralPath $mcopy1)) 'folder left'
         Assert-True (-not (Test-Ref -Path $F2.Main -Ref "refs/heads/feat/$m1")) 'branch left'
         $registered = @(Invoke-GitIn -Path $F2.Main -Arguments @('worktree', 'list', '--porcelain')) -join "`n"
