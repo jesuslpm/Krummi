@@ -24,7 +24,7 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
 | T1 | S1–S5 | inline | done (L4) | `b8cf3233` |
-| T2 | checks, reviews, closing report, archiving of this execution | inline | in progress (L5–L8) | `0c5b70f0`, `2a3f360d`, `66effe5d` |
+| T2 | checks, reviews, closing report, archiving of this execution | inline | done (L5–L10) | `0c5b70f0`, `2a3f360d`, `66effe5d` |
 
 ## Log
 
@@ -69,3 +69,6 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
   reliability; lineage `review-a3d903332ea9c0b5`; approved with no findings, acknowledged (`authority: burned`).
 - **L9** (2026-12-10) Codex R2, follow-up ([report](../../docs/reviews/worktree-shared-engram/2026-12-10-code-02.md)):
   `approved`, R1 verified resolved, no regressions. The loop ends after two rounds.
+- **L10** (2026-12-10) Closing: [closing report](worktree-shared-engram-report.md); 10 catalog rows in
+  `docs/methodology/review-findings.tsv` (`review_patterns.py check`: valid, 1473 findings); every repeated
+  pattern already has a rule. Active time 29 min 18 s against an estimate of 45 min – 1 h 30 min.
