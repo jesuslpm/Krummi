@@ -549,10 +549,12 @@ try {
             $null = Invoke-GitIn -Path $F1.Main -Arguments @('commit', '-q', '-m', 'an old base without the Engram config')
         }
         finally { $null = Invoke-GitIn -Path $F1.Main -Arguments @('switch', '-q', 'main') }
-        $before = Get-State -Fixture $F1
-        $r = New-Copy -Fixture $F1 -Name "$P-kappa" -Base 'sinconfig'
-        Assert-Refused $r (Get-MsgBaseNoEngram 'sinconfig') $before $F1
-        $null = Invoke-GitIn -Path $F1.Main -Arguments @('branch', '-q', '-D', 'sinconfig')
+        try {
+            $before = Get-State -Fixture $F1
+            $r = New-Copy -Fixture $F1 -Name "$P-kappa" -Base 'sinconfig'
+            Assert-Refused $r (Get-MsgBaseNoEngram 'sinconfig') $before $F1
+        }
+        finally { $null = Invoke-GitIn -Path $F1.Main -Arguments @('branch', '-q', '-D', 'sinconfig') }
     }
 
     Test-Case 'create, remove and rehearsal operations are refused from a copy (AC-W14)' {

@@ -57,3 +57,11 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
   first (RED 44/1, GREEN 45/0). Default taken without asking (run rule): refuse such a base rather than write the
   config into the copy, which would leave it dirty. Codex's reproduction folder
   `%LOCALAPPDATA%\Temp\krummi-review-00767a0e` was removed by the parent.
+- **L7** (2026-12-10) RDD of `b8cf3233..2a3f360d` (assess: `medium`, `under_budget`; last slice). Lenses
+  readability and reliability; lineage `review-d957be86efada8b0`; approved, acknowledged (`authority: burned`).
+  Five informational findings: R2-001 WARNING (the module header points at `odd/done/tooling/…`, not there yet):
+  dismissed, the archiving step of this run moves the document to that exact path. R2-002 WARNING and R3-001
+  SUGGESTION (the `sinconfig` branch is deleted outside `finally`): fixed. R2-003 SUGGESTION (`$engramConfig`
+  names a probe): renamed `$baseHasEngramConfig`. R3-002 SUGGESTION (the `-Discard` guard of the Claude memory
+  is not asserted): dismissed, `Test-Worktree.ps1:686` asserts a plain removal keeps it and `:736` that a discard
+  deletes it. Suite after the fixes: 45 passed, 0 failed.

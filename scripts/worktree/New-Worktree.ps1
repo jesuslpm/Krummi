@@ -70,8 +70,8 @@ if (-not (Test-ChangeName $Name)) { Exit-Worktree (Get-WorktreeMessage InvalidNa
 if (-not (Test-GitRef -Path $mainRoot -Ref "refs/heads/$Base")) { Exit-Worktree (Get-WorktreeMessage BaseMissing $Base) }
 # The copy shares the Engram project that the base's tracked .engram/config.json names; an older base without it
 # would give the copy another project.
-$engramConfig = Invoke-Git -Path $mainRoot -Arguments @('cat-file', '-e', "refs/heads/${Base}:.engram/config.json")
-if ($engramConfig.ExitCode -ne 0) { Exit-Worktree (Get-WorktreeMessage BaseNoEngram $Base) }
+$baseHasEngramConfig = Invoke-Git -Path $mainRoot -Arguments @('cat-file', '-e', "refs/heads/${Base}:.engram/config.json")
+if ($baseHasEngramConfig.ExitCode -ne 0) { Exit-Worktree (Get-WorktreeMessage BaseNoEngram $Base) }
 
 $Root = Resolve-RootPath -Root $Root
 $max = Get-MaxNameLength -MainRoot $mainRoot -Root $Root -Base $Base
