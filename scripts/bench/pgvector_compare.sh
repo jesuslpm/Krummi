@@ -1,10 +1,16 @@
 #!/bin/sh
 # Runs the comparison of VI15 (vector indexes PRD 7.6) with PostgreSQL and pgvector on this machine: PostgreSQL in the
 # `pgvector/pgvector:pg17` container, the client (`pgvector_compare.py`) in a `python:3.13-slim` container, both on the
-# host's network, PostgreSQL listening on 127.0.0.1 only, the data of `krummi-ann-lab preparar` mounted read-only; the
-# container and its throwaway password go when the run ends.
+# host's network, PostgreSQL listening on 127.0.0.1 only, the data of `krummi-ann-lab preparar` (or of the example
+# `vector_queries`) mounted read-only; the container and its throwaway password go when the run ends.
 #
 # Usage: scripts/bench/pgvector_compare.sh <data folder> <report> [arguments of pgvector_compare.py]
+#
+# The comparison of VQ16 (vectors in queries PRD, 17.4) uses the same container approach with `--consultas`, on the data
+# that the example `vector_queries` of `krummi-bench` writes while it measures the Krummi side:
+#
+#   cargo run --release -p krummi-bench --example vector_queries -- work/vq16
+#   scripts/bench/pgvector_compare.sh work/vq16 work/vq16/pgvector.md --consultas
 set -eu
 data=$(cd "$1" && pwd); report=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)

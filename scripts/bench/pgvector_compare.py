@@ -5,13 +5,30 @@ the p95 of a search at each number of probes with its recall@10, without a filte
 pass and one that lets many pass; the p95 of inserting one row with and without the index; the p95 of an empty query
 (`SELECT 1`), which is what the protocol costs; and the versions.
 
+With `--consultas`, instead, the comparison of VQ16 of the vectors in queries PRD (17.4), also informative: the three
+queries the example `vector_queries` of `krummi-bench` measures in Krummi as statements, on the data it writes in the
+data folder (`vecinos-base.fvecs`, `vecinos-consultas.fvecs` and `vecinos.json`: 100,000 rows of 128 dimensions with
+key `k` and category `k mod 10`), each run once to warm up and then timed, one per query, with p50 and p95:
+
+1. W38's query: the exact 10 nearest with `cat = i mod 10`, before the vector index exists, so PostgreSQL can only
+   answer it exactly (with the B-tree index on `cat` or a scan).
+2. A distance threshold: the rows whose `l2` distance is below the radius of `vecinos.json`, also before the vector
+   index exists (no index serves it).
+3. W39's query: the 10 nearest without a filter through an IVFFlat index with Krummi's lists and probes
+   (`vecinos.json`) and `ivfflat.iterative_scan = relaxed_order`, as VI15; recall@10 against the exact 10 nearest,
+   computed by a scan before the index is created.
+
+Each query projects the key and the distance, as the statements do.
+
 Run it through `pgvector_compare.sh`, which starts PostgreSQL and this client in containers on the same machine. Its
 messages are in Spanish (repository rule).
 
 Usage: python pgvector_compare.py <data folder> <report> [--filas N] [--sondeos 20,30,...]
+       python pgvector_compare.py <data folder> <report> --consultas
 """
 
 import argparse
+import json
 import re
 import array
 import struct
@@ -64,17 +81,17 @@ def read_truth(path):
             out.append(list(ids[:10]))
 
 
-def copy_rows(conn, base, rows):
-    """Loads the base with a binary COPY: pgvector's binary form is the dimension, a reserved int16 and big-endian
-    `float4`s."""
+def copy_rows(conn, base, rows, table="docs", categories=CATEGORIES):
+    """Loads the base into `table` with a binary COPY, row `i` with the category `i mod categories`: pgvector's binary
+    form is the dimension, a reserved int16 and big-endian `float4`s."""
     with conn.cursor() as cur:
-        with cur.copy("COPY docs (id, cat, v) FROM STDIN (FORMAT BINARY)") as copy:
+        with cur.copy(f"COPY {table} (id, cat, v) FROM STDIN (FORMAT BINARY)") as copy:
             copy.write(b"PGCOPY\n\xff\r\n\x00" + struct.pack("!ii", 0, 0))
             chunk = []
             for i, values in enumerate(records(base, rows)):
                 values.byteswap()
                 vector = struct.pack("!hh", len(values), 0) + values.tobytes()
-                chunk.append(struct.pack("!hiqiqi", 3, 8, i, 8, i % CATEGORIES, len(vector)) + vector)
+                chunk.append(struct.pack("!hiqiqi", 3, 8, i, 8, i % categories, len(vector)) + vector)
                 if len(chunk) == 10_000:
                     copy.write(b"".join(chunk))
                     chunk = []
@@ -145,6 +162,95 @@ def exact_truth(conn, queries, count, where):
     return out
 
 
+def timed_queries(conn, sql, params_of, count, truth=None):
+    """Rows per query, recall@10 against `truth` (or None), p50 and p95 of `sql` with `params_of(i)` for each of
+    `count` queries, after one warm-up pass."""
+    with conn.cursor() as cur:
+        for i in range(count):
+            cur.execute(sql, params_of(i))
+            cur.fetchall()
+        times, rows, hits = [], 0, 0
+        for i in range(count):
+            start = time.perf_counter()
+            cur.execute(sql, params_of(i))
+            found = cur.fetchall()
+            times.append(time.perf_counter() - start)
+            rows += len(found)
+            if truth is not None:
+                hits += len({r[0] for r in found} & set(truth[i]))
+    recall = None if truth is None else hits / (10 * count)
+    return rows / count, recall, percentile(times, 50), percentile(times, 95)
+
+
+def queries_main(args):
+    """The comparison of VQ16 (17.4): W38's, W39's and a distance threshold's queries on the data of `vector_queries`."""
+    with open(f"{args.data}/vecinos.json", encoding="utf-8") as f:
+        params = json.load(f)
+    rows, dim, k = params["filas"], params["dimension"], params["k"]
+    count, radius = params["consultas"], params["radio"]
+    lists, probes, categories = params["listas"], params["sondeos"], params["categorias"]
+    queries = [literal(q) for q in records(f"{args.data}/vecinos-consultas.fvecs", count)]
+    lines = []
+
+    def say(text):
+        print(text, flush=True)
+        lines.append(text)
+
+    nearest = f"SELECT id, v <-> %(q)s::vector AS dist FROM vecinos {{}} ORDER BY v <-> %(q)s::vector LIMIT {k}"
+    with psycopg.connect(args.dsn, autocommit=True, prepare_threshold=None) as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            cur.execute("DROP TABLE IF EXISTS vecinos")
+            cur.execute(f"CREATE TABLE vecinos (id bigint PRIMARY KEY, cat bigint NOT NULL, v vector({dim}) NOT NULL)")
+            cur.execute("SELECT version(), (SELECT extversion FROM pg_extension WHERE extname = 'vector')")
+            version, extension = cur.fetchone()
+        start = time.perf_counter()
+        copy_rows(conn, f"{args.data}/vecinos-base.fvecs", rows, "vecinos", categories)
+        with conn.cursor() as cur:
+            cur.execute("CREATE INDEX vecinos_cat ON vecinos (cat)")
+            cur.execute("VACUUM ANALYZE vecinos")
+            cur.execute("SET max_parallel_workers_per_gather = 0")
+        load = time.perf_counter() - start
+        # Without the vector index, W38's query and the threshold can only be answered exactly; the truth of W39's
+        # recall, too.
+        w38 = timed_queries(conn, nearest.format("WHERE cat = %(cat)s"),
+                            lambda i: {"q": queries[i], "cat": i % categories}, count)
+        threshold = timed_queries(
+            conn, "SELECT id, v <-> %(q)s::vector AS dist FROM vecinos WHERE v <-> %(q)s::vector < %(r)s",
+            lambda i: {"q": queries[i], "r": radius}, count)
+        with conn.cursor() as cur:
+            truth = []
+            for q in queries:
+                cur.execute(nearest.format(""), {"q": q})
+                truth.append([r[0] for r in cur.fetchall()])
+            cur.execute("SET maintenance_work_mem = '2GB'")
+            start = time.perf_counter()
+            cur.execute(f"CREATE INDEX vecinos_v ON vecinos USING ivfflat (v vector_l2_ops) WITH (lists = {lists})")
+            build = time.perf_counter() - start
+            cur.execute("VACUUM ANALYZE vecinos")
+            cur.execute(f"SET ivfflat.probes = {probes}")
+            cur.execute("SET ivfflat.iterative_scan = relaxed_order")
+        w39 = timed_queries(conn, nearest.format(""), lambda i: {"q": queries[i]}, count, truth)
+        with conn.cursor() as cur:
+            cur.execute(f"EXPLAIN (COSTS OFF) {nearest.format('')}", {"q": queries[0]})
+            uses_index = any("vecinos_v" in r[0] for r in cur.fetchall())
+    say(f"## PostgreSQL con pgvector, consultas de 17.4 ({rows} filas de {dim} dimensiones)\n")
+    say(f"- PostgreSQL: {version.split(',')[0]}; pgvector {extension}.")
+    say(f"- Un hilo (`max_parallel_workers_per_gather = 0`); una pasada previa y {count} medidas por consulta.")
+    say(f"- Carga (COPY binario, índice de `cat`): {load:.1f} s; IVFFlat de {lists} listas: {build:.1f} s; "
+        f"{probes} sondeos, `ivfflat.iterative_scan = relaxed_order`; W39 usa el índice: {'sí' if uses_index else 'no'}.\n")
+    say("| Consulta | Filas por consulta | recall@10 | p50 ms | p95 ms |\n|---|---|---|---|---|")
+    for name, (per_query, recall, p50, p95) in [
+        ("W38: exacta, k = 10, `cat = v`", w38),
+        ("W39: IVFFlat, k = 10, sin filtro", w39),
+        (f"Umbral: distancia `l2` < {radius}", threshold),
+    ]:
+        shown = "exacto" if recall is None else f"{recall:.4f}"
+        say(f"| {name} | {per_query:.1f} | {shown} | {p50:.2f} | {p95:.2f} |")
+    with open(args.report, "a", encoding="utf-8") as out:
+        out.write("\n".join(lines) + "\n\n")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data")
@@ -152,8 +258,11 @@ def main():
     parser.add_argument("--filas", type=int, default=None)
     parser.add_argument("--sondeos", default="20,30,40,50,60,80")
     parser.add_argument("--solo-filtros", action="store_true")
+    parser.add_argument("--consultas", action="store_true")
     parser.add_argument("--dsn", default="host=127.0.0.1 port=55432 user=postgres password=bench dbname=postgres")
     args = parser.parse_args()
+    if args.consultas:
+        return queries_main(args)
     probes = [int(p) for p in args.sondeos.split(",")]
     base, query_file = f"{args.data}/cohere-base.fvecs", f"{args.data}/cohere-query.fvecs"
     queries = list(records(query_file))
