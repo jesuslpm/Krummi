@@ -10,14 +10,20 @@
 //! queries with `prefix`, `like`, paths, `read`, `exists`, `json` parameters and quantifiers with `elem`, nested, and
 //! plans with intervals of `prefix` and `like_prefix`, a `key_union` of one input and scans of a multi-entry index; the
 //! mutations also put paths, `read` descriptors, `elem` operands, quantifiers and prefix intervals in them.
+//!
+//! The same with 100,000 documents mutated from execution documents of the vectors in queries PRD (VQ17, AC-VQ16):
+//! queries with distances of each metric in thresholds, sort keys, projections and aggregates, and `nearest` with and
+//! without the permission, over vector columns of each element, and the plans Krummi writes for them (`nearest` with its
+//! `index`, `top_k` by a distance); the mutations also put `distance`, `nearest`, vector descriptors and vector values,
+//! valid and not, in them.
 
 mod support;
 
 use krummi::table::json::{Json as Document, JsonRead, JsonStep};
-use krummi::table::value::{ColumnType, Value};
+use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
     Collation, Column, ElementKey, IndexDefinition, IndexElements, IndexKey, IndexMode, Schema,
-    StoreOptions, TableMode,
+    StoreOptions, TableMode, VectorIndexDefinition, VectorIndexState, VectorMetric,
 };
 use krummi::{ErrorKind, Store};
 use krummi_query::{ExecuteOptions, Explain};
@@ -403,10 +409,14 @@ fn execute(
 
 /// Checks the outcome of case `case`, the document `text`: no panic, and an error with a class of CS8, of CS10 or of the
 /// ancestors; an invalid document with its error object and code; and a path, when it has one, that points into `text`
-/// when `text` is JSON. Returns whether it ran to its end.
-fn check(case: usize, text: &str, outcome: std::thread::Result<krummi::Result<()>>) -> bool {
+/// when `text` is JSON. Returns whether it ran to its end, or the class it failed with.
+fn check(
+    case: usize,
+    text: &str,
+    outcome: std::thread::Result<krummi::Result<()>>,
+) -> Result<(), ErrorKind> {
     let error = match outcome {
-        Ok(Ok(())) => return true,
+        Ok(Ok(())) => return Ok(()),
         Ok(Err(error)) => error,
         Err(_) => panic!("case {case} panicked for {text}"),
     };
@@ -419,7 +429,7 @@ fn check(case: usize, text: &str, outcome: std::thread::Result<krummi::Result<()
             ErrorKind::InvalidDocument,
             "case {case}: {error} for {text}"
         );
-        return false;
+        return Err(kind);
     };
     if kind == ErrorKind::InvalidDocument {
         assert!(
@@ -433,12 +443,21 @@ fn check(case: usize, text: &str, outcome: std::thread::Result<krummi::Result<()
             "case {case}: {error} at {path}, not in {text}"
         );
     }
-    false
+    Err(kind)
 }
 
 /// Runs `CASES` mutations of the execution documents `seeds`, each with the store it runs in, with the names of `words`:
 /// how many ran to their end.
 fn fuzz(seeds: &[(&Store, String)], words: &Vocabulary) -> usize {
+    fuzz_classes(seeds, words).0
+}
+
+/// [`fuzz`], with how many failed with each class.
+fn fuzz_classes(
+    seeds: &[(&Store, String)],
+    words: &Vocabulary,
+) -> (usize, std::collections::BTreeMap<String, usize>) {
+    let mut classes = std::collections::BTreeMap::new();
     let reads: Vec<_> = seeds
         .iter()
         .map(|(store, _)| store.read().unwrap())
@@ -466,11 +485,12 @@ fn fuzz(seeds: &[(&Store, String)], words: &Vocabulary) -> usize {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute(read, &text, &options)
         }));
-        if check(case, &text, outcome) {
-            ran += 1;
+        match check(case, &text, outcome) {
+            Ok(()) => ran += 1,
+            Err(kind) => *classes.entry(format!("{kind:?}")).or_default() += 1,
         }
     }
-    ran
+    (ran, classes)
 }
 
 #[test]
@@ -785,4 +805,288 @@ fn ac_tj17_mutated_documents_with_text_and_json_conditions_never_panic_and_fail_
     }
     let ran = fuzz(&seeds, &TEXT_JSON_WORDS);
     assert!(ran > CASES / 100, "{ran}");
+}
+
+/// The vocabulary of the vectors in queries: the operations of queries and plans with `nearest`, the members of the
+/// distance operand, of `nearest` and of vector descriptors, and distances, descriptors, vector values (of each element,
+/// with too few elements, out of range, zero, an `i8` with and without its scale) and `k` values, valid and not (VQ2–VQ8,
+/// VQ13).
+const VECTOR_WORDS: Vocabulary = Vocabulary {
+    ops: &[
+        "scan",
+        "filter",
+        "sort",
+        "limit",
+        "project",
+        "aggregate",
+        "nearest",
+        "eq",
+        "lt",
+        "ge",
+        "in",
+        "is_null",
+        "and",
+        "or",
+        "not",
+        "table_scan",
+        "index_scan",
+        "key_lookup",
+        "top_k",
+    ],
+    names: &[
+        "op",
+        "input",
+        "predicate",
+        "col",
+        "distance",
+        "metric",
+        "to",
+        "param",
+        "k",
+        "approximate",
+        "index",
+        "value",
+        "values",
+        "keys",
+        "columns",
+        "as",
+        "fn",
+        "desc",
+        "nulls",
+        "type",
+        "element",
+        "dim",
+        "scale",
+        "elements",
+        "cols",
+        "count",
+    ],
+    values: &[
+        r#"{"metric":"l2","to":{"param":0}}"#,
+        r#"{"metric":"dot","to":{"param":1}}"#,
+        r#"{"metric":"cosine","to":{"param":0}}"#,
+        r#"{"metric":"hamming","to":{"param":2}}"#,
+        r#"{"metric":"manhattan","to":{"param":0}}"#,
+        r#"{"metric":"l2"}"#,
+        r#"{"type":"vector","element":"f32","dim":4}"#,
+        r#"{"type":"vector","element":"f16","dim":4}"#,
+        r#"{"type":"vector","element":"i8","dim":4}"#,
+        r#"{"type":"vector","element":"bit","dim":16}"#,
+        r#"{"type":"vector","element":"bit","dim":12}"#,
+        r#"{"type":"vector","element":"f32","dim":4097}"#,
+        r#"{"type":"vector","element":"f64","dim":4}"#,
+        r#"{"type":"list","element":{"type":"vector","element":"f32","dim":4}}"#,
+        "[1,2,3,4]",
+        "[1,2,3]",
+        "[1e39,0,0,0]",
+        "[0,0,0,0]",
+        "[-0,0.1,65504,-1e-8]",
+        "[1,0,1,1,0,0,0,0,1,1,1,1,0,0,0,0]",
+        "[1,0,2,1,0,0,0,0,1,1,1,1,0,0,0,0]",
+        r#"{"scale":0.5,"elements":[1,2,3,4]}"#,
+        r#"{"scale":0,"elements":[127,-128,0,1]}"#,
+        r#"{"scale":-0,"elements":[1,2,3,128]}"#,
+        r#"{"elements":[1,2,3,4]}"#,
+        r#""0""#,
+        r#""10000""#,
+        r#""10001""#,
+        r#"{"op":"nearest","col":"f","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"approximate":true,"input":{"op":"scan"}}"#,
+        r#"{"col":"q","distance":{"metric":"dot","to":{"param":0}},"as":"d"}"#,
+        r#"{"op":"lt","col":"c","distance":{"metric":"cosine","to":{"param":0}},"value":{"param":1}}"#,
+    ],
+};
+
+/// A store with the table `w (id i64 key, f vector f32 4, c vector f32 4 cosine, h vector f16 4, q vector i8 4, b vector
+/// bit 16, n i64)`, the index `by_n` over `n` and the ready vector index `near` over `f` with `l2`, and 40 rows that
+/// repeat a few vectors and hold nulls; the threshold of VI6 is 5, so that a search through `near` takes the approximate
+/// path.
+fn vectors_fixture() -> Store {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    store.set_vector_search_threshold(Some(5));
+    store.set_vector_training_rows(Some(10_000));
+    let vector = |element, dimension, cosine| {
+        ColumnType::Vector(VectorType {
+            element,
+            dimension,
+            cosine,
+        })
+    };
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("f", vector(VectorElement::F32, 4, false)),
+            Column::new("c", vector(VectorElement::F32, 4, true)),
+            Column::new("h", vector(VectorElement::F16, 4, false)),
+            Column::new("q", vector(VectorElement::I8, 4, false)),
+            Column::new("b", vector(VectorElement::Bit, 16, false)),
+            Column::new("n", ColumnType::I64),
+        ],
+        &["id"],
+    );
+    let w = write
+        .open_table_with("w", TableMode::CreateNew(&schema))
+        .unwrap();
+    let f32s = |v: [f32; 4]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    for id in 0..40i64 {
+        let k = (id % 5) as f32;
+        let null = |column: i64| (id + column) % 9 == 0;
+        let value = |column: i64, bytes: Vec<u8>| match null(column) {
+            true => Value::Null,
+            false => Value::Vector(bytes.into()),
+        };
+        let mut i8s: Vec<u8> = [1, 2, 3, (id % 7) as i8].iter().map(|e| *e as u8).collect();
+        i8s.extend_from_slice(&0.5f32.to_le_bytes());
+        let row = [
+            ("id", Value::I64(id)),
+            ("f", value(1, f32s([k, 1.0, 0.0, -k]))),
+            ("c", value(2, f32s([1.0, k, 2.0, 0.5]))),
+            // 1 and 2, as `f16`.
+            (
+                "h",
+                value(
+                    3,
+                    [0x3C00u16, 0x4000, 0, 0x3C00]
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect(),
+                ),
+            ),
+            ("q", value(4, i8s)),
+            ("b", value(5, vec![(id % 4) as u8, 0xF0])),
+            ("n", Value::I64(id % 10)),
+        ];
+        write.insert_row(&w, &row).unwrap();
+    }
+    let by_n = IndexDefinition::new("by_n", vec![IndexKey::new("n")]);
+    write.create_index(&w, &by_n, IndexMode::CreateNew).unwrap();
+    write.commit().unwrap();
+    let mut write = store.write().unwrap();
+    let w = write.open_table("w").unwrap();
+    let near = VectorIndexDefinition::new("near", "f", VectorMetric::L2);
+    write
+        .create_vector_index(&w, &near, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    store.wait_vector_idle();
+    let read = store.read().unwrap();
+    let w = read.open_table("w").unwrap();
+    let info = read.vector_index_info(&w, "near").unwrap();
+    assert_eq!((info.state, info.pending), (VectorIndexState::Ready, 0));
+    drop(read);
+    store
+}
+
+/// The queries of the vectors in queries over [`vectors_fixture`], with their `args`: distances of each metric and
+/// element in thresholds (with `in` and `not`), sort keys with a limit, projections and aggregates, and `nearest` with
+/// and without the permission, over a filter or the scan.
+fn vectors_queries() -> Vec<(String, String)> {
+    let query = |params: &str, root: &str| {
+        format!(r#"{{"krummi":"query/1.2","table":"w","params":[{params}],"root":{root}}}"#)
+    };
+    let vector = |element: &str, dim: u16| {
+        format!(r#"{{"type":"vector","element":"{element}","dim":{dim}}}"#)
+    };
+    let (f32_4, f16_4, i8_4, bit_16) = (
+        vector("f32", 4),
+        vector("f16", 4),
+        vector("i8", 4),
+        vector("bit", 16),
+    );
+    vec![
+        (
+            query(
+                &format!(r#"{f32_4},{{"type":"f64"}}"#),
+                r#"{"op":"project","columns":["id",{"col":"f","distance":{"metric":"l2","to":{"param":0}},"as":"d"}],"input":{"op":"filter","predicate":{"op":"not","arg":{"op":"ge","col":"f","distance":{"metric":"l2","to":{"param":0}},"value":{"param":1}}},"input":{"op":"scan"}}}"#,
+            ),
+            "[[1,1,0,-1],2.5]".to_owned(),
+        ),
+        (
+            query(
+                &format!(r#"{f16_4},{{"type":"u64"}}"#),
+                r#"{"op":"project","columns":["id","h",{"col":"h","distance":{"metric":"dot","to":{"param":0}},"as":"d"}],"input":{"op":"limit","count":{"param":1},"input":{"op":"sort","keys":[{"col":"h","distance":{"metric":"dot","to":{"param":0}},"desc":true,"nulls":"last"},{"col":"id"}],"input":{"op":"scan"}}}}"#,
+            ),
+            r#"[[1,0.5,0,2],"7"]"#.to_owned(),
+        ),
+        (
+            query(
+                &i8_4,
+                r#"{"op":"aggregate","aggregates":[{"fn":"count","col":"q","distance":{"metric":"l2","to":{"param":0}},"as":"n"},{"fn":"min","col":"q","distance":{"metric":"dot","to":{"param":0}},"as":"low"},{"fn":"avg","col":"q","distance":{"metric":"l2","to":{"param":0}},"as":"mean"}],"input":{"op":"scan"}}"#,
+            ),
+            r#"[{"scale":0.25,"elements":[4,-3,2,1]}]"#.to_owned(),
+        ),
+        (
+            query(
+                &format!(r#"{bit_16},{{"type":"u64"}},{{"type":"i64"}}"#),
+                r#"{"op":"nearest","col":"b","distance":{"metric":"hamming","to":{"param":0}},"k":{"param":1},"input":{"op":"filter","predicate":{"op":"lt","col":"n","value":{"param":2}},"input":{"op":"scan"}}}"#,
+            ),
+            r#"[[1,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1],"5","6"]"#.to_owned(),
+        ),
+        (
+            query(
+                &format!(r#"{f32_4},{{"type":"u64"}}"#),
+                r#"{"op":"project","columns":["id","f",{"col":"f","distance":{"metric":"l2","to":{"param":0}},"as":"d"}],"input":{"op":"nearest","col":"f","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"approximate":true,"input":{"op":"scan"}}}"#,
+            ),
+            r#"[[2,1,0,-2],"8"]"#.to_owned(),
+        ),
+        (
+            query(
+                &format!(
+                    r#"{f32_4},{{"type":"list","element":{{"type":"f64"}}}},{{"type":"u64"}}"#
+                ),
+                r#"{"op":"project","columns":["id"],"input":{"op":"nearest","col":"c","distance":{"metric":"cosine","to":{"param":0}},"k":{"param":2},"approximate":true,"input":{"op":"filter","predicate":{"op":"or","args":[{"op":"in","col":"c","distance":{"metric":"cosine","to":{"param":0}},"values":{"param":1}},{"op":"is_null","col":"c","distance":{"metric":"cosine","to":{"param":0}}}]},"input":{"op":"scan"}}}}"#,
+            ),
+            "[[1,1,2,0.5],[0,0.5,1],\"4\"]".to_owned(),
+        ),
+    ]
+}
+
+/// AC-CS3 with the constructs of the vectors in queries (VQ17, AC-VQ16): 100,000 documents mutated from their queries
+/// and the plans Krummi writes for them.
+#[test]
+fn ac_vq16_mutated_documents_with_vectors_never_panic_and_fail_with_their_classes() {
+    let store = vectors_fixture();
+    let queries = vectors_queries();
+    let mut seeds: Vec<(&Store, String)> = queries
+        .iter()
+        .map(|(query, args)| {
+            let execution =
+                format!(r#"{{"krummi":"execution/1.3","statement":{query},"args":{args}}}"#);
+            (&store, execution)
+        })
+        .collect();
+    let written = queries.iter().map(|(q, a)| (q.as_str(), a.as_str()));
+    let plans = explained_plans(&store, written, "execution/1.3");
+    // The plans have a `nearest` through the vector index.
+    assert!(
+        plans.iter().any(|p| p.contains(r#""index":"near""#)),
+        "{plans:?}"
+    );
+    seeds.extend(plans.into_iter().map(|e| (&store, e)));
+    // A `top_k` by a distance, which gives the vector column and the key, under a `key_lookup` (VQ8).
+    let top_k = format!(
+        r#"{{"krummi":"plan/1.2","refs":{},"params":[{{"type":"vector","element":"i8","dim":4}},{{"type":"u64"}}],"root":{{"op":"key_lookup","table":"w","cols":["id","n","q"],"input":{{"op":"top_k","keys":[{{"col":"q","distance":{{"metric":"l2","to":{{"param":0}}}},"nulls":"last"}},{{"col":"id","desc":true}}],"k":{{"param":1}},"input":{{"op":"table_scan","table":"w","ranges":[{{}}],"dir":"forward","cols":["id","q"]}}}}}}}}"#,
+        plan_refs_of(&store, "w", &["id", "n", "q"], &[])
+    );
+    let args = r#"[{"scale":0.5,"elements":[1,2,3,4]},"6"]"#;
+    seeds.push((
+        &store,
+        format!(r#"{{"krummi":"execution/1.3","statement":{top_k},"args":{args}}}"#),
+    ));
+    // Each seed is a valid execution, which runs to its end and gives rows.
+    for (store, seed) in &seeds {
+        let read = store.read().unwrap();
+        let mut cursor = krummi_query::execute(&read, seed, &ExecuteOptions::default())
+            .unwrap_or_else(|e| panic!("{e}: {seed}"));
+        assert!(cursor.next().unwrap().is_some(), "{seed}");
+    }
+    let (ran, classes) = fuzz_classes(&seeds, &VECTOR_WORDS);
+    assert!(ran > CASES / 100, "{ran}");
+    // The mutated vector values, `k`s and documents fail as invalid values and invalid documents.
+    for class in ["InvalidValue", "InvalidDocument"] {
+        assert!(
+            classes.get(class).is_some_and(|n| *n > CASES / 100),
+            "{classes:?}"
+        );
+    }
 }

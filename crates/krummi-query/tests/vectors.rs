@@ -473,6 +473,98 @@ fn ac_vq2_filters_and_aggregates_of_a_distance_follow_its_values() {
     assert!(close(&row[4], sum / values.len() as f64), "{:?}", row[4]);
 }
 
+/// AC-CS8 with null distances (VQ3, CS7): a distance is null in the rows whose vector is null and in every row when the
+/// query vector is null; a comparison with it is unknown, so `not` of it is unknown too, `and` with it passes no row and
+/// `or` with it passes the rows the other operand passes; `is_null` and `not` of `is_null` are true or false.
+#[test]
+fn ac_cs8_null_distances_follow_the_logic_of_three_values() {
+    let store = store(false);
+    let ty = vector_columns()[0].1;
+    let d = distance(VectorMetric::L2, 0);
+    let model = projected(&store, "f", &ty, VectorMetric::L2, &query_vector("f"));
+    let ids = |predicate: &str, to: &Value<'static>| -> Vec<i64> {
+        // The query vector, the threshold and `n`'s value, as many as the predicate uses: it uses them in that order.
+        let used = 1
+            + (1..3)
+                .filter(|p| predicate.contains(&format!(r#""param":{p}"#)))
+                .count();
+        let params = [
+            descriptor(&ty),
+            r#"{"type":"f64"}"#.to_owned(),
+            r#"{"type":"i32"}"#.to_owned(),
+        ];
+        let doc = query(
+            &params[..used].join(","),
+            &format!(
+                r#"{{"op":"project","columns":["id"],"input":{{"op":"filter","predicate":{predicate},"input":{{"op":"scan"}}}}}}"#
+            ),
+        );
+        let values = [to.clone(), Value::F64(1e9), Value::I32(7)];
+        let rows = run(&store, &doc, &values[..used]);
+        rows.iter()
+            .map(|r| match r[0] {
+                Value::I64(id) => id,
+                _ => panic!(),
+            })
+            .collect()
+    };
+    let lt = format!(r#"{{"op":"lt","col":"f",{d},"value":{{"param":1}}}}"#);
+    let n = r#"{"op":"eq","col":"n","value":{"param":2}}"#;
+    let is_null = format!(r#"{{"op":"is_null","col":"f",{d}}}"#);
+    let cases = [
+        lt.clone(),
+        format!(r#"{{"op":"not","arg":{lt}}}"#),
+        format!(r#"{{"op":"and","args":[{lt},{n}]}}"#),
+        format!(r#"{{"op":"or","args":[{lt},{n}]}}"#),
+        format!(r#"{{"op":"not","arg":{{"op":"and","args":[{lt},{n}]}}}}"#),
+        is_null.clone(),
+        format!(r#"{{"op":"not","arg":{is_null}}}"#),
+    ];
+    // With every distance below the threshold where it is not null, the truth of each case for a row with distance `d`
+    // and `n` 7 or not: `None` is unknown.
+    let truth = |case: usize, d: Option<f64>, seven: bool| -> Option<bool> {
+        let lt = d.map(|_| true);
+        let and = |a: Option<bool>, b: bool| match (a, b) {
+            (_, false) | (Some(false), _) => Some(false),
+            (Some(true), true) => Some(true),
+            (None, true) => None,
+        };
+        let or = |a: Option<bool>, b: bool| match (a, b) {
+            (_, true) | (Some(true), _) => Some(true),
+            (Some(false), false) => Some(false),
+            (None, false) => None,
+        };
+        match case {
+            0 => lt,
+            1 => lt.map(|t| !t),
+            2 => and(lt, seven),
+            3 => or(lt, seven),
+            4 => and(lt, seven).map(|t| !t),
+            5 => Some(d.is_none()),
+            _ => Some(d.is_some()),
+        }
+    };
+    let n_of = |id: i64| id % 250 == 7;
+    for (to, nulls) in [(query_vector("f"), false), (Value::Null, true)] {
+        for (case, predicate) in cases.iter().enumerate() {
+            let want: Vec<i64> = (model.iter())
+                .filter(|&(&id, &d)| {
+                    let d = if nulls { None } else { d };
+                    truth(case, d, n_of(id)) == Some(true)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(
+                ids(predicate, &to),
+                want,
+                "{predicate}, null query vector {nulls}"
+            );
+        }
+    }
+    // The rows with a null vector make the cases differ: some pass `is_null`, none passes `lt` or its `not`.
+    assert!(model.values().any(Option::is_none) && model.values().any(Option::is_some));
+}
+
 /// AC-VQ2: a threshold gives the same rows with a table scan and with a plan of a 7.2 index over another condition of
 /// the filter (README; VQ4), and keeps only the rows whose distance passes it. The part over a vector index is T3's.
 #[test]

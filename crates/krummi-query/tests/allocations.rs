@@ -7,14 +7,15 @@
 //! The points of a plan's scan are counted before anything is reserved for them, a `top_k` reserves nothing in
 //! proportion to its `k` (PE8 of the plans and explain PRD), and a comparison admits a row before it copies it (PE16).
 //! An ordinary execution of a point query by its primary key, or of its explained plan, allocates nothing for the
-//! account of its memory (PE25).
+//! account of its memory (PE25). A `nearest` keeps its candidates in the execution's memory, and fails at its budget
+//! without reserving anything in proportion to its `k` (VQ17 of the vectors in queries PRD).
 //! One test, in a binary of its own, so that no other test allocates meanwhile.
 
 mod support;
 
 use krummi::query::{ExecutionLimits, PrepareLimits};
 use krummi::table::Collation;
-use krummi::table::value::{ColumnType, Value};
+use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
     Column, DocumentCode, ErrorKind, IndexDefinition, IndexKey, IndexMode, Schema, Store,
     StoreOptions, TableMode,
@@ -371,6 +372,62 @@ fn ac_cs6_no_budget_allocates_in_proportion_to_a_size_it_has_not_checked() {
     });
     assert_eq!(rows, 5);
     assert!(counted.peak < 256 << 10, "top_k: {counted:?}");
+    drop(read);
+
+    // A `nearest` with a `k` of 10,000 over 20,000 rows of 64 `f32` (256 bytes each) in a temporary store, which cannot
+    // spill, with 256 KiB of memory: it fails at its memory budget, at its path, near the budget, while its `k` rows
+    // would take some 2.5 MiB (VQ17).
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let vector = VectorType {
+        element: VectorElement::F32,
+        dimension: 64,
+        cosine: false,
+    };
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::Vector(vector)),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..20_000i64 {
+        let v: Vec<u8> = (0..64)
+            .flat_map(|i| (((id * 31 + i) % 97) as f32).to_le_bytes())
+            .collect();
+        write
+            .insert_row(
+                &table,
+                &[("id", Value::I64(id)), ("v", Value::Vector(v.into()))],
+            )
+            .unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let nearest = krummi_query::prepare(
+        &read,
+        r#"{"krummi":"query/1.2","table":"t","params":[{"type":"vector","element":"f32","dim":64},{"type":"u64"}],"root":{"op":"nearest","col":"v","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"input":{"op":"scan"}}}"#,
+    )
+    .unwrap();
+    let mut args = nearest.args();
+    let query: Vec<u8> = (0..64).flat_map(|_| 1f32.to_le_bytes()).collect();
+    args.set(0, Value::Vector(query.into())).unwrap();
+    args.set(1, Value::U64(10_000)).unwrap();
+    let (error, counted) = failure(
+        &read,
+        &nearest,
+        &args,
+        &with_limits(ExecutionLimits {
+            memory_bytes: Some(256 << 10),
+            ..ExecutionLimits::default()
+        }),
+    );
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
+    assert_eq!(error.query().unwrap().path.as_deref(), Some("/root"));
+    assert!(counted.peak < MIB, "nearest: {counted:?}");
     drop(read);
 
     // Code review R2 (PE16): a comparison admits a row's size, from its values' lengths, before it copies or writes the

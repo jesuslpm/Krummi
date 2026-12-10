@@ -11,6 +11,15 @@
 //! with `prefix`, `like`, `path`, `read`, `exists`, `json` parameters, `any` and `all` with `elem` (nested), extraction
 //! items in the projection, the sort keys and the aggregates, and multi-entry indexes whose paths the planner considers.
 //! Those queries draw from their own stream of the seed 17, so the queries of 17.1 and 17.2 are the ones they were.
+//!
+//! AC-CS1, AC-CF1 and AC-PE2 run again with the constructs of the vectors in queries PRD (VQ17, AC-VQ16): 10,000 more
+//! queries with the seed 17, from their own stream, over tables of vector columns of each element (`f32`, `f16`, `i8`
+//! and `bit`, with and without the cosine metric) whose rows repeat a few vectors (ties of distance) and hold nulls, some
+//! with a ready vector index, the threshold of VI6 lowered so that the approximate path is taken: distances with each
+//! admitted metric in thresholds, sort keys, projections and aggregates, and `nearest` with and without the permission
+//! of the approximate path. A query with `nearest` is judged against the reference of VQ5, the rows that pass sorted by
+//! the distance and the primary key: without the permission it gives the first `k` of them (CS7, a sort without ties),
+//! with it the required result of VQ6 by visible values (VQ15), and the comparison of 17.4 says it is admissible.
 
 mod support;
 
@@ -18,10 +27,12 @@ use std::borrow::Cow;
 
 use krummi::query::QueryTx;
 use krummi::table::json::{Json, JsonRead, JsonStep};
-use krummi::table::value::{ColumnType, Decimal, Value};
+use std::collections::BTreeMap;
+
+use krummi::table::value::{ColumnType, Decimal, Value, VectorElement, VectorType};
 use krummi::{
     Collation, Column, ElementKey, IndexDefinition, IndexElements, IndexKey, IndexMode, Schema,
-    Store, StoreOptions, TableMode,
+    Store, StoreOptions, TableMode, VectorIndexDefinition, VectorIndexState, VectorMetric,
 };
 use krummi_query::{ExecuteOptions, Explain};
 use support::{rows, s};
@@ -51,13 +62,15 @@ impl Rng {
     }
 }
 
-/// The constructs a generator draws: those of 17.1 and 17.2, or also those of the text and JSON conditions PRD (17.3).
-/// The constructs of 17.3 are drawn only with [`Constructs::TextJson`], so that the stream of the seed gives the queries
-/// of [`Constructs::Base`] it gave before them.
+/// The constructs a generator draws: those of 17.1 and 17.2, also those of the text and JSON conditions PRD (17.3), or
+/// those of the vectors in queries PRD (17.4). The constructs of 17.3 are drawn only with [`Constructs::TextJson`], and
+/// those of 17.4 only with [`Constructs::Vectors`], so that the stream of the seed gives the queries of the others it
+/// gave before them.
 #[derive(Clone, Copy, PartialEq)]
 enum Constructs {
     Base,
     TextJson,
+    Vectors,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,6 +81,7 @@ enum Kind {
     Text(Collation),
     Bytes,
     Json,
+    Vector(VectorType),
 }
 
 struct TableSpec {
@@ -76,6 +90,8 @@ struct TableSpec {
     columns: Vec<(String, Kind)>,
     /// What the multi-entry indexes of the table bound with their first property.
     multi_entry: Vec<Bounded>,
+    /// The vector column that the table's vector index is over, with its metric (17.4).
+    vector_index: Option<(String, VectorMetric)>,
 }
 
 /// What a multi-entry index bounds with its first property: an `any` over `column`, at `l` or over the whole column,
@@ -95,6 +111,7 @@ fn column_type(kind: Kind) -> ColumnType {
         Kind::Text(_) => ColumnType::String,
         Kind::Bytes => ColumnType::Bytes,
         Kind::Json => ColumnType::Json,
+        Kind::Vector(ty) => ColumnType::Vector(ty),
     }
 }
 
@@ -146,11 +163,12 @@ fn value(rng: &mut Rng, kind: Kind, constructs: Constructs) -> Value<'static> {
             ])
             .clone(),
         Kind::Text(_) => match constructs {
-            Constructs::Base => s(rng.pick(&WORDS)),
+            Constructs::Base | Constructs::Vectors => s(rng.pick(&WORDS)),
             Constructs::TextJson => s(rng.pick(&TEXTS)),
         },
         Kind::Bytes => Value::Bytes(Cow::Borrowed(rng.pick(&BYTES))),
         Kind::Json => Value::Json(Json::new(document(rng))),
+        Kind::Vector(ty) => vector_value(rng, ty, false),
     }
 }
 
@@ -504,6 +522,9 @@ fn multi_entry(
 
 /// A store with the generated tables, their indexes and rows.
 fn build(rng: &mut Rng, constructs: Constructs) -> (Store, Vec<TableSpec>) {
+    if constructs == Constructs::Vectors {
+        return build_vectors(rng);
+    }
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
     let mut write = store.write().unwrap();
     let mut specs = Vec::new();
@@ -519,6 +540,7 @@ fn build(rng: &mut Rng, constructs: Constructs) -> (Store, Vec<TableSpec>) {
                     Kind::Text(Collation::Ci),
                     Kind::Text(Collation::CiAi),
                 ]),
+                Constructs::Vectors => unreachable!("built by build_vectors"),
                 // Every table of 17.3 has a JSON column.
                 Constructs::TextJson if c == 0 => Kind::Json,
                 Constructs::TextJson => *rng.pick(&[
@@ -599,6 +621,7 @@ fn build(rng: &mut Rng, constructs: Constructs) -> (Store, Vec<TableSpec>) {
             name,
             columns,
             multi_entry: bounded,
+            vector_index: None,
         });
     }
     write.commit().unwrap();
@@ -609,7 +632,7 @@ fn build(rng: &mut Rng, constructs: Constructs) -> (Store, Vec<TableSpec>) {
             }
         }
         // The statistics of the entries of the multi-entry indexes, for the planner's costs (TJ23).
-        Constructs::TextJson => {
+        Constructs::TextJson | Constructs::Vectors => {
             for spec in &specs {
                 if rng.chance(50) {
                     store.analyze(&spec.name, None).unwrap();
@@ -634,14 +657,19 @@ fn param_type(rng: &mut Rng, kind: Kind) -> (&'static str, Kind) {
         Kind::Text(c) => ("string", Kind::Text(c)),
         Kind::Bytes => ("bytes", Kind::Bytes),
         Kind::Json => ("json", Kind::Json),
+        Kind::Vector(_) => unreachable!("a vector parameter is declared with its descriptor"),
     }
 }
 
-/// A generated query: its document and its arguments.
+/// A generated query: its document and its arguments; for one with `nearest`, how its results are judged; the
+/// constructs of 17.4 it has, and the positions of the distances among its result columns.
 struct Generated {
     doc: String,
     args: Vec<Arg>,
     ordered: bool,
+    nearest: Option<NearestCheck>,
+    tags: Vec<&'static str>,
+    distances: Vec<usize>,
 }
 
 enum Arg {
@@ -654,6 +682,8 @@ struct Builder<'r> {
     constructs: Constructs,
     params: Vec<String>,
     args: Vec<Arg>,
+    /// The constructs of 17.4 the query has, counted by [`Reached`].
+    tags: Vec<&'static str>,
 }
 
 impl Builder<'_> {
@@ -865,6 +895,7 @@ impl Builder<'_> {
             Kind::Text(c) => self.typed(&operand, Ty::Text(c)),
             Kind::Bytes => self.typed(&operand, Ty::Bytes),
             Kind::Int | Kind::Float => self.leaf(&col, kind),
+            Kind::Vector(_) => unreachable!("the tables of 17.3 have no vector columns"),
         }
     }
 
@@ -999,11 +1030,15 @@ impl Builder<'_> {
 }
 
 fn generate(rng: &mut Rng, table: &TableSpec, constructs: Constructs) -> Generated {
+    if constructs == Constructs::Vectors {
+        return generate_vectors(rng, table);
+    }
     let mut b = Builder {
         rng,
         constructs,
         params: Vec::new(),
         args: Vec::new(),
+        tags: Vec::new(),
     };
     let mut node = r#"{"op":"scan"}"#.to_owned();
     if b.rng.chance(85) {
@@ -1123,6 +1158,7 @@ fn generate(rng: &mut Rng, table: &TableSpec, constructs: Constructs) -> Generat
     let version = match constructs {
         Constructs::Base => "query/1",
         Constructs::TextJson => "query/1.1",
+        Constructs::Vectors => "query/1.2",
     };
     Generated {
         doc: format!(
@@ -1132,6 +1168,9 @@ fn generate(rng: &mut Rng, table: &TableSpec, constructs: Constructs) -> Generat
         ),
         args: b.args,
         ordered,
+        nearest: None,
+        tags: Vec::new(),
+        distances: Vec::new(),
     }
 }
 
@@ -1161,6 +1200,15 @@ struct Reached {
     /// The queries for which the planner considered a multi-entry index, and those for which it chose one.
     multi_entry_considered: usize,
     multi_entry_chosen: usize,
+    /// The constructs of 17.4 the queries had, by their tags (see [`generate_vectors`]).
+    tags: BTreeMap<&'static str, usize>,
+    /// The executions of a `nearest` that took the approximate path, as their cursors said (VQ11).
+    approximate: usize,
+    /// The distances of the reference paths' rows that were null, and the rows whose distance ties with the one before.
+    null_distances: usize,
+    ties: usize,
+    /// The comparisons of 17.4 that found a query with a permitted `nearest` admissible (VQ15).
+    admissible: usize,
 }
 
 impl Reached {
@@ -1174,6 +1222,50 @@ impl Reached {
     fn assert_multi_entry(&self) {
         assert!(self.multi_entry_considered > QUERIES / 20, "{self:?}");
         assert!(self.multi_entry_chosen > QUERIES / 50, "{self:?}");
+    }
+
+    /// The generator of 17.4 reaches each of its constructs (VQ17): distances with each metric, over columns of each
+    /// element, with and without the cosine metric, in thresholds, sort keys, projections and aggregates; `nearest`
+    /// with and without the permission, the approximate path, null distances and ties; and the comparison of 17.4
+    /// judged the queries with a permitted `nearest`.
+    fn assert_vectors(&self) {
+        for tag in [
+            "l2",
+            "dot",
+            "cosine",
+            "hamming",
+            "f32",
+            "f16",
+            "i8",
+            "bit",
+            "cosine_column",
+            "threshold",
+            "sort_key",
+            "projection",
+            "aggregate",
+            "nearest_exact",
+            "nearest_permitted",
+            "null_query_vector",
+        ] {
+            let n = self.tags.get(tag).copied().unwrap_or(0);
+            assert!(n > QUERIES / 100, "{tag}: {self:?}");
+        }
+        assert!(self.approximate > QUERIES / 50, "{self:?}");
+        assert!(self.null_distances > QUERIES / 100, "{self:?}");
+        assert!(self.ties > QUERIES / 100, "{self:?}");
+        assert_eq!(self.admissible, self.tags["nearest_permitted"], "{self:?}");
+        assert!(self.alternatives > QUERIES / 10, "{self:?}");
+        assert!(self.chosen_keyed > QUERIES / 100, "{self:?}");
+    }
+
+    /// Counts the null distances and the ties of distance among `rows`, at the result positions `distances`.
+    fn distance_rows(&mut self, rows: &[Vec<Value<'static>>], distances: &[usize]) {
+        for &at in distances {
+            self.null_distances += rows.iter().filter(|r| r[at] == Value::Null).count();
+            self.ties += (rows.windows(2))
+                .filter(|w| w[0][at] != Value::Null && w[0][at] == w[1][at])
+                .count();
+        }
     }
 }
 
@@ -1282,29 +1374,84 @@ fn compare(
         if considered.iter().any(|c| c.chosen && multi_entry(&c)) {
             reached.multi_entry_chosen += 1;
         }
+        for tag in &g.tags {
+            *reached.tags.entry(tag).or_default() += 1;
+        }
+        // The rows of an alternative, and whether its result was exact (VQ11).
         let run = |i: usize| {
             let mut cursor = statement
                 .execute_alternative(tx, &args, &ExecuteOptions::default(), i)
                 .unwrap_or_else(|e| panic!("{e}: alternative {i} of {}", g.doc));
-            let mut got = canonical(rows(&mut cursor));
+            let raw = rows(&mut cursor);
+            (raw, cursor.exact())
+        };
+        let ordered_rows = |raw| {
+            let mut got = canonical(raw);
             if !g.ordered {
                 got.sort();
             }
             got
         };
-        let reference = run(0);
-        for (i, c) in considered.iter().enumerate().skip(1) {
-            reached.alternatives += 1;
-            assert_eq!(
-                run(i),
-                reference,
-                "alternative {i} ({}) of {}",
-                c.description,
-                g.doc
-            );
+        let Some(nearest) = &g.nearest else {
+            let (raw, _) = run(0);
+            reached.distance_rows(&raw, &g.distances);
+            let reference = ordered_rows(raw);
+            for (i, c) in considered.iter().enumerate().skip(1) {
+                reached.alternatives += 1;
+                assert_eq!(
+                    ordered_rows(run(i).0),
+                    reference,
+                    "alternative {i} ({}) of {}",
+                    c.description,
+                    g.doc
+                );
+            }
+            continue;
+        };
+        // A `nearest` is judged on every path against the reference of VQ5, with the rule its permission gives.
+        let expected = nearest.reference(tx, &g.args);
+        for (i, c) in considered.iter().enumerate() {
+            let (raw, exact) = run(i);
+            if i == 0 {
+                reached.distance_rows(&raw, &g.distances);
+            } else {
+                reached.alternatives += 1;
+            }
+            if exact == Some(false) {
+                reached.approximate += 1;
+            }
+            nearest
+                .judge(&expected, &g.args, &canonical(raw))
+                .unwrap_or_else(|e| {
+                    panic!("{e}: alternative {i} ({}) of {}", c.description, g.doc)
+                });
+        }
+        if nearest.permitted {
+            compared_admissible(tx, &statement, &args, &g.doc);
+            reached.admissible += 1;
         }
     }
     reached
+}
+
+/// The comparison of 17.4 (PE16, VQ15) of the query `doc`, prepared as `statement`, with itself, both executed with
+/// `args`: admissible, so the query, Q, gives the required result of VQ6 against the reference R, and so does C.
+fn compared_admissible(
+    tx: &dyn QueryTx,
+    statement: &krummi_query::Statement,
+    args: &krummi_query::Args,
+    doc: &str,
+) {
+    let explained = krummi_query::explain(tx, statement, Explain::WithValues(args))
+        .unwrap_or_else(|e| panic!("{e}: {doc}"));
+    let values = support::member(&explained, "args").unwrap_or("[]");
+    let execution = format!(r#"{{"krummi":"execution/1.3","statement":{doc},"args":{values}}}"#);
+    let comparison = krummi_query::compare(tx, &execution, &execution, &ExecuteOptions::default())
+        .unwrap_or_else(|e| panic!("{e}: {execution}"));
+    assert!(
+        comparison.contains(r#""verdict":"admissible""#),
+        "{comparison}: {execution}"
+    );
 }
 
 /// Sets `values` as the arguments `args`.
@@ -1325,7 +1472,9 @@ fn other_values(rng: &mut Rng, args: &[Arg], constructs: Constructs) -> Vec<Arg>
         Value::I64(_) => value(rng, Kind::Big, constructs),
         Value::F64(_) => value(rng, Kind::Float, constructs),
         Value::String(_) => match constructs {
-            Constructs::Base => value(rng, Kind::Text(Collation::Binary), constructs),
+            Constructs::Base | Constructs::Vectors => {
+                value(rng, Kind::Text(Collation::Binary), constructs)
+            }
             Constructs::TextJson => s(rng.pick(&PATTERNS)),
         },
         Value::U64(_) => Value::U64(rng.below(30) as u64),
@@ -1354,6 +1503,9 @@ struct Explained {
     /// The plans with an interval of `prefix` or `like_prefix`, and those that read a multi-entry index.
     text_ranges: usize,
     multi_entry: usize,
+    /// The plans with a `nearest`, and those whose `nearest` goes through a vector index (VQ8).
+    nearest: usize,
+    vector_index: usize,
 }
 
 /// AC-PE2 over the queries of `constructs`: what their explanations reached.
@@ -1397,7 +1549,23 @@ fn explanations(constructs: Constructs) -> Explained {
                 g.ordered,
             )
         };
-        let expected = reference(&args).unwrap_or_else(|e| panic!("{e}: {}", g.doc));
+        // What the rows of a plan must be with the values `values`, set in `query_args`: those of the reference path, or
+        // for a `nearest` those its judgment admits; the reference path's failure when it fails with them.
+        let expected = |values: &[Arg], query_args: &krummi_query::Args| match &g.nearest {
+            None => reference(query_args).map(Expected::Rows),
+            Some(n) => n.try_reference(tx, values).map(Expected::Nearest),
+        };
+        let check = |expected: &Expected, values: &[Arg], got: Vec<String>| match expected {
+            Expected::Rows(rows) => {
+                if got == *rows {
+                    Ok(())
+                } else {
+                    Err(format!("{got:?} instead of {rows:?}"))
+                }
+            }
+            Expected::Nearest(rows) => g.nearest.as_ref().unwrap().judge(rows, values, &got),
+        };
+        let first = expected(&g.args, &args).unwrap_or_else(|e| panic!("{e}: {}", g.doc));
         for how in [Explain::WithoutValues, Explain::WithValues(&args)] {
             let doc = krummi_query::explain(tx, &statement, how)
                 .unwrap_or_else(|e| panic!("{e}: {}", g.doc));
@@ -1415,22 +1583,29 @@ fn explanations(constructs: Constructs) -> Explained {
             if plan.contains(&format!(r#""index":"{MULTI_ENTRY_PREFIX}"#)) {
                 reached.multi_entry += 1;
             }
+            if plan.contains(r#""op":"nearest""#) {
+                reached.nearest += 1;
+            }
+            if plan.contains(&format!(r#""index":"{VECTOR_INDEX}""#)) {
+                reached.vector_index += 1;
+            }
             let prepared = krummi_query::prepare(tx, plan).unwrap();
             let mut plan_args = prepared.args();
             set(&mut plan_args, &g.args);
             let got = canonical_rows(prepared.execute(tx, &plan_args, &options), g.ordered)
                 .unwrap_or_else(|e| panic!("{e}: {doc}"));
-            assert_eq!(got, expected, "{doc}");
+            check(&first, &g.args, got).unwrap_or_else(|e| panic!("{e}: {doc}"));
             if matches!(how, Explain::WithoutValues) {
                 let other = other_values(&mut rng, &g.args, constructs);
                 let (mut query_args, mut plan_args) = (statement.args(), prepared.args());
                 set(&mut query_args, &other);
                 set(&mut plan_args, &other);
-                if let Ok(expected) = reference(&query_args) {
+                if let Ok(expected) = expected(&other, &query_args) {
                     reached.others += 1;
                     let got = canonical_rows(prepared.execute(tx, &plan_args, &options), g.ordered)
                         .unwrap_or_else(|e| panic!("{e}: {doc}"));
-                    assert_eq!(got, expected, "other values of {doc}");
+                    check(&expected, &other, got)
+                        .unwrap_or_else(|e| panic!("{e}: other values of {doc}"));
                 }
             }
         }
@@ -1462,4 +1637,662 @@ fn ac_tj17_the_plans_of_explanations_of_text_and_json_conditions_validate_unchan
     assert!(reached.text_ranges > QUERIES / 100, "{reached:?}");
     assert!(reached.multi_entry > QUERIES / 50, "{reached:?}");
     assert!(reached.others > QUERIES * 9 / 10, "{reached:?}");
+}
+
+/// The name of the vector index of a generated table of 17.4.
+const VECTOR_INDEX: &str = "vx";
+
+/// The threshold of VI6 of the store of 17.4, lowered from the measured one so that a search through a vector index of
+/// the small generated tables takes the approximate path when more rows than this pass (AC-VI6's hook).
+const VECTOR_THRESHOLD: u64 = 5;
+
+/// The types of the vector columns of 17.4: each element, `f32` also with the cosine metric (N4); `bit` of 16 bits.
+const VECTOR_TYPES: [VectorType; 5] = [
+    VectorType {
+        element: VectorElement::F32,
+        dimension: 4,
+        cosine: false,
+    },
+    VectorType {
+        element: VectorElement::F32,
+        dimension: 4,
+        cosine: true,
+    },
+    VectorType {
+        element: VectorElement::F16,
+        dimension: 4,
+        cosine: false,
+    },
+    VectorType {
+        element: VectorElement::I8,
+        dimension: 4,
+        cosine: false,
+    },
+    VectorType {
+        element: VectorElement::Bit,
+        dimension: 16,
+        cosine: false,
+    },
+];
+
+/// The vectors of the `f32` columns: six, none zero, so that the rows of a table repeat them and their distances tie.
+const F32_VECTORS: [[f32; 4]; 6] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [1.0, 1.0, 0.0, 0.0],
+    [2.0, 0.0, 1.0, 0.0],
+    [-1.0, 0.5, 0.0, 2.0],
+    [0.25, -3.0, 1.0, 1.0],
+];
+
+/// The vectors of the `f16` columns, by the bits of their elements (1, -0.5, 0, 2, 0.25, -3 and 1.5).
+const F16_VECTORS: [[u16; 4]; 6] = [
+    [0x3C00, 0, 0, 0],
+    [0, 0x3C00, 0, 0],
+    [0x3C00, 0x3C00, 0, 0],
+    [0x4000, 0, 0x3C00, 0],
+    [0xB800, 0x3400, 0, 0x4000],
+    [0x3E00, 0xC200, 0x3C00, 0x3C00],
+];
+
+/// The vectors of the `i8` columns: their elements and their scale (VQ2).
+const I8_VECTORS: [([i8; 4], f32); 6] = [
+    ([1, 2, 3, 4], 0.5),
+    ([-1, 0, 1, 2], 0.25),
+    ([127, -128, 0, 1], 1.0),
+    ([1, 2, 3, 4], 0.25),
+    ([0, 0, 5, -5], 2.0),
+    ([10, 20, -30, 40], 0.125),
+];
+
+/// The vectors of the `bit` columns, 16 bits each, the zero vector among them.
+const BIT_VECTORS: [[u8; 2]; 6] = [
+    [0x0F, 0xF0],
+    [0xFF, 0x00],
+    [0x01, 0x80],
+    [0xAA, 0x55],
+    [0x00, 0x00],
+    [0xF0, 0x0F],
+];
+
+/// Thresholds of distances: zero, which equal vectors meet, values between the distances, and a negative one.
+const THRESHOLDS: [f64; 9] = [0.0, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, -1.0];
+
+/// A vector of `ty`, one of those of its element; with `query`, sometimes the zero vector, but for a column with the
+/// cosine metric, whose query vector cannot be zero (VQ13).
+fn vector_value(rng: &mut Rng, ty: VectorType, query: bool) -> Value<'static> {
+    let zero = query && !ty.cosine && rng.chance(10);
+    let bytes: Vec<u8> = match ty.element {
+        VectorElement::F32 if zero => vec![0; 16],
+        VectorElement::F32 => (rng.pick(&F32_VECTORS).iter())
+            .flat_map(|x| x.to_le_bytes())
+            .collect(),
+        VectorElement::F16 if zero => vec![0; 8],
+        VectorElement::F16 => (rng.pick(&F16_VECTORS).iter())
+            .flat_map(|x| x.to_le_bytes())
+            .collect(),
+        VectorElement::I8 => {
+            let (elements, scale) = match zero {
+                true => ([0; 4], 1.0),
+                false => *rng.pick(&I8_VECTORS),
+            };
+            let mut bytes: Vec<u8> = elements.iter().map(|e| *e as u8).collect();
+            bytes.extend_from_slice(&scale.to_le_bytes());
+            bytes
+        }
+        VectorElement::Bit => rng.pick(&BIT_VECTORS).to_vec(),
+    };
+    Value::Vector(bytes.into())
+}
+
+/// The metrics a column of `ty` admits (VQ3).
+fn metrics(ty: VectorType) -> &'static [&'static str] {
+    match (ty.element, ty.cosine) {
+        (VectorElement::Bit, _) => &["hamming"],
+        (_, true) => &["cosine"],
+        _ => &["l2", "dot"],
+    }
+}
+
+fn element_name(element: VectorElement) -> &'static str {
+    match element {
+        VectorElement::F32 => "f32",
+        VectorElement::F16 => "f16",
+        VectorElement::I8 => "i8",
+        VectorElement::Bit => "bit",
+    }
+}
+
+fn metric_of(name: &str) -> VectorMetric {
+    match name {
+        "l2" => VectorMetric::L2,
+        "dot" => VectorMetric::Dot,
+        "cosine" => VectorMetric::Cosine,
+        _ => VectorMetric::Hamming,
+    }
+}
+
+/// A store with the generated tables of 17.4 (VQ17): each with one or two vector columns of [`VECTOR_TYPES`], one or two
+/// columns of `i64` or binary text, rows that repeat a few vectors and hold nulls, sometimes a 7.2 index over a column
+/// that is not a vector and, over its first vector column when it is not `bit`, sometimes a ready vector index with a
+/// metric of the column. The threshold of VI6 is [`VECTOR_THRESHOLD`], and a training counts the rows it needs.
+fn build_vectors(rng: &mut Rng) -> (Store, Vec<TableSpec>) {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    store.set_vector_search_threshold(Some(VECTOR_THRESHOLD));
+    store.set_vector_training_rows(Some(10_000));
+    let mut write = store.write().unwrap();
+    let mut specs = Vec::new();
+    for t in 0..TABLES {
+        let mut columns = vec![("id".to_owned(), Kind::Big)];
+        for v in 0..1 + rng.below(2) {
+            columns.push((format!("v{v}"), Kind::Vector(*rng.pick(&VECTOR_TYPES))));
+        }
+        for c in 0..1 + rng.below(2) {
+            let kind = *rng.pick(&[Kind::Big, Kind::Text(Collation::Binary)]);
+            columns.push((format!("c{c}"), kind));
+        }
+        let schema = Schema::new(
+            columns
+                .iter()
+                .enumerate()
+                .map(|(i, (name, kind))| {
+                    let column = Column::new(name.clone(), column_type(*kind));
+                    if i == 0 { column.not_null() } else { column }
+                })
+                .collect(),
+            &["id"],
+        );
+        let name = format!("t{t}");
+        let table = write
+            .open_table_with(&name, TableMode::CreateNew(&schema))
+            .unwrap();
+        for id in 0..(20 + rng.below(120)) as i64 {
+            write
+                .insert_row(&table, &row(rng, &columns, id, Constructs::Vectors))
+                .unwrap();
+        }
+        if rng.chance(60) {
+            let (scalar, _) = (columns.iter())
+                .rfind(|(_, kind)| !matches!(kind, Kind::Vector(_)))
+                .unwrap();
+            let definition = IndexDefinition::new("ix0", vec![IndexKey::new(scalar.clone())]);
+            write
+                .create_index(&table, &definition, IndexMode::CreateNew)
+                .unwrap();
+        }
+        let vector_index = match &columns[1] {
+            (col, Kind::Vector(ty)) if ty.element != VectorElement::Bit && rng.chance(70) => {
+                Some((col.clone(), metric_of(rng.pick(metrics(*ty)))))
+            }
+            _ => None,
+        };
+        specs.push(TableSpec {
+            name,
+            columns,
+            multi_entry: Vec::new(),
+            vector_index,
+        });
+    }
+    write.commit().unwrap();
+    let mut write = store.write().unwrap();
+    for spec in &specs {
+        if let Some((col, metric)) = &spec.vector_index {
+            let table = write.open_table(&spec.name).unwrap();
+            let definition = VectorIndexDefinition::new(VECTOR_INDEX, col, *metric);
+            write
+                .create_vector_index(&table, &definition, IndexMode::CreateNew)
+                .unwrap();
+        }
+    }
+    write.commit().unwrap();
+    // The worker trains and builds every index before the queries; each is then ready, without pending rows.
+    store.wait_vector_idle();
+    {
+        let read = store.read().unwrap();
+        for spec in specs.iter().filter(|s| s.vector_index.is_some()) {
+            let table = read.open_table(&spec.name).unwrap();
+            let info = read.vector_index_info(&table, VECTOR_INDEX).unwrap();
+            assert_eq!(
+                (info.state, info.pending),
+                (VectorIndexState::Ready, 0),
+                "{}",
+                spec.name
+            );
+        }
+    }
+    for spec in &specs {
+        if rng.chance(50) {
+            store.analyze(&spec.name, None).unwrap();
+        }
+    }
+    (store, specs)
+}
+
+impl Builder<'_> {
+    /// A vector parameter of the element and dimension of `ty`, sometimes null (VQ2).
+    fn vector_param(&mut self, ty: VectorType) -> usize {
+        let v = if self.rng.chance(8) {
+            self.tags.push("null_query_vector");
+            Value::Null
+        } else {
+            vector_value(self.rng, ty, true)
+        };
+        let descriptor = format!(
+            r#"{{"type":"vector","element":"{}","dim":{}}}"#,
+            element_name(ty.element),
+            ty.dimension
+        );
+        self.param(descriptor, v)
+    }
+
+    /// The members of a distance operand of the vector column `col` of `ty`, with `metric` or else a metric it admits,
+    /// to a new vector parameter (VQ3); tagged with the metric, the element and the cosine metric of the column.
+    fn distance(&mut self, col: &str, ty: VectorType, metric: Option<&'static str>) -> String {
+        let metric = metric.unwrap_or_else(|| *self.rng.pick(metrics(ty)));
+        let p = self.vector_param(ty);
+        self.tags.push(metric);
+        self.tags.push(element_name(ty.element));
+        if ty.cosine {
+            self.tags.push("cosine_column");
+        }
+        format!(r#""col":"{col}","distance":{{"metric":"{metric}","to":{{"param":{p}}}}}"#)
+    }
+
+    /// A distance operand of a vector column of `table`.
+    fn any_distance(&mut self, table: &TableSpec) -> String {
+        let vectors: Vec<(String, VectorType)> = vector_columns(table);
+        let (col, ty) = self.rng.pick(&vectors).clone();
+        self.distance(&col, ty, None)
+    }
+
+    /// A condition on a distance (VQ4): a comparison or `in` with `f64` parameters, or `is_null`.
+    fn threshold(&mut self, table: &TableSpec) -> String {
+        let operand = self.any_distance(table);
+        self.tags.push("threshold");
+        let f64_value = |rng: &mut Rng| Value::F64(*rng.pick(&THRESHOLDS));
+        match self.rng.below(8) {
+            0 => format!(r#"{{"op":"is_null",{operand}}}"#),
+            1 => {
+                let p = self.list_param(r#"{"type":"f64"}"#.to_owned(), f64_value);
+                format!(r#"{{"op":"in",{operand},"values":{{"param":{p}}}}}"#)
+            }
+            _ => {
+                let op = self.rng.pick(&["eq", "lt", "le", "gt", "ge"]);
+                let v = if self.rng.chance(8) {
+                    Value::Null
+                } else {
+                    f64_value(self.rng)
+                };
+                let p = self.param(r#"{"type":"f64"}"#.to_owned(), v);
+                format!(r#"{{"op":"{op}",{operand},"value":{{"param":{p}}}}}"#)
+            }
+        }
+    }
+
+    /// A predicate of 17.4: `and`, `or` and `not` of thresholds of distances and conditions of 17.1 on the columns that
+    /// are not vectors.
+    fn vector_predicate(&mut self, table: &TableSpec, depth: usize) -> String {
+        let r = self.rng.below(10);
+        if depth < 3 && r < 3 {
+            let op = if r == 0 { "or" } else { "and" };
+            let n = 2 + self.rng.below(2);
+            let args: Vec<String> = (0..n)
+                .map(|_| self.vector_predicate(table, depth + 1))
+                .collect();
+            return format!(r#"{{"op":"{op}","args":[{}]}}"#, args.join(","));
+        }
+        if depth < 3 && r == 3 {
+            let arg = self.vector_predicate(table, depth + 1);
+            return format!(r#"{{"op":"not","arg":{arg}}}"#);
+        }
+        if self.rng.chance(50) {
+            return self.threshold(table);
+        }
+        let scalars: Vec<&(String, Kind)> = (table.columns.iter())
+            .filter(|(_, kind)| !matches!(kind, Kind::Vector(_)))
+            .collect();
+        let (col, kind) = (*self.rng.pick(&scalars)).clone();
+        self.leaf(&col, kind)
+    }
+
+    /// The columns of a projection of `table`: some of its columns, `id` among them, and distances; with `own`, also the
+    /// distance of a `nearest`. Each distance's position among the columns goes to `distances`.
+    fn projection(
+        &mut self,
+        table: &TableSpec,
+        own: Option<(&str, &str)>,
+        distances: &mut Vec<usize>,
+    ) -> Vec<String> {
+        let mut cols = Vec::new();
+        for (col, _) in &table.columns {
+            if self.rng.chance(60) {
+                cols.push(format!(r#""{col}""#));
+            }
+        }
+        if let Some((col, distance)) = own
+            && self.rng.chance(60)
+        {
+            distances.push(cols.len());
+            cols.push(format!(r#"{{"col":"{col}",{distance},"as":"dn"}}"#));
+        }
+        for i in 0..self.rng.below(3) {
+            let operand = self.any_distance(table);
+            distances.push(cols.len());
+            cols.push(format!(r#"{{{operand},"as":"d{i}"}}"#));
+        }
+        if distances.is_empty() && cols.is_empty() {
+            cols.push(r#""id""#.to_owned());
+        }
+        if !distances.is_empty() {
+            self.tags.push("projection");
+        }
+        cols
+    }
+}
+
+/// The vector columns of `table`, with their types.
+fn vector_columns(table: &TableSpec) -> Vec<(String, VectorType)> {
+    (table.columns.iter())
+        .filter_map(|(col, kind)| match kind {
+            Kind::Vector(ty) => Some((col.clone(), *ty)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A query of 17.4 over `table` (VQ17), tagged with its constructs: a filter of thresholds of distances and conditions
+/// of 17.1, then either a `nearest` of a vector column, with or without the permission of the approximate path and a
+/// projection of columns and distances; or rows sorted by distances, columns and the primary key last, with a limit and
+/// a projection of distances; or aggregates of distances. A `nearest`'s `k` is the last parameter, so that the reference
+/// of its judgment ([`NearestCheck`]) has the query's other parameters at the same numbers.
+fn generate_vectors(rng: &mut Rng, table: &TableSpec) -> Generated {
+    let mut b = Builder {
+        rng,
+        constructs: Constructs::Vectors,
+        params: Vec::new(),
+        args: Vec::new(),
+        tags: Vec::new(),
+    };
+    let predicate = b.rng.chance(70).then(|| b.vector_predicate(table, 0));
+    let filtered = |predicate: Option<&str>| match predicate {
+        Some(p) => format!(r#"{{"op":"filter","predicate":{p},"input":{{"op":"scan"}}}}"#),
+        None => r#"{"op":"scan"}"#.to_owned(),
+    };
+    let mut distances = Vec::new();
+    let query = |params: &[String], root: &str| {
+        format!(
+            r#"{{"krummi":"query/1.2","table":"{}","params":[{}],"root":{root}}}"#,
+            table.name,
+            params.join(",")
+        )
+    };
+    if b.rng.chance(40) {
+        let vectors = vector_columns(table);
+        let permitted = b.rng.chance(50);
+        // With the permission, mostly the column and the metric of the table's vector index, so that the search goes
+        // through it (VQ6).
+        let ((col, ty), metric) = match &table.vector_index {
+            Some((col, metric)) if permitted && b.rng.chance(80) => {
+                let at = vectors.iter().position(|(c, _)| c == col).unwrap();
+                let name = match metric {
+                    VectorMetric::L2 => "l2",
+                    VectorMetric::Dot => "dot",
+                    _ => "cosine",
+                };
+                (vectors[at].clone(), Some(name))
+            }
+            _ => (b.rng.pick(&vectors).clone(), None),
+        };
+        let operand = b.distance(&col, ty, metric);
+        let distance = &operand[operand.find(r#""distance""#).unwrap()..];
+        b.tags.push(if permitted {
+            "nearest_permitted"
+        } else {
+            "nearest_exact"
+        });
+        let project = b
+            .rng
+            .chance(60)
+            .then(|| b.projection(table, Some((&col, distance)), &mut distances));
+        let projected = |input: String| match &project {
+            Some(cols) => format!(
+                r#"{{"op":"project","columns":[{}],"input":{input}}}"#,
+                cols.join(",")
+            ),
+            None => input,
+        };
+        // Without `project`, the distances are not among the columns.
+        let k = b.params.len();
+        b.params.push(r#"{"type":"u64"}"#.to_owned());
+        b.args.push(Arg::Scalar(Value::U64(b.rng.below(30) as u64)));
+        let nearest = format!(
+            r#"{{"op":"nearest",{operand},"k":{{"param":{k}}},"approximate":{permitted},"input":{}}}"#,
+            filtered(predicate.as_deref())
+        );
+        // The reference of VQ5: the rows that pass, those that meet the filter and whose distance is not null, sorted by
+        // the distance and the primary key.
+        let passes = format!(r#"{{"op":"not","arg":{{"op":"is_null",{operand}}}}}"#);
+        let passes = match &predicate {
+            Some(p) => format!(r#"{{"op":"and","args":[{p},{passes}]}}"#),
+            None => passes,
+        };
+        let sorted = format!(
+            r#"{{"op":"sort","keys":[{{{operand}}},{{"col":"id"}}],"input":{}}}"#,
+            filtered(Some(&passes))
+        );
+        return Generated {
+            doc: query(&b.params, &projected(nearest)),
+            args: b.args,
+            ordered: true,
+            nearest: Some(NearestCheck {
+                reference: query(&b.params[..k], &projected(sorted)),
+                permitted,
+            }),
+            tags: b.tags,
+            distances,
+        };
+    }
+    let mut node = filtered(predicate.as_deref());
+    let mut ordered = false;
+    if b.rng.chance(15) {
+        let mut aggregates = vec![r#"{"fn":"count","as":"n"}"#.to_owned()];
+        for (i, (col, kind)) in table.columns.iter().enumerate() {
+            if !b.rng.chance(50) {
+                continue;
+            }
+            // The sums of distances depend on the order of the rows, which the paths do not keep: count, min and max.
+            let f = *b.rng.pick(&["count", "min", "max"]);
+            let item = match kind {
+                Kind::Vector(ty) => {
+                    b.tags.push("aggregate");
+                    b.distance(col, *ty, None)
+                }
+                _ => format!(r#""col":"{col}""#),
+            };
+            aggregates.push(format!(r#"{{"fn":"{f}",{item},"as":"a{i}"}}"#));
+        }
+        node = format!(
+            r#"{{"op":"aggregate","aggregates":[{}],"input":{node}}}"#,
+            aggregates.join(",")
+        );
+    } else {
+        if b.rng.chance(60) {
+            ordered = true;
+            let mut keys = Vec::new();
+            for (col, kind) in &table.columns[1..] {
+                if !b.rng.chance(50) {
+                    continue;
+                }
+                let order = b.order();
+                match kind {
+                    Kind::Vector(ty) => {
+                        b.tags.push("sort_key");
+                        let operand = b.distance(col, *ty, None);
+                        keys.push(format!("{{{operand},{order}}}"));
+                    }
+                    _ => keys.push(format!(r#"{{"col":"{col}",{order}}}"#)),
+                }
+            }
+            let desc = b.rng.chance(30);
+            keys.push(format!(r#"{{"col":"id","desc":{desc}}}"#));
+            node = format!(
+                r#"{{"op":"sort","keys":[{}],"input":{node}}}"#,
+                keys.join(",")
+            );
+            if b.rng.chance(40) {
+                let p = b.params.len();
+                b.params.push(r#"{"type":"u64"}"#.to_owned());
+                b.args.push(Arg::Scalar(Value::U64(b.rng.below(30) as u64)));
+                node = format!(r#"{{"op":"limit","count":{{"param":{p}}},"input":{node}}}"#);
+            }
+        }
+        if b.rng.chance(50) {
+            let cols = b.projection(table, None, &mut distances);
+            node = format!(
+                r#"{{"op":"project","columns":[{}],"input":{node}}}"#,
+                cols.join(",")
+            );
+        }
+    }
+    Generated {
+        doc: query(&b.params, &node),
+        args: b.args,
+        ordered,
+        nearest: None,
+        tags: b.tags,
+        distances,
+    }
+}
+
+/// How the results of a query with `nearest` are judged (AC-CS1 with 17.4, VQ6, VQ15): against the reference of VQ5,
+/// the query `reference`, which gives the rows that pass sorted by the distance and the primary key, projected as the
+/// query; without the permission, the first `k` of them (CS7: a sort without ties), with it the required result of VQ6.
+struct NearestCheck {
+    /// The reference query, whose parameters are those of the query but `k`, its last.
+    reference: String,
+    permitted: bool,
+}
+
+impl NearestCheck {
+    /// The rows of the reference with the query's `values`, or its failure.
+    fn try_reference(&self, tx: &dyn QueryTx, values: &[Arg]) -> krummi::Result<Vec<String>> {
+        let statement = krummi_query::prepare(tx, &self.reference)
+            .unwrap_or_else(|e| panic!("{e}: {}", self.reference));
+        let mut args = statement.args();
+        set(&mut args, &values[..values.len() - 1]);
+        let mut cursor = statement.execute(tx, &args, &ExecuteOptions::default())?;
+        Ok(canonical(rows(&mut cursor)))
+    }
+
+    fn reference(&self, tx: &dyn QueryTx, values: &[Arg]) -> Vec<String> {
+        (self.try_reference(tx, values)).unwrap_or_else(|e| panic!("{e}: {}", self.reference))
+    }
+
+    /// Whether `got`, the rows of the query with `values`, is admissible against `reference`, the rows of the reference
+    /// with them.
+    fn judge(&self, reference: &[String], values: &[Arg], got: &[String]) -> Result<(), String> {
+        let k = match values.last() {
+            Some(Arg::Scalar(Value::U64(k))) => *k as usize,
+            other => panic!("k is the last argument: {:?}", other.is_some()),
+        };
+        nearest_verdict(reference, k, self.permitted, got)
+    }
+}
+
+/// What the rows of a plan of an explanation are judged against: the rows of the reference path, or the reference of a
+/// `nearest` ([`NearestCheck`]).
+enum Expected {
+    Rows(Vec<String>),
+    Nearest(Vec<String>),
+}
+
+/// The verdict on `got`, the rows of a `nearest` with `k`, against `reference`, the rows that pass in the order of VQ5,
+/// projected as the query: `min(k, rows that pass)` rows; without the permission, the first of the reference; with it,
+/// a selection of that many distinct rows of the reference in its order, by visible values (VQ6, VQ15): each row pairs
+/// with the first equal row of the reference after the one paired before, which finds a selection whenever there is
+/// one.
+fn nearest_verdict(
+    reference: &[String],
+    k: usize,
+    permitted: bool,
+    got: &[String],
+) -> Result<(), String> {
+    let want = k.min(reference.len());
+    if got.len() != want {
+        return Err(format!("{} rows instead of {want}", got.len()));
+    }
+    if !permitted {
+        return match got == &reference[..want] {
+            true => Ok(()),
+            false => Err(format!("{got:?} instead of {:?}", &reference[..want])),
+        };
+    }
+    let mut from = 0;
+    for (at, row) in got.iter().enumerate() {
+        match reference[from..].iter().position(|r| r == row) {
+            Some(p) => from += p + 1,
+            None => {
+                return Err(format!(
+                    "row {at}, {row}, is not a row that passes after the row paired before it in {reference:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// AC-CS1 with the constructs of 17.4 (VQ17, AC-VQ16).
+#[test]
+fn ac_vq16_every_alternative_of_generated_queries_with_vectors_is_admissible() {
+    let mut rng = Rng(SEED);
+    let (store, specs) = build(&mut rng, Constructs::Vectors);
+    let read = store.read().unwrap();
+    compare(&mut rng, &specs, &read, Constructs::Vectors).assert_vectors();
+}
+
+/// AC-CF1 with the constructs of 17.4: in a write that deleted, replaced and added rows, the vector indexes have rows
+/// pending, which the searches through them evaluate exactly (VQ6).
+#[test]
+fn ac_vq16_every_alternative_of_generated_queries_with_vectors_is_admissible_in_a_write() {
+    compare_after_changes(Constructs::Vectors).assert_vectors();
+}
+
+/// AC-PE2 and AC-CS2 with the constructs of 17.4 (VQ8, VQ12): the plans Krummi writes for them, with `nearest`, its
+/// `index` and the distance operand in their operators, validate unchanged and give admissible results, also with
+/// other values.
+#[test]
+fn ac_vq16_the_plans_of_explanations_with_vectors_validate_unchanged_and_give_admissible_results() {
+    let reached = explanations(Constructs::Vectors);
+    assert!(reached.nearest > QUERIES / 10, "{reached:?}");
+    assert!(reached.vector_index > QUERIES / 50, "{reached:?}");
+    assert!(reached.others > QUERIES * 9 / 10, "{reached:?}");
+}
+
+/// RR1 for the judgment of AC-VQ16: a result of a `nearest` that is not admissible fails it. The reference's rows `a`,
+/// `b`, `b`, `c`, `d` are the rows that pass in the order of VQ5, here only by visible values.
+#[test]
+fn vq6_the_judgment_of_a_nearest_finds_the_results_that_are_not_admissible() {
+    let reference: Vec<String> = ["a", "b", "b", "c", "d"].map(str::to_owned).to_vec();
+    let verdict = |k: usize, permitted: bool, got: &[&str]| {
+        let got: Vec<String> = got.iter().map(|r| (*r).to_owned()).collect();
+        nearest_verdict(&reference, k, permitted, &got).is_ok()
+    };
+    // The first `k`, or all of them when fewer pass; none for a `k` of 0.
+    assert!(verdict(3, false, &["a", "b", "b"]));
+    assert!(verdict(9, false, &["a", "b", "b", "c", "d"]));
+    assert!(verdict(0, false, &[]));
+    // Without the permission, a row missing, one more, another row or a swap.
+    assert!(!verdict(3, false, &["a", "b"]));
+    assert!(!verdict(3, false, &["a", "b", "b", "c"]));
+    assert!(!verdict(3, false, &["a", "b", "c"]));
+    assert!(!verdict(3, false, &["b", "a", "b"]));
+    // With it, any selection of distinct rows that pass in their order, but not a repetition past the equal rows, a
+    // swap or a row that does not pass.
+    assert!(verdict(3, true, &["a", "b", "b"]));
+    assert!(verdict(3, true, &["a", "c", "d"]));
+    assert!(verdict(2, true, &["b", "b"]));
+    assert!(!verdict(3, true, &["b", "b", "b"]));
+    assert!(!verdict(3, true, &["a", "d", "c"]));
+    assert!(!verdict(3, true, &["a", "b", "e"]));
+    assert!(!verdict(3, true, &["a", "b"]));
 }
