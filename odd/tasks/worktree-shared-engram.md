@@ -24,7 +24,7 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
 | T1 | S1–S5 | inline | done (L4) | `b8cf3233` |
-| T2 | checks, reviews, closing report, archiving of this execution | inline | in progress (L5–L7) | `0c5b70f0` |
+| T2 | checks, reviews, closing report, archiving of this execution | inline | in progress (L5–L8) | `0c5b70f0`, `2a3f360d`, `66effe5d` |
 
 ## Log
 
@@ -65,3 +65,5 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
   names a probe): renamed `$baseHasEngramConfig`. R3-002 SUGGESTION (the `-Discard` guard of the Claude memory
   is not asserted): dismissed, `Test-Worktree.ps1:686` asserts a plain removal keeps it and `:736` that a discard
   deletes it. Suite after the fixes: 45 passed, 0 failed.
+- **L8** (2026-12-10) RDD of `2a3f360d..66effe5d` (assess: `medium`, `under_budget`; last slice). Lens
+  reliability; lineage `review-a3d903332ea9c0b5`; approved with no findings, acknowledged (`authority: burned`).
