@@ -35,7 +35,8 @@ UNKNOWN_LOAD = "carga no válida"
 
 def worker(binary, *args):
     env = dict(os.environ, KRUMMI_BENCH_ROLE="worker")
-    done = subprocess.run([binary, *args], capture_output=True, text=True, env=env)
+    # The worker writes UTF-8; without `encoding`, Windows would decode it with its ANSI code page.
+    done = subprocess.run([binary, *args], capture_output=True, encoding="utf-8", errors="replace", env=env)
     if done.returncode != 0:
         raise RuntimeError(f"{binary} {' '.join(args)}: {done.stderr.strip()}")
     return done.stdout.splitlines()
