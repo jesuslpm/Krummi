@@ -32,6 +32,9 @@ bulk load; named sequences; and generators of `ulid`, version 7 `uuid` and SQL S
 Tables also have secondary indexes, statistics and estimates, and searches of the k nearest rows of a vector, exact or
 through approximate IVF-SQ8 [vector indexes](docs/prd/krummi/tables/tables-vector-indexes.prd.en.md) that a background
 thread maintains, with relational filters evaluated first.
+Queries of one table (module 17, [guide](docs/guides/queries.md)) also filter, sort, project and aggregate by the
+distance to a query vector, and ask for the k nearest rows that pass any filter, exactly or, when the query allows it,
+through a vector index.
 The product and its split into modules are in
 the [root PRD](docs/prd/krummi/krummi.prd.en.md).
 Every product change starts with a PRD in `docs/prd/krummi/<module>/` (see `CLAUDE.md`).
@@ -50,6 +53,7 @@ Step-by-step guides with every operation and data type, and examples that run as
   [Secondary indexes](docs/guides/indexes.md) · [Sequences and identifiers](docs/guides/sequences-and-ids.md) ·
   [Statistics and estimates](docs/guides/statistics.md) ·
   [Vector search and vector indexes](docs/guides/vector-indexes.md)
+- **Queries:** [Queries](docs/guides/queries.md)
 
 ## A quick tour
 

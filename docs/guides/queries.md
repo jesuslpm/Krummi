@@ -437,7 +437,10 @@ is explained with values) with invalid value at the `nearest`, `expected` `de 0 
 `found`, checked with `count`, `offset`, the `like` patterns and the `cosine` query vectors in the order of the
 document. To page through the neighbours, ask for a larger `k`. `approximate` reads as `false` when it is missing and
 Krummi always writes it. A `nearest` keeps its candidates in the execution's memory and spills past it as a sort,
-with its own path for its memory and spill failures.
+with its own path for its memory and spill failures. Because it keeps them while it searches, the vector column a
+`nearest` gives is the application's own copy, not borrowed from the transaction's pages, even when nothing spilled;
+a projected distance is a value the execution computes, an own copy too. The other columns of its rows, and the vector
+column of a query without `nearest`, borrow the row as usual.
 
 `"approximate": true` **permits** the approximate path; it does not name an index. Without it the planner never reads
 a vector index. With it, when the table has a vector index on the same column with the same metric, the plan always

@@ -103,6 +103,12 @@ column, and a NaN in a list finds the rows with a NaN. Nulls follow SQL: a row w
 condition on it; an equality with a null, a range with a null bound and a NOT IN whose list holds a null let no row
 pass; a null in an IN list passes nothing by itself. A row whose vector is null is never a result.
 
+For any other filter (`or`, `not`, text patterns, JSON paths, a distance threshold), and to filter, sort, project or
+aggregate by a distance, use a query of the `krummi-query` crate. Its `nearest` node applies the whole filter before
+searching and, by default, gives the exact k nearest rows that pass; when the query sets `"approximate": true` and the
+table has a vector index on the same column and metric, it searches through that index as this search does
+([Queries](queries.md#nearest-neighbours-nearest)).
+
 When a secondary index leads with a column that an equality, an IN list or a range constrains, the search reads only
 the rows of those entries; otherwise it reads the table. Conditions on vector or JSON columns are refused.
 
