@@ -104,7 +104,7 @@ CU19, PE7 and TJ18 apply unchanged.
 | T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | done | `2a3d74c3`; see L21–L22 |
 | T6 | S14 (generators, counters, zero copy), S12 (T5 review findings) | delegated (writer, parallel units with T7) | done | `a44f6073`, `ee54c0a3`; see L23 |
 | T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | code done, measurements pending (after T10) | `a3dcce87`, `718e11fd`; see L24 |
-| T10 | S4, S5, S13 (W38 and W39 statement overhead, L25) | delegated (writer, context backstop) | pending | |
+| T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | in progress | |
 | T8 | S15 | inline | pending | |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
@@ -507,3 +507,15 @@ CU19, PE7 and TJ18 apply unchanged.
   (`TopK::admits`), and the projected distance is computed a second time in `measure` (sort key `key=true`,
   projection `key=false`). Decision: T10 before the measurements (S13 needs ≥ 0.80 or a recorded miss, and 0.003 is a
   design defect, not a calibration).
+- **L26 (2026-12-10):** RDD of T7, `e7501302..718e11fd` (HEAD detached at `718e11fd`; about 1,440 lines), lenses
+  readability, reliability, approved (`review-61f972af811ef355`); advisory: WARNING `R2-vi6-threshold-copy`
+  (`krummi-bench/src/workload.rs:1139-1140`), `R3-wait-ready-no-failure-exit` (`worker/vectors.rs:356-376`); SUGGESTION
+  `R2-query-param-by-load` (`vectors.rs:233-236`), `R2-truth-order-doc` (`vectors.rs:274`),
+  `R3-full-scale-approximate-path-unproved` (`tests/worker.rs:294-328`), `R2-recall-literal-k`
+  (`scripts/bench/pgvector_compare.py:181`). RDD of T6, `718e11fd..9ac0039b` (about 1,760 lines with the log), lenses
+  risk, readability, reliability, approved (`review-68b724e07ba11185`); advisory: WARNING
+  `R3-peak-budget-altered-candidate` (`comparison.rs:852-854`); SUGGESTION `R3-usage-counter-formula-pinned` and
+  `R2-unexplained-reread-formula` (`tests/nearest_index.rs:952`), `R2-duplicated-metric-name-mapping`
+  (`tests/random_plans.rs:2037-2041`), `R2-misplaced-project-comment` (`random_plans.rs:2064`),
+  `R2-projection-doc-id-always` (`random_plans.rs:1958-1959`). Both sets go to T10's writer, which started on the
+  nearest overhead (L25) with the T7 findings in its brief.
