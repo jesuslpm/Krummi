@@ -98,8 +98,9 @@ CU19, PE7 and TJ18 apply unchanged.
 | T2b | S3, S4, S9 (T2 review findings) | delegated (T3's writer, context backstop) | done | `b144a052`; see L11 |
 | T3 | S5, S6 (`index`, refs), S14 (passing set) | delegated (writer, context backstop; risk items 3 and 4: independent verifier of T1–T3) | done | `83952d54`; see L12–L13 |
 | T3b | S5, S14 (T3 review findings, verifier probes) | delegated (fresh writer, context backstop) | done (verifier recheck PASS, L16) | `a978773d`; see L15–L16 |
-| T3c | S5, S14 (T3b review findings) | delegated (T4's writer, context backstop) | pending | |
-| T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | pending | |
+| T3c | S5, S14 (T3b review findings) | delegated (T4's writer, context backstop) | done | `d2bbe61b`; see L17 |
+| T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | done | `6c1d6b50`; see L18–L19 |
+| T4b | S7, S8, S11 (T4 review findings) | delegated (T5's writer, context backstop) | pending | |
 | T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | pending | |
 | T6 | S14 (generators, counters, zero copy) | delegated (writer, context backstop) | pending | |
 | T7 | S13 | inline (runner) plus delegated bench writer | pending | |
@@ -388,3 +389,13 @@ CU19, PE7 and TJ18 apply unchanged.
   (`docs/guides/queries.md`): path, cursor, `result/1.1`, estimates, text; the `ci` primary key order of `key_union`
   and `top_k` (T3b) and the examined rows of the approximate path. Checks: `cargo fmt --all --check` clean, `cargo
   clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` exit 0 (112 test binaries ok).
+- **L19 (2026-12-10):** T3c and T4 reviewed together, `0b879105..6c1d6b50` (about 1,040 lines), lenses risk,
+  resilience, readability, reliability, approved (`review-be4a6c34df35d5c8`); advisory findings: WARNING
+  `R2-dead-question-mark-on-path` (`read/explain.rs:286-289`), `R2-result-version-param-misnamed`
+  (`bounded.rs:84-88`), `R3-path-lost-on-failed-explained-execution` (`query/explain.rs:491`) and
+  `R4-failed-explain-reports-exact-path` (`query/explain.rs:622-626`), `R3-result-1-1-exact-not-required`
+  (`schema.rs:451`), `R4-reader-requires-path-on-existing-explain-1-2` (`read/explain.rs:260`); SUGGESTION
+  `R2-path-name-overloaded` (`query/explain.rs:622-626`), `R2-schema-false-subschema-uncommented` (`schema.rs:452`).
+  They go to T4b, done by T5's writer before T5. Default kept for the closing report: an execution without
+  `nearest` follows the cursor rule of VQ11 (unknown before the first read and after a failure, exact once read);
+  the PRD's «siempre exacta» is read as its known answer.
