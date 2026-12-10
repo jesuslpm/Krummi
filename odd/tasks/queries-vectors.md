@@ -519,3 +519,45 @@ CU19, PE7 and TJ18 apply unchanged.
   (`tests/random_plans.rs:2037-2041`), `R2-misplaced-project-comment` (`random_plans.rs:2064`),
   `R2-projection-doc-id-always` (`random_plans.rs:1958-1959`). Both sets go to T10's writer, which started on the
   nearest overhead (L25) with the T7 findings in its brief.
+- **L27 (2026-12-10, T10 writer, as reported):** T10 `8d1a0282` (perf), `b6c13437` (T6 findings), `dadee1c0` (T7
+  findings). Causes confirmed (L25): W39 pushed every passing key into an uncut distinct `Sorter`; the exact sort
+  encoded and charged every row and computed the projected distance twice. Changes: the exact `Sorter` keeps the
+  greatest first sort key of its `k` rows (`bound`) and refuses a row whose first key, encoded into a reused buffer,
+  is past it, before measuring or charging it; `push_nearest` computes the distance once. A query's `nearest` through
+  an index (`Members::Rows`) keeps no keys: with a filter it reads its input up to threshold + 1 passing rows with a
+  vector, then searches through the index with `Passing::Rows`, asking the query's whole predicate of each candidate
+  and pending row (`QueryRows`); without one it takes `vector_rows` (index counters plus pending rows, as 7.6) and
+  reads no row past the threshold. Plans (`Members::Keys`, VQ8) keep the distinct key sort. VI6 decision, counters,
+  `exact()`/path and the AC-VQ7 hook unchanged. A regression the random queries caught (`ac_vq16_every_alternative_of_
+  generated_queries_with_vectors_is_admissible`, alternative "primary key" with `id > p`): when the source's ranges
+  hold the filter exactly the residual predicate is empty, so the membership now uses the whole predicate (patterns
+  tokenized for it); pinned by `vq7_a_search_through_the_index_keeps_the_filter_its_source_ranges_hold` (RED: "row 1443
+  does not pass" with the residual; GREEN with the whole predicate). Tests that pinned the old full read (implementation
+  detail): examined rows and usage counters (`reranked(k) + k` reread, derived from `RERANK_PER_NEIGHBOUR` and
+  `RERANK_AT_LEAST`, closes `R3-usage-counter-formula-pinned` and `R2-unexplained-reread-formula`); the key spill and
+  its cancellation now run a plan (queries keep no keys), and the query gives the same rows within the same 64 KiB
+  budget. RED on a `git archive HEAD` copy (with a `reranked` scaffold): the examined, usage, spill and new
+  `vq17_a_filtered_search_reads_its_input_only_past_the_threshold` tests failed (3,023 rows examined, at least 34;
+  `[23, 1, 3023]` against `[23, 0, 23]`), and the comparison peak test failed with limit exceeded at 8,865 bytes.
+  T6 findings fixed: `R3-peak-budget-altered-candidate` (each kept altered row gives back its copy's count;
+  binary-searched peak test), `R2-duplicated-metric-name-mapping`, `R2-misplaced-project-comment`,
+  `R2-projection-doc-id-always`. T7 findings fixed: `R2-vi6-threshold-copy` (`EXACT_THRESHOLD` doc-hidden public,
+  `vectors::approximate`), `R3-wait-ready-no-failure-exit` (fails at once when `vector_work_alive()` is false; no test,
+  the bench cannot end the worker; a worker retrying a failure still blocks `wait_vector_idle`, whose bounded variant
+  is test-only in `vector_worker.rs`), `R2-query-param-by-load` (category set when the statement has a parameter 2),
+  `R2-truth-order-doc`, `R2-recall-literal-k`; `R3-full-scale-approximate-path-unproved` answered by a unit test of
+  `approximate` for both scales plus the full runs below, whose statement and direct checksums include the path.
+  Planner (W38): one explain shows the full scan (cost 183,048 against `ix_cat` 187,420; estimate 10,007 rows); the
+  premise "the cost ignores row width" is false (`far_scale`, `disk_fetch`, planner-io S3). Measured crossover with
+  200,000 rows of 500 bytes in memory (`planner_crossover`): model about 6 % Apart and 10 % Forward, measured about
+  8.5 % and 13-14 %. No recalibration in T10 (needs both machines and the disk model, touches other loads); follow-up.
+  With `ix_cat` forced W38 measured about 0.93 (probe, 300 searches). Measurements, `KRUMMI_BENCH_ROLE=worker
+  target/release/krummi-bench run krummi W38 full work/t10/<run>`, ratio direct/statement per round: before
+  (`base1`, HEAD `10282fbc`) W38 0.331, 0.371, 0.375, 0.359; W39 0.0033, 0.0035, 0.0032, 0.0033. After (`after1..3`)
+  W38 0.673, 0.736, 0.765, 0.747 / 0.696, 0.777, 0.725, 0.718 / 0.722, 0.746, 0.752, 0.711 (statement 5.2-5.9 s
+  against direct 3.9-4.3 s per 1,000 searches); W39 0.908, 0.911, 0.886, 0.978 / 0.916, 0.895, 0.898, 1.013 / 0.896,
+  0.828, 0.929, 0.928. W39 meets S13; W38 stays below 0.80 because of the scan path the planner picks (scan and filter
+  alone about 5.7 ms per search against 0.44 ms through the covering index). Defaults: no per-statement caching (not
+  measured as significant); the planner left unchanged. Checks on `dadee1c0`: `cargo fmt --all --check` clean, `cargo
+  clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace --no-fail-fast` 112 suites, 1,946
+  passed, 0 failed. Stores under `work/t10/` deleted.
