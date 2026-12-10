@@ -186,17 +186,26 @@ pub struct VectorConstant {
 }
 
 impl VectorConstant {
-    /// The vector `value` of `dim` elements of `element`, in the layout of a vector column's values, or null.
-    pub fn new(element: VectorElement, dim: u16, value: Value<'_>) -> VectorConstant {
+    /// The vector `value` of `dim` elements of `element`, in the layout of a vector column's values, or null
+    /// (`Value::Null`). Any other value is no vector and fails with invalid value.
+    pub fn new(element: VectorElement, dim: u16, value: Value<'_>) -> Result<VectorConstant> {
         let value = match value {
             Value::Vector(bytes) => Some(bytes.into_owned()),
-            _ => None,
+            Value::Null => None,
+            other => {
+                return Err(krummi::QueryError::new(
+                    krummi::ErrorKind::InvalidValue,
+                    format!("a vector constant cannot be {other:?}"),
+                )
+                .expected(krummi::Detail::text("a vector or a null"))
+                .into());
+            }
         };
-        VectorConstant {
+        Ok(VectorConstant {
             element,
             dim,
             value,
-        }
+        })
     }
 
     /// The null vector of `dim` elements of `element`: every distance to it is null (VQ3).
@@ -221,7 +230,9 @@ impl VectorConstant {
     }
 }
 
-/// An `f32` vector of the elements of `v`, as many as its dimension.
+/// An `f32` vector of the elements of `v`, as many as its dimension. A length past `u16::MAX` is past every dimension
+/// a vector may have (1 to 4,096, N4), so it is written as `u16::MAX`, which preparing the query fails with
+/// `invalid_type` as it fails any dimension past 4,096.
 impl From<&[f32]> for VectorConstant {
     fn from(v: &[f32]) -> VectorConstant {
         VectorConstant {
@@ -503,12 +514,13 @@ impl SortKey {
     }
 }
 
-/// An aggregate, named with [`Aggregate::named`]: of a column, or of an extraction (TJ13).
+/// An aggregate, named with [`Aggregate::named`]: of a column, or of an extraction (TJ13). Without a name, it has the
+/// default name of [`default_name`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aggregate {
     func: AggregateFn,
     col: Option<Col>,
-    name: String,
+    name: Option<String>,
 }
 
 /// `count(*)`.
@@ -516,39 +528,35 @@ pub fn count_rows() -> Aggregate {
     Aggregate {
         func: AggregateFn::Count,
         col: None,
-        name: "count".to_owned(),
+        name: None,
     }
 }
 
-/// An aggregate named `{fn}_{operand}`, the operand as explain writes it: the column's name, then for an extraction its
-/// path and read, such as `min_doc["a"]::i64`, so that the aggregates of other extractions of a column have other names;
-/// and for a distance its metric, such as `min_emb_l2`.
 fn aggregate(func: AggregateFn, column: impl Into<Col>) -> Aggregate {
-    let column = column.into();
-    let plain = Col {
-        distance: None,
-        ..column.clone()
-    };
-    let mut name = format!(
-        "{}_{}",
-        func.name(),
-        explain::operand(&plain.operand(&mut |_| unreachable_param()))
-    );
-    if let Some((metric, _)) = &column.distance {
-        name = format!("{name}_{metric}");
-    }
     Aggregate {
         func,
-        name,
-        col: Some(column),
+        name: None,
+        col: Some(column.into()),
     }
 }
 
-/// The parameter of an operand without constants, which no call asks for.
-fn unreachable_param() -> ParamRef {
-    ParamRef {
-        index: 0,
-        at: Place::default(),
+/// The default name of an aggregate of `func` over `operand`: `count` for `count(*)`, else `{fn}_{operand}`, the
+/// operand as explain writes it: the column's name, then for an extraction its path and read, such as
+/// `min_doc["a"]::i64`, so that the aggregates of other extractions of a column have other names; and for a distance its
+/// metric and the number of the parameter of its query vector, such as `min_emb_l2_0`, so that two distances of a
+/// column that differ in their query vector, which are two operands (VQ4), have other names too.
+fn default_name(func: AggregateFn, operand: Option<&model::Operand>) -> String {
+    let Some(operand) = operand else {
+        return func.name().to_owned();
+    };
+    let plain = model::Operand {
+        distance: None,
+        ..operand.clone()
+    };
+    let name = format!("{}_{}", func.name(), explain::operand(&plain));
+    match &operand.distance {
+        Some(d) => format!("{name}_{}_{}", d.metric, d.to.index),
+        None => name,
     }
 }
 
@@ -572,7 +580,7 @@ impl Aggregate {
     /// The aggregate with the result column `name`.
     pub fn named(self, name: impl Into<String>) -> Aggregate {
         Aggregate {
-            name: name.into(),
+            name: Some(name.into()),
             ..self
         }
     }
@@ -934,12 +942,16 @@ impl QueryBuilder {
             Some(aggregates) => model::Output::Aggregate(
                 aggregates
                     .iter()
-                    .map(|a| model::Aggregate {
-                        func: a.func,
-                        col: a.col.as_ref().map(|c| c.operand(&mut param)),
-                        name: a.name.clone(),
-                        at: place(),
-                        name_at: place(),
+                    .map(|a| {
+                        let col = a.col.as_ref().map(|c| c.operand(&mut param));
+                        model::Aggregate {
+                            func: a.func,
+                            name: (a.name.clone())
+                                .unwrap_or_else(|| default_name(a.func, col.as_ref())),
+                            col,
+                            at: place(),
+                            name_at: place(),
+                        }
                     })
                     .collect(),
             ),

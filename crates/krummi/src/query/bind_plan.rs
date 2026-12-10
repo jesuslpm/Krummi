@@ -1091,9 +1091,16 @@ impl Binder<'_> {
                                 false => None,
                             };
                             let position = self.place(&bound, at, &p.col, false);
+                            // A distance of a column that is not a vector failed its type check and has no extraction:
+                            // its position is the column's, and the plan fails.
+                            let Some(number) = position.checked_sub(bound.op.output.len()) else {
+                                positions.push(position);
+                                output.push(placeholder(p.name()));
+                                known.push(false);
+                                continue;
+                            };
                             // A new column for the operators above, read at its extraction's position in the rows
                             // (TJ14, PE5), which may be null in any row.
-                            let number = position - bound.op.output.len();
                             positions.push(position);
                             output.push(OutColumn {
                                 name: p.name().to_owned(),

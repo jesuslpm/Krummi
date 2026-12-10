@@ -474,7 +474,7 @@ fn ac_vq2_filters_and_aggregates_of_a_distance_follow_its_values() {
 }
 
 /// AC-VQ2: a threshold gives the same rows with a table scan and with a plan of a 7.2 index over another condition of
-/// the filter (README; VQ4). The part over a vector index is T3's.
+/// the filter (README; VQ4), and keeps only the rows whose distance passes it. The part over a vector index is T3's.
 #[test]
 fn ac_vq2_a_threshold_gives_the_same_rows_with_a_table_scan_and_an_index_plan() {
     let ty = vector_columns()[0].1;
@@ -485,7 +485,25 @@ fn ac_vq2_a_threshold_gives_the_same_rows_with_a_table_scan_and_an_index_plan() 
             r#"{{"op":"project","columns":["id"],"input":{{"op":"filter","predicate":{{"op":"and","args":[{{"op":"eq","col":"n","value":{{"param":1}}}},{{"op":"lt","col":"f",{d},"value":{{"param":2}}}}]}},"input":{{"op":"scan"}}}}}}"#
         ),
     );
-    let args = [query_vector("f"), Value::I32(3), Value::F64(1e9)];
+    // A threshold between the distances of the rows with `n` 3, so that it keeps some of them and drops the others.
+    let model = projected(
+        &store(false),
+        "f",
+        &ty,
+        VectorMetric::L2,
+        &query_vector("f"),
+    );
+    let mut with_n: Vec<(f64, i64)> = (model.iter())
+        .filter(|(id, _)| *id % 250 == 3)
+        .filter_map(|(id, d)| Some(((*d)?, *id)))
+        .collect();
+    with_n.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(with_n.len() >= 2, "{with_n:?}");
+    let half = with_n.len() / 2;
+    let threshold = (with_n[half - 1].0 + with_n[half].0) / 2.0;
+    let mut kept: Vec<i64> = with_n.iter().take(half).map(|(_, id)| *id).collect();
+    kept.sort_unstable();
+    let args = [query_vector("f"), Value::I32(3), Value::F64(threshold)];
     let mut results = Vec::new();
     for indexed in [false, true] {
         let store = store(indexed);
@@ -502,10 +520,37 @@ fn ac_vq2_a_threshold_gives_the_same_rows_with_a_table_scan_and_an_index_plan() 
             "{explained}"
         );
         let rows = support::run(&store, &statement, &a);
-        assert!(!rows.is_empty());
+        let ids: Vec<i64> = (rows.iter())
+            .map(|r| match r[0] {
+                Value::I64(id) => id,
+                _ => panic!("{r:?}"),
+            })
+            .collect();
+        assert_eq!(ids, kept, "indexed {indexed}");
         results.push(rows);
     }
     assert_eq!(results[0], results[1]);
+}
+
+/// AC-VQ9: a plan that projects a distance of a column that is not a vector fails with `type_mismatch` at its element
+/// of `columns`, as a query does (VQ3, VQ8).
+#[test]
+fn ac_vq9_a_plan_projecting_a_distance_of_a_column_that_is_not_a_vector_is_a_type_mismatch() {
+    let store = store(false);
+    let d = distance(VectorMetric::L2, 0);
+    let plan = format!(
+        r#"{{"krummi":"plan/1.2","refs":{},"params":[{}],"root":{{"op":"project","columns":[{{"col":"n",{d},"as":"x"}}],"input":{{"op":"table_scan","table":"v","ranges":[{{}}],"dir":"forward","cols":["id","n"]}}}}}}"#,
+        support::documents::plan_refs_of(&store, "v", &["id", "n"], &[]),
+        descriptor(&vector_columns()[0].1),
+    );
+    let read = store.read().unwrap();
+    assert_invalid(
+        &krummi_query::prepare(&read, &plan).err().unwrap(),
+        C::TypeMismatch,
+        "/root/columns/0",
+        "una columna vector sin path, read ni elem",
+        "i32",
+    );
 }
 
 /// AC-VQ2 (VQ4): sort keys order by the distance, the ties in no given order; a projection of a distance is a
@@ -1099,14 +1144,53 @@ fn ac_vq10_the_fluent_api_writes_the_document_of_its_json() {
     ]);
     let doc = aggregated.document();
     for name in [
-        r#""as":"count_f_l2""#,
-        r#""as":"min_f_l2""#,
-        r#""as":"max_f_dot""#,
+        r#""as":"count_f_l2_0""#,
+        r#""as":"min_f_l2_1""#,
+        r#""as":"max_f_dot_2""#,
     ] {
         assert!(doc.contains(name), "{doc}");
     }
     let rows = support::rows(&mut aggregated.run(&read, &ExecuteOptions::default()).unwrap());
     assert_eq!(rows, [[Value::U64(0), Value::Null, Value::Null]]);
+    // Two aggregates of distances that differ only in their query vector are two operands (VQ4): their default names
+    // differ, and the query is valid.
+    let other = [1.0f32, 0.0, 0.0, 0.0];
+    let two = table("v").aggregate([
+        min(col("f").distance(VectorMetric::L2, &to)),
+        min(col("f").distance(VectorMetric::L2, &other)),
+    ]);
+    let rows = support::rows(&mut two.run(&read, &ExecuteOptions::default()).unwrap());
+    let from_json = run(&store, &two.document(), &[f32s(&to), f32s(&other)]);
+    assert_eq!(rows, from_json);
+    assert!(
+        two.document().contains(r#""as":"min_f_l2_1""#),
+        "{}",
+        two.document()
+    );
+}
+
+/// VQ1, VQ2: a vector constant of a value that is not a vector fails when it is built, with invalid value; one whose
+/// length is past every dimension a vector may have fails when its query is prepared, with `invalid_type`.
+#[test]
+fn ac_vq10_a_vector_constant_of_another_value_or_dimension_fails() {
+    let error = VectorConstant::new(VectorElement::F32, 4, Value::I32(1))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
+    assert!(VectorConstant::new(VectorElement::F32, 4, Value::Null).is_ok());
+    let store = store(false);
+    let read = store.read().unwrap();
+    for len in [4097usize, 70_000] {
+        let long = vec![1.0f32; len];
+        let built = table("v").project([col("f").distance(VectorMetric::L2, long).named("d")]);
+        let error = built.run(&read, &ExecuteOptions::default()).err().unwrap();
+        assert_eq!(error.query().unwrap().code, Some(C::InvalidType), "{error}");
+        assert_eq!(
+            error.query().unwrap().path.as_deref(),
+            Some("/params/0"),
+            "{error}"
+        );
+    }
 }
 
 /// AC-VQ14: a construct of 17.4 in a document of an earlier version fails as that version's reader would: a `distance`

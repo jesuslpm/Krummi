@@ -163,3 +163,21 @@ CU19, PE7 and TJ18 apply unchanged.
   `cargo test -p krummi-query --test vectors`: 13 passed. Risk: item 3 is named by the writer for the public types and
   versions that 17.4 itself asks for; requested changes are not high risk by themselves, so no verifier per task (one
   independent verifier at the feature's end).
+- **L8 (2026-12-10, T2 writer, T1b):** The open findings of L7. `R3-plan-project-distance-underflow`: fixed; a plan
+  whose `project` has a distance of a column that is not a vector subtracted below zero in `bind_plan.rs` (a panic in
+  debug builds) instead of failing its type check; now it gives the column's position and fails with `type_mismatch`.
+  Test `ac_vq9_a_plan_projecting_a_distance_of_a_column_that_is_not_a_vector_is_a_type_mismatch` (RED: panic "attempt
+  to subtract with overflow" at `bind_plan.rs:1096`). `R3-vectorconstant-new-silently-null`: fixed; `VectorConstant::new`
+  returns a `Result` and fails with invalid value for a value that is neither a vector nor a null (RR17); test
+  `ac_vq10_a_vector_constant_of_another_value_or_dimension_fails` (RED: does not compile against the old signature).
+  `R3-aggregate-default-name-ignores-to`: fixed; the default name of an aggregate of a distance adds the number of its
+  query vector's parameter (`min_f_l2_1`), computed when the query is built; the fluent test asserts two `min` of
+  distances to other query vectors run and equal their JSON (RED: `duplicate_name`, the default names were equal).
+  `R2-silent-dim-clamp`: kept with its reason written down: a length past `u16::MAX` is past every dimension a vector
+  may have, so writing `u16::MAX` fails preparing with `invalid_type` as any dimension past 4,096 does; the same test
+  asserts it for 4,097 and 70,000 elements. `R2-misleading-list-of-vectors-arm`: fixed; the arm gives the list-of-vectors
+  `invalid_type` of VQ2, the rule of the check above it, which documents reach first (no test can reach the arm).
+  `R3-threshold-noop`: fixed; the threshold of `ac_vq2_a_threshold_gives_the_same_rows_with_a_table_scan_and_an_index_plan`
+  is now between the distances of the rows with `n` 3, and the test asserts it keeps exactly the lower half of them
+  with both plans. `R2-missing-vector-tests`, `R3-no-vector-tests-in-candidate` and `R2-stale-task-status` need no
+  change (the tests are in `0cfdb307`; the task table is the orchestrator's).

@@ -705,7 +705,9 @@ impl Reader<'_> {
                 }
                 match self.declaration(element, &element_at, false)? {
                     ParamType::Scalar(ty) => Some(ParamType::List(ty)),
-                    ParamType::List(_) | ParamType::Vector(_) => invalid(self, "a list of lists"),
+                    ParamType::List(_) => invalid(self, "a list of lists"),
+                    // The check above finds a list of vectors first; this is the same rule (VQ2).
+                    ParamType::Vector(_) => self.invalid_vector(node, path),
                 }
             }
             "vector" if vectors => {
