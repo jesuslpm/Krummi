@@ -472,6 +472,7 @@ pub(crate) fn lower(plan: &BoundPlan, schema: &TableSchema) -> Option<Lowered> {
         sort: None,
         limit: None,
         project: None,
+        nearest: None,
     };
     let mut op = &plan.root;
     let root = table_positions(op);
@@ -608,6 +609,7 @@ fn output(
             count,
             offset,
             project: project?.into(),
+            nearest: None,
         },
     })
 }

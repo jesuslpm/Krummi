@@ -415,6 +415,47 @@ A `metric` that is not one of the four fails with `invalid_option`; a distance o
 `path`, `read` or `elem`, a metric the column does not admit, or a `to` of another type fail with `type_mismatch` at
 the operand, at `metric` or at `to`.
 
+### Nearest neighbours: `nearest`
+
+From `query/1.2`, a `nearest` node gives the `k` rows nearest to a query vector:
+`{"op": "nearest", "col": "emb", "distance": {"metric": "l2", "to": {"param": 0}}, "k": {"param": 1},
+"approximate": false, "input": ...}`. It goes after the `scan` and the optional `filter`, in place of `sort` and
+`limit`, and may have a `project` above it; with a `sort`, a `limit` or an `aggregate` in the same chain it fails with
+`invalid_chain` at the first of them, with `expected` `nearest sin sort, limit ni aggregate` and that node's `op` in
+`found`. `col` with its `distance` is a distance operand, as above; without `col`, `distance` or `k` it fails with
+`missing_member`, and a `k` that is not a `u64` parameter with `type_mismatch` at `k`.
+
+Of the rows that **pass** (the whole filter is true and the distance is not null) it gives the `k` with the least
+distance, or all of them when fewer pass, nearest first and ties broken by the primary key ascending. The order and
+the ties are decided by the value the kernels compare, the square in `l2`, so two rows whose Euclidean distances round
+to the same `f64` come in the order of their squares. A row with a null vector is never a neighbour, and a null query
+vector gives no row. The filter goes whole before the search, whatever its conditions. Without `project`, the result
+has every column of the table in the order of its schema; to give the distance, project it with its `as`. `k` goes
+from 0 to 10,000, and a `k` of 0 gives no row: a null `k` or one above 10,000 fails when the statement executes (or
+is explained with values) with invalid value at the `nearest`, `expected` `de 0 a 10000` and the value or `null` in
+`found`, checked with `count`, `offset`, the `like` patterns and the `cosine` query vectors in the order of the
+document. To page through the neighbours, ask for a larger `k`. `approximate` reads as `false` when it is missing and
+Krummi always writes it; `true` permits the approximate path of a vector index, which this release does not take yet:
+the result is the exact one. A `nearest` keeps its candidates in the execution's memory and spills past it as a sort,
+with its own path for its memory and spill failures.
+
+In the fluent API, `nearest(col, k)` takes a distance operand from `Col::distance` and `approximate_nearest(col, k)`
+also permits the approximate path; the query vector and `k` are constants numbered in the order of the calls, the
+query vector first:
+
+```rust
+use krummi::VectorMetric;
+use krummi_query::fluent::{col, table};
+
+let query = table("items")
+    .nearest(col("emb").distance(VectorMetric::L2, &[0.0f32, 0.0]), 2)
+    .project(["id"]);
+assert_eq!(
+    query.document(),
+    r#"{"krummi":"query/1.2","table":"items","params":[{"type":"vector","element":"f32","dim":2},{"type":"u64"}],"root":{"op":"project","columns":["id"],"input":{"op":"nearest","col":"emb","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"approximate":false,"input":{"op":"scan"}}}}"#
+);
+```
+
 ### Versions
 
 Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix`, `like`, an
@@ -432,8 +473,9 @@ catalog to tell a multi-entry index from another: a plan with an `index_scan`, a
 in an explanation, keeps its declared version unless its constructs need a later one, so a `plan/1.1` that reads a
 multi-entry index stays `plan/1.1` and a `plan/1` stays `plan/1`.
 
-A query with a vector parameter or a distance is `query/1.2`, and an execution of it `execution/1.3`; the documents
-without them keep their versions and bytes. A `query/1.1` with a `distance` fails with `unknown_member`, one with a
+A query with a vector parameter, a distance or a `nearest` is `query/1.2` (a plan with a `nearest` `plan/1.2`), and
+an execution of it `execution/1.3`; the documents without them keep their versions and bytes. A `query/1.1` or
+`plan/1.1` with a `nearest` fails with `unknown_op`, a `query/1.1` with a `distance` with `unknown_member`, one with a
 vector parameter with `invalid_type`, and an `execution/1` to `execution/1.2` whose statement is `query/1.2` with
 `unsupported_version` at `/statement/krummi`.
 
@@ -485,7 +527,8 @@ and exactly those indexes. Identities are 16 lowercase hexadecimal digits, as in
 | `filter`, `sort`, `limit` | as in a query, and `input` | The columns of their input. |
 | `project` | `columns`, `input` | Its `columns`. |
 | `aggregate` | `aggregates`, `input` | One column per aggregate, named by its `as`, even when a column of the table has that name. |
-| `top_k` | `keys`, `k`, `offset` (optional), `input` | Its keys, then the primary key columns that are not keys. |
+| `top_k` | `keys`, `k`, `offset` (optional), `input` | Its keys, then the primary key columns that are not keys; for a distance key, the vector column it comes from, once. |
+| `nearest` (`plan/1.2`) | `col`, `distance`, `k`, `index` (optional), `input` | Its vector column, then the primary key columns. |
 | `key_union` | `inputs` (one or more; two or more in `plan/1`) | The primary key. |
 | `key_intersect` | `inputs` (two or more) | The primary key. |
 
@@ -502,8 +545,10 @@ parameter; another column or parameter fails with `type_mismatch` at the member.
 `like_prefix` and also `lower`, `upper` or the other, or whose `eq` fixes the whole key, fails with `invalid_range`. A
 `like_prefix` pattern is checked when the execution is admitted, as a `like` one, at the path of its interval. `dir` is
 `"forward"` or `"backward"`. `cols` may be empty in a scan, not in a lookup. Each operator resolves the names it uses
-among the columns its input gives; the input of `key_lookup` and `top_k`, and each input of `key_union` and
-`key_intersect`, must give the whole primary key, read from the table.
+among the columns its input gives; the input of `key_lookup`, `top_k` and `nearest`, and each input of `key_union` and
+`key_intersect`, must give the whole primary key, read from the table (else `missing_key`), and that of `nearest` its
+vector column (else `unavailable_column`). `filter`, `project`, `sort`, `top_k` and `aggregate` take distance operands
+as a query's nodes do.
 
 In `plan/1.1` an `index_scan` can read a [multi-entry index](indexes.md#multi-entry-indexes). Its key is its ordinary
 columns, then the properties of its elements, each of the type of its `read`, then the primary key: `eq` and the
@@ -572,7 +617,12 @@ intervals once, in the order of the entries in its `dir`, even when the interval
 `eq` or in a bound matches no entry, and a null or empty list leaves its interval without points. `top_k` gives the
 `k` rows after `offset` in the order of its keys, ties broken by the primary key ascending; `key_union` and
 `key_intersect` give each primary key once, in ascending order, so a `key_union` of one input removes the keys its
-input repeats. Sorts, `top_k`, `key_union` and `key_intersect` spill
+input repeats. `nearest` gives the rows of a query's `nearest` among those of its input, each primary key once even when
+its input repeats it (an `index_scan` of a multi-entry index), with its vector column as a copy, not borrowed from the
+pages; the other columns are read above it with `key_lookup`. Its `k` is checked as a query's, at the `nearest`. In
+this release an `index` fails with `type_mismatch` at `index` (`expected` `un índice vectorial sobre la columna con
+la métrica`, `found` `índice secundario`): the plans do not search vector indexes yet. Sorts, `top_k`, `nearest`,
+`key_union` and `key_intersect` spill
 past their memory as a query's sort does. An `aggregate` of `count` alone over a `table_scan` of the whole table counts
 its rows without reading them. A `key_lookup` that does not find the row of a key its input gave fails with damaged:
 in a snapshot, an index entry always has its row. A plan that has the shape of a query runs as that query would on the
@@ -816,7 +866,7 @@ Executing checks, in this order: that the statement is of the transaction's stor
 (misuse), the options (invalid options), the catalog the transaction sees (a statement binds again after a schema
 change, or fails with different schema when a column it uses was renamed, dropped or replaced), the values of `count`
 and `offset` (a null is an invalid value) and the size of the `in` lists (limit exceeded). A plan is checked the same
-way, with the `count` and `offset` of its `limit` and the `k` and `offset` of its `top_k` in the order they appear in
+way, with the `count` and `offset` of its `limit`, the `k` and `offset` of its `top_k` and the `k` of its `nearest` in the order they appear in
 the document, and with the **points** of each scan: the values its `eq` lists fix, one per combination of their values
 after removing repeated ones, summed over its intervals with lists, may not pass the `max_lookup_points` budget (limit
 exceeded, at the scan). An interval without lists counts no points, even though it is read at one point: it is not a
@@ -1154,8 +1204,8 @@ that is not the pointer of the operator at its place, at that `node`, or not one
 call given a kind of document it does not take fails with `unsupported_version` at `/krummi`. An execution's failure
 has the path of the node whose work failed: the `scan` for the rows examined and a failure reading the store, the
 `sort` for its memory and its spill, the `in` expression for its list. In a plan, the scan or the `key_lookup` for the
-rows examined, a damage or a failure reading the store; the `sort`, `top_k`, `key_union` or `key_intersect` for its
-memory and its spill; the scan for its points; the `limit` or `top_k` for a null `count`, `k` or `offset`; the `like`
+rows examined, a damage or a failure reading the store; the `sort`, `top_k`, `nearest`, `key_union` or `key_intersect`
+for its memory and its spill (a query's `nearest` too); the scan for its points; the `limit` or `top_k` for a null `count`, `k` or `offset`; the `like`
 expression for an invalid pattern.
 `krummi_query::error_object(&error)` writes the error as the JSON object of the queries:
 

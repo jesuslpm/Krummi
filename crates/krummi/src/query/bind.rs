@@ -118,6 +118,9 @@ pub(crate) enum BoundOutput {
         offset: Option<usize>,
         /// The positions of the result's columns, shared by the executions' cursors.
         project: std::sync::Arc<[usize]>,
+        /// For a `nearest` (VQ5), the position of the distance its search computes, its first sort key: a row whose
+        /// distance is null never passes.
+        nearest: Option<usize>,
     },
     Aggregate(Vec<BoundAggregate>),
 }
@@ -356,9 +359,15 @@ pub(crate) fn operands(chain: &Chain) -> Vec<&Operand> {
         );
     }
     match &chain.output {
-        Output::Rows { sort, project, .. } => {
+        Output::Rows {
+            sort,
+            project,
+            nearest,
+            ..
+        } => {
             out.extend(sort.iter().flatten().map(|key| &key.col));
             out.extend(project.iter().flatten().map(|p| &p.col));
+            out.extend(nearest.iter().map(|n| &n.col));
         }
         Output::Aggregate(aggregates) => {
             out.extend(aggregates.iter().filter_map(|a| a.col.as_ref()))
@@ -491,7 +500,11 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         let mut position = |o: &Operand| place(o, false);
         compile(&normalize(&f.predicate), &mut position, prefix, &mut lists)
     });
-    let (output, result) = bind_output(query, &columns, &mut place, prefix);
+    // The primary key's positions, which break the ties of a `nearest` (VQ5).
+    let key: Vec<usize> = (schema.primary_key().into_iter())
+        .filter_map(|name| columns.iter().position(|c| c.name == name))
+        .collect();
+    let (output, result) = bind_output(query, &columns, &key, &mut place, prefix);
     let kinds = (columns.iter().map(|c| c.kind))
         .chain(extractions.iter().map(Extraction::kind))
         .collect();
@@ -570,6 +583,16 @@ pub(crate) fn value_checks(query: &Query, prefix: &str) -> Vec<ValueCheck> {
             out.push((r.at.order, check));
         }
     }
+    if let Output::Rows {
+        nearest: Some(n), ..
+    } = &query.chain.output
+    {
+        let check = ValueCheck::NearestK {
+            param: n.k.index,
+            path: format!("{prefix}{}", paths.nearest.clone().unwrap_or_default()).into(),
+        };
+        out.push((n.k.at.order, check));
+    }
     if let Some(filter) = &query.chain.filter {
         pattern_checks(&filter.predicate, prefix, &mut out);
     }
@@ -606,6 +629,7 @@ fn prefixed(paths: NodePaths, prefix: &str) -> NodePaths {
         sort: paths.sort.map(p),
         limit: paths.limit.map(p),
         project: paths.project.map(p),
+        nearest: paths.nearest.map(p),
     }
 }
 
@@ -1059,7 +1083,25 @@ fn check_types(
             sort,
             limit,
             project,
+            nearest,
         } => {
+            if let Some(n) = nearest {
+                let c = column(&n.col.col);
+                let at = Place::new(
+                    paths.nearest.clone().unwrap_or_default(),
+                    n.col.col.at.order,
+                );
+                operand_kind(
+                    &mut first,
+                    &n.col,
+                    &c.name,
+                    &c.kind,
+                    &at,
+                    &query.params,
+                    prefix,
+                );
+                u64_param(&mut first, &n.k, &n.k.at, &query.params, prefix, "k takes");
+            }
             let sort_at = paths.sort.clone().unwrap_or_default();
             let keys = sort.as_deref().unwrap_or_default();
             for (i, key) in keys.iter().enumerate() {
@@ -1106,21 +1148,15 @@ fn check_types(
             if let Some(limit) = limit {
                 let limit_at = paths.limit.clone().unwrap_or_default();
                 for r in [&limit.count, &limit.offset].into_iter().flatten() {
-                    let ty = param(&query.params, r).ty;
-                    let u64 = || "a u64 parameter".to_owned();
-                    if vector_outside(&mut first, r, ty, u64, prefix) {
-                        continue;
-                    }
-                    if ty != ParamType::Scalar(ScalarType::U64) {
-                        first.note(r.at.order, || {
-                            mismatch(
-                                &Place::new(limit_at.as_str(), r.at.order),
-                                "a u64 parameter".to_owned(),
-                                format!("a {ty} parameter"),
-                                format!("count and offset take u64 parameters, not {ty}"),
-                            )
-                        });
-                    }
+                    let at = Place::new(limit_at.as_str(), r.at.order);
+                    u64_param(
+                        &mut first,
+                        r,
+                        &at,
+                        &query.params,
+                        prefix,
+                        "count and offset take",
+                    );
                 }
             }
         }
@@ -1166,6 +1202,33 @@ fn check_types(
         }
     }
     first.result()
+}
+
+/// Notes in `first` a `type_mismatch` at `at` when the parameter `r` is not a `u64` (CU11, VQ5): `count` and `offset`,
+/// whose errors are at their node, or a `k`, at its member; `what` names them, with the verb.
+fn u64_param(
+    first: &mut First,
+    r: &ParamRef,
+    at: &Place,
+    params: &[Param],
+    prefix: &str,
+    what: &str,
+) {
+    let ty = param(params, r).ty;
+    let u64 = || "a u64 parameter".to_owned();
+    if vector_outside(first, r, ty, u64, prefix) || ty == ParamType::Scalar(ScalarType::U64) {
+        return;
+    }
+    first.note(r.at.order, || {
+        invalid(
+            DocumentCode::TypeMismatch,
+            at,
+            prefix,
+            "a u64 parameter".to_owned(),
+            format!("a {ty} parameter"),
+            format!("{what} u64 parameters, not {ty}"),
+        )
+    });
 }
 
 /// Notes in `first` a `duplicate_name` at the distance operand `operand` when one of `earlier`, the operands of the
@@ -1327,10 +1390,11 @@ fn kind_at(columns: &[BoundColumn], at: usize, operand: &Operand) -> ColumnKind 
 }
 
 /// The output of `query` and its result's columns, with `position` giving the position of each operand (a sort key's
-/// when its flag is set).
+/// when its flag is set); `key` holds the positions of the primary key's columns.
 fn bind_output(
     query: &Query,
     columns: &[BoundColumn],
+    key: &[usize],
     position: &mut dyn FnMut(&Operand, bool) -> usize,
     prefix: &str,
 ) -> (BoundOutput, Vec<ResultColumn>) {
@@ -1339,6 +1403,7 @@ fn bind_output(
             sort,
             limit,
             project,
+            nearest,
         } => {
             let (project, result): (std::sync::Arc<[usize]>, Vec<ResultColumn>) = match project {
                 Some(items) => {
@@ -1366,7 +1431,7 @@ fn bind_output(
                         .collect(),
                 ),
             };
-            let sort = sort
+            let mut sort: Vec<BoundKey> = sort
                 .iter()
                 .flatten()
                 .map(|key| BoundKey {
@@ -1375,11 +1440,26 @@ fn bind_output(
                     nulls: key.nulls,
                 })
                 .collect();
-            let (count, offset) = limit.as_ref().map_or((None, None), |l| {
+            let (mut count, offset) = limit.as_ref().map_or((None, None), |l| {
                 (
                     l.count.as_ref().map(|r| r.index),
                     l.offset.as_ref().map(|r| r.index),
                 )
+            });
+            // A `nearest` sorts by the key its kernel compares, then by the primary key, and keeps `k` rows (VQ5).
+            let nearest = nearest.as_ref().map(|n| {
+                let distance = position(&n.col, true);
+                let ascending = |col| BoundKey {
+                    col,
+                    desc: false,
+                    nulls: Nulls::First,
+                };
+                sort = std::iter::once(distance)
+                    .chain(key.iter().copied())
+                    .map(ascending)
+                    .collect();
+                count = Some(n.k.index);
+                distance
             });
             (
                 BoundOutput::Rows {
@@ -1387,6 +1467,7 @@ fn bind_output(
                     count,
                     offset,
                     project,
+                    nearest,
                 },
                 result,
             )

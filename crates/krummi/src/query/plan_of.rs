@@ -7,7 +7,8 @@
 //! when the index does not hold every column the query reads; a union or an intersection is the `key_lookup` of a
 //! `key_union` or a `key_intersect` of the scans of its paths. The `filter` keeps the leaves of the predicate's top-level
 //! conjunction that the interval does not express: all of them over a union, an intersection, a full scan, or an
-//! interval whose values fix fewer columns than its prefix has.
+//! interval whose values fix fewer columns than its prefix has. A `nearest` is the `key_lookup` of the columns above it
+//! over a `nearest` of its filter's rows, which give its vector column and the primary key (VQ8).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -15,8 +16,8 @@ use crate::table::TableSchema;
 
 use super::bind::{Bound as BoundQuery, Pred};
 use super::model::{
-    Aggregate, ColumnRef, Distance, Expr, Limit, NodePaths, Operand, Output, ParamRef, Place,
-    Projected, Query, SortKey,
+    Aggregate, ColumnRef, Distance, Expr, Limit, Nearest, NodePaths, Operand, Output, ParamRef,
+    Place, Projected, Query, SortKey,
 };
 use super::operators::{
     EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
@@ -56,6 +57,7 @@ enum Layer<'q> {
     Project(&'q [Projected]),
     Limit(&'q Limit),
     Sort(&'q [SortKey]),
+    Nearest(&'q Nearest),
     Aggregate(&'q [Aggregate]),
     Filter(Box<Expr>),
 }
@@ -284,9 +286,13 @@ impl<'a> Writer<'a> {
                 sort,
                 limit,
                 project,
+                nearest,
             } => {
                 if let Some(columns) = project {
                     layers.push(Layer::Project(columns));
+                }
+                if let Some(nearest) = nearest {
+                    layers.push(Layer::Nearest(nearest));
                 }
                 if let Some(limit) = limit {
                     layers.push(Layer::Limit(limit));
@@ -341,6 +347,9 @@ impl<'a> Writer<'a> {
                     names.extend(columns.iter().map(|c| c.col.col.name.as_str()));
                 }
                 Layer::Sort(keys) => names.extend(keys.iter().map(|k| k.col.col.name.as_str())),
+                Layer::Nearest(n) => {
+                    names.insert(n.col.col.name.as_str());
+                }
                 Layer::Aggregate(aggregates) => {
                     aggregated = true;
                     names.extend(
@@ -377,6 +386,7 @@ impl<'a> Writer<'a> {
             Layer::Project(_) => self.nodes.project.clone(),
             Layer::Limit(_) => self.nodes.limit.clone(),
             Layer::Sort(_) => self.nodes.sort.clone(),
+            Layer::Nearest(_) => self.nodes.nearest.clone(),
             Layer::Aggregate(_) => self.nodes.aggregate.clone(),
             Layer::Filter(_) => self.nodes.filter.clone(),
         };
@@ -424,6 +434,49 @@ impl<'a> Writer<'a> {
                 Op::Sort {
                     keys,
                     input: Box::new(self.op(rest, access, needed, format!("{path}/input"))),
+                }
+            }
+            Layer::Nearest(n) => {
+                // The `key_lookup` of the columns above, then the `nearest` of the rows that pass, which reads its
+                // vector column, the primary key and the filter's columns.
+                let below = format!("{path}/input");
+                let nearest_at = self.place(below.clone());
+                self.stands_for(&below, node.as_deref());
+                let col = self.operand(&n.col, &below);
+                let k = self.param(n.k.index, format!("{below}/k"));
+                let mut names: BTreeSet<&str> = self.schema.primary_key().into_iter().collect();
+                names.insert(n.col.col.name.as_str());
+                for layer in rest {
+                    if let Layer::Filter(e) = layer {
+                        expr_columns(e, &mut names);
+                    }
+                }
+                let read: Vec<String> = (self.names.iter())
+                    .filter(|c| names.contains(**c))
+                    .map(|c| (*c).to_owned())
+                    .collect();
+                let input = self.op(rest, access, &read, format!("{below}/input"));
+                let nearest = Operator {
+                    op: Op::Nearest {
+                        col,
+                        k,
+                        index: None,
+                        input: Box::new(input),
+                    },
+                    at: nearest_at,
+                };
+                let table = NameRef {
+                    name: self.query.table.clone(),
+                    at: self.place(format!("{path}/table")),
+                };
+                let cols = (needed.iter().enumerate())
+                    .map(|(i, c)| self.column(c, format!("{path}/cols/{i}")))
+                    .collect();
+                self.read.extend(needed.iter().cloned());
+                Op::KeyLookup {
+                    table,
+                    cols,
+                    input: Box::new(nearest),
                 }
             }
             Layer::Aggregate(aggregates) => {

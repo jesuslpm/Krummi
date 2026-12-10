@@ -75,12 +75,17 @@ pub(crate) mod places {
                 sort,
                 limit: lim,
                 project,
+                nearest,
             } => {
                 keys(sort.iter_mut().flatten(), f);
                 if let Some(l) = lim {
                     limit(l, f);
                 }
                 projected(project.iter_mut().flatten(), f);
+                if let Some(n) = nearest {
+                    operand(&mut n.col, f);
+                    param_ref(&mut n.k, f);
+                }
             }
             Output::Aggregate(list) => aggregates(list, f),
         }

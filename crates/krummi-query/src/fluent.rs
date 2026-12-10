@@ -596,9 +596,12 @@ pub struct QueryBuilder {
     offset: Option<u64>,
     project: Option<Vec<Column>>,
     aggregates: Option<Vec<Aggregate>>,
+    /// The `nearest`: its distance operand, its `k` and whether it permits the approximate path (VQ5, VQ6).
+    nearest: Option<(Col, u64, bool)>,
     /// The order of the calls that gave constants, for their numbers (CU1): each filter's call and its number of
-    /// constants, and the calls of the latest `limit`, `offset`, `sort`, `project` and `aggregate`.
+    /// constants, and the calls of the latest `limit`, `offset`, `sort`, `project`, `aggregate` and `nearest`.
     filter_calls: Vec<(u32, usize)>,
+    nearest_call: u32,
     count_call: u32,
     offset_call: u32,
     sort_call: u32,
@@ -617,6 +620,7 @@ enum Call {
     Sort,
     Project,
     Aggregate,
+    Nearest,
 }
 
 /// The number of the parameter of each constant of a query built with the fluent API: those of the filter, of the sort
@@ -627,6 +631,8 @@ struct Numbering {
     sort: Vec<usize>,
     project: Vec<usize>,
     aggregates: Vec<usize>,
+    /// Those of the `nearest`: its query vector's, then its `k`'s.
+    nearest: Vec<usize>,
     count: usize,
     offset: usize,
     total: usize,
@@ -688,7 +694,9 @@ pub fn table(name: impl Into<String>) -> QueryBuilder {
         offset: None,
         project: None,
         aggregates: None,
+        nearest: None,
         filter_calls: Vec::new(),
+        nearest_call: 0,
         count_call: 0,
         offset_call: 0,
         sort_call: 0,
@@ -778,6 +786,27 @@ impl QueryBuilder {
         }
     }
 
+    /// The `k` rows nearest to the query vector of `col`, a distance operand from [`Col::distance`] (VQ5): the rows that
+    /// pass whose distance is the least, nearest first and ties by the primary key. It takes the place of `sort` and
+    /// `limit`, so either one makes the document invalid; the result is exact.
+    pub fn nearest(self, col: impl Into<Col>, k: u64) -> QueryBuilder {
+        self.nearest_with(col.into(), k, false)
+    }
+
+    /// As [`nearest`](Self::nearest), with the approximate path permitted (VQ6): `"approximate": true`.
+    pub fn approximate_nearest(self, col: impl Into<Col>, k: u64) -> QueryBuilder {
+        self.nearest_with(col.into(), k, true)
+    }
+
+    fn nearest_with(self, col: Col, k: u64, approximate: bool) -> QueryBuilder {
+        QueryBuilder {
+            nearest: Some((col, k, approximate)),
+            nearest_call: self.calls,
+            calls: self.calls + 1,
+            ..self
+        }
+    }
+
     /// The numbers of the parameters of the constants, in the order in which their calls were made (CU1).
     fn numbering(&self) -> Numbering {
         // Each call that gave constants: its order, its number of constants, and which call it is.
@@ -792,6 +821,9 @@ impl QueryBuilder {
         }
         if self.offset.is_some() {
             calls.push((self.offset_call, 1, Call::Offset));
+        }
+        if let Some((col, _, _)) = &self.nearest {
+            calls.push((self.nearest_call, col.constants() + 1, Call::Nearest));
         }
         let cols = |cols: &mut dyn Iterator<Item = &Col>| cols.map(Col::constants).sum::<usize>();
         let sort = cols(&mut self.sort.iter().flatten().map(|k| &k.col));
@@ -809,7 +841,7 @@ impl QueryBuilder {
         calls.sort_by_key(|c| c.0);
         let mut bases = vec![0; self.filter_calls.len()];
         let (mut count, mut offset, mut next) = (0, 0, 0);
-        let (mut sort_base, mut project_base, mut aggregate_base) = (0, 0, 0);
+        let (mut sort_base, mut project_base, mut aggregate_base, mut nearest_base) = (0, 0, 0, 0);
         for (_, n, call) in calls {
             match call {
                 Call::Filter(k) => bases[k] = next,
@@ -818,6 +850,7 @@ impl QueryBuilder {
                 Call::Sort => sort_base = next,
                 Call::Project => project_base = next,
                 Call::Aggregate => aggregate_base = next,
+                Call::Nearest => nearest_base = next,
             }
             next += n;
         }
@@ -832,6 +865,10 @@ impl QueryBuilder {
             sort: (sort_base..sort_base + sort).collect(),
             project: (project_base..project_base + project).collect(),
             aggregates: (aggregate_base..aggregate_base + aggregates).collect(),
+            nearest: match &self.nearest {
+                Some((col, _, _)) => (nearest_base..nearest_base + col.constants() + 1).collect(),
+                None => Vec::new(),
+            },
             count,
             offset,
             total: next,
@@ -932,10 +969,21 @@ impl QueryBuilder {
                 .collect()
         });
         drop(param);
+        let mut param = numbered(&numbering.nearest, &mut constants);
+        let nearest = self
+            .nearest
+            .as_ref()
+            .map(|(col, k, approximate)| model::Nearest {
+                col: col.operand(&mut param),
+                k: param(&Constant::from(*k)),
+                approximate: *approximate,
+            });
+        drop(param);
         let rows = model::Output::Rows {
             sort,
             limit: (count.is_some() || offset.is_some()).then_some(model::Limit { count, offset }),
             project,
+            nearest: nearest.map(Box::new),
         };
         let mut param = numbered(&numbering.aggregates, &mut constants);
         let output = match &self.aggregates {
@@ -985,6 +1033,7 @@ impl QueryBuilder {
         let (query, _) = self.build();
         let doc = crate::write::query(&query);
         let above = self.sort.is_some()
+            || self.nearest.is_some()
             || self.count.is_some()
             || self.offset.is_some()
             || self.project.is_some();

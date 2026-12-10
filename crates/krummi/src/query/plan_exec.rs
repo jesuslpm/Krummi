@@ -240,6 +240,7 @@ impl CompiledPlan {
                         count: None,
                         offset: None,
                         project: Arc::clone(&template.layout),
+                        nearest: None,
                     },
                     params: bound.params.clone(),
                     result: Arc::clone(&bound.result),
@@ -251,6 +252,7 @@ impl CompiledPlan {
                         sort: None,
                         limit: None,
                         project: None,
+                        nearest: None,
                     },
                     scan_path: Arc::from(&*bound.root.path),
                 };

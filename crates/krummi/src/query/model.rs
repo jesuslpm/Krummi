@@ -221,11 +221,13 @@ pub struct Filter {
 /// What the chain gives after its filter.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
-    /// Rows: the optional `sort`, `limit` and `project` nodes, in this order.
+    /// Rows: the optional `sort`, `limit` and `project` nodes, in this order; or a `nearest` node, in place of `sort`
+    /// and `limit`, and the optional `project` (VQ5 of the vectors in queries PRD).
     Rows {
         sort: Option<Vec<SortKey>>,
         limit: Option<Limit>,
         project: Option<Vec<Projected>>,
+        nearest: Option<Box<Nearest>>,
     },
     /// An `aggregate` node, which ends the chain.
     Aggregate(Vec<Aggregate>),
@@ -346,6 +348,16 @@ pub struct SortKey {
     pub col: Operand,
     pub desc: bool,
     pub nulls: Nulls,
+}
+
+/// A `nearest` node (VQ5 of the vectors in queries PRD): the `k` rows that pass whose distance, of its operand `col`,
+/// is the least, nearest first and ties by the primary key; `approximate` permits the approximate path (VQ6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nearest {
+    /// A distance operand: its column and its `distance`.
+    pub col: Operand,
+    pub k: ParamRef,
+    pub approximate: bool,
 }
 
 /// A `limit` node (CU11): at least one of the two.
@@ -602,6 +614,7 @@ pub struct NodePaths {
     pub sort: Option<String>,
     pub limit: Option<String>,
     pub project: Option<String>,
+    pub nearest: Option<String>,
 }
 
 impl Chain {
@@ -615,18 +628,20 @@ impl Chain {
                 at
             })
         };
-        let (project, limit, sort, aggregate) = match &self.output {
+        let (project, nearest, limit, sort, aggregate) = match &self.output {
             Output::Rows {
                 sort,
                 limit,
                 project,
+                nearest,
             } => {
                 let project = next(project.is_some());
+                let nearest = next(nearest.is_some());
                 let limit = next(limit.is_some());
                 let sort = next(sort.is_some());
-                (project, limit, sort, None)
+                (project, nearest, limit, sort, None)
             }
-            Output::Aggregate(_) => (None, None, None, next(true)),
+            Output::Aggregate(_) => (None, None, None, None, next(true)),
         };
         let filter = next(self.filter.is_some());
         NodePaths {
@@ -636,6 +651,7 @@ impl Chain {
             sort,
             limit,
             project,
+            nearest,
         }
     }
 }

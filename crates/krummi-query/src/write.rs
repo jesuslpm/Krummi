@@ -86,9 +86,17 @@ pub(crate) fn query_release(query: &Query) -> usize {
     let filter =
         (query.chain.filter.as_ref()).map_or(version::FIRST, |f| expr_release(&f.predicate));
     let output = match &query.chain.output {
-        Output::Rows { sort, project, .. } => {
+        Output::Rows {
+            sort,
+            project,
+            nearest,
+            ..
+        } => {
             let keys = sort.as_deref().map_or(version::FIRST, keys_release);
-            keys.max(project.as_deref().map_or(version::FIRST, columns_release))
+            let nearest = (nearest.as_ref()).map_or(version::FIRST, |n| {
+                version::added("nearest").max(operand_release(&n.col))
+            });
+            (keys.max(nearest)).max(project.as_deref().map_or(version::FIRST, columns_release))
         }
         Output::Aggregate(list) => aggregates_release(list),
     };
@@ -314,12 +322,21 @@ fn chain(out: &mut String, chain: &Chain) {
             sort,
             limit,
             project,
+            nearest,
         } => {
             if let Some(columns) = project {
                 open(out, "project");
                 out.push_str(",\"columns\":");
                 projected(out, columns);
                 out.push_str(",\"input\":");
+            }
+            // Its members in the order of VQ12, `approximate` always written (VQ5).
+            if let Some(n) = nearest {
+                open(out, "nearest");
+                operand(out, &n.col);
+                out.push_str(",\"k\":");
+                param_ref(out, &n.k);
+                let _ = write!(out, ",\"approximate\":{},\"input\":", n.approximate);
             }
             if let Some(limit) = limit {
                 open(out, "limit");

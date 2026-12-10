@@ -12,8 +12,8 @@ pub(crate) use plan::places;
 
 use krummi::query::{
     Aggregate, AggregateFn, Bind, Chain, CmpOp, ColumnRef, Distance, DocumentBudgets, Expr, Filter,
-    Limit, NameRef, Operand, Output, Param, ParamRef, ParamType, Place, Projected, Quantifier,
-    Query, ScalarType, SortKey, TextOp,
+    Limit, NameRef, Nearest, Operand, Output, Param, ParamRef, ParamType, Place, Projected,
+    Quantifier, Query, ScalarType, SortKey, TextOp,
 };
 use krummi::table::json::{JsonRead, JsonStep, MAX_PATH_STEPS};
 use krummi::table::value::VectorElement;
@@ -1081,11 +1081,15 @@ impl Reader<'_> {
 
     /// The chain of nodes from the root (CU2): `invalid_chain` at the first node, from the root, out of its place.
     fn chain(&mut self, root: &Node, path: &str, refs: &mut Refs) -> Option<Chain> {
-        // The ranks of CU2 from the top: project 5, limit 4, sort 3, aggregate 3, filter 2, scan 1.
+        // The ranks of CU2 from the top: project 5, limit 4, nearest 4, sort 3, aggregate 3, filter 2, scan 1.
         let mut rank = u8::MAX;
         let mut aggregate_seen = false;
-        let (mut filter, mut sort, mut limit, mut project, mut aggregates) =
-            (None, None, None, None, None);
+        let (mut filter, mut sort, mut limit, mut project, mut aggregates, mut nearest) =
+            (None, None, None, None, None, None);
+        let has_nearest = version::has(self.declared.0, self.declared.1, "nearest");
+        // The first `sort`, `limit` or `aggregate` read, with where it is, and whether a `nearest` was (VQ5).
+        let mut ordering: Option<(u32, String, &str)> = None;
+        let mut nearest_seen = false;
         let mut node = root;
         let mut at = path.to_owned();
         let mut depth = 1u64;
@@ -1120,12 +1124,21 @@ impl Reader<'_> {
                 "sort" => (3, &["op", "keys", "input"], &["op", "keys", "input"]),
                 "limit" => (4, &["op", "count", "offset", "input"], &["op", "input"]),
                 "project" => (5, &["op", "columns", "input"], &["op", "columns", "input"]),
+                "nearest" if has_nearest => (
+                    4,
+                    &["op", "col", "distance", "k", "approximate", "input"],
+                    &["op", "col", "distance", "k", "input"],
+                ),
                 other => {
                     self.fault(
                         op_node.order,
                         DocumentCode::UnknownOp,
                         &op_at,
-                        text("scan, filter, aggregate, sort, limit or project"),
+                        text(if has_nearest {
+                            "scan, filter, aggregate, sort, limit, nearest or project"
+                        } else {
+                            "scan, filter, aggregate, sort, limit or project"
+                        }),
                         Some(Detail::Text(other.into())),
                         format!("unknown operation {other}"),
                     );
@@ -1133,6 +1146,28 @@ impl Reader<'_> {
                 }
             };
             self.removed(op_node, &op_at, op);
+            // A `nearest` with a `sort`, a `limit` or an `aggregate` in the same chain: at the first of those (VQ5).
+            let orders = matches!(op, "sort" | "limit" | "aggregate");
+            let with_nearest = match (op, &ordering) {
+                ("nearest", Some((order, path, found))) => Some((*order, path.clone(), *found)),
+                (_, _) if orders && nearest_seen => Some((node.order, at.clone(), op)),
+                _ => None,
+            };
+            if let Some((order, path, found)) = with_nearest {
+                self.fault(
+                    order,
+                    DocumentCode::InvalidChain,
+                    &path,
+                    text("nearest sin sort, limit ni aggregate"),
+                    Some(Detail::Text(found.into())),
+                    format!("the node {found} at {path} is in a chain with a nearest"),
+                );
+                return None;
+            }
+            if orders && ordering.is_none() {
+                ordering = Some((node.order, at.clone(), op));
+            }
+            nearest_seen |= op == "nearest";
             // Out of place: not below the node above it, a repeated rank, or sort, limit or project with an aggregate.
             let misplaced = this_rank >= rank
                 || (aggregate_seen && this_rank >= 3)
@@ -1174,6 +1209,10 @@ impl Reader<'_> {
                     limit = self.limit(&o, node, &at, refs);
                     ok &= limit.is_some();
                 }
+                "nearest" => {
+                    nearest = self.nearest(&o, refs).map(Box::new);
+                    ok &= nearest.is_some();
+                }
                 "project" => {
                     project = o
                         .get("columns")
@@ -1196,11 +1235,35 @@ impl Reader<'_> {
                 sort,
                 limit,
                 project,
+                nearest,
             },
         };
         Some(Chain {
             filter: filter.map(|predicate| Filter { predicate }),
             output,
+        })
+    }
+
+    /// The members of a `nearest` node `o` (VQ5): its operand, a distance, its `k` and its `approximate`, `false` when
+    /// it is missing. The holder of its distance is the node (VQ13).
+    fn nearest(&mut self, o: &Members<'_>, refs: &mut Refs) -> Option<Nearest> {
+        let col = self.operand(o, refs, None);
+        let k = o.get("k").and_then(|k| self.param_ref(k, &o.at("k"), refs));
+        let approximate = match o.get("approximate") {
+            None => Some(false),
+            Some(Node {
+                value: Json::Bool(b),
+                ..
+            }) => Some(*b),
+            Some(other) => {
+                self.wrong_kind(other, &o.at("approximate"), "a boolean");
+                None
+            }
+        };
+        Some(Nearest {
+            col: col?,
+            k: k?,
+            approximate: approximate?,
         })
     }
 

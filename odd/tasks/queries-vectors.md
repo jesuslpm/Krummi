@@ -181,3 +181,29 @@ CU19, PE7 and TJ18 apply unchanged.
   is now between the distances of the rows with `n` 3, and the test asserts it keeps exactly the lower half of them
   with both plans. `R2-missing-vector-tests`, `R3-no-vector-tests-in-candidate` and `R2-stale-task-status` need no
   change (the tests are in `0cfdb307`; the task table is the orchestrator's).
+- **L9 (2026-12-10, T2 writer):** Exact `nearest` (S4, S6 without `index`, S10 for `k`, S11 for `plan/1.2`, S14 for
+  memory, spill and the hook). Plans, `b8fef70c`: the operator `nearest` (`col`, `distance`, `k`, `index`, `input`)
+  binds as a distinct top-k `Sorter` (keys: the kernel's key, the square in `l2`, then the primary key; equal keys
+  dropped in its cut and its merge, so a multi-entry input gives each key once) whose search computes each distance
+  once (`push_nearest`, which also skips null distances and counts the VQ17 hook); its output is the vector column, as
+  an owned copy extraction (`Extraction.copy`), then the key; `top_k` with a distance key gives the vector column; `k`
+  is a `ValueCheck::NearestK` in the document-order sequence; memory and spill failures carry the `nearest`'s path.
+  Fix found on the way: the distance places (`to`, `metric`, holder) were not rebased under `/statement` in execution
+  documents (`places::operand` now visits them; RED: path `/statement/statement/root`), and `place()` of a plan
+  distance read the input's position instead of the table column (RED: `vq8` gave no rows). Queries, the next commit:
+  the node `nearest` in `Output::Rows` (`Nearest`, `NodePaths.nearest`), read with `invalid_chain` at the first `sort`,
+  `limit` or `aggregate` of its chain («nearest sin sort, limit ni aggregate»), `approximate` read as `false` and always
+  written, bound as a sort by the kernel's key then the primary key with `count` = `k` and a `nearest` marker that makes
+  the cursor search with `push_nearest`; `plan_of` writes it as a `key_lookup` of the columns above over a `nearest` of
+  the filter's rows; fluent `nearest(col, k)` and `approximate_nearest(col, k)`; guide section *Nearest neighbours*.
+  Tests in `crates/krummi-query/tests/nearest.rs` (16): AC-VQ3, AC-VQ7 (100,000 rows, hook 100), AC-VQ9 (query and
+  plan), AC-VQ10, AC-VQ11, AC-VQ14, AC-CS6 (query and plan), AC-CS10 (plan), VQ12, VQ17. RED: the query tests against
+  the cursor without the nearest search (plain sorter push) fail 6 of 6 (null vectors sort first, hook 0); GREEN: 16 of
+  16. Defaults: a `k` that is not `u64` fails at `k` (`/root/k`), as the codes table says, not at the node as a
+  `top_k`'s; `type_mismatch` of an `index` is the T3 seam: every `index` fails with `expected` «un índice vectorial
+  sobre la columna con la métrica» and `found` «índice secundario», and is not pinned in `refs.indexes`; with
+  `approximate: true` the result is the exact one; the `nearest` estimate in `diagnose.rs` is `top_k`'s (T4 refines);
+  the query's `unknown_op` text adds `nearest`; `Output::Rows.nearest` is boxed (clippy `large_enum_variant`).
+  Surface: `crates/krummi/src/table/projection_tests.rs` gained `nearest: None` in its `Output::Rows` literal (outside
+  the declared surface; needed to compile). Seams for T3: `bind_plan.rs` `vector_index` and the `index: None` of
+  `plan_of`'s `nearest`; the comparison of a reference with `nearest` (T5) still runs its reference plan without it.

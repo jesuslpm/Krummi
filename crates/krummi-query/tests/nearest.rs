@@ -1,6 +1,8 @@
 //! The nearest neighbours, T2 of the 17.4 run (VQ5, VQ7, VQ8, VQ13, VQ14 and VQ17 of the vectors in queries PRD): the
-//! `nearest` operator of the plans over each kind of input (AC-VQ11), the distance operand in the other operators of a
-//! plan, `top_k` by a distance, the errors of a `nearest` (AC-VQ9), its `k` checked by the admission, its memory and its
+//! `nearest` node of the queries, exact, with its order and its ties (AC-VQ3), its filter applied before the search
+//! (AC-VQ7), its errors (AC-VQ9), its written form and the fluent API (AC-VQ10) and its version (AC-VQ14); the `nearest`
+//! operator of the plans over each kind of input (AC-VQ11), the distance operand in the other operators of a plan,
+//! `top_k` by a distance, the errors of a `nearest` (AC-VQ9), its `k` checked by the admission, its memory and its
 //! spill (AC-CS6), its vector column as a copy (AC-CS10), and the test hook that counts the distances of its search.
 //!
 //! The vector indexes and the approximate path (T3), the explanations of 17.4 (T4) and the comparisons (T5) have their
@@ -18,6 +20,7 @@ use krummi::{
     IndexElements, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode,
 };
 use krummi_query::ExecuteOptions;
+use krummi_query::fluent::{self, col};
 use support::documents::plan_refs_of;
 use support::{rows, s};
 
@@ -748,4 +751,493 @@ fn ac_cs10_the_vector_column_of_a_nearest_is_a_copy() {
     );
     let above = at_the_page(&root, &["id", "name", "v"], 0);
     assert!(above[1] > 10 && above[2] > 10, "{above:?}");
+}
+
+/// A `query/1.2` of `p` with `params` and `root`.
+fn query(params: &str, root: &str) -> String {
+    format!(r#"{{"krummi":"query/1.2","table":"p","params":[{params}],"root":{root}}}"#)
+}
+
+/// A query `nearest` of `v` by [`DISTANCE`] with `k` the parameter 1, over `input`.
+fn nearest_node(input: &str) -> String {
+    format!(r#"{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"input":{input}}}"#)
+}
+
+/// The filter `g < param 2` of the queries over the scan.
+const BELOW: &str = r#"{"op":"filter","predicate":{"op":"lt","col":"g","value":{"param":2}},"input":{"op":"scan"}}"#;
+
+/// A store with `t (id i64 key, v vector f32 2, g i32)`, whose distances to `[0, 0]` are distinct, equal in `f64` and
+/// different in their square, and equal: by id, the keys (the squares) are 9, 2^24 + 2^-28, 2^24, 2, null, 2^24 and 1,
+/// so that the distances of ids 1, 2 and 5 are all 4096 in `f64`. `g` is 1 in every row, under the index `by_g`.
+fn ties() -> Store {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let vector = VectorType {
+        element: VectorElement::F32,
+        dimension: 2,
+        cosine: false,
+    };
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::Vector(vector)),
+            Column::new("g", ColumnType::I32),
+        ],
+        &["id"],
+    );
+    let t = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    let tiny = 2f32.powi(-14);
+    let vectors: [Option<[f32; 2]>; 7] = [
+        Some([3.0, 0.0]),
+        Some([4096.0, tiny]),
+        Some([0.0, 4096.0]),
+        Some([1.0, 1.0]),
+        None,
+        Some([-4096.0, 0.0]),
+        Some([0.0, -1.0]),
+    ];
+    for (id, v) in vectors.iter().enumerate() {
+        let row = [
+            ("id", Value::I64(id as i64)),
+            ("v", v.map_or(Value::Null, |v| f32s(&v))),
+            ("g", Value::I32(1)),
+        ];
+        write.insert_row(&t, &row).unwrap();
+    }
+    let by_g = IndexDefinition::new("by_g", vec![IndexKey::new("g")]);
+    write.create_index(&t, &by_g, IndexMode::CreateNew).unwrap();
+    write.commit().unwrap();
+    store
+}
+
+/// AC-VQ3 (VQ5): an exact `nearest` with `k` of 0, 1, the rows that pass, one more and 10,000 gives the rows in the
+/// order of their keys, the squares in `l2`, ties by the primary key, none with a null vector; the same sequence with a
+/// plan by the primary key, one by an index of 7.2 and one that scans the table; without `project`, every column in the
+/// order of the schema; with a null query vector, no row.
+#[test]
+fn ac_vq3_an_exact_nearest_gives_the_rows_in_order_with_their_ties() {
+    let store = ties();
+    let read = store.read().unwrap();
+    let order: Vec<i64> = vec![6, 3, 0, 2, 5, 1];
+    let params = r#"{"type":"vector","element":"f32","dim":2},{"type":"u64"}"#;
+    let doc = format!(
+        r#"{{"krummi":"query/1.2","table":"t","params":[{params}],"root":{{"op":"project","columns":["id",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{}}}}}"#,
+        nearest_node(r#"{"op":"scan"}"#)
+    );
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let run_k = |statement: &krummi_query::Statement, k: u64, q: Value<'static>| {
+        let mut a = statement.args();
+        a.set(0, q).unwrap();
+        a.set(1, Value::U64(k)).unwrap();
+        support::run(&store, statement, &a)
+    };
+    let zero = f32s(&[0.0, 0.0]);
+    for k in [0u64, 1, 6, 7, 10_000] {
+        let rows = run_k(&statement, k, zero.clone());
+        let ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+        let want: Vec<i64> = order.iter().copied().take(k as usize).collect();
+        assert_eq!(ids, want, "k {k}");
+    }
+    // Ids 2, 5 and 1 are at the same distance in `f64`; id 1 after the others, by its square.
+    let rows = run_k(&statement, 6, zero.clone());
+    let distances: Vec<&Value<'_>> = rows.iter().map(|r| &r[1]).collect();
+    assert_eq!(distances[3..], [&Value::F64(4096.0); 3]);
+    assert!(run_k(&statement, 6, Value::Null).is_empty());
+    // The same sequence with a plan by the primary key, one by `by_g` and one that scans the table.
+    let refs = |columns: &[&str], indexes: &[&str]| plan_refs_of(&store, "t", columns, indexes);
+    let inputs = [
+        (
+            r#"{"op":"table_scan","table":"t","ranges":[{"lower":[{"value":{"param":2},"inclusive":true}]}],"dir":"forward","cols":["id","v"]}"#,
+            refs(&["id", "v"], &[]),
+            r#",{"type":"i64"}"#,
+        ),
+        (
+            r#"{"op":"key_lookup","table":"t","cols":["id","v"],"input":{"op":"index_scan","index":"by_g","ranges":[{}],"dir":"forward","cols":["id"]}}"#,
+            refs(&["g", "id", "v"], &["by_g"]),
+            "",
+        ),
+        (
+            r#"{"op":"table_scan","table":"t","ranges":[{}],"dir":"forward","cols":["v","id"]}"#,
+            refs(&["id", "v"], &[]),
+            "",
+        ),
+    ];
+    for (input, refs, lower) in inputs {
+        let plan = format!(
+            r#"{{"krummi":"plan/1.2","refs":{refs},"params":[{params}{lower}],"root":{{"op":"project","columns":["id"],"input":{}}}}}"#,
+            nearest(input)
+        );
+        let statement = krummi_query::prepare(&read, &plan).unwrap_or_else(|e| panic!("{e}"));
+        for k in [0u64, 1, 6, 7, 10_000] {
+            let mut a = statement.args();
+            a.set(0, zero.clone()).unwrap();
+            a.set(1, Value::U64(k)).unwrap();
+            if !lower.is_empty() {
+                a.set(2, Value::I64(-1)).unwrap();
+            }
+            let ids: Vec<i64> = support::run(&store, &statement, &a)
+                .iter()
+                .map(|r| id_of(&r[0]))
+                .collect();
+            let want: Vec<i64> = order.iter().copied().take(k as usize).collect();
+            assert_eq!(ids, want, "{input} k {k}");
+        }
+    }
+    // Without `project`, every column of the table in the order of its schema.
+    let doc = format!(
+        r#"{{"krummi":"query/1.2","table":"t","params":[{params}],"root":{}}}"#,
+        nearest_node(r#"{"op":"scan"}"#)
+    );
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let names: Vec<String> = statement.columns().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["id", "v", "g"]);
+    let rows = run_k(&statement, 2, zero);
+    assert_eq!(
+        rows,
+        [
+            vec![Value::I64(6), f32s(&[0.0, -1.0]), Value::I32(1)],
+            vec![Value::I64(3), f32s(&[1.0, 1.0]), Value::I32(1)],
+        ]
+    );
+}
+
+/// AC-VQ11 (VQ5, VQ7): a query with a filter and a `nearest` gives the rows of the plans of
+/// [`ac_vq11_a_nearest_over_each_input_gives_the_k_nearest_rows_once`], and the plan of its explanation, prepared and
+/// executed, gives them too.
+#[test]
+fn ac_vq11_a_query_with_a_nearest_gives_the_rows_of_its_plans() {
+    let store = store(None);
+    let params = format!(r#"{PARAMS},{{"type":"i32"}}"#);
+    let doc = query(
+        &params,
+        &format!(
+            r#"{{"op":"project","columns":["id","name",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{}}}"#,
+            nearest_node(BELOW)
+        ),
+    );
+    let values = [f32s(&QUERY), Value::U64(5), Value::I32(40)];
+    let want = nearest_ids(|id| id % 100 < 40, 5);
+    let rows = run(&store, &doc, &values);
+    let ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+    assert_eq!(ids, want);
+    for row in &rows {
+        let id = id_of(&row[0]);
+        assert_eq!(row[1], s(&format!("name {id}")));
+        assert_eq!(row[2], Value::F64(key_of(vector_of(id).unwrap()).sqrt()));
+    }
+    // The plan of its explanation: a `key_lookup` over the `nearest`.
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    let plan = support::member(&explained, "plan").unwrap();
+    assert!(plan.contains(r#""op":"key_lookup""#), "{plan}");
+    assert!(plan.contains(r#""op":"nearest""#), "{plan}");
+    assert_eq!(run(&store, plan, &values), rows, "{plan}");
+    // Without `project`, every column, also through the plan of its explanation.
+    let doc = query(&params, &nearest_node(BELOW));
+    let rows = run(&store, &doc, &values);
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let explained =
+        krummi_query::explain(&read, &statement, krummi::query::Explain::WithoutValues).unwrap();
+    let plan = support::member(&explained, "plan").unwrap();
+    assert_eq!(run(&store, plan, &values), rows, "{plan}");
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].len(), 5);
+}
+
+/// The rows of `big`: 100,000.
+const BIG: i64 = 100_000;
+
+/// AC-VQ7 (VQ7, VQ17): an exact `nearest` with `k` of 10, without the distance projected, over a table of 100,000 rows
+/// with an equality filter on a column with an index of 7.2 that lets 100 pass: the hook counts 100 distances, the
+/// filter goes before the search.
+#[test]
+fn ac_vq7_the_filter_goes_before_the_search() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let vector = VectorType {
+        element: VectorElement::F32,
+        dimension: 2,
+        cosine: false,
+    };
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::Vector(vector)),
+            Column::new("g", ColumnType::I32),
+        ],
+        &["id"],
+    );
+    let p = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..BIG {
+        let v = [(id % 97) as f32, (id % 89) as f32];
+        let row = [
+            ("id", Value::I64(id)),
+            ("v", f32s(&v)),
+            ("g", Value::I32((id % 1000) as i32)),
+        ];
+        write.insert_row(&p, &row).unwrap();
+    }
+    let by_g = IndexDefinition::new("by_g", vec![IndexKey::new("g")]);
+    write.create_index(&p, &by_g, IndexMode::CreateNew).unwrap();
+    write.commit().unwrap();
+    let doc = query(
+        &format!(r#"{PARAMS},{{"type":"i32"}}"#),
+        &format!(
+            r#"{{"op":"project","columns":["id"],"input":{}}}"#,
+            nearest_node(
+                r#"{"op":"filter","predicate":{"op":"eq","col":"g","value":{"param":2}},"input":{"op":"scan"}}"#
+            )
+        ),
+    );
+    let rows = run(&store, &doc, &[f32s(&QUERY), Value::U64(10), Value::I32(7)]);
+    assert_eq!(krummi::query::testing::nearest_distances(), 100);
+    let mut want: Vec<(f64, i64)> = (0..BIG)
+        .filter(|id| id % 1000 == 7)
+        .map(|id| (key_of([(id % 97) as f32, (id % 89) as f32]), id))
+        .collect();
+    want.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let want: Vec<i64> = want.into_iter().take(10).map(|(_, id)| id).collect();
+    let ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+    assert_eq!(ids, want);
+}
+
+/// AC-VQ9 (VQ5, VQ13, *Códigos de 17.4*): the errors of a query's `nearest`: `invalid_chain` with a `sort`, a `limit`
+/// or an `aggregate` in its chain, at the first of them; `missing_member` without `col`, `distance` or `k`;
+/// `type_mismatch` for a `k` that is not `u64`, at `k`; and, executing, invalid value for a null `k` or one above
+/// 10,000, at the `nearest`, also over an empty table.
+#[test]
+fn ac_vq9_the_errors_of_a_nearest_of_a_query() {
+    let store = store(None);
+    let chain = "nearest sin sort, limit ni aggregate";
+    let near = |input: &str| nearest_node(input);
+    let sort = |input: &str| format!(r#"{{"op":"sort","keys":[{{"col":"id"}}],"input":{input}}}"#);
+    let limit = |input: &str| format!(r#"{{"op":"limit","count":{{"param":1}},"input":{input}}}"#);
+    let aggregate = |input: &str| {
+        format!(r#"{{"op":"aggregate","aggregates":[{{"fn":"count","as":"n"}}],"input":{input}}}"#)
+    };
+    let scan = r#"{"op":"scan"}"#;
+    let cases = [
+        (near(&sort(scan)), "/root/input", "sort"),
+        (limit(&near(scan)), "/root", "limit"),
+        (sort(&near(scan)), "/root", "sort"),
+        (near(&aggregate(scan)), "/root/input", "aggregate"),
+        (aggregate(&near(scan)), "/root", "aggregate"),
+        (limit(&sort(&near(scan))), "/root", "limit"),
+    ];
+    for (root, path, found) in cases {
+        let doc = query(PARAMS, &root);
+        assert_invalid(
+            &error(&store, &doc, &[]),
+            C::InvalidChain,
+            path,
+            chain,
+            found,
+        );
+    }
+    // Under a `project` of the distance, which uses the query vector when the `nearest` has no `distance`.
+    for member in ["col", "distance", "k"] {
+        let node = match member {
+            "col" => near(scan).replace(r#""col":"v","#, ""),
+            "distance" => near(scan).replace(&format!("{DISTANCE},"), ""),
+            _ => near(scan).replace(r#""k":{"param":1},"#, ""),
+        };
+        let root = format!(
+            r#"{{"op":"project","columns":[{{"col":"v",{DISTANCE},"as":"d"}}],"input":{node}}}"#
+        );
+        let params = match member {
+            "k" => r#"{"type":"vector","element":"f32","dim":2}"#,
+            _ => PARAMS,
+        };
+        let e = error(&store, &query(params, &root), &[]);
+        let q = e.query().unwrap();
+        assert_eq!(q.code, Some(C::MissingMember), "{member}: {e}");
+        assert_eq!(q.path.as_deref(), Some("/root/input"), "{member}: {e}");
+        assert_eq!(q.expected, Some(Detail::text(member)), "{member}: {e}");
+    }
+    let doc = query(
+        r#"{"type":"vector","element":"f32","dim":2},{"type":"i64"}"#,
+        &near(scan),
+    );
+    assert_invalid(
+        &error(&store, &doc, &[]),
+        C::TypeMismatch,
+        "/root/k",
+        "a u64 parameter",
+        "a i64 parameter",
+    );
+    // Executing: a null `k` and one past 10,000, at the `nearest`, under a `project`.
+    let doc = query(
+        PARAMS,
+        &format!(
+            r#"{{"op":"project","columns":["id"],"input":{}}}"#,
+            near(scan)
+        ),
+    );
+    let empty = Store::open_temporary(&StoreOptions::default()).unwrap();
+    {
+        let mut write = empty.write().unwrap();
+        let vector = VectorType {
+            element: VectorElement::F32,
+            dimension: 2,
+            cosine: false,
+        };
+        let schema = Schema::new(
+            vec![
+                Column::new("id", ColumnType::I64).not_null(),
+                Column::new("v", ColumnType::Vector(vector)),
+            ],
+            &["id"],
+        );
+        write
+            .open_table_with("p", TableMode::CreateNew(&schema))
+            .unwrap();
+        write.commit().unwrap();
+    }
+    for store in [&store, &empty] {
+        let null = error(store, &doc, &[f32s(&QUERY), Value::Null]);
+        assert_invalid_value(&null, "/root/input", "de 0 a 10000", Detail::Null);
+        let over = error(store, &doc, &[f32s(&QUERY), Value::U64(10_001)]);
+        assert_invalid_value(
+            &over,
+            "/root/input",
+            "de 0 a 10000",
+            Detail::Json("10001".into()),
+        );
+        assert!(run(store, &doc, &[f32s(&QUERY), Value::U64(10_000)]).len() <= 900);
+    }
+}
+
+/// AC-VQ10, AC-VQ14 (VQ1, VQ5, VQ12, VQ14): a query's `nearest` is written with its members in their order and
+/// `approximate` always, `false` when it was missing, in a `query/1.2`; the fluent API gives the same document as its
+/// JSON; a `query/1.1` with a `nearest` fails with `unknown_op`; and with `"approximate": true` the result is the exact
+/// one while no path is approximate (T2).
+#[test]
+fn ac_vq10_a_nearest_is_written_in_its_form() {
+    let store = store(None);
+    let read = store.read().unwrap();
+    let shuffled = format!(
+        r#"{{"root":{{"op":"project","input":{{"input":{BELOW},"k":{{"param":1}},"distance":{{"to":{{"param":0}},"metric":"l2"}},"col":"v","op":"nearest"}},"columns":["id"]}},"params":[{PARAMS},{{"type":"i32"}}],"table":"p","krummi":"query/1.2"}}"#
+    );
+    let written = without_bind(&krummi_query::validate(&read, &shuffled).unwrap());
+    let expected = format!(
+        r#"{{"krummi":"query/1.2","table":"p","params":[{PARAMS},{{"type":"i32"}}],"root":{{"op":"project","columns":["id"],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"approximate":false,"input":{BELOW}}}}}}}"#
+    );
+    assert_eq!(written, expected);
+    assert_eq!(krummi_query::rewrite(&shuffled).unwrap(), expected);
+    // The fluent API: the query vector first, then `k`, then the filter's value, in the order of the calls.
+    let fluent = fluent::table("p")
+        .nearest(
+            col("v").distance(
+                krummi::table::VectorMetric::L2,
+                fluent::VectorConstant::new(VectorElement::F32, 2, f32s(&QUERY)).unwrap(),
+            ),
+            5,
+        )
+        .filter(col("g").lt(40i32))
+        .project(["id"]);
+    assert_eq!(fluent.document(), expected);
+    let approximate = fluent::table("p")
+        .approximate_nearest(
+            col("v").distance(
+                krummi::table::VectorMetric::L2,
+                fluent::VectorConstant::new(VectorElement::F32, 2, f32s(&QUERY)).unwrap(),
+            ),
+            5,
+        )
+        .document();
+    assert!(
+        approximate.contains(r#""approximate":true"#),
+        "{approximate}"
+    );
+    let (statement, args) = fluent.prepare(&read).unwrap();
+    let rows = support::run(&store, &statement, &args);
+    let ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+    assert_eq!(ids, nearest_ids(|id| id % 100 < 40, 5));
+    // `"approximate": true`, exact while T2 has no approximate path.
+    let permitted = expected.replace(r#""approximate":false"#, r#""approximate":true"#);
+    assert_eq!(
+        without_bind(&krummi_query::validate(&read, &permitted).unwrap()),
+        permitted
+    );
+    let values = [f32s(&QUERY), Value::U64(5), Value::I32(40)];
+    let rows = run(&store, &permitted, &values);
+    let ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+    assert_eq!(ids, nearest_ids(|id| id % 100 < 40, 5));
+    // A `query/1.1` does not have it (VQ14): its `root` before its vector parameter, whose `invalid_type` would come
+    // first.
+    let root = &expected[expected.find(r#""root":"#).unwrap()..expected.len() - 1];
+    let old = format!(
+        r#"{{"krummi":"query/1.1","table":"p",{root},"params":[{PARAMS},{{"type":"i32"}}]}}"#
+    );
+    let e = krummi_query::validate(&read, &old).err().unwrap();
+    let q = e.query().unwrap();
+    assert_eq!(q.code, Some(C::UnknownOp), "{e}");
+    assert_eq!(q.path.as_deref(), Some("/root/input/op"), "{e}");
+}
+
+/// AC-CS6 (VQ17): a query's `nearest` past its memory in a temporary store fails with limit exceeded at its path, and
+/// in a store on disk spills and gives its rows.
+#[test]
+fn ac_cs6_a_query_nearest_past_its_memory_fails_at_its_path() {
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(SMALL),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let doc = query(
+        PARAMS,
+        &format!(
+            r#"{{"op":"project","columns":["id","name","v","doc"],"input":{}}}"#,
+            nearest_node(r#"{"op":"scan"}"#)
+        ),
+    );
+    let execute = |store: &Store| {
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut a = statement.args();
+        for (at, v) in args(900).iter().enumerate() {
+            a.set(at, v.clone()).unwrap();
+        }
+        let mut cursor = statement.execute(&read, &a, &options)?;
+        let rows = rows_or_error(&mut cursor)?;
+        Ok::<_, krummi::Error>(rows)
+    };
+    let e = execute(&store(None)).err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+    assert_eq!(
+        e.query().unwrap().path.as_deref(),
+        Some("/root/input"),
+        "{e}"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let rows = execute(&store(Some(tmp.path()))).unwrap();
+    let ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+    assert_eq!(ids, nearest_ids(|_| true, 900));
+}
+
+/// The rows of `cursor`, or its first error.
+fn rows_or_error(
+    cursor: &mut krummi::query::Cursor<'_>,
+) -> krummi::Result<Vec<Vec<Value<'static>>>> {
+    let mut out = Vec::new();
+    while let Some(row) = cursor.next()? {
+        out.push(row.values().into_iter().map(Value::into_owned).collect());
+    }
+    Ok(out)
+}
+
+/// `doc`, a document `validate` wrote, without its `bind`.
+fn without_bind(doc: &str) -> String {
+    match (doc.find(r#","bind":"#), doc.find(r#","params":"#)) {
+        (Some(from), Some(to)) => format!("{}{}", &doc[..from], &doc[to..]),
+        _ => doc.to_owned(),
+    }
 }

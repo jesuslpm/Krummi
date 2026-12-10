@@ -241,11 +241,9 @@ fn check_refs(query: &Query, prefix: &str) -> Result<()> {
             return Err(bad(&d.to.at));
         }
     }
-    if let Output::Rows {
-        limit: Some(limit), ..
-    } = &query.chain.output
-    {
-        for r in [&limit.count, &limit.offset].into_iter().flatten() {
+    if let Output::Rows { limit, nearest, .. } = &query.chain.output {
+        let counts = limit.iter().flat_map(|l| [&l.count, &l.offset]).flatten();
+        for r in counts.chain(nearest.iter().map(|n| &n.k)) {
             if r.index >= n {
                 return Err(bad(&r.at));
             }
@@ -1158,9 +1156,14 @@ fn clear_orders(query: &mut Query) {
             sort,
             limit,
             project,
+            nearest,
         } => {
             for k in sort.iter_mut().flatten() {
                 operand(&mut k.col);
+            }
+            if let Some(n) = nearest {
+                operand(&mut n.col);
+                n.k.at.order = 0;
             }
             if let Some(limit) = limit {
                 for r in [&mut limit.count, &mut limit.offset].into_iter().flatten() {

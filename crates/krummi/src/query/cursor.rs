@@ -19,7 +19,7 @@ use super::compare::ColumnKind;
 use super::exec::{Accumulator, Arg, Columns, Control, Patterns, Predicate, RawRow};
 use super::plan::{LookupKeys, Source};
 use super::record::{Ended, Outcome, Recorder};
-use super::sort::{Sorter, SpillPlace};
+use super::sort::{Sorter, SpillPlace, push_nearest};
 
 /// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
 pub(crate) type SortedRows<'t> = Box<dyn Iterator<Item = Result<RawRow<'t>>> + 't>;
@@ -46,6 +46,8 @@ enum Stage<'t> {
         sorter: Box<Sorter<'t>>,
         skip: u64,
         remaining: u64,
+        /// For a `nearest`, the position of its distance: the search computes it once for each row (VQ5).
+        nearest: Option<usize>,
     },
     /// Rows out of the sort.
     Sorted {
@@ -194,6 +196,7 @@ impl<'t> Cursor<'t> {
                 count,
                 offset,
                 project,
+                nearest,
             } => {
                 let value = |param: &Option<usize>| match param.map(|p| &exec.args[p]) {
                     Some(Arg::Scalar(Value::U64(v))) => Some(*v),
@@ -220,13 +223,18 @@ impl<'t> Cursor<'t> {
                     };
                     (stage, Arc::clone(project))
                 } else {
+                    // A `nearest`'s memory and spill failures carry its path (VQ17).
+                    let path = match nearest {
+                        Some(_) => &bound.paths.nearest,
+                        None => &bound.paths.sort,
+                    };
                     let sorter = Sorter::new(
                         sort_keys(sort, &bound),
                         Arc::clone(project),
                         skip.saturating_add(remaining),
                         exec.control.budgets,
                         exec.spill,
-                        bound.paths.sort.clone().unwrap_or_default().into(),
+                        path.clone().unwrap_or_default().into(),
                     );
                     (
                         Stage::ToSort {
@@ -234,6 +242,7 @@ impl<'t> Cursor<'t> {
                             sorter: Box::new(sorter),
                             skip,
                             remaining,
+                            nearest: *nearest,
                         },
                         Arc::clone(project),
                     )
@@ -519,6 +528,7 @@ impl<'t> Cursor<'t> {
                         mut sorter,
                         skip,
                         remaining,
+                        nearest,
                     } = std::mem::replace(&mut self.stage, Stage::Failed)
                     else {
                         unreachable!("the stage just matched")
@@ -526,7 +536,16 @@ impl<'t> Cursor<'t> {
                     while let Some(row) = source.next(&mut self.control)? {
                         if passes(&self.columns, &row) {
                             self.tally.passed += 1;
-                            sorter.push(&self.columns, row, &mut self.control)?;
+                            match nearest {
+                                Some(d) => push_nearest(
+                                    &mut sorter,
+                                    &self.columns,
+                                    row,
+                                    d,
+                                    &mut self.control,
+                                )?,
+                                None => sorter.push(&self.columns, row, &mut self.control)?,
+                            }
                         }
                     }
                     self.tally.ended = true;
