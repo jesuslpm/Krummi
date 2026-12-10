@@ -97,7 +97,8 @@ CU19, PE7 and TJ18 apply unchanged.
 | T2 | S4, S6 (exact `nearest`, `top_k` with distance), S10 (`k`), S11 (plan/1.2), S14 (memory, spill, hook) | delegated (writer, context backstop) | done | `b8fef70c`, `2271a921`; see L9–L10 |
 | T2b | S3, S4, S9 (T2 review findings) | delegated (T3's writer, context backstop) | done | `b144a052`; see L11 |
 | T3 | S5, S6 (`index`, refs), S14 (passing set) | delegated (writer, context backstop; risk items 3 and 4: independent verifier of T1–T3) | done | `83952d54`; see L12–L13 |
-| T3b | S5, S14 (T3 review findings, verifier probes) | delegated (fresh writer, context backstop) | pending | |
+| T3b | S5, S14 (T3 review findings, verifier probes) | delegated (fresh writer, context backstop) | done (verifier recheck PASS, L16) | `a978773d`; see L15–L16 |
+| T3c | S5, S14 (T3b review findings) | delegated (T4's writer, context backstop) | pending | |
 | T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | pending | |
 | T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | pending | |
 | T6 | S14 (generators, counters, zero copy) | delegated (writer, context backstop) | pending | |
@@ -325,3 +326,15 @@ CU19, PE7 and TJ18 apply unchanged.
   `table_vector_indexes` 39 passed 1 ignored, `planner` 14 passed). Risk: item 3 (the shared primary key encoding of
   plans changes the `key_union` and `top_k` order of `ci` keys to the table's; the table search's callback and
   `PassingKeys` changed).
+- **L16 (2026-12-10):** Verifier recheck limited to the two blockers of L14, on `a978773d`: (1) PASS, a `ci` and a
+  `ci_ai` primary key give 40 rows on the approximate path (were 0), the other key shapes still 40, a plan `nearest`
+  with `index` over the same tables gives 40; (2) PASS, examined rows on the approximate path are N + reranked + k
+  (3023, 3030, 3120 for k 3, 10, 40 over 3,000 rows), N on the exact path. The shared encoding change of T3b
+  (`KeyColumn::primary_with`) makes a plan `top_k` over a `ci` primary key order as the table and the query do
+  (`a, B, c, D`); a plan `key_union` over such a key was `B, D, a, c` before T3b and is now the table's order: a fix
+  of a 17.2 inconsistency, pinned by `a_ci_primary_key_orders_as_the_table_in_key_union_and_top_k`, reported in the
+  closing report. RDD review of T3b, `8e610935..a978773d`, lenses risk, resilience, reliability, approved
+  (`review-5ef65508067e8199`); advisory findings: WARNING `R4-001` (`table/nearest.rs:812-860`),
+  `R3-found-missing-row-damage-untested` (`query/nearest.rs:256-262`); SUGGESTION `R1-001` (`table/nearest.rs:812-860`),
+  `R3-collation-order-only-ci-single-column` (`tests/plan_execution.rs:2165-2244`). They go to T3c, done by T4's
+  writer before T4.
