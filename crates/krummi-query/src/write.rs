@@ -102,6 +102,7 @@ pub(crate) fn plan_release(plan: &Plan) -> usize {
             Op::Filter { predicate, .. } => expr_release(predicate),
             Op::Project { columns, .. } => columns_release(columns),
             Op::Sort { keys, .. } | Op::TopK { keys, .. } => keys_release(keys),
+            Op::Nearest { col, .. } => version::added("nearest").max(operand_release(col)),
             Op::Aggregate { aggregates, .. } => aggregates_release(aggregates),
             Op::TableScan(scan) | Op::IndexScan(scan) => (scan.ranges.iter())
                 .map(|r| {
@@ -516,6 +517,15 @@ fn operator(out: &mut String, o: &Operator) {
             if let Some(o) = offset {
                 out.push_str(",\"offset\":");
                 param_ref(out, o);
+            }
+        }
+        // `col` with its `distance`, `k`, and `index` when it has one (VQ12).
+        Op::Nearest { col, k, index, .. } => {
+            operand(out, col);
+            out.push_str(",\"k\":");
+            param_ref(out, k);
+            if let Some(index) = index {
+                let _ = write!(out, ",\"index\":{}", string(&index.name));
             }
         }
         Op::KeyUnion { .. } | Op::KeyIntersect { .. } => {}

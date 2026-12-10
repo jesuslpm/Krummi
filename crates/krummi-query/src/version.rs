@@ -121,6 +121,8 @@ const ADDED: &[(&str, usize)] = &[
     // The type of a parameter of a query vector (VQ2) and the operand of a distance (VQ3).
     ("vector", VECTORS),
     ("distance", VECTORS),
+    // The node of a query and the operator of a plan of the nearest neighbours (VQ5, VQ8).
+    ("nearest", VECTORS),
 ];
 
 /// The construct of an `index_scan` of a multi-entry index in [`ADDED`].

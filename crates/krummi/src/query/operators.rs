@@ -6,7 +6,9 @@
 //! As in a [`Query`](super::Query), every reference keeps the JSON Pointer of the document it came from and its place in
 //! the reading order, for the errors (CU19).
 
-use super::model::{Aggregate, ColumnRef, Expr, Limit, Param, ParamRef, Place, Projected, SortKey};
+use super::model::{
+    Aggregate, ColumnRef, Expr, Limit, Operand, Param, ParamRef, Place, Projected, SortKey,
+};
 
 /// A plan: `plan/1` without its kind and version.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +102,15 @@ pub enum Op {
         offset: Option<ParamRef>,
         input: Box<Operator>,
     },
+    /// The `k` rows of its input whose distance `col` has least, each primary key once, ascending by that distance with
+    /// the ties broken by the primary key (VQ5, VQ8 of the vectors in queries PRD); `col` is an operand with a distance.
+    /// With `index`, the name of a vector index it may search by (VQ6).
+    Nearest {
+        col: Operand,
+        k: ParamRef,
+        index: Option<NameRef>,
+        input: Box<Operator>,
+    },
     /// The primary keys any of its inputs gives, once each, in ascending order of the key.
     KeyUnion {
         inputs: Vec<Operator>,
@@ -123,6 +134,7 @@ impl Op {
             Op::Limit { .. } => "limit",
             Op::Aggregate { .. } => "aggregate",
             Op::TopK { .. } => "top_k",
+            Op::Nearest { .. } => "nearest",
             Op::KeyUnion { .. } => "key_union",
             Op::KeyIntersect { .. } => "key_intersect",
         }
@@ -138,7 +150,8 @@ impl Op {
             | Op::Sort { input, .. }
             | Op::Limit { input, .. }
             | Op::Aggregate { input, .. }
-            | Op::TopK { input, .. } => std::slice::from_ref(&**input),
+            | Op::TopK { input, .. }
+            | Op::Nearest { input, .. } => std::slice::from_ref(&**input),
             Op::KeyUnion { inputs } | Op::KeyIntersect { inputs } => inputs,
         }
     }
@@ -265,6 +278,9 @@ impl Plan {
                 Op::Filter { predicate, .. } => expr(predicate, out),
                 Op::Limit { limit, .. } => out.extend(limit.count.iter().chain(&limit.offset)),
                 Op::TopK { k, offset, .. } => out.extend(std::iter::once(k).chain(offset)),
+                Op::Nearest { col, k, .. } => {
+                    out.extend(col.distance.iter().map(|d| &d.to).chain([k]))
+                }
                 _ => {}
             }
             o.op.inputs().iter().for_each(|i| walk(i, out));

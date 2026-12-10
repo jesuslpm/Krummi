@@ -211,6 +211,11 @@ impl Estimator<'_, '_> {
                 let (rows, own) = self.window(first.rows, Some(*k), *offset);
                 Estimate::new(rows, weakest(own), costs + sorting(first.rows))
             }
+            // At most its `k` rows, as a `top_k` (VQ10 refines it in the explanations of 17.4).
+            BoundNode::Nearest { k, .. } => {
+                let (rows, own) = self.window(first.rows, Some(*k), None);
+                Estimate::new(rows, weakest(own), costs + sorting(first.rows))
+            }
             BoundNode::Aggregate { .. } => Estimate::new(1.0, weakest(Confidence::Exact), costs),
             // One input gives its rows once each (TJ14 of the text and JSON conditions PRD): at most the table's rows,
             // with its confidence (TJ23), the entries of a multi-entry index becoming its rows.

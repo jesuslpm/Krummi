@@ -148,11 +148,16 @@ const QUERY_DEFS: &str = r##""param_type": {
           "additionalProperties": false}
       ]
     },
+    "nearest": {"type": "object", "properties": {"op": {"const": "nearest"}, "col": {"type": "string"},
+      "distance": {"$ref": "#/$defs/distance"}, "k": {"$ref": "#/$defs/ref"}, "approximate": {"type": "boolean"},
+      "input": {"$ref": "#/$defs/below_output"}}, "required": ["op", "col", "distance", "k", "input"],
+      "additionalProperties": false},
     "root": {
       "oneOf": [
         {"$ref": "#/$defs/below_project"},
+        {"$ref": "#/$defs/nearest"},
         {"type": "object", "properties": {"op": {"const": "project"}, "columns": {"$ref": "#/$defs/columns"},
-          "input": {"$ref": "#/$defs/below_project"}},
+          "input": {"oneOf": [{"$ref": "#/$defs/below_project"}, {"$ref": "#/$defs/nearest"}]}},
           "required": ["op", "columns", "input"], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "aggregate"}, "aggregates": {"$ref": "#/$defs/aggregates"}, "input": {"$ref": "#/$defs/below_output"}},
           "required": ["op", "aggregates", "input"], "additionalProperties": false}
@@ -173,7 +178,7 @@ const QUERY_DEFS: &str = r##""param_type": {
       "additionalProperties": false
     }"##;
 
-/// The definitions of `plan/1` that a query does not have: the pinned identities, the intervals and the eleven
+/// The definitions of `plan/1` that a query does not have: the pinned identities, the intervals and the twelve
 /// operators. They use the shared definitions of [`QUERY_DEFS`].
 const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties": {"$ref": "#/$defs/identity"}},
     "table_ref": {"type": "object", "properties": {"table": {"type": "string", "minLength": 1},
@@ -227,6 +232,10 @@ const PLAN_DEFS: &str = r##""pinned": {"type": "object", "additionalProperties":
         {"type": "object", "properties": {"op": {"const": "top_k"}, "keys": {"$ref": "#/$defs/sort_keys"},
           "k": {"$ref": "#/$defs/ref"}, "offset": {"$ref": "#/$defs/ref"}, "input": {"$ref": "#/$defs/operator"}},
           "required": ["op", "keys", "k", "input"], "additionalProperties": false},
+        {"type": "object", "properties": {"op": {"const": "nearest"}, "col": {"type": "string"},
+          "distance": {"$ref": "#/$defs/distance"}, "k": {"$ref": "#/$defs/ref"}, "index": {"type": "string"},
+          "input": {"$ref": "#/$defs/operator"}}, "required": ["op", "col", "distance", "k", "input"],
+          "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "key_union"}, "inputs": {"type": "array",
           "minItems": 1, "items": {"$ref": "#/$defs/operator"}}}, "required": ["op", "inputs"],
           "additionalProperties": false},

@@ -25,10 +25,12 @@ use super::bind::{
     operand_kind, result_column, text_types,
 };
 use super::compare::{ColumnKind, matches};
-use super::extract::{Extraction, kind_of, number, number_distance};
+use super::extract::{Extraction, kind_of, number, number_copy, number_distance};
 use super::model::{AggregateFn, ColumnRef, Operand, Param, ParamRef, ParamType, Place, SortKey};
 use super::normalize::normalize;
-use super::operators::{EqValue, Op, Operator, Plan, Range, RangeBound, Scan, ScanDir, TableRef};
+use super::operators::{
+    EqValue, NameRef, Op, Operator, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
+};
 use super::plan::TextBound;
 use crate::table::json::path_text;
 
@@ -189,6 +191,17 @@ pub(crate) enum BoundNode {
         keys: Vec<BoundKey>,
         k: usize,
         offset: Option<usize>,
+        key: Vec<usize>,
+        input: Box<BoundOp>,
+    },
+    /// Its output is its vector column, at the copy `copy` (the number of its extraction), then the primary key's
+    /// columns; `col` is the position in its input's output of its vector column, `distance` that of the distance its
+    /// search orders by (VQ5), past the input's columns, and `key` those of the primary key's columns, in key order.
+    Nearest {
+        col: usize,
+        distance: usize,
+        copy: usize,
+        k: usize,
         key: Vec<usize>,
         input: Box<BoundOp>,
     },
@@ -484,12 +497,15 @@ fn place(
     key: bool,
 ) -> usize {
     if let Some(d) = &operand.distance {
-        // A distance of a column that is not a vector failed its type check, and its position is never read.
-        let Some(ColumnType::Vector(vector)) = input.op.output.get(at).map(|c| c.kind.ty) else {
+        // A distance of a column that is not a vector failed its type check, and its position is never read. A vector
+        // column comes from the table, whose position in the rows the distance reads.
+        let Some((ColumnType::Vector(vector), Some(table))) =
+            input.op.output.get(at).map(|c| (c.kind.ty, c.table))
+        else {
             return at;
         };
         return input.op.output.len()
-            + number_distance(extractions, at, distance_of(d, vector, key));
+            + number_distance(extractions, table, distance_of(d, vector, key));
     }
     if !operand.is_extraction() {
         return at;
@@ -655,6 +671,21 @@ impl Binder<'_> {
             });
         }
         out
+    }
+
+    /// The `index` of a `nearest` over `col` (VQ8): in this release a plan does not search a vector index yet, so every
+    /// index is one that is not a vector index of the table over `col` with the distance's metric, a type mismatch.
+    fn vector_index(&mut self, index: &NameRef, col: &Operand) {
+        // T2 has no vector index in the refs of a plan: every index is a secondary one (*Códigos de 17.4*).
+        self.mismatch(
+            &index.at,
+            "un índice vectorial sobre la columna con la métrica".to_owned(),
+            "índice secundario".to_owned(),
+            format!(
+                "{} is not a vector index of the table over {}",
+                index.name, col.col.name
+            ),
+        );
     }
 
     /// The positions in `input`'s output of the primary key's columns, which must come from the table (PE5): else
@@ -1268,6 +1299,77 @@ impl Binder<'_> {
                     keys,
                     k: k.index,
                     offset: offset.as_ref().map(|r| r.index),
+                    key,
+                    input: Box::new(bound.op),
+                };
+                (node, output, known)
+            }
+            Op::Nearest {
+                col,
+                k,
+                index,
+                input,
+            } => {
+                let bound = self.op(input);
+                let name = &col.col.name;
+                let at = Place::new(o.at.path.clone(), col.col.at.order);
+                let (position, distance) = match resolve(&bound, name) {
+                    Resolved::Known(c) => {
+                        let column = &bound.op.output[c];
+                        operand_kind(
+                            &mut self.types,
+                            col,
+                            name,
+                            &column.kind,
+                            &at,
+                            self.params,
+                            self.prefix,
+                        );
+                        (c, self.place(&bound, c, col, true))
+                    }
+                    Resolved::Unknown(c) => (c, c),
+                    Resolved::Missing => {
+                        self.not_given(&col.col, &bound);
+                        (0, 0)
+                    }
+                };
+                if col.distance.is_none() {
+                    self.mismatch(
+                        &at,
+                        "a distance operand".to_owned(),
+                        "a column without distance".to_owned(),
+                        format!("the col of a nearest is a distance, not the column {name}"),
+                    );
+                }
+                // At its `k`, the member (*Códigos de 17.4*), not at the node as a `k` of `top_k`.
+                self.check_u64(k, &k.at, "k");
+                if let Some(index) = index {
+                    self.vector_index(index, col);
+                }
+                let key = self.key_of(&bound, input);
+                // The vector column, which the operators above read as an owned copy (VQ5), then the key's columns.
+                let mut output = Vec::with_capacity(key.len() + 1);
+                let mut known = Vec::with_capacity(key.len() + 1);
+                for &at in std::iter::once(&position).chain(&key) {
+                    if let Some(column) = bound.op.output.get(at) {
+                        output.push(column.clone());
+                        known.push(bound.known[at]);
+                    }
+                }
+                let copy = match bound.op.output.get(position) {
+                    Some(OutColumn {
+                        kind: ColumnKind { ty, .. },
+                        table: Some(table),
+                        ..
+                    }) => number_copy(&mut self.extractions, *table, *ty),
+                    // A column that is not the table's failed its type check, and the copy is never read.
+                    _ => 0,
+                };
+                let node = BoundNode::Nearest {
+                    col: position,
+                    distance,
+                    copy,
+                    k: k.index,
                     key,
                     input: Box::new(bound.op),
                 };

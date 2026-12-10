@@ -102,6 +102,9 @@ pub(crate) struct Sorter<'t> {
     files: Option<SortFiles<'static>>,
     runs: Vec<SortRun>,
     spilled: u64,
+    /// Whether it gives one row of each key, as a `nearest` does with the rows of a primary key that its input gives
+    /// more than once (VQ8): their keys end with the primary key, so the rows with the same key are the same row.
+    distinct: bool,
 }
 
 impl<'t> Sorter<'t> {
@@ -125,7 +128,14 @@ impl<'t> Sorter<'t> {
             files: None,
             runs: Vec::new(),
             spilled: 0,
+            distinct: false,
         }
+    }
+
+    /// The sort, giving one row of each key.
+    pub(crate) fn distinct(mut self) -> Sorter<'t> {
+        self.distinct = true;
+        self
     }
 
     /// Adds a row that passed the filter.
@@ -135,11 +145,33 @@ impl<'t> Sorter<'t> {
         row: RawRow<'t>,
         control: &mut Control,
     ) -> Result<()> {
+        self.push_with(columns, row, None, control)
+    }
+
+    /// Adds a row whose first key has the value `lead`, which the caller already computed, as a `nearest` does with its
+    /// distance: its key reads it in place of computing it again.
+    pub(crate) fn push_lead(
+        &mut self,
+        columns: &Columns,
+        row: RawRow<'t>,
+        lead: &Value<'_>,
+        control: &mut Control,
+    ) -> Result<()> {
+        self.push_with(columns, row, Some(lead), control)
+    }
+
+    fn push_with(
+        &mut self,
+        columns: &Columns,
+        row: RawRow<'t>,
+        lead: Option<&Value<'_>>,
+        control: &mut Control,
+    ) -> Result<()> {
         control.tick()?;
         if self.keep == 0 {
             return Ok(());
         }
-        let (key_len, bytes) = self.measure(columns, &row, control)?;
+        let (key_len, bytes) = self.measure(columns, &row, lead, control)?;
         // A sort that can spill does so before its memory, or the execution's, passes the budget (CS8); for the
         // execution's, only once its own rows make a run worth a file, so that other operators' memory does not turn
         // every row into a run.
@@ -157,9 +189,13 @@ impl<'t> Sorter<'t> {
         // Admitted before its key is encoded: a row past the budget fails without allocating in proportion to it.
         control.reserve_at(bytes as u64, &self.path)?;
         let mut key = Vec::with_capacity(key_len);
-        for (at, column) in &self.keys {
+        for (i, (at, column)) in self.keys.iter().enumerate() {
+            let value = match lead.filter(|_| i == 0) {
+                Some(lead) => lead.reborrow(),
+                None => columns.value(&row, *at),
+            };
             column
-                .encode(&columns.value(&row, *at), &mut key)
+                .encode(&value, &mut key)
                 .expect("a value of its column");
         }
         debug_assert_eq!(key.len(), key_len, "the key's measured length");
@@ -186,11 +222,15 @@ impl<'t> Sorter<'t> {
         &self,
         columns: &Columns,
         row: &RawRow<'_>,
+        lead: Option<&Value<'_>>,
         control: &Control,
     ) -> Result<(usize, usize)> {
         let mut key_len = 0;
-        for (at, column) in &self.keys {
-            let value = columns.held(row, *at);
+        for (i, (at, column)) in self.keys.iter().enumerate() {
+            let value = match lead.filter(|_| i == 0) {
+                Some(lead) => lead.reborrow(),
+                None => columns.held(row, *at),
+            };
             if let Value::String(text) = &value
                 && column.collation != Collation::Binary
                 && text.len() as u64 > self.budgets.memory_bytes
@@ -212,10 +252,13 @@ impl<'t> Sorter<'t> {
         Ok((key_len, ROW_OVERHEAD + SCRATCH_SLOT + key_len + values))
     }
 
-    /// Sorts the rows and keeps the first `keep`, giving back the memory of those it drops: every cut, also the last
-    /// one before the rows are given, so that no dropped row stays counted.
+    /// Sorts the rows and keeps the first `keep`, one of each key when it is distinct, giving back the memory of those it
+    /// drops: every cut, also the last one before the rows are given, so that no dropped row stays counted.
     fn cut(&mut self, keep: usize, control: &mut Control) -> Result<()> {
         sort_kept(&mut self.rows, control)?;
+        if self.distinct {
+            self.rows.dedup_by(|a, b| a.key == b.key);
+        }
         self.rows.truncate(keep);
         let before = self.memory;
         self.memory = self.rows.iter().map(|kept| kept.cost).sum();
@@ -333,7 +376,7 @@ impl<'t> Sorter<'t> {
         // Merges of at most `ways` runs until one merge reads them all.
         while runs.len() > ways {
             let group: Vec<SortRun> = runs.drain(..ways).collect();
-            let mut merged = Merge::new(&files, &group)?;
+            let mut merged = Merge::new(&files, &group, self.distinct)?;
             let mut writer = files.create()?;
             let mut n = 0u64;
             while n < self.keep {
@@ -350,7 +393,7 @@ impl<'t> Sorter<'t> {
             }
             runs.push(writer.finish()?);
         }
-        let merge = Merge::new(&files, &runs)?;
+        let merge = Merge::new(&files, &runs, self.distinct)?;
         let width = self.project.iter().max().map_or(0, |&at| at + 1);
         let rows = MergedRows {
             merge,
@@ -361,6 +404,25 @@ impl<'t> Sorter<'t> {
             width,
         };
         Ok((Box::new(rows.map(|row| row.map(RawRow::Owned))), 0))
+    }
+}
+
+/// Adds `row` to the search of a `nearest` (VQ5, VQ8 of the vectors in queries PRD), whose first key is the distance at
+/// the position `distance`: computed once, and the row left out when it is null, since a row without a distance is
+/// never a neighbour.
+pub(crate) fn push_nearest<'t>(
+    sorter: &mut Sorter<'t>,
+    columns: &Columns,
+    row: RawRow<'t>,
+    distance: usize,
+    control: &mut Control,
+) -> Result<()> {
+    let value = columns.value(&row, distance).into_owned();
+    #[cfg(feature = "test-hooks")]
+    super::exec::testing::nearest_distance();
+    match value {
+        Value::Null => Ok(()),
+        value => sorter.push_lead(columns, row, &value, control),
     }
 }
 
@@ -481,17 +543,23 @@ type Record = (Vec<u8>, Vec<u8>, usize);
 /// A record at the head of a run: its key, the run, and its payload.
 type Head = Reverse<(Vec<u8>, usize, Vec<u8>)>;
 
-/// A merge of sorted runs: the next record is the smallest head.
+/// A merge of sorted runs: the next record is the smallest head; when `distinct`, the first of the records with its
+/// key, those after it skipped.
 struct Merge {
     readers: Vec<SortReader>,
     heads: BinaryHeap<Head>,
+    distinct: bool,
+    /// The key of the last record given, when `distinct`.
+    last: Option<Vec<u8>>,
 }
 
 impl Merge {
-    fn new(files: &SortFiles<'_>, runs: &[SortRun]) -> Result<Merge> {
+    fn new(files: &SortFiles<'_>, runs: &[SortRun], distinct: bool) -> Result<Merge> {
         let mut merge = Merge {
             readers: Vec::with_capacity(runs.len()),
             heads: BinaryHeap::new(),
+            distinct,
+            last: None,
         };
         for run in runs {
             merge.readers.push(files.open(run)?);
@@ -511,11 +579,19 @@ impl Merge {
 
     /// The next record in key order: its key, its payload and its run.
     fn next_record(&mut self) -> Result<Option<Record>> {
-        let Some(Reverse((key, at, payload))) = self.heads.pop() else {
-            return Ok(None);
-        };
-        self.advance(at)?;
-        Ok(Some((key, payload, at)))
+        loop {
+            let Some(Reverse((key, at, payload))) = self.heads.pop() else {
+                return Ok(None);
+            };
+            self.advance(at)?;
+            if self.distinct {
+                if self.last.as_ref() == Some(&key) {
+                    continue;
+                }
+                self.last = Some(key.clone());
+            }
+            return Ok(Some((key, payload, at)));
+        }
     }
 }
 

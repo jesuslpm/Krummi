@@ -39,7 +39,7 @@ use super::lower::{
 use super::metrics::measured;
 use super::model::AggregateFn;
 use super::plan::{Source, key_columns, keyed_source, ranges};
-use super::sort::{Sorter, SpillPlace};
+use super::sort::{Sorter, SpillPlace, push_nearest};
 
 /// The bytes a merged scan keeps for each interval's next entry beyond its key.
 const HEAD_OVERHEAD: u64 = 64;
@@ -83,7 +83,9 @@ enum Node {
         offset: Option<usize>,
         input: Box<Node>,
     },
-    /// A `sort`, or a `top_k` with `k` and `offset`: the rows of the window it keeps.
+    /// A `sort`, or a `top_k` with `k` and `offset`: the rows of the window it keeps. A `nearest` is a `top_k` by its
+    /// distance and the primary key (VQ5, VQ8) whose rows are the input's with a distance, at the position `nearest`,
+    /// each primary key once.
     Sort {
         path: Arc<str>,
         keys: Vec<(usize, KeyColumn)>,
@@ -91,6 +93,7 @@ enum Node {
         /// The `count` and `offset` of a `limit` over it, or the `k` and `offset` of a `top_k`.
         window: Option<(Option<usize>, Option<usize>)>,
         top_k: bool,
+        nearest: Option<usize>,
         input: Box<Node>,
     },
     Aggregate {
@@ -320,6 +323,7 @@ impl Builder<'_> {
                     project: built.layout.clone().into(),
                     window: None,
                     top_k: false,
+                    nearest: None,
                     input: Box::new(built.node),
                 };
                 Built { node, ..built }
@@ -414,6 +418,45 @@ impl Builder<'_> {
                     project: layout.clone().into(),
                     window: Some((Some(*k), *offset)),
                     top_k: true,
+                    nearest: None,
+                    input: Box::new(built.node),
+                };
+                Built {
+                    node,
+                    layout,
+                    kinds: built.kinds,
+                }
+            }
+            BoundNode::Nearest {
+                col,
+                distance,
+                copy,
+                k,
+                key,
+                input,
+            } => {
+                let built = self.build(input);
+                let distance = self.with_extractions(&built.layout)[*distance];
+                // By the distance's key, then by the primary key, ascending (VQ5).
+                let mut keys = vec![(
+                    distance,
+                    sort_column(&built.kinds[distance], false, Nulls::First),
+                )];
+                let primary = key.iter().map(|&at| built.layout[at]);
+                keys.extend(primary.clone().zip(self.primary.iter().map(|(_, c)| *c)));
+                // The rows keep the vector column and the key, which a spill writes; the operators above read the
+                // vector column as its copy (VQ5), computed from it.
+                let project = std::iter::once(built.layout[*col]).chain(primary.clone());
+                let layout = std::iter::once(self.columns.len() + copy)
+                    .chain(primary)
+                    .collect();
+                let node = Node::Sort {
+                    path,
+                    keys,
+                    project: project.collect(),
+                    window: Some((Some(*k), None)),
+                    top_k: true,
+                    nearest: Some(distance),
                     input: Box::new(built.node),
                 };
                 Built {
@@ -653,6 +696,7 @@ impl Node {
                 project,
                 window,
                 top_k,
+                nearest,
                 input,
             } => {
                 let (count, offset) = match window {
@@ -669,7 +713,7 @@ impl Node {
                     return Ok((Box::new(Empty), table_columns()));
                 }
                 let (input, columns) = input.open(context, control)?;
-                let sorter = Sorter::new(
+                let mut sorter = Sorter::new(
                     keys.clone(),
                     Arc::clone(project),
                     skip.saturating_add(remaining),
@@ -677,9 +721,13 @@ impl Node {
                     context.spill.clone(),
                     path.as_ref().into(),
                 );
+                if nearest.is_some() {
+                    sorter = sorter.distinct();
+                }
                 let sort = Sort {
                     input: Some((input, sorter)),
                     columns: columns.clone(),
+                    nearest: *nearest,
                     rows: None,
                 };
                 // The `top_k`'s window; a `limit` over a sort applies its own.
@@ -1044,10 +1092,11 @@ impl<'t> Source<'t> for Limit<'t> {
     }
 }
 
-/// The rows of its input sorted, at its first read.
+/// The rows of its input sorted, at its first read; for a `nearest`, those with a distance at the position `nearest`.
 struct Sort<'t> {
     input: Option<(Box<dyn Source<'t> + 't>, Sorter<'t>)>,
     columns: Columns,
+    nearest: Option<usize>,
     rows: Option<SortedRows<'t>>,
 }
 
@@ -1055,7 +1104,10 @@ impl<'t> Source<'t> for Sort<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
         if let Some((mut input, mut sorter)) = self.input.take() {
             while let Some(row) = input.next(control)? {
-                sorter.push(&self.columns, row, control)?;
+                match self.nearest {
+                    Some(at) => push_nearest(&mut sorter, &self.columns, row, at, control)?,
+                    None => sorter.push(&self.columns, row, control)?,
+                }
             }
             drop(input);
             self.rows = Some(sorter.finish(&self.columns, control)?);

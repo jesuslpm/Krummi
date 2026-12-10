@@ -466,7 +466,8 @@ pub(crate) enum PlanRows {
 
 /// The values an execution of `plan` admits before its budgets, in the order they appear in the document (PE8, TJ18):
 /// the parameters of `count` and `offset` of each `limit` and of `k` and `offset` of each `top_k`, which cannot be null,
-/// the patterns of the `like` expressions of its filters, and the query vectors of its cosine distances (VQ13).
+/// the `k` of each `nearest`, from 0 to 10,000, the patterns of the `like` expressions of its filters, and the query
+/// vectors of its cosine distances (VQ13).
 fn value_checks(plan: &Plan, prefix: &str) -> Vec<ValueCheck> {
     fn walk(o: &Operator, params: &[Param], prefix: &str, out: &mut Vec<(u32, ValueCheck)>) {
         let (refs, message) = match &o.op {
@@ -487,12 +488,20 @@ fn value_checks(plan: &Plan, prefix: &str) -> Vec<ValueCheck> {
             };
             out.push((r.at.order, check));
         }
+        if let Op::Nearest { k, .. } = &o.op {
+            let check = ValueCheck::NearestK {
+                param: k.index,
+                path: format!("{prefix}{}", o.at.path).into(),
+            };
+            out.push((k.at.order, check));
+        }
         let operands: Vec<&Operand> = match &o.op {
             Op::Filter { predicate, .. } => (leaves(predicate).into_iter())
                 .filter_map(Expr::operand)
                 .collect(),
             Op::Project { columns, .. } => columns.iter().map(|p| &p.col).collect(),
             Op::Sort { keys, .. } | Op::TopK { keys, .. } => keys.iter().map(|k| &k.col).collect(),
+            Op::Nearest { col, .. } => vec![col],
             Op::Aggregate { aggregates, .. } => {
                 aggregates.iter().filter_map(|a| a.col.as_ref()).collect()
             }

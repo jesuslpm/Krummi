@@ -167,6 +167,9 @@ pub(crate) enum ValueCheck {
     },
     /// The pattern of a `like`, which must be valid (TJ3).
     Pattern { param: usize, path: Box<str> },
+    /// The `k` of a `nearest`, which cannot be null nor greater than [`MAX_NEAREST_K`] (VQ5, VQ13); `path` is that of
+    /// the `nearest`.
+    NearestK { param: usize, path: Box<str> },
     /// The query vector of a distance with the cosine metric, of type `vector`, which cannot be zero (VQ13); `path` is
     /// that of the object whose operand the distance is.
     NonZero {
@@ -178,6 +181,12 @@ pub(crate) enum ValueCheck {
 
 /// What `expected` says of a zero query vector of a cosine distance (VQ13).
 const NON_ZERO: &str = "un vector no cero (N4)";
+
+/// The greatest `k` of a `nearest` (VQ5): the ceiling of CS8.
+pub(crate) const MAX_NEAREST_K: u64 = 10_000;
+
+/// What `expected` says of a null `k` of a `nearest`, or one greater than [`MAX_NEAREST_K`] (VQ13).
+const NEAREST_K: &str = "de 0 a 10000";
 
 /// What `expected` says of an invalid `like` pattern (TJ18).
 const VALID_PATTERN: &str = "\\ followed by %, _ or \\";
@@ -239,6 +248,23 @@ pub(crate) fn check_values(checks: &[ValueCheck], values: &[Option<Arg>]) -> Res
                     .found(Detail::text(pattern.as_ref()))
                     .into());
                 }
+            }
+            ValueCheck::NearestK { param, path } => {
+                let found = match &values[*param] {
+                    Some(Arg::Scalar(Value::Null)) => Detail::Null,
+                    Some(Arg::Scalar(Value::U64(k))) if *k > MAX_NEAREST_K => {
+                        Detail::Json(k.to_string().into())
+                    }
+                    _ => continue,
+                };
+                return Err(QueryError::new(
+                    krummi_pager::ErrorKind::InvalidValue,
+                    "the k of a nearest is null or greater than 10000",
+                )
+                .at(path.to_string())
+                .expected(Detail::text(NEAREST_K))
+                .found(found)
+                .into());
             }
             ValueCheck::NonZero {
                 param,

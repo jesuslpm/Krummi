@@ -304,6 +304,12 @@ fn operator_lines(doc: &ExplainDoc, op: &Operator, depth: usize, out: &mut Vec<(
                 let _ = write!(line, " offset={}", p(o));
             }
         }
+        Op::Nearest { col, k, index, .. } => {
+            let _ = write!(line, " k={} by {}", p(k), operand(col));
+            if let Some(index) = index {
+                let _ = write!(line, " index {}", index.name);
+            }
+        }
         Op::KeyUnion { .. } | Op::KeyIntersect { .. } => {}
     }
     out.push((depth, line));

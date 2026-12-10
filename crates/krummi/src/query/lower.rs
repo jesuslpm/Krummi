@@ -87,7 +87,8 @@ pub(crate) fn inputs(op: &BoundOp) -> &[BoundOp] {
         | BoundNode::Sort { input, .. }
         | BoundNode::Limit { input, .. }
         | BoundNode::Aggregate { input, .. }
-        | BoundNode::TopK { input, .. } => std::slice::from_ref(&**input),
+        | BoundNode::TopK { input, .. }
+        | BoundNode::Nearest { input, .. } => std::slice::from_ref(&**input),
         BoundNode::KeyUnion { inputs, .. } | BoundNode::KeyIntersect { inputs, .. } => inputs,
     }
 }

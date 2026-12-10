@@ -56,8 +56,8 @@ impl StatementDoc {
 /// Every place of a query or a plan, given to a function that may change it.
 pub(crate) mod places {
     use krummi::query::{
-        Aggregate, ColumnRef, EqValue, Expr, Limit, Op, Operator, Output, Param, ParamRef, Place,
-        Plan, Projected, Query, SortKey,
+        Aggregate, ColumnRef, EqValue, Expr, Limit, Op, Operand, Operator, Output, Param, ParamRef,
+        Place, Plan, Projected, Query, SortKey,
     };
 
     type Visit<'f> = &'f mut dyn FnMut(&mut Place);
@@ -163,6 +163,19 @@ pub(crate) mod places {
                 }
                 operator(input, f);
             }
+            Op::Nearest {
+                col,
+                k,
+                index,
+                input,
+            } => {
+                operand(col, f);
+                param_ref(k, f);
+                if let Some(index) = index {
+                    f(&mut index.at);
+                }
+                operator(input, f);
+            }
             Op::KeyUnion { inputs } | Op::KeyIntersect { inputs } => {
                 inputs.iter_mut().for_each(|i| operator(i, f));
             }
@@ -183,7 +196,7 @@ pub(crate) mod places {
 
     fn projected<'c>(list: impl IntoIterator<Item = &'c mut Projected>, f: Visit<'_>) {
         for p in list {
-            f(&mut p.col.col.at);
+            operand(&mut p.col, f);
             if let Some((_, at)) = &mut p.alias {
                 f(at);
             }
@@ -191,7 +204,17 @@ pub(crate) mod places {
     }
 
     fn keys<'k>(list: impl IntoIterator<Item = &'k mut SortKey>, f: Visit<'_>) {
-        list.into_iter().for_each(|k| f(&mut k.col.col.at));
+        list.into_iter().for_each(|k| operand(&mut k.col, f));
+    }
+
+    /// The places of an operand: its column, and its distance's.
+    fn operand(o: &mut Operand, f: Visit<'_>) {
+        f(&mut o.col.at);
+        if let Some(d) = &mut o.distance {
+            param_ref(&mut d.to, f);
+            f(&mut d.metric_at);
+            f(&mut d.holder);
+        }
     }
 
     fn limit(l: &mut Limit, f: Visit<'_>) {
@@ -205,7 +228,7 @@ pub(crate) mod places {
             f(&mut a.at);
             f(&mut a.name_at);
             if let Some(col) = &mut a.col {
-                f(&mut col.col.at);
+                operand(col, f);
             }
         }
     }
@@ -219,12 +242,12 @@ pub(crate) mod places {
                 values: value,
                 at,
             } => {
-                f(&mut col.col.at);
+                operand(col, f);
                 param_ref(value, f);
                 f(at);
             }
             Expr::IsNull { col, at } | Expr::Exists { col, at } => {
-                f(&mut col.col.at);
+                operand(col, f);
                 f(at);
             }
             Expr::And { args, at } | Expr::Or { args, at } => {
@@ -241,7 +264,7 @@ pub(crate) mod places {
                 at,
                 ..
             } => {
-                f(&mut array.col.at);
+                operand(array, f);
                 expr(condition, f);
                 f(at);
             }
@@ -259,8 +282,9 @@ const REF_MEMBERS: &[&str] = &[
     "indexes",
 ];
 
-/// The names of the operators, for `unknown_op`.
+/// The names of the operators, for `unknown_op`; with `nearest` from the version that has it (VQ14).
 const OPERATORS: &str = "table_scan, index_scan, key_lookup, filter, project, sort, limit, aggregate, top_k, key_union or key_intersect";
+const OPERATORS_NEAREST: &str = "table_scan, index_scan, key_lookup, filter, project, sort, limit, aggregate, top_k, nearest, key_union or key_intersect";
 
 impl Reader<'_> {
     /// The statement of an execution document of `version` (`None` when its own `krummi` failed) at `path`: a plan
@@ -720,6 +744,8 @@ impl Reader<'_> {
         };
         let op_at = format!("{at}/op");
         let name = self.string(op_node, &op_at)?;
+        let (kind, version) = self.declared;
+        let nearest = version::has(kind, version, "nearest");
         let (allowed, required): (&[&str], &[&str]) = match name {
             "table_scan" => (&["op", "table", "ranges", "dir", "cols"], &[]),
             "index_scan" => (&["op", "index", "ranges", "dir", "cols"], &[]),
@@ -733,20 +759,28 @@ impl Reader<'_> {
                 &["op", "keys", "k", "offset", "input"],
                 &["op", "keys", "k", "input"],
             ),
+            "nearest" if nearest => (
+                &["op", "col", "distance", "k", "index", "input"],
+                &["op", "col", "distance", "k", "input"],
+            ),
             "key_union" | "key_intersect" => (&["op", "inputs"], &[]),
             other => {
                 self.fault(
                     op_node.order,
                     DocumentCode::UnknownOp,
                     &op_at,
-                    text(OPERATORS),
+                    text(if nearest {
+                        OPERATORS_NEAREST
+                    } else {
+                        OPERATORS
+                    }),
                     Some(Detail::Text(other.into())),
                     format!("unknown operator {other}"),
                 );
                 return None;
             }
         };
-        // Every member is required but the optional ones of `limit` and `top_k`.
+        // Every member is required but the optional ones of `limit`, `top_k` and `nearest`.
         let required = if required.is_empty() {
             allowed
         } else {
@@ -875,9 +909,24 @@ impl Reader<'_> {
                     input: input?,
                 }
             }
+            "nearest" => {
+                // `col` and its `distance`, an operand without `path` nor `read`, whose distance's holder is the
+                // `nearest` (VQ13).
+                let col = self.operand(&o, refs, None);
+                let k = o.get("k").and_then(|k| self.param_ref(k, &o.at("k"), refs));
+                let index = o.get("index").map(|n| self.name_ref(n, &o.at("index")));
+                let input = input(self, refs);
+                let col = col?;
+                col.distance.as_ref()?;
+                Op::Nearest {
+                    col,
+                    k: k?,
+                    index: index.map_or(Some(None), |i| i.map(Some))?,
+                    input: input?,
+                }
+            }
             _ => {
                 // A `key_union` of one input removes the repeated keys of its input (TJ14).
-                let (kind, version) = self.declared;
                 let one =
                     name == "key_union" && version::has(kind, version, "key_union of one input");
                 let least = if one { 1 } else { 2 };

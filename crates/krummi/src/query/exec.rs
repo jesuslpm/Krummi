@@ -390,6 +390,7 @@ impl Extended {
             (Some(col), Some(distance)) => {
                 (self.queries).distance(number, distance, self.value(row, col))
             }
+            (Some(col), None) if x.copy.is_some() => self.value(row, col).into_owned(),
             (Some(col), None) => x.apply(self.value(row, col)),
             // The property of a multi-entry index is in the entry the row is (TJ14).
             (None, _) => self.base.value(row, at),
@@ -904,6 +905,20 @@ pub mod testing {
         static LONGEST: Cell<u64> = const { Cell::new(0) };
         /// The steps of the last comparison of a value with a `like` pattern.
         static LIKE_STEPS: Cell<u64> = const { Cell::new(0) };
+        /// The distances the searches of the `nearest`s of the last execution computed.
+        static NEAREST_DISTANCES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The distances that the searches of the `nearest`s of this thread's last execution computed (VQ17 and AC-VQ7 of
+    /// the vectors in queries PRD): one for each row that passed its filter, without those of the projections, the
+    /// filters and the sort keys.
+    pub fn nearest_distances() -> u64 {
+        NEAREST_DISTANCES.get()
+    }
+
+    /// A `nearest`'s search computed one more distance.
+    pub(crate) fn nearest_distance() {
+        NEAREST_DISTANCES.set(NEAREST_DISTANCES.get() + 1);
     }
 
     /// The steps of this thread's last comparison of a value with a `like` pattern (TJ22 and AC-TJ2 of the text and
@@ -997,6 +1012,7 @@ pub mod testing {
 
     /// A new execution: no rows sorted yet.
     pub(super) fn started() -> u64 {
+        NEAREST_DISTANCES.set(0);
         SORTED.set(0);
         UNCHECKED.set(0);
         LONGEST.set(0);

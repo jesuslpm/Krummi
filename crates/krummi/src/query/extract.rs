@@ -34,6 +34,10 @@ pub(crate) struct Extraction {
     pub elem: bool,
     /// For a distance operand, its distance from the vector column at `col`; its `path` is empty and it has no read.
     pub distance: Option<DistanceOf>,
+    /// For the vector column that a `nearest` gives (VQ5, VQ8 of the vectors in queries PRD), of this type: the value of
+    /// the column at `col` as an owned copy, never borrowed from the store's pages; its `path` is empty and it has no
+    /// read.
+    pub copy: Option<ColumnType>,
 }
 
 /// The distance of an extraction (VQ3, VQ4 of the vectors in queries PRD): with `metric` from the column's vector, of
@@ -125,14 +129,20 @@ impl Extraction {
             read: Some(read),
             elem: false,
             distance: None,
+            copy: None,
         }
     }
 
-    /// The kind of its values: its read's type and collation, or `json`; a distance's is `f64`.
+    /// The kind of its values: its read's type and collation, or `json`; a distance's is `f64`, and a copy's that of
+    /// its column.
     pub(crate) fn kind(&self) -> ColumnKind {
-        match self.distance {
-            Some(_) => DISTANCE_KIND,
-            None => kind_of(self.read),
+        match (self.distance, self.copy) {
+            (Some(_), _) => DISTANCE_KIND,
+            (None, Some(ty)) => ColumnKind {
+                ty,
+                collation: crate::table::Collation::Binary,
+            },
+            (None, None) => kind_of(self.read),
         }
     }
 
@@ -213,7 +223,12 @@ pub(crate) fn number(
 ) -> usize {
     let col = Some(if elem { 0 } else { col });
     match list.iter().position(|x| {
-        x.col == col && *x.path == *path && x.read == read && x.elem == elem && x.distance.is_none()
+        x.col == col
+            && *x.path == *path
+            && x.read == read
+            && x.elem == elem
+            && x.distance.is_none()
+            && x.copy.is_none()
     }) {
         Some(at) => at,
         None => {
@@ -223,6 +238,7 @@ pub(crate) fn number(
                 read,
                 elem,
                 distance: None,
+                copy: None,
             });
             list.len() - 1
         }
@@ -236,13 +252,37 @@ pub(crate) fn number_distance(
     col: usize,
     distance: DistanceOf,
 ) -> usize {
-    let x = Extraction {
-        col: Some(col),
-        path: Box::default(),
-        read: None,
-        elem: false,
-        distance: Some(distance),
-    };
+    numbered(
+        list,
+        Extraction {
+            col: Some(col),
+            path: Box::default(),
+            read: None,
+            elem: false,
+            distance: Some(distance),
+            copy: None,
+        },
+    )
+}
+
+/// The number of the copy of the vector column at `col`, of type `ty`, that a `nearest` gives (VQ5, VQ8), in `list`,
+/// added when it is not there yet.
+pub(crate) fn number_copy(list: &mut Vec<Extraction>, col: usize, ty: ColumnType) -> usize {
+    numbered(
+        list,
+        Extraction {
+            col: Some(col),
+            path: Box::default(),
+            read: None,
+            elem: false,
+            distance: None,
+            copy: Some(ty),
+        },
+    )
+}
+
+/// The number of `x` in `list`, added when it is not there yet.
+fn numbered(list: &mut Vec<Extraction>, x: Extraction) -> usize {
     match list.iter().position(|y| *y == x) {
         Some(at) => at,
         None => {
