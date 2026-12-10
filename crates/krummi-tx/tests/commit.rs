@@ -23,7 +23,8 @@ fn with_max(max_size: u64) -> OpenOptions {
     }
 }
 
-/// Fails the next `count` calls of `op` on this thread.
+/// Fails the next `count` calls of `op` made by this thread or by the store's threads (journal writer, transfers),
+/// which share the injected faults: whichever makes a call first takes its failure.
 fn fail_many(op: Op, count: usize, kind: io::ErrorKind) {
     testing::reset();
     for nth in 0..count {
@@ -443,8 +444,11 @@ fn ac12_ac_t20_a_failed_flush_refuses_writes_and_close_retries_it() {
     for fault_persists in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let engine = disk(tmp.path());
+        // The injected failure must reach the journal writer. A transfer pass would sometimes take it instead,
+        // failing the commit before its point of no return, or after it, letting its journal write succeed.
+        engine.set_transfer_paused(true);
         let page = new_page(&engine, "a");
-        set(&engine, page, "b"); // stays in scratch until the next commit writes it in place
+        set(&engine, page, "b"); // stays in scratch: the transfers are paused
         let mut tx = engine.write(None).unwrap();
         put(&mut tx, page, "c");
         fail_many(Op::Write, 1, io::ErrorKind::Other);
