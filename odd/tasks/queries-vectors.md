@@ -92,7 +92,8 @@ CU19, PE7 and TJ18 apply unchanged.
 
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
-| T1 | S1, S2, S3, S9, S10 (type and value errors of S1–S3), S11 (query/1.2, execution/1.3) | delegated (writer, context backstop) | pending | |
+| T1 | S1, S2, S3, S9, S10 (type and value errors of S1–S3), S11 (query/1.2, execution/1.3) | delegated (writer, context backstop) | done | `56fd72f7`, `0cfdb307`; see L6–L7 |
+| T1b | S1, S3, S9 (T1 review findings) | delegated (T2's writer, context backstop) | pending | |
 | T2 | S4, S6 (exact `nearest`, `top_k` with distance), S10 (`k`), S11 (plan/1.2), S14 (memory, spill, hook) | delegated (writer, context backstop) | pending | |
 | T3 | S5, S6 (`index`, refs), S14 (passing set) | delegated (writer, context backstop) | pending | |
 | T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | pending | |
@@ -150,3 +151,15 @@ CU19, PE7 and TJ18 apply unchanged.
   are T2's. Finding: the 7.6 exact search gives `-0` for some `dot` distances; queries give `+0` as VQ3 says, and
   AC-VQ1 compares with that normalization. Left: `nearest` (T2), vector indexes and AC-VQ2 over them (T3), explain
   text and estimates of distances (T4), `store/1.2`, `result/1.1`, `comparison/1.1` (T5).
+- **L7 (2026-12-10):** T1's commit `225ba0d8` (3,220 lines) stopped the RDD review with `lens_context_budget_exceeded`;
+  split with `reset --soft` into `56fd72f7` (code and docs) and `0cfdb307` (`tests/vectors.rs`), same tree. RDD reviews:
+  `94e2ad9c..56fd72f7`, lenses risk, readability, reliability, approved (`review-018a474f69df728d`), advisory findings:
+  WARNING `R3-plan-project-distance-underflow` (`bind_plan.rs:486-490`), `R3-vectorconstant-new-silently-null`
+  (`fluent.rs:190-193`), `R3-aggregate-default-name-ignores-to` (`fluent.rs:537-539`), `R2-missing-vector-tests` and
+  `R3-no-vector-tests-in-candidate` (the tests are in the next slice, `0cfdb307`); SUGGESTION
+  `R2-misleading-list-of-vectors-arm` (`read.rs:708`), `R2-silent-dim-clamp` (`fluent.rs:229`), `R2-stale-task-status`
+  (this table). `56fd72f7..0cfdb307`, lens reliability, approved (`review-1eaa6b6a62da7fe2`), WARNING
+  `R3-threshold-noop` (`tests/vectors.rs:488`). The open findings go to T1b, done by T2's writer before T2. Spot check:
+  `cargo test -p krummi-query --test vectors`: 13 passed. Risk: item 3 is named by the writer for the public types and
+  versions that 17.4 itself asks for; requested changes are not high risk by themselves, so no verifier per task (one
+  independent verifier at the feature's end).
