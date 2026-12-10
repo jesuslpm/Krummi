@@ -10,8 +10,10 @@ __pycache__/
 # Personal Claude Code settings
 .claude/settings.local.json
 
-# Per-copy Engram project (each worktree gets its own)
-.engram/
+# Engram: the exported memories (chunks and manifest) travel through git; the rest stays per copy
+.engram/*
+!.engram/chunks/
+!.engram/manifest.json
 
 # Per-copy work folder for acceptance runs and generated datasets
 /work/

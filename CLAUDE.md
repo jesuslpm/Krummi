@@ -11,6 +11,20 @@ and `docs/methodology/` for the working method, which comes from the chicago-cri
 - **Execution after the PRD.** ODD by default. Use vibe coding or SDD only when the user asks for it. Bug
   fixes, refactors and tooling with no product change need no PRD.
 
+## Engram memory sync
+
+The Engram memories of project `krummi` travel through git in `.engram/` (chunks and `manifest.json`).
+
+- **Before a change** (PRD, execution, fix): on `main` with a clean tree, `git pull --ff-only`, then
+  `engram sync --import`. The Engram plugin's SessionStart hook already imports in the background when the
+  session starts, but it does not see what a later pull brings. The import is idempotent. When the copy is not on
+  `main` or has changes (another session may be using it), skip the pull and say so.
+- **After a merge into `main`:** on `main`, run `engram sync`, then commit `.engram/` alone as
+  `chore: export the engram memories of the krummi project`. Never export on a feature branch: each export
+  appends to `manifest.json`, which would conflict between branches. A discarded branch loses no memories: the
+  export compares against the manifest, so the next export on `main` writes them again.
+- Push only when the user asks.
+
 ## External review reports
 
 Codex saves consolidated PRD and code reviews under `docs/reviews/<feature>/`, using the *Review reports*
@@ -124,7 +138,8 @@ Claude ODD assignment table into the global `CLAUDE.md`.
   the executions in progress; reopen an archived one with `move_docs.py reopen <feature>` before working on it.
 - **Never merge automatically.** Close the run on its feature branch, fully verified and with its report, and
   leave it unmerged: the user reviews it first (for example with an independent review). Merge into `main` only
-  when the user asks (in a worktree copy, see *Working in a worktree*). Do not push until the user asks.
+  when the user asks (in a worktree copy, see *Working in a worktree*), then export the Engram memories (*Engram
+  memory sync*). Do not push until the user asks.
 
 ## Working in a worktree
 
