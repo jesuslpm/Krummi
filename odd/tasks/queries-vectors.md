@@ -93,8 +93,9 @@ CU19, PE7 and TJ18 apply unchanged.
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
 | T1 | S1, S2, S3, S9, S10 (type and value errors of S1–S3), S11 (query/1.2, execution/1.3) | delegated (writer, context backstop) | done | `56fd72f7`, `0cfdb307`; see L6–L7 |
-| T1b | S1, S3, S9 (T1 review findings) | delegated (T2's writer, context backstop) | pending | |
-| T2 | S4, S6 (exact `nearest`, `top_k` with distance), S10 (`k`), S11 (plan/1.2), S14 (memory, spill, hook) | delegated (writer, context backstop) | pending | |
+| T1b | S1, S3, S9 (T1 review findings) | delegated (T2's writer, context backstop) | done | `cc6d61fb`; see L8 |
+| T2 | S4, S6 (exact `nearest`, `top_k` with distance), S10 (`k`), S11 (plan/1.2), S14 (memory, spill, hook) | delegated (writer, context backstop) | done | `b8fef70c`, `2271a921`; see L9–L10 |
+| T2b | S3, S4, S9 (T2 review findings) | delegated (T3's writer, context backstop) | pending | |
 | T3 | S5, S6 (`index`, refs), S14 (passing set) | delegated (writer, context backstop) | pending | |
 | T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | pending | |
 | T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | pending | |
@@ -207,3 +208,14 @@ CU19, PE7 and TJ18 apply unchanged.
   Surface: `crates/krummi/src/table/projection_tests.rs` gained `nearest: None` in its `Output::Rows` literal (outside
   the declared surface; needed to compile). Seams for T3: `bind_plan.rs` `vector_index` and the `index: None` of
   `plan_of`'s `nearest`; the comparison of a reference with `nearest` (T5) still runs its reference plan without it.
+- **L10 (2026-12-10):** T1b and T2 reviewed together, `94bcc177..2271a921` (2,499 lines), lenses risk, resilience,
+  readability, reliability, approved (`review-c573b3638d8e8051`); advisory findings: WARNING
+  `R2-nearest-k-limit-duplicated-in-text` (`bind.rs:188-192`), `R3-aggregate-default-name-depends-on-call-order`
+  (`fluent.rs:557-558`); SUGGESTION `R2-chain-nearest-conflict-shadowing` (`read.rs:1150-1170`),
+  `R2-operator-list-duplicated` (`read/plan.rs:292`). They go to T2b, done by T3's writer before T3. The writer changed
+  `crates/krummi/src/table/projection_tests.rs` outside its surface (one `nearest: None,` line that an `Output::Rows`
+  literal needs to compile): accepted. Spot check: `cargo test -p krummi-query --test nearest`: 16 passed. Left for
+  later tasks by the writer: a comparison whose reference has `nearest` (T5) and the owned copy of a query
+  `nearest`'s vector column (T6). Risk: item 3, shared code (the sorter's distinct and lead-key modes, node paths,
+  the `u64` parameter check of `limit`); the full suite passed. Verification timing: one independent verifier after T3
+  covers T1–T3 (the query engine core), instead of one per task.
