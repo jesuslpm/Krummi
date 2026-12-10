@@ -23,8 +23,8 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
 
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
-| T1 | S1–S5 | inline | done (L4) | (this commit) |
-| T2 | checks, reviews, closing report, archiving of this execution | inline | pending | |
+| T1 | S1–S5 | inline | done (L4) | `b8cf3233` |
+| T2 | checks, reviews, closing report, archiving of this execution | inline | in progress (L5–L7) | `0c5b70f0` |
 
 ## Log
 
@@ -42,3 +42,18 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
   GREEN: 44 passed, 0 failed. The failing-step test now fails the editor step (`code.cmd` fake), since the
   Engram step is gone. `.gitignore` also tracks `.engram/config.json` (`!.engram/config.json`), so a fixture or
   a fresh clone carries it. No Rust changed: the cargo checks do not apply.
+- **L5** (2026-12-10) RDD of `5fb62693..b8cf3233` (assess: `medium`, `under_budget`; reviewed as the last slice).
+  Lenses readability and reliability; lineage `review-95cd1a4418700220`; result approved, acknowledged
+  (`authority: burned`). Five informational findings: R2-001 WARNING (script headers cite the chicago-crime PRD
+  whose AC-W6 is superseded): fixed, `WorktreeCommon.psm1` names the replacement. R2-002 SUGGESTION
+  (`Get-EngramProjectList` dead): dismissed, still used by `Get-State` and the cleanup (lines 269, 949, 963).
+  R2-003 SUGGESTION (Claude memory deletion lost its explicit `-Discard` guard): fixed. R3-001 WARNING (copies made
+  before this change keep orphaned `krummi-<n>` projects): documented in `docs/worktrees.md`; the real store has
+  `krummi-queries-single-table` (37 obs), left for the user. R3-002 SUGGESTION (plain removal not run with the fake
+  Engram): fixed in the AC-W10 test. Fixes in `0c5b70f0`.
+- **L6** (2026-12-10) Codex R1 ([report](../../docs/reviews/worktree-shared-engram/2026-12-10-code.md),
+  [resolutions](../../docs/reviews/worktree-shared-engram/2026-12-10-code-resolutions.md)): `findings`, R1 major
+  (a base without `.engram/config.json` creates a copy outside the shared project) → fixed in `0c5b70f0`, test
+  first (RED 44/1, GREEN 45/0). Default taken without asking (run rule): refuse such a base rather than write the
+  config into the copy, which would leave it dirty. Codex's reproduction folder
+  `%LOCALAPPDATA%\Temp\krummi-review-00767a0e` was removed by the parent.
