@@ -4,9 +4,9 @@
 //! Checks: exit code `0`; the operations of every repetition are those of the *Reducida* column (AC-K5); every engine
 //! receives the same data as Krummi, load by load (AC-K7); canopydb and fjall are never asked to run W19–W22 and
 //! refuse them (K6), and only Krummi runs the table loads W23–W32 (E21, IX15) and the query loads W33–W35 (CU22), with
-//! the data and the checksums of `table_data`, a query load with those of its reference, and the JSON path loads W36
-//! and W37 (TJ20), with their direct operation and floor beside them; and every simulated failure ends the worker with
-//! its code (AC-K10).
+//! the data and the checksums of `table_data`, a query load with those of its reference, the JSON path loads W36
+//! and W37 (TJ20), with their direct operation and floor beside them, and the nearest neighbour loads W38 and W39
+//! (VQ16), with their direct operation beside them; and every simulated failure ends the worker with its code (AC-K10).
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use krummi_bench::measure::Repetition;
 use krummi_bench::protocol::Line;
 use krummi_bench::workload::{self, Engine, Load, Scale, Side, Start};
-use krummi_bench::{json_data, table_data};
+use krummi_bench::{json_data, table_data, vector_data};
 
 const RUST_ENGINES: [Engine; 5] = [
     Engine::Krummi,
@@ -274,9 +274,57 @@ fn krummi_runs_the_json_path_loads_with_their_direct_operation_and_floor() {
         }
     }
     assert_ne!(results.digests[&Load::W36], results.digests[&Load::W37]);
-    // Only the JSON path loads measure anything beside them.
+    // Only the JSON path and nearest neighbour loads measure anything beside them.
     let beside: Vec<Load> = results.sides.keys().map(|&(load, _)| load).collect();
-    assert_eq!(beside, [Load::W36, Load::W36, Load::W37, Load::W37]);
+    assert_eq!(
+        beside,
+        [
+            Load::W36,
+            Load::W36,
+            Load::W37,
+            Load::W37,
+            Load::W38,
+            Load::W39
+        ]
+    );
+}
+
+// VQ16: W38's process builds the table of vectors with its index on `cat` and its ready `l2` vector index, and
+// measures W38 and W39, each with its statement and its direct operation, 100 searches of the 10 nearest neighbours on
+// 10,000 rows; its exit code says the statement's checksums of keys and distances, and its path, were those of the
+// direct operation (W39's exact in the reduced run, where fewer rows pass than VI6's threshold).
+#[test]
+fn krummi_runs_the_nearest_loads_with_their_direct_operation() {
+    let results = krummi();
+    let p = workload::params(Load::W38, Scale::Reduced);
+    assert_eq!((p.entries, p.searches), (10_000, 100));
+    for load in [Load::W38, Load::W39] {
+        let expected = vector_data::digest(load.number(), p.entries, p.searches);
+        assert_eq!(results.digests[&load], expected.value(), "{load:?}");
+        assert_eq!(results.repetitions[&load][0].operations, p.searches);
+        let reps = &results.sides[&(load, Side::Direct)];
+        assert_eq!(reps.len(), 1, "{load:?}");
+        assert_eq!((reps[0].index, reps[0].operations), (0, p.searches));
+        assert!(reps[0].nanos > 0, "{load:?}");
+        assert!(!results.sides.contains_key(&(load, Side::Floor)));
+    }
+    // A checksum that differs fails the load (AC-K10's path, through W38's process).
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("W38");
+    let args: Vec<&OsStr> = vec![
+        "run".as_ref(),
+        "krummi".as_ref(),
+        "W38".as_ref(),
+        "reduced".as_ref(),
+        store.as_os_str(),
+    ];
+    let (code, stderr) = fails(&args, Some("krummi:W39:checksum"));
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        ["la suma de comprobación es 1 y se esperaba 0"],
+        "{stderr:?}"
+    );
 }
 
 // E21: of the Rust engines only Krummi runs the table loads; the others are never asked, and refuse them.
@@ -422,6 +470,7 @@ fn bad_arguments_fail_with_one_line() {
         &["run", "voron", "W1", "reduced", "x"],
         &["run", "krummi", "W13", "reduced", "x"],
         &["run", "krummi", "W37", "reduced", "x"],
+        &["run", "krummi", "W39", "reduced", "x"],
         &["run", "krummi", "W7", "reduced", "x"],
         &["run", "krummi", "W1", "big", "x"],
         &["prepare", "krummi", "reduced"],

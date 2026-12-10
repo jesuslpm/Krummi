@@ -16,5 +16,6 @@ pub mod report;
 pub mod size;
 pub mod sqlite;
 pub mod table_data;
+pub mod vector_data;
 pub mod worker;
 pub mod workload;

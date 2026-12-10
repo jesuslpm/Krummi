@@ -405,4 +405,41 @@ mod tests {
             "el número de operaciones es 9999 y se esperaba 10000"
         );
     }
+
+    // VQ16: W38's process prints W38 and W39, each with its direct operation and no floor, every one with its searches
+    // as its operations.
+    #[test]
+    fn a_nearest_process_prints_its_direct_operation_beside_each_load() {
+        let mut ok = String::new();
+        for load in ["W38", "W39"] {
+            ok.push_str(&format!(
+                "data {load} 0a\nrep 0 {load} 100 30\nside 0 {load} direct 100 20\n"
+            ));
+        }
+        let results = read_output(&ok, Load::W38, Scale::Reduced).unwrap();
+        assert_eq!(
+            results.keys().copied().collect::<Vec<_>>(),
+            [Load::W38, Load::W39]
+        );
+        let w39 = &results[&Load::W39];
+        assert_eq!(w39.repetitions[0].nanos, 30);
+        assert_eq!(w39.sides[&Side::Direct][0].nanos, 20);
+        assert!(!w39.sides.contains_key(&Side::Floor));
+
+        let with_floor = format!("{ok}side 0 W39 floor 100 10\n");
+        assert_eq!(
+            read_output(&with_floor, Load::W38, Scale::Reduced).unwrap_err(),
+            "el proceso escribió una línea no válida: side 0 W39 floor 100 10"
+        );
+        let without_direct = ok.replace("side 0 W39 direct 100 20\n", "");
+        assert_eq!(
+            read_output(&without_direct, Load::W38, Scale::Reduced).unwrap_err(),
+            "el proceso no dio las repeticiones esperadas de la operación directa de la carga consulta-vecinos-aproximados"
+        );
+        let short = ok.replace("rep 0 W38 100", "rep 0 W38 10000");
+        assert_eq!(
+            read_output(&short, Load::W38, Scale::Reduced).unwrap_err(),
+            "el número de operaciones es 10000 y se esperaba 100"
+        );
+    }
 }

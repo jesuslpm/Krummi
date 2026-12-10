@@ -6,6 +6,11 @@ store, from nothing, or from the last store of the load it follows (`Load::start
 median ns/op of the measured repetitions 1 to 3; the report gives, per load, the median over the rounds of each version
 and their ratio in op/s (above 1, the second version is faster).
 
+A process measures more than its own load in three cases (`Load::process`): W12's measures W13, W36's W37 and W38's
+W39, so asking for any of them runs the first and reports both. A build that does not have a load (a base before the
+loads it adds, such as W38 and W39 before 17.4) refuses it with `carga no válida`: that version's column says so for
+that load, and the other loads go on.
+
 Usage: python3 ab_loads.py <work folder> <base krummi-bench> <branch krummi-bench> <rounds> <report> [W1 W2 ...]
 """
 
@@ -16,11 +21,16 @@ import subprocess
 import sys
 import time
 
-LOADS = [f"W{i}" for i in range(1, 36) if i != 13]
+# The loads measured in another load's process (`Load::process` in `workload.rs`), by that process's load.
+MEASURED_IN = {"W13": "W12", "W37": "W36", "W39": "W38"}
+LOADS = [f"W{i}" for i in range(1, 40) if f"W{i}" not in MEASURED_IN]
 # The load each one starts from (`Load::start` in `workload.rs`): W33 and W34 in W23's store, W35 in W30's (CU22).
 AFTER = {"W18": "W17", "W20": "W19", "W22": "W21", "W26": "W23", "W27": "W23", "W28": "W23", "W29": "W23",
          "W31": "W30", "W32": "W30", "W33": "W23", "W34": "W23", "W35": "W30"}
-EMPTY = {"W1", "W2", "W3", "W17", "W19", "W21", "W23", "W24", "W25", "W30"}
+# The JSON path loads (TJ20) and the nearest neighbour loads (VQ16) build their own tables from nothing.
+EMPTY = {"W1", "W2", "W3", "W17", "W19", "W21", "W23", "W24", "W25", "W30", "W36", "W38"}
+# What a build says of a load it does not have (`worker.rs`).
+UNKNOWN_LOAD = "carga no válida"
 
 
 def worker(binary, *args):
@@ -49,7 +59,7 @@ def needed(loads):
 
 
 def run_round(binary, folder, loads):
-    """ns/op of each load: the median of repetitions 1 to 3."""
+    """ns/op of each load: the median of repetitions 1 to 3; a load the build does not have is left out."""
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
     base = os.path.join(folder, "base")
@@ -62,7 +72,14 @@ def run_round(binary, folder, loads):
             args.append(last_rep(os.path.join(folder, AFTER[load])))
         elif load not in EMPTY:
             args.append(base)
-        for line in worker(binary, *args):
+        try:
+            lines = worker(binary, *args)
+        except RuntimeError as error:
+            if UNKNOWN_LOAD not in str(error):
+                raise
+            print(f"{binary} no tiene la carga {load}", flush=True)
+            lines = []
+        for line in lines:
             parts = line.split()
             if parts[:1] == ["rep"] and int(parts[1]) >= 1:
                 results.setdefault(parts[2], []).append(int(parts[4]) / int(parts[3]))
@@ -75,8 +92,8 @@ def run_round(binary, folder, loads):
 
 def main():
     work, base_bin, branch_bin, rounds, report = sys.argv[1:6]
-    loads = sys.argv[6:] or LOADS
-    shown = loads + (["W13"] if "W12" in loads else [])
+    loads = list(dict.fromkeys(MEASURED_IN.get(load, load) for load in sys.argv[6:])) or LOADS
+    shown = loads + [measured for measured, process in MEASURED_IN.items() if process in loads]
     runs = {"base": [], "rama": []}
     started = time.strftime("%Y-%m-%d %H:%M:%S %Z")
     for r in range(int(rounds)):
@@ -94,7 +111,13 @@ def main():
     for load in sorted(shown, key=lambda l: int(l[1:])):
         base = [run[load] for run in runs["base"] if load in run]
         branch = [run[load] for run in runs["rama"] if load in run]
+        if not base and not branch:
+            continue
         if not base or not branch:
+            # Only one build has the load: its median, and no ratio.
+            b = f"{statistics.median(base):,.1f}" if base else "no la tiene"
+            n = f"{statistics.median(branch):,.1f}" if branch else "no la tiene"
+            lines.append(f"| {load} | {b} | {n} | — | — |")
             continue
         b, n = statistics.median(base), statistics.median(branch)
         slower = sum(1 for x in branch if x > max(base))

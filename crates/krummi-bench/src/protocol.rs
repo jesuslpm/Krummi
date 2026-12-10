@@ -17,9 +17,10 @@
 //! - `cores` (Voron program only): prints one `core <id> <class>` line per logical core, or none when the system gives
 //!   no class (`crate::orchestrator` limits the engine processes with them, B4 of the Krummi and Voron only PRD).
 //!
-//! A JSON path load's process (W36, which measures W37 too) also prints, for each repetition of each load, one `side`
-//! line per measurement taken beside it (`Load::sides`, TJ20 of queries-text-json.prd.md); only Krummi runs them, so the
-//! Voron program never prints one.
+//! A JSON path load's process (W36, which measures W37 too) and a nearest neighbour load's (W38, which measures W39
+//! too) also print, for each repetition of each load, one `side` line per measurement taken beside it (`Load::sides`,
+//! TJ20 of queries-text-json.prd.md, VQ16 of queries-vectors.prd.md); only Krummi runs them, so the Voron program never
+//! prints one.
 //!
 //! On success it prints only protocol lines on standard output and exits with `0`. On failure it prints one line
 //! with the cause on standard error and exits with `1`; anything it printed before is ignored.

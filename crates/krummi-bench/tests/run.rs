@@ -153,6 +153,20 @@ fn check_json_paths(report: &str) {
         assert!(row[1..4].iter().all(|c| grouped(c)), "{row:?}");
         assert!(row[4..].iter().all(|c| ratio(c)), "{row:?}");
     }
+    check_nearest(report);
+}
+
+/// AC-VQ15: the section of the nearest neighbour loads has W38 and W39, each with its rate, its direct operation's
+/// and its ratio to it.
+fn check_nearest(report: &str) {
+    let rows = table(report, "Consultas de vecinos más cercanos");
+    let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(names, [Load::W38.name(), Load::W39.name()]);
+    for row in &rows {
+        assert_eq!(row.len(), 4, "{row:?}");
+        assert!(row[1..3].iter().all(|c| grouped(c)), "{row:?}");
+        assert!(ratio(&row[3]), "{row:?}");
+    }
 }
 
 #[test]
@@ -184,9 +198,9 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
     assert_eq!(names(bench.cwd.path()), [name]);
     assert_eq!(names(bench.work.path()), Vec::<String>::new(), "work");
 
-    // AC-K1's structure: the 37 loads and the 13 sizes, `no aplica` only for canopydb and fjall in W19–W22, for
+    // AC-K1's structure: the 39 loads and the 13 sizes, `no aplica` only for canopydb and fjall in W19–W22, for
     // every engine but Krummi and Voron in the table loads W23–W32 (AC16, AC-IX16) and for every engine but Krummi in
-    // the query loads W33–W37 (AC-CU16, AC-TJ15).
+    // the query loads W33–W39 (AC-CU16, AC-TJ15, AC-VQ15).
     let report = fs::read_to_string(bench.cwd.path().join(name)).unwrap();
     assert!(report.starts_with("# Banco comparativo de Krummi\n"));
     assert!(report.contains("\n- Ejecución: reducida\n"));
@@ -214,7 +228,7 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
     check_engine_cells(&sizes, &Load::SIZED);
     assert_eq!(
         report.matches("no aplica").count(),
-        4 * 2 + 2 * 2 + 10 * 4 + 5 * 4 + 5 * 5
+        4 * 2 + 2 * 2 + 10 * 4 + 7 * 5 + 5 * 4
     );
     check_json_paths(&report);
 
@@ -419,8 +433,8 @@ fn a_krummi_and_voron_only_run_measures_only_those_two() {
     let sizes = table(&report, "Tamaño del almacén (bytes)");
     check_cells_of(&sizes, &Load::SIZED, &Engine::KRUMMI_VORON);
     assert!(sizes.iter().all(|r| r.len() == 3));
-    // Only Voron in the query loads W33–W37 (AC-CU16, AC-TJ15).
-    assert_eq!(report.matches("no aplica").count(), 5);
+    // Only Voron in the query loads W33–W39 (AC-CU16, AC-TJ15, AC-VQ15).
+    assert_eq!(report.matches("no aplica").count(), 7);
     check_json_paths(&report);
     assert!(report.ends_with(
         "
