@@ -342,3 +342,13 @@ traducciones también):
   [tables-schema.prd.md](../tables/tables-schema.prd.md) (E7),
   [tables-vector-indexes.prd.md](../tables/tables-vector-indexes.prd.md) (VI1–VI16)
 - Diseño: [docs/design/tables/README.md](../../../design/tables/README.md) y sus documentos 4, 5, 8, 11 y 12
+
+## Tiempo de elaboración
+
+Medido con el historial de la sesión de Claude Code. Si la persona tarda más de 10 min en responder, se cuentan 10 min y el resto se descarta como inactividad. Intervenciones: mensajes y respuestas de la persona después del pedido inicial.
+
+| Sesión | Inicio | Reloj | Descartado | Activo | Agente | Persona | Intervenciones |
+|---|---|---|---|---|---|---|---|
+| 9516ecc5 | 2026-12-10 09:25 UTC+00:00 | 1 h 1 min | 6 min | 55 min | 34 min | 21 min | 8 |
+
+<!-- prd-time: [{"session": "9516ecc5-6974-480a-a06e-fde92df19af9", "start": "2026-12-10T09:25:10.817000+00:00", "wall": 3677, "discarded": 365, "agent": 2034, "human": 1278, "interventions": 8, "idle_minutes": 10}] -->
