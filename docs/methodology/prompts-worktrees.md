@@ -38,7 +38,7 @@ Crea un worktree para el cambio <n>
 ```
 
 Crea la rama `feat/<n>` desde `main` y la carpeta `C:\wt\krummi-<n>`. Copia los permisos locales
-y el registro de skills. También crea la carpeta de trabajo `work`, asigna el proyecto Engram `krummi-<n>` y abre una ventana nueva del editor en la raíz
+y el registro de skills. También crea la carpeta de trabajo `work` y abre una ventana nueva del editor en la raíz
 de la copia. Si algo no es válido, no crea nada.
 
 ### 2. Crear una copia sobre otra base
@@ -60,7 +60,7 @@ Sesión: cualquiera.
 ¿Qué worktrees tengo?
 ```
 
-Muestra de cada copia su nombre, rama, base, si ya está fusionada en su base, su carpeta y su proyecto Engram.
+Muestra de cada copia su nombre, rama, base, si ya está fusionada en su base, y su carpeta.
 
 ### 4. Fusionar una copia en su base
 
@@ -83,7 +83,7 @@ Sesión: copia principal. Antes, cierra la ventana del editor de esa copia.
 Elimina el worktree <n>
 ```
 
-Elimina la copia, su carpeta y su rama. Conserva su proyecto Engram y la memoria de Claude Code. Si la rama
+Elimina la copia, su carpeta y su rama. Conserva la memoria de Claude Code. Si la rama
 no está fusionada o hay cambios sin confirmar, se niega sin borrar nada.
 
 ### 6. Descartar una copia sin fusionar
@@ -95,7 +95,7 @@ Descarta el worktree <n>
 ```
 
 Crea la etiqueta `exp/<n>` en la punta de la rama, para que su historia y su informe de cierre sigan
-accesibles. Después elimina la copia, la rama, el proyecto Engram y la memoria de Claude Code de esa carpeta.
+accesibles. Después elimina la copia, la rama y la memoria de Claude Code de esa carpeta. Las memorias de Engram se conservan.
 Si hay cambios sin confirmar, se niega: confírmalos primero en la copia para que queden en la etiqueta.
 
 ### 7. Crear la base de ensayo
@@ -116,8 +116,8 @@ Sesión: copia principal. Antes, cierra las ventanas del editor de las copias de
 Descarta el ensayo <base>
 ```
 
-En un solo paso, elimina todas las copias cuya base es `<base>` junto con sus ramas, sus etiquetas `exp/`,
-sus proyectos Engram y la memoria de Claude Code de sus carpetas. Al final elimina también la propia `<base>`.
+En un solo paso, elimina todas las copias cuya base es `<base>` junto con sus ramas, sus etiquetas `exp/`
+y la memoria de Claude Code de sus carpetas. Al final elimina también la propia `<base>`.
 `main` no cambia. Con `main` se niega.
 
 ## Flujo del experimento "startswith"

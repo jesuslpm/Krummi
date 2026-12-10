@@ -1,7 +1,8 @@
 ﻿<#
 .SYNOPSIS
     Discards a rehearsal in one step: every copy whose base is the rehearsal base, their branches, their exp/
-    tags, their Engram projects, the Claude Code memory of their folders and the base itself. main does not change.
+    tags, the Claude Code memory of their folders and the base itself. main does not change. Never runs Engram:
+    every copy shares the main copy's Engram project, whose memories stay.
 
 .DESCRIPTION
     Run from the MAIN copy (chicago-crime PRD docs/prd/worktrees/worktrees.prd.md, "Ensayar y descartar el ensayo").
@@ -9,7 +10,7 @@
     The copies are every name in worktreebase.<Base>.created (each copy ever created on the base, so copies
     already removed or discarded are cleaned too) plus any live branch whose recorded base is <Base>. A name whose
     live branch now records another base is skipped and reported. For each copy, as in Remove-Worktree.ps1: the
-    folder and registration (never --force), the branch, the tag exp/<n>, the Engram project krummi-<n> and the memory folder Claude Code
+    folder and registration (never --force), the branch, the tag exp/<n> and the memory folder Claude Code
     keeps for the copy's path (never the session history). Then the base branch and its worktreebase.<Base>
     config section.
 
@@ -72,11 +73,6 @@ if (-not $marked) {
 $holder = Get-BranchHolder -Branch $Base -Worktrees $worktrees
 if ($holder) { Exit-Worktree (Get-WorktreeMessage BaseCheckedOut $Base, $holder) }
 
-$engram = Get-CommandPath -Name 'engram'
-if (-not $engram) { Exit-Worktree (Get-WorktreeMessage ToolMissingRm 'engram') }
-try { $projects = @(Get-EngramProjects -Engram $engram) }
-catch { Exit-Worktree (Get-WorktreeMessage EngramFailedRm $_.Exception.Message.TrimEnd('.')) }
-
 $plan = New-Object System.Collections.Generic.List[object]
 $refusals = New-Object System.Collections.Generic.List[string]
 foreach ($name in $names) {
@@ -110,7 +106,6 @@ foreach ($name in $names) {
         Registered   = [bool]$registered
         RecordedBase = $recorded
         FolderExists = $folderExists
-        Project      = Get-EngramProjectName -Name $name
         Memory       = @(Get-ClaudeMemoryFolders -ClaudeProjectsDir $ClaudeProjectsDir -CopyFolder $folder)
     })
 }
@@ -154,11 +149,6 @@ foreach ($item in $plan) {
         if ($result.ExitCode -ne 0) { Stop-Discard 'eliminar la etiqueta' "git tag -d ${tag}: $(Get-NativeText $result)" }
         $done.Add("la etiqueta '$tag'")
     }
-    if ($projects -contains $item.Project) {
-        try { $null = Remove-EngramProject -Engram $engram -Project $item.Project }
-        catch { Stop-Discard 'eliminar el proyecto Engram' $_.Exception.Message }
-        $done.Add("el proyecto Engram '$($item.Project)'")
-    }
     foreach ($folderOfMemory in $item.Memory) {
         $blocked = Remove-FolderTree -Path $folderOfMemory
         if ($blocked) { Exit-Worktree $blocked }
@@ -178,6 +168,6 @@ if ($left.ExitCode -eq 0 -and @($left.Out | Where-Object { $_ }).Count -gt 0) {
 }
 
 Write-Host ''
-Write-Host ("Ensayo '$Base' descartado: $($plan.Count) copia(s), con sus ramas, etiquetas exp/, proyectos Engram y memoria de " +
-            "Claude Code, y la base '$Base'. 'main' no ha cambiado.") -ForegroundColor Green
+Write-Host ("Ensayo '$Base' descartado: $($plan.Count) copia(s), con sus ramas, etiquetas exp/ y memoria de Claude Code, " +
+            "y la base '$Base'. 'main' no ha cambiado.") -ForegroundColor Green
 exit 0

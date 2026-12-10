@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    Lists the working copies (worktrees): name, branch, base, whether the branch is already merged into its base,
-    folder and Engram project. Read only.
+    Lists the working copies (worktrees): name, branch, base, whether the branch is already merged into its base
+    and folder. Read only.
 
 .DESCRIPTION
     Works from the main copy or from any copy (chicago-crime PRD docs/prd/worktrees/worktrees.prd.md, "Listar copias").
@@ -42,23 +42,12 @@ $rows = foreach ($copy in $copies) {
         $merged = if ($ahead -eq '0') { 'sí' } else { 'no' }
     }
 
-    $project = Get-EngramProjectName -Name $name
-    $config = Join-Path $copy.Path '.engram\config.json'
-    if (Test-Path -LiteralPath $config -PathType Leaf) {
-        try {
-            $declared = (Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json).project_name
-            if ($declared) { $project = $declared }
-        }
-        catch { }
-    }
-
     [pscustomobject]@{
-        'Nombre'          = $name
-        'Rama'            = $branch
-        'Base'            = $base
-        'Fusionada'       = $merged
-        'Carpeta'         = $copy.Path
-        'Proyecto Engram' = $project
+        'Nombre'    = $name
+        'Rama'      = $branch
+        'Base'      = $base
+        'Fusionada' = $merged
+        'Carpeta'   = $copy.Path
     }
 }
 

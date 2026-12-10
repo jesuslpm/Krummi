@@ -50,7 +50,7 @@ Everything derives from the name `<n>`:
 | Base | `main`, or the base given at creation; recorded in the shared git config as `branch.feat/<n>.worktreebase` |
 | Private files | `.claude/settings.local.json` and `.atl/skill-registry.md`, copied from the main copy when present |
 | Work folder | the `work` folder inside the copy, ignored by git: acceptance runs and generated datasets |
-| Engram project | `krummi-<n>`, assigned with `engram init` (its `.engram/` folder is ignored by git) |
+| Engram project | `krummi`, shared with the main copy: the copy keeps the tracked `.engram/config.json` |
 | Build output | the copy's own `target` folder |
 | Tag when discarded | `exp/<n>` |
 
@@ -65,12 +65,12 @@ Say `Crea un worktree para el cambio <n>`, or `Crea un worktree para el cambio <
 than `main`.
 
 1. Everything is checked before anything is created: that the session is in the main copy, that the name is
-   valid and fits the Windows path limit, that the base exists, and that there is no branch, folder, registered
-   copy or Engram project with that name yet. If anything fails, nothing is created.
+   valid and fits the Windows path limit, that the base exists and tracks `.engram/config.json`, and that there is
+   no branch, folder or registered copy with that name yet. If anything fails, nothing is created.
 2. The branch and the copy are created and the base is recorded.
-3. The copy gets the private files, the `work` folder and its own Engram project.
+3. The copy gets the private files and the `work` folder.
 4. The copy is checked clean for git, and a new editor window opens at its root.
-5. The summary shows the folder, branch, base, Engram project and the phrase to start with.
+5. The summary shows the folder, branch, base and the phrase to start with.
 
 If a step fails, the message names the failed step and what was already created. Fix the cause and clean up
 with `Elimina el worktree <n>` from the main copy: the creation never undoes its own steps.
@@ -84,7 +84,9 @@ coding), committing on `feat/<n>`.
 - Acceptance runs and generated datasets use the copy's `work` folder, not the fixed folders of the README
   (such as `C:\acceptance`), which two copies would share. For example, from the copy's root:
   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/acceptance/run-acceptance.ps1 -WorkDir work\acceptance`.
-- The agent reads and writes memory only in the copy's Engram project.
+- The agent reads and writes memory in the shared Engram project `krummi`, as in the main copy: memories from
+  every copy are visible from the others, and after the merge the export from `main` carries them
+  ([CLAUDE.md](../CLAUDE.md), *Engram memory sync*). The worktree scripts never run Engram.
 - The project rule "merge into `main` after full verification" becomes "close the run without merging; merge
   into the copy's base only when the developer says `Fusiona el cambio en la base`, through the worktree merge"
   ([CLAUDE.md](../CLAUDE.md), *Working in a worktree*). The developer decides what is merged: in the experiment,
@@ -118,7 +120,7 @@ The other scripts end with 0 when done and 1 on any refusal or error.
 ### 4. List the copies (any session)
 
 `¿Qué worktrees tengo?` shows every copy: name, branch, base, whether the branch is already merged into its
-base, folder and Engram project.
+base and folder.
 
 ### 5. Remove or discard a copy (main copy)
 
@@ -126,8 +128,8 @@ Close the copy's editor window and its agent session first.
 
 | Say | When | Removes | Keeps |
 |---|---|---|---|
-| `Elimina el worktree <n>` | The branch is merged into its base and the copy has no uncommitted changes. | The copy, its folder and its branch. | The Engram project and the Claude Code memory of that folder. |
-| `Descarta el worktree <n>` | The branch is not merged and you want to throw it away. | First tags the branch tip as `exp/<n>`; then removes the copy, its folder, its branch, its Engram project and the Claude Code memory of that folder. | The branch history and its closing report, in the tag `exp/<n>`. |
+| `Elimina el worktree <n>` | The branch is merged into its base and the copy has no uncommitted changes. | The copy, its folder and its branch. | The shared Engram memories and the Claude Code memory of that folder. |
+| `Descarta el worktree <n>` | The branch is not merged and you want to throw it away. | First tags the branch tip as `exp/<n>`; then removes the copy, its folder, its branch and the Claude Code memory of that folder. | The branch history and its closing report, in the tag `exp/<n>`; the memories it saved, in the shared Engram project `krummi`. |
 
 - An unmerged branch is only removed when you ask to discard it.
 - Uncommitted changes refuse both phrases, listing what would be lost. Commit them in the copy first so they end
@@ -135,8 +137,9 @@ Close the copy's editor window and its agent session first.
 - Removing never forces anything and never closes a process: if a file is in use, the message names it. Close
   what uses it and say the same phrase again; repeating is safe.
 - Only the Claude Code memory folder is deleted, never the session history.
-- A plain removal keeps the Engram project `krummi-<n>`, so a new copy with the same name is refused while
-  that project exists.
+- Discarding never deletes Engram memories: those the copy saved stay in `krummi` with the rest.
+- Copies created before the shared project used their own Engram project `krummi-<n>`, which the scripts no
+  longer touch. `engram projects list` shows them; merge them into `krummi` or delete them by hand.
 
 ## Rehearse the flow and discard the rehearsal
 
@@ -148,8 +151,8 @@ The rehearsal and the real run use exactly the same phrases; only the base chang
    Copies merge into `<base>`, never into `main`.
 3. At the end, close the editor windows of the rehearsal copies and, from the main copy, say
    `Descarta el ensayo <base>`. In one step it removes every copy whose base is `<base>`, their branches, their
-   `exp/` tags, their Engram projects, the Claude Code memory of their folders, and `<base>` itself. Copies
-   already removed during the rehearsal are included, so their kept Engram projects and memory go too. `main`
+   `exp/` tags, the Claude Code memory of their folders, and `<base>` itself. Copies
+   already removed during the rehearsal are included, so their kept memory goes too. `main`
    does not change.
 
 Discarding the rehearsal refuses `main` and refuses while a rehearsal copy has uncommitted changes, listing them.
@@ -244,7 +247,8 @@ Every message the tools show, verbatim. The placeholders (`<n>`, `<base>`, `<car
 | `Nombre '<n>' no válido: solo minúsculas, dígitos y guiones simples (por ejemplo, startswith-odd). No se ha creado nada.` | The name has characters that are not allowed. Nothing was created. | Choose a name with only lowercase letters, digits and single hyphens. |
 | `El nombre '<n>' tiene <x> caracteres; el máximo es <m> para que ninguna ruta pase de 259. No se ha creado nada.` | The name is too long for the Windows path limit. Nothing was created. | Choose a name of at most `<m>` characters. |
 | `La base '<base>' no existe. Para un ensayo, créala antes con la frase de crear base de ensayo. No se ha creado nada.` | The base does not exist; a base is never created implicitly. Nothing was created. | Check the spelling. For a rehearsal, first say `Crea la base de ensayo <base>`. |
-| `Ya existe <qué> '<valor>'. No se ha creado nada.` | A branch, folder, registered copy or Engram project with that name already exists. Nothing was created. | Choose another name. If a failed creation left it, clean up with `Elimina el worktree <n>` from the main copy. An Engram project kept by an earlier removal keeps the name taken. |
+| `La base '<base>' no tiene .engram/config.json, así que la copia no compartiría el proyecto Engram de la copia principal. Incorpora main en la base y repite. No se ha creado nada.` | The base predates the shared Engram project: a copy of it would save its memories in another project. Nothing was created. | Merge `main` into the base (or start from `main`), then repeat. |
+| `Ya existe <qué> '<valor>'. No se ha creado nada.` | A branch, folder or registered copy with that name already exists. Nothing was created. | Choose another name. If a failed creation left it, clean up with `Elimina el worktree <n>` from the main copy. |
 | `Falló el paso '<paso>': <causa>. Ya creado: <lista>. Corrige la causa y limpia con la frase de eliminar el worktree '<n>'.` | A creation step failed; the message lists what was already created. | Fix the cause, say `Elimina el worktree <n>` in the main copy, then create the copy again. |
 | `La copia tiene cambios sin confirmar: <lista>. Confírmalos o descártalos antes. No se ha cambiado nada.` | The copy has uncommitted changes. Nothing changed. | Commit or discard the listed changes, then ask for the merge again. |
 | `La base '<base>' tiene <x> commit(s) que tu rama no contiene. Incorpóralos, vuelve a verificar y repite la fusión.` | Exit 3: the base moved since the branch last took it in. The base did not change. | Nothing: the agent goes back to merge step 1 once. If it comes up again, ask for the merge again later. |
@@ -268,8 +272,7 @@ The PRD does not list these; the scripts print them in the same style.
 
 | Message | Meaning | What to do |
 |---|---|---|
-| `No se encuentra '<herramienta>' en el PATH. No se ha creado nada.` (or `… No se ha eliminado nada.`) | A tool the script checks for (`engram`, or `code` when it opens the editor) is not on the PATH. | Install it or fix the PATH, then repeat. |
-| `No se pudo consultar Engram: <causa>. No se ha creado nada.` (or `… No se ha eliminado nada.`) | The Engram query that checks or deletes the copy's project failed. | Fix Engram (`engram doctor`) and repeat. |
+| `No se encuentra '<herramienta>' en el PATH. No se ha creado nada.` | `code`, which the creation uses to open the editor, is not on the PATH. | Install it or fix the PATH, then repeat. |
 | `La copia no está en una rama feat/<nombre> (está en '<rama>'). No se ha cambiado nada.` | The merge runs only on the copy's `feat/<n>` branch. | Switch the copy back to its `feat/<n>` branch and repeat. |
 | `La rama 'feat/<n>' no tiene base registrada. No se ha cambiado nada.` | The branch was not created by `New-Worktree.ps1`, so it has no base to merge into. | Merge it by hand from the main copy under the usual project rules. |
 | `La base '<base>' no existe. No se ha cambiado nada.` | The copy's recorded base was deleted. | Check with `¿Qué worktrees tengo?`; recreate the base or discard the copy. |

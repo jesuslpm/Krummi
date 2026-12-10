@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Creates a working copy (git worktree) for one change: its branch, its folder, the private files,
-    its work folder and its own Engram project.
+    and its work folder.
 
 .DESCRIPTION
     Run from the MAIN copy (chicago-crime PRD docs/prd/worktrees/worktrees.prd.md, "Crear una copia"). For the change <Name>:
@@ -10,14 +10,14 @@
       folder          <Root>\krummi-<Name>
       private files   .claude\settings.local.json and .atl\skill-registry.md, when the main copy has them
       work folder     <folder>\work (ignored by git), for acceptance runs and generated datasets
-      Engram project  krummi-<Name> (engram init in the copy)
 
     then checks that git sees the copy clean, opens it in a new editor window (code -n) and prints the folder,
-    branch, base, Engram project and the next step.
+    branch, base and the next step. The copy keeps the tracked .engram/config.json, so its sessions use the main
+    copy's Engram project (krummi); creation never runs Engram.
 
     Phase A checks everything and creates nothing: the session is in the main copy, the name is valid and short
-    enough for Windows paths, the base exists, and no branch, folder, registered copy or Engram project with that
-    name exists. Phase B creates; if a step fails it says which one and what was already created, and never undoes
+    enough for Windows paths, the base exists and tracks .engram/config.json, and no branch, folder or registered
+    copy with that name exists. Phase B creates; if a step fails it says which one and what was already created, and never undoes
     its own steps: Remove-Worktree.ps1 -Name <Name> cleans up.
 
     Exit codes: 0 created; 1 refused or failed.
@@ -68,6 +68,10 @@ if ($session) { Exit-Worktree (Get-WorktreeMessage CopyContext $session) }
 if (-not (Test-ChangeName $Name)) { Exit-Worktree (Get-WorktreeMessage InvalidName $Name) }
 
 if (-not (Test-GitRef -Path $mainRoot -Ref "refs/heads/$Base")) { Exit-Worktree (Get-WorktreeMessage BaseMissing $Base) }
+# The copy shares the Engram project that the base's tracked .engram/config.json names; an older base without it
+# would give the copy another project.
+$baseHasEngramConfig = Invoke-Git -Path $mainRoot -Arguments @('cat-file', '-e', "refs/heads/${Base}:.engram/config.json")
+if ($baseHasEngramConfig.ExitCode -ne 0) { Exit-Worktree (Get-WorktreeMessage BaseNoEngram $Base) }
 
 $Root = Resolve-RootPath -Root $Root
 $max = Get-MaxNameLength -MainRoot $mainRoot -Root $Root -Base $Base
@@ -75,19 +79,12 @@ if ($Name.Length -gt $max) { Exit-Worktree (Get-WorktreeMessage NameTooLong $Nam
 
 $branch = "feat/$Name"
 $folder = Get-CopyFolder -Root $Root -Name $Name
-$project = Get-EngramProjectName -Name $Name
 
 if (Test-GitRef -Path $mainRoot -Ref "refs/heads/$branch") { Exit-Worktree (Get-WorktreeMessage AlreadyExists 'la rama', $branch) }
 if (Test-Path -LiteralPath $folder) { Exit-Worktree (Get-WorktreeMessage AlreadyExists 'la carpeta', $folder) }
 if (@($worktrees | Where-Object { Test-SamePath $_.Path $folder }).Count -gt 0) {
     Exit-Worktree (Get-WorktreeMessage AlreadyExists 'la copia registrada', $folder)
 }
-
-$engram = Get-CommandPath -Name 'engram'
-if (-not $engram) { Exit-Worktree (Get-WorktreeMessage ToolMissing 'engram') }
-try { $projects = @(Get-EngramProjects -Engram $engram) }
-catch { Exit-Worktree (Get-WorktreeMessage EngramFailed $_.Exception.Message.TrimEnd('.')) }
-if ($projects -contains $project) { Exit-Worktree (Get-WorktreeMessage AlreadyExists 'el proyecto Engram', $project) }
 
 $code = $null
 if (-not $NoOpen) {
@@ -107,7 +104,6 @@ function Get-CreatedList {
     if (Get-RecordedBase -MainRoot $mainRoot -Name $Name) { $items.Add('la base registrada') }
     if (@(Get-PrivateFiles | Where-Object { Test-Path -LiteralPath (Join-Path $folder $_) }).Count -gt 0) { $items.Add('los archivos privados') }
     if (Test-Path -LiteralPath (Join-Path $folder 'work')) { $items.Add('la carpeta de trabajo') }
-    if (Test-Path -LiteralPath (Join-Path $folder '.engram\config.json')) { $items.Add('la configuración de Engram') }
     if ($items.Count -eq 0) { return 'nada' }
     return ($items -join ', ')
 }
@@ -150,11 +146,6 @@ Invoke-Step 'crear la carpeta de trabajo' {
     New-Item -ItemType Directory -Path (Join-Path $folder 'work') -Force | Out-Null
 }
 
-Invoke-Step 'asignar el proyecto Engram' {
-    $result = Invoke-NativeTool -FilePath $engram -Arguments @('init', $project) -WorkingDirectory $folder
-    if ($result.ExitCode -ne 0) { throw "engram init: $(Get-NativeText $result)" }
-}
-
 Invoke-Step 'comprobar que la copia está limpia' {
     $pending = @(Get-StatusPaths -Path $folder)
     if ($pending.Count -gt 0) { throw "git ve cambios: $($pending -join ', ')" }
@@ -169,10 +160,9 @@ if (-not $NoOpen) {
 
 Write-Host ''
 Write-Host "Worktree '$Name' creado." -ForegroundColor Green
-Write-Host "  Carpeta:         $folder"
-Write-Host "  Rama:            $branch"
-Write-Host "  Base:            $Base"
-Write-Host "  Proyecto Engram: $project"
+Write-Host "  Carpeta: $folder"
+Write-Host "  Rama:    $branch"
+Write-Host "  Base:    $Base"
 if ($NoOpen) {
     Write-Host "Siguiente paso: abre '$folder' en una ventana nueva del editor, inicia allí una sesión nueva del agente y pide el trabajo del cambio '$Name'."
 }
