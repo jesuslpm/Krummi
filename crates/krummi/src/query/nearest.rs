@@ -282,7 +282,7 @@ fn through_index<'t>(
     let query = Nearest::new(vector, k);
     let found = table.nearest_among(&through.index, &query, keys, &mut |step| match step {
         Step::Row => control.examine(),
-        Step::Key => control.tick(),
+        Step::Key | Step::Entry => control.tick(),
     })?;
     for _ in &found.rows {
         control.examine()?;
@@ -329,5 +329,121 @@ impl<'t> Sorting<'t> {
             Sorting::Rows(sorter) => sorter.finish(columns, control),
             Sorting::Nearest(search) => search.finish(columns, control),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use super::Found;
+    use crate::query::access::{Entries, Rows, TableAccess};
+    use crate::table::key::Span;
+    use crate::table::nearest::{PassingKeys, Step};
+    use crate::table::value::Value;
+    use crate::table::{
+        Condition, EntryCondition, Estimate, Look, Nearest, Neighbour, Neighbours, TableRow,
+        TableSchema,
+    };
+    use crate::{ErrorKind, Result};
+
+    /// A table that has lost every row: what a search through an index would read again if the store were damaged
+    /// between the search and the read, which no store can do in one snapshot.
+    struct Lost;
+
+    impl<'t> TableAccess<'t> for Lost {
+        fn schema(&self) -> Result<Cow<'_, TableSchema>> {
+            unreachable!("only rows are read")
+        }
+        fn row_count(&self) -> Result<u64> {
+            unreachable!("only rows are read")
+        }
+        fn get(&self, _: &[Value<'_>]) -> Result<Option<TableRow<'t>>> {
+            Ok(None)
+        }
+        fn range(&self, _: &[Value<'_>], _: Span<'_, '_>, _: bool) -> Result<Rows<'t>> {
+            unreachable!("only rows are read")
+        }
+        fn index_rows(
+            &self,
+            _: &str,
+            _: &[Value<'_>],
+            _: Span<'_, '_>,
+            _: bool,
+        ) -> Result<Rows<'t>> {
+            unreachable!("only rows are read")
+        }
+        fn index_entries(
+            &self,
+            _: &str,
+            _: &[Value<'_>],
+            _: Span<'_, '_>,
+            _: bool,
+        ) -> Result<Entries<'t>> {
+            unreachable!("only rows are read")
+        }
+        fn estimate(&self, _: &Condition<'_>) -> Result<Estimate> {
+            unreachable!("only rows are read")
+        }
+        fn estimate_prefix(&self, _: &str, _: &Value<'_>) -> Result<Estimate> {
+            unreachable!("only rows are read")
+        }
+        fn average_rows(&self, _: &str) -> Result<f64> {
+            unreachable!("only rows are read")
+        }
+        fn estimate_entries(&self, _: &str, _: &EntryCondition<'_>) -> Result<Estimate> {
+            unreachable!("only rows are read")
+        }
+        fn look_at_index(
+            &self,
+            _: &str,
+            _: &[Value<'_>],
+            _: Span<'_, '_>,
+            _: bool,
+            _: &mut Look,
+        ) -> Result<()> {
+            unreachable!("only rows are read")
+        }
+        fn vector_threshold(&self) -> u64 {
+            unreachable!("only rows are read")
+        }
+        fn vector_generation(&self, _: &str) -> Result<bool> {
+            unreachable!("only rows are read")
+        }
+        fn nearest_among(
+            &self,
+            _: &str,
+            _: &Nearest<'_>,
+            _: &dyn PassingKeys,
+            _: &mut dyn FnMut(Step) -> Result<()>,
+        ) -> Result<Neighbours> {
+            unreachable!("only rows are read")
+        }
+    }
+
+    /// R3-found-missing-row-damage-untested of the T3b review (RR12): a row the search through an index gave that is
+    /// missing when it is read again by its key is damage at the `nearest`'s path, not a row left out.
+    #[test]
+    fn a_row_the_search_gave_that_is_missing_is_damage() {
+        let neighbour = Neighbour {
+            key: vec![Value::I64(7)],
+            distance: 1.0,
+        };
+        let mut found = Found {
+            table: Rc::new(Lost),
+            rows: vec![neighbour].into_iter(),
+            path: Arc::from("/root/input"),
+        };
+        let error = match found.next() {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("a row"),
+            None => panic!("no row and no error"),
+        };
+        assert_eq!(error.kind(), ErrorKind::Damaged, "{error}");
+        let query = error.query().expect("a query error");
+        assert_eq!(query.path.as_deref(), Some("/root/input"));
+        assert!(found.next().is_none());
     }
 }

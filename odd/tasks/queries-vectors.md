@@ -338,3 +338,20 @@ CU19, PE7 and TJ18 apply unchanged.
   `R3-found-missing-row-damage-untested` (`query/nearest.rs:256-262`); SUGGESTION `R1-001` (`table/nearest.rs:812-860`),
   `R3-collation-order-only-ci-single-column` (`tests/plan_execution.rs:2165-2244`). They go to T3c, done by T4's
   writer before T4.
+- **L17 (2026-12-10, T4 writer, T3c):** The advisory findings of L16. `R4-001` and `R1-001` (`table/nearest.rs`, the
+  lists the search reads ahead for the caller's keys): the review's text was not kept, so the writer read the range for
+  what the resilience and risk lenses check. Fixed two points: (1) reading the entries of the lists, which past the
+  doublings may be every entry of the index, told the caller of no work, so with the keys in memory (which tell of no
+  step either) a cancellation or a deadline could not stop it; now each entry is a `Step::Entry`, a unit of work the
+  query ticks (`control.tick()`), neither a row examined nor a read of the primary key (VQ17: index codes are not
+  rows). (2) The entries of the lists read, the candidates and the merge of the lists read ahead grew with infallible
+  pushes; now with `try_reserve` (RR8), so a failure to hold them is an error. The memory of the entries is still not
+  charged to the execution's budget, as in 7.6 and L12's default (they are the index's probe pool, not the set of rows
+  that pass of VQ17). Test `a_step_error_stops_the_reading_of_the_lists` (unit, keys held in memory that tell of no
+  step, a step error on anything but a row): RED the search succeeded (`None` instead of `Cancelled`), GREEN cancelled
+  with 0 rows read. `R3-found-missing-row-damage-untested`: test `a_row_the_search_gave_that_is_missing_is_damage`
+  (unit in `query/nearest.rs`, a `TableAccess` that has lost every row, since no store can lose a row inside one
+  snapshot): damage at the `nearest`'s path; RED with the skip of L12 restored, "no row and no error".
+  `R3-collation-order-only-ci-single-column`: the test now runs through `orders_as_the_table` for a `ci` key, a
+  `ci_ai` key with accents and a composite key (`ci` text, `i32`); with the binary encoding restored in `plan.rs`, both
+  fail (`["B","D","a","c"]`, `["ac","ef","Áb","Éd"]`), GREEN with `primary_with`.

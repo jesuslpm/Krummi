@@ -2163,31 +2163,74 @@ fn pe4_a_dropped_input_gives_back_the_memory_of_its_sort() {
 /// the table's order, and a `top_k` breaks its ties by it, as the query's sort does.
 #[test]
 fn a_ci_primary_key_orders_as_the_table_in_key_union_and_top_k() {
+    // Unfolded, `B` would come before `a` and `D` before `c`.
+    let key = [Column::new("k", ColumnType::String)
+        .not_null()
+        .with_collation(krummi::Collation::Ci)];
+    let rows = [
+        ("a", None, 1),
+        ("B", None, 1),
+        ("c", None, 2),
+        ("D", None, 2),
+    ];
+    orders_as_the_table(&key, &rows, &["a", "B", "c", "D"]);
+}
+
+/// R3-collation-order-only-ci-single-column of the T3b review: the same with a `ci_ai` primary key, whose folding also
+/// drops the accents, and with a composite key whose first column is a `ci` text.
+#[test]
+fn a_ci_ai_and_a_composite_primary_key_order_as_the_table_in_key_union_and_top_k() {
+    // Unfolded, the accented keys, whose first byte is past every ASCII letter, would come last.
+    let key = [Column::new("k", ColumnType::String)
+        .not_null()
+        .with_collation(krummi::Collation::CiAi)];
+    let rows = [
+        ("Áb", None, 1),
+        ("ac", None, 1),
+        ("Éd", None, 2),
+        ("ef", None, 2),
+    ];
+    orders_as_the_table(&key, &rows, &["Áb", "ac", "Éd", "ef"]);
+    // Unfolded, `B` and `D` would come before `a` and `c`; the second column orders only rows of equal text.
+    let key = [
+        Column::new("k", ColumnType::String)
+            .not_null()
+            .with_collation(krummi::Collation::Ci),
+        Column::new("j", ColumnType::I32).not_null(),
+    ];
+    let rows = [
+        ("a", Some(2), 1),
+        ("B", Some(1), 1),
+        ("c", Some(1), 2),
+        ("D", Some(2), 2),
+    ];
+    orders_as_the_table(&key, &rows, &["a", "B", "c", "D"]);
+}
+
+/// A table `t` with the primary key `key`, whose first column is the text `k` and whose second, when there is one, is
+/// the `i32` `j`, and the column `n` indexed by `by_n`, holding `rows` (`k`, `j`, `n`): a `table_scan`, a `key_union` of
+/// two `index_scan`s of `by_n`, a `top_k` by `n` and a query's sort by `n` give the texts `table_order` (IC3, PE3).
+fn orders_as_the_table(key: &[Column], rows: &[(&str, Option<i32>, i32)], table_order: &[&str]) {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
-    let schema = Schema::new(
-        vec![
-            Column::new("k", ColumnType::String)
-                .not_null()
-                .with_collation(krummi::Collation::Ci),
-            Column::new("n", ColumnType::I32),
-        ],
-        &["k"],
-    );
+    let mut columns = key.to_vec();
+    columns.push(Column::new("n", ColumnType::I32));
+    let key_names = ["k", "j"][..key.len()].to_vec();
+    let schema = Schema::new(columns, &key_names);
     let mut write = store.write().unwrap();
     let t = write
         .open_table_with("t", TableMode::CreateNew(&schema))
         .unwrap();
-    // Unfolded, `B` would come before `a` and `D` before `c`.
-    for (k, n) in [("a", 1), ("B", 1), ("c", 2), ("D", 2)] {
-        write
-            .insert_row(&t, &[("k", s(k)), ("n", Value::I32(n))])
-            .unwrap();
+    for &(k, j, n) in rows {
+        let mut row = vec![("k", s(k)), ("n", Value::I32(n))];
+        row.extend(j.map(|j| ("j", Value::I32(j))));
+        write.insert_row(&t, &row).unwrap();
     }
     let by_n = IndexDefinition::new("by_n", vec![IndexKey::new("n")]);
     write.create_index(&t, &by_n, IndexMode::CreateNew).unwrap();
     write.commit().unwrap();
-    let refs =
-        |indexes: &[&str]| support::documents::plan_refs_of(&store, "t", &["k", "n"], indexes);
+    let mut all = key_names.clone();
+    all.push("n");
+    let refs = |indexes: &[&str]| support::documents::plan_refs_of(&store, "t", &all, indexes);
     // The keys of the rows of `doc`, a plan or a query, with the arguments `args`: their only text column.
     let keys = |doc: &str, args: &[Value<'static>]| -> Vec<String> {
         let read = store.read().unwrap();
@@ -2199,7 +2242,7 @@ fn a_ci_primary_key_orders_as_the_table_in_key_union_and_top_k() {
         let mut cursor = statement
             .execute(&read, &values, &ExecuteOptions::default())
             .unwrap();
-        (rows(&mut cursor).into_iter())
+        (support::rows(&mut cursor).into_iter())
             .map(|r| {
                 let k = r.iter().find_map(|v| match v {
                     Value::String(k) => Some(k.to_string()),
@@ -2209,18 +2252,25 @@ fn a_ci_primary_key_orders_as_the_table_in_key_union_and_top_k() {
             })
             .collect()
     };
-    let table_order = ["a", "B", "c", "D"];
     let plan = |indexes: &[&str], params: &str, root: &str| {
         format!(
             r#"{{"krummi":"plan/1","refs":{},"params":[{params}],"root":{root}}}"#,
             refs(indexes)
         )
     };
-    let scan = r#"{"op":"table_scan","table":"t","ranges":[{}],"dir":"forward","cols":["k","n"]}"#;
-    assert_eq!(keys(&plan(&[], "", scan), &[]), table_order);
+    let quoted = |names: &[&str]| -> String {
+        let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+        names.join(",")
+    };
+    let scan = format!(
+        r#"{{"op":"table_scan","table":"t","ranges":[{{}}],"dir":"forward","cols":[{}]}}"#,
+        quoted(&all)
+    );
+    assert_eq!(keys(&plan(&[], "", &scan), &[]), table_order);
     let by = |param: usize| {
         format!(
-            r#"{{"op":"index_scan","index":"by_n","ranges":[{{"eq":[{{"param":{param}}}]}}],"dir":"forward","cols":["k"]}}"#
+            r#"{{"op":"index_scan","index":"by_n","ranges":[{{"eq":[{{"param":{param}}}]}}],"dir":"forward","cols":[{}]}}"#,
+            quoted(&key_names)
         )
     };
     let union = format!(r#"{{"op":"key_union","inputs":[{},{}]}}"#, by(0), by(1));
@@ -2230,11 +2280,11 @@ fn a_ci_primary_key_orders_as_the_table_in_key_union_and_top_k() {
         keys(&plan(&["by_n"], params, &union), &[two, one]),
         table_order
     );
-    // `a` and `B` tie on `n`, and so do `c` and `D`: the primary key decides, in the plan and in the query.
+    // The rows of each `n` tie: the primary key decides, in the plan and in the query.
     let top_k = format!(
         r#"{{"op":"top_k","keys":[{{"col":"n","desc":false}}],"k":{{"param":0}},"input":{scan}}}"#
     );
-    let k = [Value::U64(4)];
+    let k = [Value::U64(rows.len() as u64)];
     assert_eq!(
         keys(&plan(&[], r#"{"type":"u64"}"#, &top_k), &k),
         table_order

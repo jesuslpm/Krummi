@@ -533,6 +533,9 @@ pub enum Step {
     Row,
     /// One of the caller's keys read to know whether a candidate passes: a unit of work.
     Key,
+    /// An entry of a list of the index read: a unit of work, neither a row examined nor a read of the primary key, since
+    /// the codes of a vector index are not rows (VQ17).
+    Entry,
 }
 
 /// The rows that pass a search through an index (VI6): those that meet a filter of VI7, which the search finds; or
@@ -833,12 +836,16 @@ impl Searched<'_> {
                         };
                         for entry in krummi_tree::Range::new(tx, roots.data, list_entries)? {
                             let (key, code) = entry?;
+                            // The lists read may hold every row of the index: each entry is work the caller may stop.
+                            on_step(Step::Entry)?;
                             let mut primary = &key[prefix.len()..];
                             if posting == super::vector_index::tag::LONG_POSTING {
                                 primary =
                                     super::vector_worker::long_primary(tx, roots.data, primary)?;
                             }
                             if pending.is_empty() || !pending.contains(primary) {
+                                // As many as the entries of the lists read: a failure to hold them is an error (RR8).
+                                krummi_tx::try_reserve(&mut round, 1)?;
                                 round.push(((at, prepared.distance(code)), primary));
                             }
                         }
@@ -847,6 +854,7 @@ impl Searched<'_> {
                 passing.keep_known(&mut round, on_step)?;
                 // The lists read before are nearer in `order` than these, so they stay last.
                 round.sort_unstable_by_key(|&((list, _), _)| std::cmp::Reverse(list));
+                krummi_tx::try_reserve(&mut round, ahead.len())?;
                 round.append(&mut ahead);
                 ahead = round;
                 lists_read = to;
@@ -855,6 +863,7 @@ impl Searched<'_> {
                 && list < reach
             {
                 ahead.pop();
+                krummi_tx::try_reserve(&mut pool, 1)?;
                 pool.push((distance, primary));
             }
             probed = reach;
@@ -1291,8 +1300,59 @@ mod tests {
         let t = read.open_table("t").unwrap();
         let stop = read.nearest_among(&t, "near", &query, &keys, &mut |step| match step {
             Step::Key => Err(crate::QueryError::new(ErrorKind::Cancelled, "stopped").into()),
-            Step::Row => Ok(()),
+            Step::Row | Step::Entry => Ok(()),
         });
         assert_eq!(stop.err().map(|e| e.kind()), Some(ErrorKind::Cancelled));
+    }
+
+    /// Keys held in memory and looked up by binary search, as a query holds those that did not spill: knowing whether a
+    /// candidate passes reads none of them, so it tells of no step.
+    struct HeldKeys(Keys);
+
+    impl PassingKeys for HeldKeys {
+        fn each(&self, visit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            self.0.each(visit)
+        }
+
+        fn contains(
+            &self,
+            keys: &[&[u8]],
+            out: &mut Vec<bool>,
+            _: &mut dyn FnMut(Step) -> Result<()>,
+        ) -> Result<()> {
+            out.clear();
+            let held = &self.0.keys;
+            out.extend(
+                keys.iter()
+                    .map(|key| held.binary_search_by(|k| k.as_slice().cmp(key)).is_ok()),
+            );
+            Ok(())
+        }
+    }
+
+    /// R4-001 and R1-001 of the T3b review (RR10): each entry of the lists the search reads is a unit of work its caller
+    /// is told of, so a cancellation stops the reading of the lists, which may hold every row of the index, even when the
+    /// caller's keys are in memory and tell of no step. Stopped at its first entry, the search reads no row.
+    #[test]
+    fn a_step_error_stops_the_reading_of_the_lists() {
+        let store = table();
+        store.set_vector_search_threshold(Some(10));
+        store.wait_vector_idle();
+        let read = store.read().unwrap();
+        let t = read.open_table("t").unwrap();
+        let keys = HeldKeys(Keys::of((0..2_000).filter(|id| id % 100 < 30)));
+        let query = Nearest::new(vector(5), 10);
+        let mut rows = 0;
+        let found = read.nearest_among(&t, "near", &query, &keys, &mut |_| Ok(()));
+        assert!(!found.unwrap().exact);
+        let stop = read.nearest_among(&t, "near", &query, &keys, &mut |step| match step {
+            Step::Row => {
+                rows += 1;
+                Ok(())
+            }
+            _ => Err(crate::QueryError::new(ErrorKind::Cancelled, "stopped").into()),
+        });
+        assert_eq!(stop.err().map(|e| e.kind()), Some(ErrorKind::Cancelled));
+        assert_eq!(rows, 0, "rows read before the lists");
     }
 }
