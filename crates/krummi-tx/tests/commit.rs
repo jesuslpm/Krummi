@@ -402,6 +402,8 @@ fn ac_t17_an_empty_commit_always_succeeds() {
     let tmp = tempfile::tempdir().unwrap();
     let on_disk = disk(tmp.path());
     for engine in [&on_disk, &temporary()] {
+        // A transfer pass writing "b" in place would take an injected failure and refuse the writes.
+        engine.set_transfer_paused(true);
         let page = new_page(engine, "a");
         set(engine, page, "b"); // leaves a version a later commit would write in place
         let info = engine.info();
