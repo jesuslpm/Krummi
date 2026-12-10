@@ -11,7 +11,9 @@ use crate::{Error, Result};
 
 use super::compare::{ColumnKind, matches};
 use super::exec::Arg;
-use super::extract::{DISTANCE_KIND, DistanceOf, Extraction, kind_of, number, number_distance};
+use super::extract::{
+    DISTANCE_KIND, DistanceOf, Extraction, kind_of, number, number_copy, number_distance,
+};
 use super::model::{
     AggregateFn, Chain, CmpOp, ColumnRef, Distance, Expr, NodePaths, Operand, Output, Param,
     ParamRef, ParamType, Place, Quantifier, Query, ScalarType, TextOp,
@@ -508,13 +510,24 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         .collect();
     let (mut output, result) = bind_output(query, &columns, &key, &mut place, prefix);
     if let (
-        BoundOutput::Rows { through, .. },
+        BoundOutput::Rows {
+            through, project, ..
+        },
         Output::Rows {
             nearest: Some(n), ..
         },
     ) = (&mut output, &query.chain.output)
     {
         *through = through_index(schema, &columns, n);
+        // The vector column a `nearest` gives is an owned copy, never borrowed from the store's pages, though it did
+        // not spill (*Salida* of the vectors in queries PRD); the other columns of its rows still borrow them.
+        let col = position(&n.col.col);
+        if project.contains(&col) {
+            let copy = width + number_copy(&mut extractions, col, columns[col].kind.ty);
+            *project = (project.iter())
+                .map(|&at| if at == col { copy } else { at })
+                .collect();
+        }
     }
     let kinds = (columns.iter().map(|c| c.kind))
         .chain(extractions.iter().map(Extraction::kind))

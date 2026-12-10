@@ -922,6 +922,50 @@ fn vq17_the_rows_a_search_through_an_index_reads_are_examined() {
     }
 }
 
+/// VQ17 (PE18): the usage counters of a query's `nearest` count the reads of the primary key, on the approximate path
+/// also the seek and the entry of each row the search reads by its key (to rerank its candidates and to give its `k`
+/// rows), and nothing of the vector index, which has no counters; the 7.2 index `by_g`, which no path reads, counts
+/// nothing either.
+#[test]
+fn vq17_the_usage_counters_of_a_nearest_count_the_primary_key_and_not_the_vector_index() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let permitted = prepare(&store, &query(None, "", true));
+    let exact = prepare(&store, &query(None, "", false));
+    let used = |statement: &Statement, k: u64| {
+        let before = store.usage().unwrap().table("p").unwrap().clone();
+        let (rows, paths) = execute(&store, statement, k, &[]);
+        assert_eq!(rows.len() as u64, k);
+        let after = store.usage().unwrap().table("p").unwrap().clone();
+        assert_eq!(after.index("by_g"), before.index("by_g"));
+        let names: Vec<&str> = after.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["by_g"], "the vector index has no counters");
+        let (a, b) = (after.primary_key, before.primary_key);
+        let delta = [
+            a.seeks - b.seeks,
+            a.scans - b.scans,
+            a.entries_read - b.entries_read,
+        ];
+        (delta, paths)
+    };
+    for k in [3u64, 40] {
+        let reread = (2 * k).max(20) + k;
+        assert_eq!(
+            used(&permitted, k),
+            (
+                [reread, 1, ROWS as u64 + reread],
+                vec![NearestPath::Approximate]
+            ),
+            "k {k}"
+        );
+        assert_eq!(
+            used(&exact, k),
+            ([0, 1, ROWS as u64], vec![NearestPath::Exact]),
+            "k {k}"
+        );
+    }
+}
+
 /// The rows of `statement` with the query vector, `k` and `more` values in a new read, its paths and its rows examined.
 fn examined_with(
     store: &Store,
@@ -1096,6 +1140,47 @@ fn vq6_a_search_through_an_index_in_a_write_transaction() {
     };
     let passing = ROWS as usize - ROWS as usize / 50 + 3 - deleted.len();
     assert_vq6(&rows, 10, passing, passes, vector);
+}
+
+/// AC-CS10 (*Salida* of the vectors in queries PRD) on the approximate path: the vector column of the `nearest`, whose
+/// rows the search reads again by their key, is an owned copy; the other vector column and the text of those rows
+/// borrow the store's pages (most of them, not all, as in the sorts' AC-CS10).
+#[test]
+fn ac_cs10_the_vector_column_of_a_nearest_through_an_index_is_a_copy() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let doc = format!(
+        r#"{{"krummi":"query/1.2","table":"p","params":[{PARAMS}],"root":{{"op":"project","columns":["id","v","w","name"],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"approximate":true,"input":{{"op":"scan"}}}}}}}}"#
+    );
+    let statement = prepare(&store, &doc);
+    let read = store.read().unwrap();
+    let table = read.open_table("p").unwrap();
+    let mut args = statement.args();
+    args.set(0, f32s(&QUERY)).unwrap();
+    args.set(1, Value::U64(20)).unwrap();
+    let mut cursor = statement
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    let ptr = |value: &Value<'_>| match value {
+        Value::Vector(b) => Some(b.as_ptr()),
+        Value::String(t) => Some(t.as_ptr()),
+        _ => None,
+    };
+    let (mut same, mut n) = ([0; 4], 0);
+    while let Some(row) = cursor.next().unwrap() {
+        let id = id_of(&[row.value(0).unwrap()]);
+        let stored = read.get_row(&table, &[Value::I64(id)]).unwrap().unwrap();
+        for (at, name) in ["id", "v", "w", "name"].into_iter().enumerate() {
+            let (value, direct) = (row.value(at).unwrap(), stored.get(name).unwrap());
+            assert_eq!(value, direct);
+            same[at] += usize::from(ptr(&value).is_some() && ptr(&value) == ptr(&direct));
+        }
+        n += 1;
+    }
+    assert_eq!(n, 20);
+    assert_eq!(cursor.exact(), Some(false), "the approximate path");
+    assert_eq!(same[1], 0, "the vector column of the nearest: {same:?}");
+    assert!(same[2] > 10 && same[3] > 10, "{same:?}");
 }
 
 /// AC-VQ12 (VQ10): explained without and with values, a distance threshold counts the rows of its input, as an upper
@@ -1625,6 +1710,39 @@ fn vq15_without_the_permission_a_nearest_is_a_sort_without_ties() {
                 ("admissible".to_owned(), None),
                 "{args} {approximate}"
             );
+        }
+    }
+}
+
+/// VQ13 and VQ15: a reference `nearest` whose `k` is null or past 10,000, with the permission or without it, fails the
+/// comparison with the invalid value of its `k` at the reference's `nearest`, as its execution does; its window, the
+/// first `k` rows of R, is never taken as the whole of R.
+#[test]
+fn vq15_a_reference_nearest_with_a_k_out_of_range_fails_the_comparison() {
+    let store = store(200, 10, false);
+    let read = store.read().unwrap();
+    for approximate in [false, true] {
+        let query = projecting(r#"["id"]"#, approximate);
+        let candidate = plan_candidate(&store, &query, r#"[[50,50,50,50],"10"]"#);
+        for (k, found) in [
+            ("null", Detail::Null),
+            (r#""10001""#, Detail::Json("10001".into())),
+        ] {
+            let reference = format!(
+                r#"{{"krummi":"execution/1.3","statement":{query},"args":[[50,50,50,50],{k}]}}"#
+            );
+            let error =
+                krummi_query::compare(&read, &candidate, &reference, &ExecuteOptions::default())
+                    .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
+            let q = error.query().unwrap();
+            assert_eq!(
+                q.path.as_deref(),
+                Some("/reference/statement/root/input"),
+                "{error}"
+            );
+            assert_eq!(q.expected, Some(Detail::text("de 0 a 10000")), "{error}");
+            assert_eq!(q.found, Some(found), "{error}");
         }
     }
 }

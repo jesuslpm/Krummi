@@ -754,6 +754,89 @@ fn ac_cs10_the_vector_column_of_a_nearest_is_a_copy() {
     assert!(above[1] > 10 && above[2] > 10, "{above:?}");
 }
 
+/// How many values of each result column of the execution of `doc` with `args`, whose rows are those of `ids` in that
+/// order with the `id` at `id_at`, are at the address of the stored row's value of the column of that name: a borrowed
+/// value of the store's pages (AC-CS10). Columns that are not of the table, a distance, count none.
+fn borrowed_from_the_page(
+    store: &Store,
+    doc: &str,
+    args: &[Value<'_>],
+    ids: &[i64],
+    id_at: usize,
+) -> Vec<usize> {
+    let read = store.read().unwrap();
+    let table = read.open_table("p").unwrap();
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    let names: Vec<String> = statement.columns().into_iter().map(|c| c.name).collect();
+    let mut a = statement.args();
+    for (at, v) in args.iter().enumerate() {
+        a.set(at, v.clone()).unwrap();
+    }
+    let mut cursor = statement
+        .execute(&read, &a, &ExecuteOptions::default())
+        .unwrap();
+    let ptr = |value: &Value<'_>| match value {
+        Value::Vector(b) => Some(b.as_ptr()),
+        Value::String(t) => Some(t.as_ptr()),
+        _ => None,
+    };
+    let mut same = vec![0; names.len()];
+    let mut n = 0;
+    while let Some(row) = cursor.next().unwrap() {
+        let id = id_of(&row.value(id_at).unwrap());
+        assert_eq!(id, ids[n], "{doc}");
+        let stored = read.get_row(&table, &[Value::I64(id)]).unwrap().unwrap();
+        for (at, name) in names.iter().enumerate() {
+            let value = row.value(at).unwrap();
+            if let Some(direct) = stored.get(name) {
+                assert_eq!(value, direct, "{doc}");
+                same[at] += usize::from(ptr(&value).is_some() && ptr(&value) == ptr(&direct));
+            }
+        }
+        n += 1;
+    }
+    assert_eq!(n, ids.len(), "{doc}");
+    same
+}
+
+/// AC-CS10 (*Salida* of the vectors in queries PRD) for the queries: the vector column of a query's `nearest` is an
+/// owned copy, though the `nearest` did not spill, with or without `project`; its distance is a value the execution
+/// computes; the other columns of its rows, and the vector column of a query without `nearest`, borrow the store's pages
+/// as in 17.1 (most of them, not all, as in the sorts' AC-CS10).
+#[test]
+fn ac_cs10_the_vector_column_of_a_query_nearest_is_a_copy() {
+    let store = store(None);
+    let ids = nearest_ids(|_| true, 20);
+    let projected = query(
+        PARAMS,
+        &format!(
+            r#"{{"op":"project","columns":["id","v","name",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{}}}"#,
+            nearest_node(r#"{"op":"scan"}"#)
+        ),
+    );
+    let same = borrowed_from_the_page(&store, &projected, &args(20), &ids, 0);
+    assert_eq!(same[1], 0, "the vector column of the nearest: {same:?}");
+    assert!(same[2] > 10, "the name read with it: {same:?}");
+    // The distance is an `f64` of the execution, not a value of the store.
+    let rows = run(&store, &projected, &args(20));
+    assert!(rows.iter().all(|r| matches!(r[3], Value::F64(_))));
+    // Without `project`, every column of the table in the schema's order: `id`, `v`, `g`, `name`, `doc`.
+    let whole = query(PARAMS, &nearest_node(r#"{"op":"scan"}"#));
+    let same = borrowed_from_the_page(&store, &whole, &args(20), &ids, 0);
+    assert_eq!(same[1], 0, "the vector column of the nearest: {same:?}");
+    assert!(same[3] > 10, "the name read with it: {same:?}");
+    // A query without `nearest` that sorts its rows: its vector column borrows the pages.
+    let sorted = query(
+        r#"{"type":"u64"}"#,
+        r#"{"op":"project","columns":["id","v","name"],"input":{"op":"limit","count":{"param":0},"input":{"op":"sort","keys":[{"col":"g"},{"col":"id"}],"input":{"op":"filter","predicate":{"op":"not","arg":{"op":"is_null","col":"v"}},"input":{"op":"scan"}}}}}"#,
+    );
+    let mut by_g: Vec<i64> = (0..ROWS).filter(|&id| vector_of(id).is_some()).collect();
+    by_g.sort_by_key(|&id| (id % 100, id));
+    by_g.truncate(20);
+    let same = borrowed_from_the_page(&store, &sorted, &[Value::U64(20)], &by_g, 0);
+    assert!(same[1] > 10 && same[2] > 10, "{same:?}");
+}
+
 /// A `query/1.2` of `p` with `params` and `root`.
 fn query(params: &str, root: &str) -> String {
     format!(r#"{{"krummi":"query/1.2","table":"p","params":[{params}],"root":{root}}}"#)
@@ -1222,6 +1305,57 @@ fn ac_cs6_a_query_nearest_past_its_memory_fails_at_its_path() {
     let rows = execute(&store(Some(tmp.path()))).unwrap();
     let ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
     assert_eq!(ids, nearest_ids(|_| true, 900));
+}
+
+/// AC-CS6 (VQ17): a query's `nearest` in a temporary store works with the least memory budget it needs, found by a
+/// bisection, and gives its rows; with one byte less it fails with limit exceeded at its path.
+#[test]
+fn ac_cs6_a_query_nearest_at_its_memory_works_and_one_byte_less_fails() {
+    let store = store(None);
+    let read = store.read().unwrap();
+    let doc = query(
+        PARAMS,
+        &format!(
+            r#"{{"op":"project","columns":["id","v"],"input":{}}}"#,
+            nearest_node(r#"{"op":"scan"}"#)
+        ),
+    );
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let mut a = statement.args();
+    for (at, v) in args(300).iter().enumerate() {
+        a.set(at, v.clone()).unwrap();
+    }
+    let execute = |memory: u64| {
+        let options = ExecuteOptions {
+            limits: ExecutionLimits {
+                memory_bytes: Some(memory),
+                ..ExecutionLimits::default()
+            },
+            ..ExecuteOptions::default()
+        };
+        let mut cursor = statement.execute(&read, &a, &options)?;
+        rows_or_error(&mut cursor)
+    };
+    // The least budget that works: it fails at `low` and works at `high`.
+    let (mut low, mut high) = (0, 16 << 20);
+    assert!(execute(low).is_err() && execute(high).is_ok());
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        match execute(middle) {
+            Ok(_) => high = middle,
+            Err(_) => low = middle,
+        }
+    }
+    let rows = execute(high).unwrap();
+    let ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+    assert_eq!(ids, nearest_ids(|_| true, 300));
+    let e = execute(high - 1).err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+    assert_eq!(
+        e.query().unwrap().path.as_deref(),
+        Some("/root/input"),
+        "{e}"
+    );
 }
 
 /// The rows of `cursor`, or its first error.

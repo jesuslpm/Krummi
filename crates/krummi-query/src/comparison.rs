@@ -145,7 +145,7 @@ pub fn compare(
         ran: &r_ran,
         width: shape.width,
         window,
-        pairing: shape.pairing,
+        by_visible_values: shape.by_visible_values,
     };
     let defect = reference.difference(&q_ran, &mut budget)?;
     let mut c_columns = None;
@@ -272,7 +272,7 @@ struct Shape {
     sort: Vec<usize>,
     /// Whether the query has a `nearest` with the permission of the approximate path, whose results are judged with
     /// the required result of VQ6 ([`Reference::pairing`]).
-    pairing: bool,
+    by_visible_values: bool,
 }
 
 impl Shape {
@@ -424,7 +424,7 @@ impl Shape {
             root,
             multi_entry: false,
         };
-        let pairing = matches!(
+        let by_visible_values = matches!(
             &query.chain.output,
             Output::Rows { nearest: Some(n), .. } if n.approximate
         );
@@ -433,7 +433,7 @@ impl Shape {
             paths,
             width,
             sort: sort_at,
-            pairing,
+            by_visible_values,
         })
     }
 
@@ -806,6 +806,8 @@ fn run(
     };
     let mut rows = Vec::new();
     let mut whole = Vec::new();
+    // The bytes admitted for the rows of `whole`, the test hook's copies, which count until they are kept.
+    let mut whole_bytes = 0;
     let read = loop {
         match cursor.next() {
             Ok(Some(row)) => {
@@ -814,9 +816,10 @@ fn run(
                 let admitted = keys.admitted(&row, &columns, role);
                 budget.take(admitted)?;
                 if alter.is_some() {
-                    // The test hook's copy of the row stays counted in the budget.
+                    // The test hook's copy of the row counts in the budget until its rows are kept, below.
                     let value = |at| row.value(at).expect("a value per column").into_owned();
                     whole.push((0..columns.len()).map(value).collect::<Vec<_>>());
+                    whole_bytes += admitted;
                     continue;
                 }
                 let kept = keys.keep(
@@ -846,6 +849,9 @@ fn run(
             rows.push(kept);
         }
     }
+    // What was kept counts in the place of the copies, as for the rows kept as they were read.
+    drop(whole);
+    budget.give(whole_bytes);
     Ok((work, read.map(|()| Ran { columns, rows })))
 }
 
@@ -855,7 +861,7 @@ struct Reference<'r> {
     width: usize,
     window: std::ops::Range<usize>,
     /// Whether they are judged with the required result of VQ6 ([`Reference::pairing`]) rather than by CS7.
-    pairing: bool,
+    by_visible_values: bool,
 }
 
 /// The first difference of a result from R (PE16).
@@ -908,7 +914,7 @@ impl Reference<'_> {
     /// and goes through the positions of the result from 0: each takes, among the rows not yet taken of the group of
     /// R's window row at that position, one equal to its own, so each row of R is taken once. The first position that
     /// cannot is `order` when its row is still among R's untaken rows, in another group, and `row` otherwise. With
-    /// [`pairing`](Self::pairing), the walk is that of VQ15.
+    /// `by_visible_values`, the walk is [`pairing`](Self::pairing), that of VQ15.
     ///
     /// The walk's own structures count in the comparison's `budget` while it runs (see [`walk_bytes`] and
     /// [`pairing_bytes`]).
@@ -924,7 +930,7 @@ impl Reference<'_> {
                 found: found.rows.len() as u64,
             }));
         }
-        if self.pairing {
+        if self.by_visible_values {
             let held = pairing_bytes(self.ran.rows.len());
             budget.take(held)?;
             let difference = self.pairing(found);
@@ -1026,7 +1032,10 @@ mod tests {
     use krummi::table::value::{ColumnType, VectorElement, VectorType};
     use krummi::{Column, Schema, Store, StoreOptions, TableMode};
 
-    use super::{Budget, Difference, Kept, Ran, Reference, Shape, pairing_bytes, walk_bytes};
+    use super::{
+        Budget, Difference, Kept, Keys, Ran, Reference, Role, Shape, pairing_bytes, walk_bytes,
+    };
+    use crate::ExecuteOptions;
     use crate::read::{parse, places};
 
     fn query(text: &str) -> Query {
@@ -1093,6 +1102,62 @@ mod tests {
         }
     }
 
+    /// A candidate read through the test hook counts in the comparison's budget what it keeps, as one read without it
+    /// does: the hook's copies of its rows count only until they are kept, also when the hook changes no row.
+    #[test]
+    fn the_rows_of_an_altered_candidate_count_once_in_the_budget() {
+        let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+        let mut write = store.write().unwrap();
+        let schema = Schema::new(
+            vec![
+                Column::new("id", ColumnType::I64).not_null(),
+                Column::new("name", ColumnType::String),
+            ],
+            &["id"],
+        );
+        let t = write
+            .open_table_with("t", TableMode::CreateNew(&schema))
+            .unwrap();
+        for id in 0..50 {
+            let name = krummi::table::value::Value::String(format!("name {id}").into());
+            write
+                .insert_row(
+                    &t,
+                    &[("id", krummi::table::value::Value::I64(id)), ("name", name)],
+                )
+                .unwrap();
+        }
+        write.commit().unwrap();
+        let read = store.read().unwrap();
+        let text = r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#;
+        let query = query(text);
+        let shape = Shape::of(&read, &query).unwrap();
+        let keys = Keys::of(&query, &shape);
+        let statement = crate::prepare(&read, text).unwrap();
+        let args = statement.args();
+        let used = || {
+            let mut budget = Budget {
+                limit: u64::MAX,
+                used: 0,
+            };
+            let role = (Role::Candidate, &keys);
+            let (_, ran) = super::run(
+                &read,
+                &statement,
+                &args,
+                &ExecuteOptions::default(),
+                role,
+                &mut budget,
+            )
+            .unwrap();
+            (budget.used, ran.unwrap().rows.len())
+        };
+        let plain = used();
+        assert_eq!(plain.1, 50);
+        assert!(plain.0 > 0);
+        assert_eq!(crate::with_altered_candidate(|_| {}, used), plain);
+    }
+
     fn ran(keys: &[&str]) -> Ran {
         Ran {
             columns: Vec::new(),
@@ -1115,7 +1180,7 @@ mod tests {
             ran: &r,
             width: 0,
             window: 0..3,
-            pairing: false,
+            by_visible_values: false,
         };
         let used = 1_000;
         let needed = used + walk_bytes(3);
@@ -1150,7 +1215,7 @@ mod tests {
                 ran: &r,
                 width: 0,
                 window: 0..found.len(),
-                pairing: true,
+                by_visible_values: true,
             };
             let mut budget = Budget {
                 limit: pairing_bytes(5),
@@ -1180,7 +1245,7 @@ mod tests {
             ran: &r,
             width: 0,
             window: 0..1,
-            pairing: true,
+            by_visible_values: true,
         };
         let mut budget = Budget {
             limit: pairing_bytes(5) - 1,
