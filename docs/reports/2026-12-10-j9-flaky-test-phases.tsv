@@ -1,0 +1,21 @@
+2026-12-10T10:26:20+00:00	mark	explore	Linux loop and probe (before this run)
+2026-12-10T10:26:20+00:00	start	implement	T1
+2026-12-10T10:28:04+00:00	mark	checks	T1
+2026-12-10T10:28:04+00:00	bg-start	checks	Linux checks, recovery x300, probe x20
+2026-12-10T10:38:24+00:00	mark	review	T1
+2026-12-10T10:39:45+00:00	mark	fix	RDD R3-unpause-not-panic-safe, R2-002
+2026-12-10T10:41:09+00:00	mark	review	RDD of the guard
+2026-12-10T10:46:48+00:00	bg-end	checks	Linux checks, recovery x300, probe x20
+2026-12-10T10:47:01+00:00	mark	checks	final commit
+2026-12-10T10:47:01+00:00	bg-start	checks	Linux checks on 0c5d9fb2, recovery x200
+2026-12-10T10:56:03+00:00	bg-end	checks	Linux checks on 0c5d9fb2, recovery x200
+2026-12-10T10:56:12+00:00	bg-start	review	codex-R1
+2026-12-10T10:59:25+00:00	bg-end	review	codex-R1
+2026-12-10T10:59:32+00:00	mark	close	
+2026-12-10T10:59:32+00:00	end		
+2026-12-10T11:00:02+00:00	mark	fix	Codex limit: guard comment
+2026-12-10T11:00:14+00:00	mark	review	RDD of the comment
+2026-12-10T11:01:01+00:00	bg-start	review	codex-R2
+2026-12-10T11:03:20+00:00	bg-end	review	codex-R2
+2026-12-10T11:04:16+00:00	mark	close	
+2026-12-10T11:04:16+00:00	end		
