@@ -1,0 +1,127 @@
+# queries-vectors
+
+Objective: implement the vectors in queries PRD ([queries-vectors.prd.md](../../docs/prd/krummi/queries/queries-vectors.prd.md), v1.0, 17.4).
+Branch `feat/queries-vectors` (worktree `C:\wt\krummi-queries-vectors`), delivery `ask-on-risk`, runner `cargo test --workspace`;
+measurements on Linux (`scripts/runner/Invoke-Linux.ps1`, authorized by the user on 2026-12-10) and Windows. Estimate
+16 to 26 h; start 2026-12-10 10:58:06 UTC.
+
+## Specs
+
+Each spec cites its PRD decisions and criteria by ID. The PRD's text is the authority: read it until *Referencias*,
+with *Códigos de 17.4*, *Validaciones y mensajes*, *Salida*, *Fuera de alcance* and *Dejado a la implementación*. Every
+criterion below is quoted by ID; its PRD wording is the acceptance test. The PRD inherits every rule of 17.1
+(queries-single-table), 17.2 (queries-plans-explain) and 17.3 (queries-text-json); the codes, phases and error object of
+CU19, PE7 and TJ18 apply unchanged.
+
+- **S1, vector parameters (VQ2; AC-VQ8, AC-CS12).** `{"type":"vector","element":...,"dim":d}` descriptors, `d` 1 to
+  4,096 (multiple of 8 for `bit`), `invalid_type` for a bad descriptor or a list of vectors; matching only a vector
+  column of the same element and dimension (cosine or not); `type_mismatch` outside `to`; the value forms (`f32`/`f16`
+  rounding and shortest writing, NaN/Infinity/overflow refused, `-0` read as `+0`, `bit` 0/1, `i8`
+  `{"scale","elements"}`), invalid value at `/args/i`; null is the parameter null; a zero vector is a valid form.
+- **S2, distance operand (VQ3; AC-VQ1).** `distance: {"metric","to":{"param":i}}` on a `col` operand; metric per
+  column (cosine column: `cosine`; other `f32`/`f16`/`i8`: `l2`, `dot`; `bit`: `hamming`); `f64` value in VI8 units from
+  the deterministic kernels, bit-identical on every platform and plan, `-0` written and read as `+0`; null when the
+  column or the query vector is null; `type_mismatch` and `missing_member` rules; valid in filters (also in a
+  quantifier's `where`), `columns`, sort keys and aggregates.
+- **S3, operations on the distance (VQ4; AC-VQ2).** `eq`, `lt`, `le`, `gt`, `ge`, `in` with float parameters,
+  `is_null`, `not` of an order comparison inverted as CU7, sort keys (ordered by the compared value, the square in
+  `l2`), projection (`as` mandatory, `f64` nullable column), `count`, `min`, `max`, `sum`, `avg`; ties in `sort`
+  unspecified, in `top_k` by primary key; `duplicate_name` for two keys or two aggregates of the same `fn` with the
+  same distance operand; a threshold never uses a vector index.
+- **S4, nearest, exact (VQ5, VQ7; AC-VQ3, AC-VQ7).** The `nearest` query node after `scan` and the optional
+  `filter`, instead of `sort` and `limit`, with an optional `project` above; `invalid_chain` with `sort`, `limit` or
+  `aggregate`; `k` a `u64` param 0 to 10,000, `k` of 0 empty; the `k` rows of least distance among those that pass
+  (filter met, distance not null), ascending, ties by ascending primary key, decided by the compared value (square in
+  `l2`); null query vector gives an empty result; `approximate` missing reads as `false`, always written; without
+  `project`, all table columns in schema order; the whole filter applies before searching (VQ7); the distance
+  counting test hook (VQ17, AC-VQ7).
+- **S5, approximate path and index state (VQ6, VQ7, VQ9; AC-VQ4, AC-VQ5, AC-VQ6).** With `"approximate": true` and
+  a vector index on the same column and metric, the plan always uses it; each execution searches as VI6 over the
+  rows that pass (any filter); the required result (every row passes, once, exact distance, VQ5 order,
+  `min(k, passing)` rows); without such an index the permission does nothing; pending rows evaluated exactly;
+  creating or dropping a vector index replans and a plan using it fails with different schema; train, build,
+  update, rebuild and publish never replan; the snapshot's generation only; the worker-stop test hook (VQ17).
+- **S6, plans (VQ8; AC-VQ11).** The `nearest` plan operator (`op`, `col`, `distance`, `k`, `index`, `input`), each
+  primary key once even when its input repeats it, outputs `col` then the primary key columns; `unavailable_column`,
+  `missing_key`, `type_mismatch` for a bad `index`; vector index in `refs.indexes` with its identity and the
+  invalidation table; `filter`, `project`, `sort`, `top_k`, `aggregate` with the distance operand; `top_k` with a
+  distance key gives the vector column once; `index_scan` over a vector index fails as a missing index; completed
+  when it gave its `k` rows or all that passed.
+- **S7, explain (VQ10; AC-VQ12).** `index` in the `nearest` of a plan with permission and a matching index;
+  estimates: a condition on a distance is `"upper_bound"` with its input's rows; `nearest` estimates
+  `min(k, input rows)` with values and the input rows without, always `"upper_bound"`; with execution, `path`
+  (`"approximate"` or `"exact"`) last in each `nearest`'s `nodes` entry, after `spill_bytes`; the text explain writes
+  `nearest` with column, metric, `k`, the index and, executed, its path.
+- **S8, the cursor says whether the result was exact (VQ11; AC-VQ4).** Known from the first read (row or end):
+  exact if no `nearest` took the approximate path; unknown before the first read and after an error or
+  cancellation; always exact without `nearest`; `exact` in `result/1.1` after `truncated` when the statement has a
+  `nearest`, also when truncated.
+- **S9, normalization, written form and fluent API (VQ1, VQ12; AC-VQ10, AC-CS2).** Operand order in `and`/`or`
+  (with `distance` after the same operand without it; metric order `l2`, `dot`, `cosine`, `hamming`; then `to`'s
+  param number); member orders of VQ12; document budgets count `nearest` as a node; the fluent API gains the
+  distance operand, `nearest` and the permission, a vector constant is a vector param, and gives the same document
+  as its JSON.
+- **S10, errors (VQ13, *Códigos de 17.4*; AC-VQ9).** Every row of the codes table with its phase, path, `expected`
+  and `found`; at execution, with `count`, `offset`, `k` and `like` patterns, in one sequence in document order and
+  before the budgets: a null `k` or above 10,000 (expected «de 0 a 10000»), a zero query vector with `cosine`
+  (expected «un vector no cero (N4)», found the vector, path of the holder), also when explaining with values.
+- **S11, documents, versions and format (VQ14; AC-VQ14).** `query/1.2`, `plan/1.2`, `explain/1.2`,
+  `execution/1.3`; `store/1.2` with `metric` after `col` for each vector index; `result/1.1` and `comparison/1.1`
+  write an `i8` vector with its scale, `result/1.1` carries `exact`; lowest version written, 17.1–17.3 documents keep
+  their bytes (except a store with a vector index and a result or comparison with an `i8` column); earlier-version
+  documents with 17.4 constructs fail with `unknown_op`, `unknown_member`, `invalid_type`, or `unsupported_version`
+  at `/statement/krummi`; JSON Schemas; format stays `17`.
+- **S12, comparison (VQ15; AC-VQ13).** With a reference `nearest` with permission, Q and C are judged against the
+  required result of VQ6 by visible values (admissible if a selection of `min(k, passing)` distinct passing rows in
+  VQ5 order projects to them); first difference in the order `columns`, `count`, `order`, `row` as VQ15 says; without
+  permission, CS7 with `nearest` as a sort without ties; the candidate-altering test hook.
+- **S13, measurement (VQ16; AC-VQ15).** W38 `consulta-vecinos-exactos` and W39 `consulta-vecinos-aproximados`
+  (threshold 0.80 against the 7.6 direct searches, 100,000 rows, `u64` key, `u8` `cat` with 10 values and a 7.2
+  index, `vector(f32, 128)` seeded, ready `l2` vector index), checksums of keys and distances; in the reduced run
+  with 10,000 rows and no threshold; Voron and other engines `no aplica`; pgvector comparison of W38, W39 and a
+  distance threshold with the VI15 script; N11 before and after on Windows and Linux.
+- **S14, limits, counters, hooks and generators (VQ17; AC-VQ16, AC-CS6, AC-CS8, AC-CS10).** `nearest` candidates in
+  the execution memory, spilling as `top_k`; the passing set of the approximate path counted and spilling as
+  `key_union`; failures with the `nearest` path; examined rows count every decoded row and index entry, not vector
+  index codes; usage counters exclude the vector index; zero-copy exceptions (distance and the vector column given by
+  `nearest` are owned copies); AC-CS1 (seed 17, 10,000 queries) and AC-CS3 (100,000 documents) generators extended.
+- **S15, annotations and guides (*Anotaciones a otros PRD*, RR4).** The annotations the PRD lists, dated the day of
+  the close (translations too), and the usage guides and README that describe queries.
+
+## Tasks
+
+| ID | Specs | Route | Status | Evidence |
+|---|---|---|---|---|
+| T1 | S1, S2, S3, S9, S10 (type and value errors of S1–S3), S11 (query/1.2, execution/1.3) | delegated (writer, context backstop) | pending | |
+| T2 | S4, S6 (exact `nearest`, `top_k` with distance), S10 (`k`), S11 (plan/1.2), S14 (memory, spill, hook) | delegated (writer, context backstop) | pending | |
+| T3 | S5, S6 (`index`, refs), S14 (passing set) | delegated (writer, context backstop) | pending | |
+| T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | pending | |
+| T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | pending | |
+| T6 | S14 (generators, counters, zero copy) | delegated (writer, context backstop) | pending | |
+| T7 | S13 | inline (runner) plus delegated bench writer | pending | |
+| T8 | S15 | inline | pending | |
+| T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
+
+## Log
+
+- **L1 (2026-12-10, user, verbatim):** "Implementa el PRD docs\prd\krummi\queries\queries-vectors.prd.md con ODD"
+- **L2 (2026-12-10, user, verbatim):** "Sí, usa el runner de Linux"
+- **L3 (2026-12-10, user, verbatim):** "Sí, empieza". From here on no question is asked: defaults are recorded in this
+  log and listed in the closing report.
+- **L4 (2026-12-10):** Branch `feat/queries-vectors` in the worktree, at `94e2ad9c`; the copy is not on `main`, so no
+  `git pull` or Engram import. Phase log `odd/tasks/queries-vectors-phases.tsv` started at 10:58:23 UTC. Route: the
+  run is far beyond the parent context (18 decisions, 16 criteria, two crates), so every code task goes to a bounded
+  writer (context backstop). All tasks compile in the `krummi` and `krummi-query` crates, so they run one after the
+  other.
+- **L5 (2026-12-10):** Exploration map (explorer, opus/medium). Two crates: the engine (`krummi/src/query/`: model,
+  bind, plan, exec) and the documents crate (`krummi-query/src/`: reader, writer, `version.rs` as the single source of
+  versions, explain text, bounded result, comparison, store description, fluent API). The 17.3 extraction operand is
+  the pattern: `model.rs` Operand → `read.rs` → `write.rs` → `version.rs` ADDED → `bind.rs` → `extract.rs` →
+  `exec.rs` Columns::Extended → plan/bind_plan/tree → `normalize.rs` → `fluent.rs` → `schema.rs` → `random_plans.rs`,
+  `fuzz.rs`. Vector parameters are refused at `read.rs` `declaration`; vector columns fail in `compare.rs::matches`.
+  `top_k` is `Sorter` with a limit window (spill to disk), not a heap. The planner never sees vector indexes
+  (`plan.rs` `ordinary_indexes`); `check_refs` knows only `schema.index()`. The 7.6 approximate search
+  (`table/nearest.rs` `approximate`) takes a VI7 filter in three places (`passing`/`exact_all`, the pool loop's
+  `filter.meets`, `pending_top`); a set of passing primary keys replaces it there. One distance: normalize the query
+  vector as `nearest.rs` does, then `metric.distance(Exact::new(..).key(row)) + 0.0`. `result/1` and
+  `comparison/1` are hard-coded strings outside `RELEASES`.
