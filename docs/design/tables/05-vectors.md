@@ -337,6 +337,14 @@ approximate index re-ranks candidates to the same distances the scan produces. D
 and corrects one point of this paragraph: an approximate index cannot serve `OrderBy(Distance)` without changing its
 result, so exact queries never use it and approximate search gets its own opt-in node, `ApproxNearest`.
 
+*Annotation of 2026-12-10 from the vectors in the queries PRD
+([queries-vectors.prd.md](../../prd/krummi/queries/queries-vectors.prd.md), 17.4, VQ18):* the top-k nearest is a query
+node of its own, `nearest`, with `k` from 0 to 10,000 and ties broken by primary key, and not `OrderBy(Distance)` with
+`Limit(k)`, which remains a general exact sort (VQ4, VQ5). The approximate search is not an `ApproxNearest` node but
+the `approximate` permission of `nearest`: with it, and a vector index on the same column and metric, the plan always
+uses the index and each execution chooses as VI6 between the exact distance of the rows that pass and probing the
+index (VQ6). The whole filter of the query is applied before searching (VQ7).
+
 ## Costs and risks
 
 | Item | Cost or risk | Mitigation |

@@ -114,6 +114,14 @@ and locators only**: `TopK` emits its sort keys and the primary key, and `KeyUni
 keys; any other column must come from a `KeyLookup` above them. The validator's phase 4 checks every column an
 operator consumes or the plan returns against what its input emits.
 
+*Annotation of 2026-12-10 from the vectors in the queries PRD
+([queries-vectors.prd.md](../../prd/krummi/queries/queries-vectors.prd.md), 17.4, VQ18):* the nearest neighbours are an
+operator of their own, `nearest` (`col`, `distance`, `k`, `index`, `input`), with `k` from 0 to 10,000 and ties broken
+by primary key, and not a `TopK` with a distance key (VQ5, VQ8). `nearest` gives its vector column `col` and then the
+primary key columns, each primary key once even if its input repeats it; the distance is projected on top with a
+`Project`, and the other columns are read on top with a `KeyLookup` (VQ8). A `TopK` with a distance key gives, instead
+of that key, the vector column it comes from, once (VQ8).
+
 Reserved tags, rejected by a first-version reader with a typed "unknown operator" error: `HashJoin`, `NestedLoopJoin` (inner side an `IndexScan` or
 `TableScan` whose ranges refer to outer columns), `MergeJoin`, `HashAggregate`, grouped `StreamAggregate`, `Window*`, `Union`,
 `Intersect`, `Except`, `Distinct`, `TableSpool`, `IndexSpool`, `Extension(tag, bytes)`. The spools are reserved because they

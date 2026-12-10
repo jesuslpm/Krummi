@@ -375,6 +375,12 @@ What "lagging" means depends on question 2:
 
 Either way G1 holds: every row returned is read again and checked at `S`.
 
+*Annotation of 2026-12-10 from the vectors in the queries PRD
+([queries-vectors.prd.md](../../prd/krummi/queries/queries-vectors.prd.md), 17.4, VQ18):* the approximate search is
+not an `ApproxNearest(column, q, k, nprobe | target)` node with a probe or recall target, but the `approximate`
+permission of the `nearest` node, which names no index; the number of lists to probe is the one of 7.6 (VQ6, *Out of
+scope* of 17.4).
+
 ### Training without long snapshots
 
 - **Sample** in short read transactions (for example per key range), so that no snapshot stays open for minutes and
@@ -417,6 +423,14 @@ Either way G1 holds: every row returned is read again and checked at `S`.
 - Cost of `ApproxNearest` for the planner: `nlist·dim + nprobe·(N/nlist)·code_bytes + (k·r + |pending|)·lookups`.
 - The explanation prints the generation used, `nprobe`, the candidates read and the backlog evaluated, as document 5
   asks for rows scanned and bytes streamed.
+
+*Annotation of 2026-12-10 from the vectors in the queries PRD
+([queries-vectors.prd.md](../../prd/krummi/queries/queries-vectors.prd.md), 17.4, VQ18):* there is no crossover
+estimated by the planner. With the `approximate` permission and a vector index on the same column and metric, the plan
+always uses the index, and each execution chooses as VI6: the exact distance of all the rows that pass when they are
+at most VI6's row threshold or no generation is ready, and otherwise probing the index over the rows that pass only
+(VQ6). The whole filter of the query is applied before searching, whatever its conditions (VQ7). The explanation with
+execution says per `nearest` whether its path was `"approximate"` or `"exact"` (VQ10).
 
 ### Online build against an exclusive build
 

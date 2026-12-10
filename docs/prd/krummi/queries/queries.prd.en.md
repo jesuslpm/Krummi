@@ -132,6 +132,25 @@ Krummi writes exceeds that ceiling (PE27).*
 - *CS3 and the "Fixes" cell of 17.3: the names of the case-sensitive and case-insensitive text operations are the same,
   `prefix` and `like`, with the collation of the operand; there is no `cs_like` (TJ4).*
 
+*Annotations of 2026-12-10 from the vectors in the queries
+([queries-vectors.prd.md](queries-vectors.prd.md), 17.4; Spanish original):*
+
+- *CS1: the distance operand is the `distance` member of an operand over a vector column,
+  `{"metric": ..., "to": {"param": i}}` (VQ3). CS4: there are vector parameters, which are only valid as the query
+  vector of a distance (VQ2).*
+- *CS3 and CS12: the versions of VQ14 (`query/1.2`, `plan/1.2`, `explain/1.2`, `execution/1.3`, `store/1.2`, and
+  `result/1.1` and `comparison/1.1`, which write an `i8` vector with its scale); `result/1.1` carries the `exact`
+  member, after `truncated`, when the statement has a `nearest` (VQ11).*
+- *CS7: the approximate path is allowed with `"approximate": true` in the `nearest` node and requires the result of
+  VQ6: each returned row passes, appears once and carries its exact distance, in the order of VQ5, and there are
+  `min(k, rows that pass)` of them. CS8: the `k` of `nearest` goes from 0 to 10,000 (VQ5, VQ13).*
+- *CS14: 17.4 is not compared with SQLite, which has no vectors without extensions; its closing report compares W38,
+  W39 and a distance threshold with PostgreSQL with pgvector, with the script of VI15 and without a threshold (VQ16).*
+- *"Output" and AC-CS10: the vector column that `nearest` gives is returned in a copy owned by the application, even
+  if it has not spilled to disk, because `nearest` keeps its candidates while it searches. The columns read on top
+  with `key_lookup`, and the vector column of a query without `nearest`, are still returned without a copy ("Output"
+  of 17.4).*
+
 ### Starting state
 
 Verified on 2026-11-28 in the code, in the PRDs of the ancestry and in the design documents. *Annotation of

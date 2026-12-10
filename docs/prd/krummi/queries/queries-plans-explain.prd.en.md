@@ -87,6 +87,23 @@ PE14, PE16, PE17 (`json` parameters no longer remain out), PE18, PE22 and the ta
 `like_prefix` ranges, `index_scan` over a multi-entry index, a one-input `key_union`, the columns of `top_k` with
 extractions, the counters, the estimates and the versions (TJ14, TJ15, TJ18, TJ19, TJ23).*
 
+*Annotation of 2026-12-10 from the vectors in the queries
+([queries-vectors.prd.md](queries-vectors.prd.md), 17.4; Spanish original): PE2, PE3, PE4, PE5, PE7 and PE8: the
+`nearest` operator (`col`, `distance`, `k`, `index`, `input`) gives its `col` column and then the primary key,
+considers each primary key only once and, with `index`, searches as VQ6; `filter`, `project`, `sort`, `top_k` and
+`aggregate` admit the distance operand, and a `top_k` with a distance key gives the vector column it comes from; a
+vector index the plan uses goes in the `indexes` of `refs`; `index_scan` over a vector index still fails as an index
+that does not exist; admission checks the `k` of `nearest` (VQ8, VQ13). PE11, PE12 and PE14: the `nodes` entry of
+each `nearest` ends with `path` (`"approximate"` or `"exact"`), after `spill_bytes`; a condition over a distance and
+`nearest` estimate with `"upper_bound"`; the text explanation writes `nearest` with its column, its metric, `k`, the
+index if there is one and, with execution, its path (VQ10). PE13: `nearest` is completed when it gave its `k` rows or
+all the rows that passed (VQ8). PE15: `result/1.1` carries `exact` after `truncated` when the statement has a
+`nearest` (VQ11). PE16: when the reference has a `nearest` with permission, Q and C are judged against the required
+result of VQ6 by the visible values (VQ15). PE17: `result/1.1` and `comparison/1.1` write an `i8` vector with its
+scale, in the form `{"scale": x, "elements": [...]}`, and vector parameters no longer remain out (VQ2, VQ14). PE18:
+the usage counters also count the reads of the approximate path in the primary key and in the 7.2 indexes, and not
+those of the vector index (VQ17). PE22: the versions of VQ14.*
+
 ### Starting state
 
 Verified on 2026-12-06 in the code and in the design documents:

@@ -185,6 +185,12 @@ authoritative):*
 ([queries-text-json.prd.md](queries/queries-text-json.prd.md), 17.3; Spanish original): the format version becomes `17`
 (TJ19).*
 
+*Annotation of 2026-12-10 to D11 and AC20 from the vectors in the queries
+([queries-vectors.prd.md](queries/queries-vectors.prd.md), 17.4; Spanish original): the vector column that `nearest`
+gives is returned in a copy owned by the application, like what has spilled, even if it has not spilled to disk,
+because `nearest` keeps its candidates while it searches. The columns read on top with `key_lookup`, and the vector
+column of a query without `nearest`, are still returned without a copy ("Output" of 17.4).*
+
 ### Starting state
 
 Verified on 2026-10-22 against the repository and against the public Voron code in the RavenDB repository:

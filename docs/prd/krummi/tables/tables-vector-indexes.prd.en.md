@@ -108,6 +108,13 @@ conditions.
 *Annotation of 2026-11-28 from the queries ([queries.prd.en.md](../queries/queries.prd.en.md); Spanish
 authoritative): Out of scope, filtering by a distance threshold: covered by 17.4 of the queries.*
 
+*Annotation of 2026-12-10 from the vectors in the queries
+([queries-vectors.prd.md](../queries/queries-vectors.prd.md), 17.4; Spanish original): VI5: a query's `nearest`
+admits a `k` of 0 and a null query vector, which give an empty result and are not an error (VQ5). VI7: the other
+conditions are applied by 17.4 before searching: the whole filter of a query with `nearest`, whatever its conditions,
+is applied before searching (VQ7). Out of scope, filtering by a distance threshold: 17.4 covers it with the
+comparisons of a distance, which never use a vector index (VQ4).*
+
 ### Starting state
 
 Verified on 2026-11-25 in the code, in the PRDs of the ancestors and in the design documents:

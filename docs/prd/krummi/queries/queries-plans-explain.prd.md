@@ -81,6 +81,23 @@ parámetros `json` ya no siguen fuera), PE18, PE22 y la tabla de códigos: los i
 `index_scan` sobre un índice multientrada, `key_union` de una entrada, las columnas de `top_k` con extracciones, los
 contadores, las estimaciones y las versiones (TJ14, TJ15, TJ18, TJ19, TJ23).*
 
+*Anotación del 2026-12-10 desde los vectores en las consultas
+([queries-vectors.prd.md](queries-vectors.prd.md), 17.4): PE2, PE3, PE4, PE5, PE7 y PE8: el operador `nearest`
+(`col`, `distance`, `k`, `index`, `input`) da su columna `col` y después la clave primaria, considera cada clave
+primaria una sola vez y, con `index`, busca como VQ6; `filter`, `project`, `sort`, `top_k` y `aggregate` admiten el
+operando de distancia, y un `top_k` con una clave de distancia da la columna vector de la que sale; un índice vectorial
+que usa el plan va en `indexes` de `refs`; `index_scan` sobre un índice vectorial sigue fallando como un índice que no
+existe; la admisión comprueba el `k` de `nearest` (VQ8, VQ13). PE11, PE12 y PE14: la entrada de `nodes` de cada
+`nearest` termina con `path` (`"approximate"` o `"exact"`), después de `spill_bytes`; una condición sobre una distancia
+y `nearest` estiman con `"upper_bound"`; la explicación en texto escribe `nearest` con su columna, su métrica, `k`, el
+índice si lo hay y, con ejecución, su camino (VQ10). PE13: `nearest` está completado cuando dio sus `k` filas o todas
+las que pasaban (VQ8). PE15: `result/1.1` lleva `exact` después de `truncated` cuando la sentencia tiene un `nearest`
+(VQ11). PE16: cuando la referencia tiene un `nearest` con permiso, Q y C se juzgan con el resultado exigido de VQ6 por
+los valores visibles (VQ15). PE17: `result/1.1` y `comparison/1.1` escriben un vector `i8` con su escala, en la forma
+`{"scale": x, "elements": [...]}`, y los parámetros vector ya no siguen fuera (VQ2, VQ14). PE18: los contadores de uso
+cuentan también las lecturas del camino aproximado en la clave primaria y en los índices de 7.2, y no las del índice
+vectorial (VQ17). PE22: las versiones de VQ14.*
+
 ### Estado de partida
 
 Verificado el 2026-12-06 en el código y en los documentos de diseño:

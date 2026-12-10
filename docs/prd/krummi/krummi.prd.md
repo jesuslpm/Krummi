@@ -178,6 +178,12 @@ no contiene un almacén de Krummi (D10, decisión R6).*
 *Anotación del 2026-12-08 a D7 desde las condiciones sobre texto y JSON de las consultas
 ([queries-text-json.prd.md](queries/queries-text-json.prd.md), 17.3): la versión de formato pasa a `17` (TJ19).*
 
+*Anotación del 2026-12-10 a D11 y AC20 desde los vectores en las consultas
+([queries-vectors.prd.md](queries/queries-vectors.prd.md), 17.4): la columna vector que da `nearest` se devuelve en una
+copia propia de la aplicación, como lo desbordado, aunque no haya desbordado a disco, porque `nearest` guarda sus
+candidatas mientras busca. Las columnas que se leen encima con `key_lookup`, y la columna vector de una consulta sin
+`nearest`, siguen sin copia («Salida» de 17.4).*
+
 ### Estado de partida
 
 Verificado el 2026-10-22 sobre el repositorio y sobre el código público de Voron en el repositorio de RavenDB:

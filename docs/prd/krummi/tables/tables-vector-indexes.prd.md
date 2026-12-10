@@ -106,6 +106,13 @@ condiciones relacionales.
 *Anotación del 2026-11-28 desde las consultas ([queries.prd.md](../queries/queries.prd.md)): Fuera de alcance,
 «Filtrar por un umbral de distancia»: lo cubre 17.4 de las consultas.*
 
+*Anotación del 2026-12-10 desde los vectores en las consultas
+([queries-vectors.prd.md](../queries/queries-vectors.prd.md), 17.4): VI5: un `nearest` de una consulta admite un `k`
+de 0 y un vector consulta nulo, que dan un resultado vacío y no son un error (VQ5). VI7: las demás condiciones las
+aplica 17.4 antes de buscar: todo el filtro de una consulta con `nearest`, sean cuales sean sus condiciones, se aplica
+antes de buscar (VQ7). Fuera de alcance, «Filtrar por un umbral de distancia»: lo cubre 17.4 con las comparaciones de
+una distancia, que nunca usan un índice vectorial (VQ4).*
+
 ### Estado de partida
 
 Verificado el 2026-11-25 en el código, en los PRD de los ascendientes y en los documentos de diseño:

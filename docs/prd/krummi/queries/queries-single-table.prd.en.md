@@ -85,6 +85,17 @@ values), CU7, CU8, CU9, CU10, CU12, CU14 (the order of admission), CU20 (`store/
 written form and the table of codes: the operations, operands, parameters, normalization, written form and codes of
 TJ2–TJ13 and TJ18; `eq` and `in` are admitted over `json` (TJ8).*
 
+*Annotation of 2026-12-10 from the vectors in the queries
+([queries-vectors.prd.md](queries-vectors.prd.md), 17.4; Spanish original): CU2: the `nearest` node goes in the chain
+after `scan` and the optional `filter`, instead of `sort` and `limit`, and may carry `project` on top; with `sort`,
+`limit` or `aggregate` in the same chain it is `invalid_chain` (VQ5). CU3, CU8, CU9, CU10 and CU12: an operand over a
+vector column may carry `distance`, which admits what an `f64` column admits in filters, in `columns` (with `as`
+mandatory), in sort keys and in aggregates (VQ3, VQ4). CU4: `execution/1.3` (VQ14). CU5 and CU6: there are vector
+parameters, with their forms (VQ2). CU7 and the written form: the normalization and the member order of VQ12. CU14: at
+execution, together with `count`, `offset` and the `like` patterns, a null `k` or one above 10,000 and a zero query
+vector with `cosine` are checked (VQ13). CU19 and the table of codes: the codes of 17.4 (VQ13). CU20: the description
+of a store with any vector index is `store/1.2`, with `metric` after `col` (VQ14).*
+
 ### Forms of values
 
 | Type | Form Krummi writes | Also accepts | Rejects (everything else; for example) |

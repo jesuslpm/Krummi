@@ -170,7 +170,10 @@ Decisions taken with the user after the first drafts:
 - A `vector` column may declare the `cosine` metric: Krummi then stores the norm beside each vector on write and
   rejects zero vectors. Without it no norm is stored; a query may still ask for cosine distance on such a column, which
   computes the norms on every row. L2, dot product and Hamming apply to any column of their type. `bit` vectors have a
-  dimension that is a multiple of 8. User: "Sí".
+  dimension that is a multiple of 8. User: "Sí". *Annotation of 2026-12-10 from the vectors in the queries PRD
+  ([queries-vectors.prd.md](../../prd/krummi/queries/queries-vectors.prd.md), 17.4, VQ18):* a query asks for the cosine
+  distance only on a cosine column, as VI16, and does not compute the norms on every row; L2 and dot product apply to
+  the other `f32`, `f16` and `i8` columns, and Hamming to `bit` columns (VQ3).
 - Error classes of module 7: a new class **invalid value** for a value that breaks its column's rules (NaN in a float
   column, a vector of the wrong dimension or a zero vector under `cosine`, a decimal beyond its precision, a null in a
   NOT NULL column), instead of misuse; and **duplicate key** also for a unique index, with the error naming the index,

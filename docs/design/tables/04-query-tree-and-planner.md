@@ -137,6 +137,14 @@ Notes:
 ([queries-text-json.prd.md](../../prd/krummi/queries/queries-text-json.prd.md), 17.3, TJ21):* `prefix` follows the
 collation of its operand and does not always compare bytes, and there is no `ci_prefix` (TJ4).
 
+*Annotation of 2026-12-10 from the vectors in the queries PRD
+([queries-vectors.prd.md](../../prd/krummi/queries/queries-vectors.prd.md), 17.4, VQ18):* the nearest neighbours are a
+node of their own, `nearest`, after the scan and the optional filter, with `k` from 0 to 10,000 and ties broken by
+primary key, and not a `Sort` by distance with `Limit` (VQ5); a sort by distance with a limit remains a general exact
+sort, apart from `nearest` (VQ4). A distance is a `distance` member of a column operand, and a threshold is a
+comparison (`lt`, `le`) of it (VQ3, VQ4). The approximate search is the `approximate` permission of `nearest`, never a
+node of its own (VQ6), and the whole filter is applied before searching (VQ7).
+
 ### Wire format
 
 ```text

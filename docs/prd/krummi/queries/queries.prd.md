@@ -130,6 +130,24 @@ techo de anidación JSON, así que ninguna explicación que Krummi escribe pasa 
 - *CS3 y la celda «Fija» de 17.3: los nombres de las operaciones de texto con y sin distinción de mayúsculas son los
   mismos, `prefix` y `like`, con la intercalación del operando; no hay `cs_like` (TJ4).*
 
+*Anotaciones del 2026-12-10 desde los vectores en las consultas
+([queries-vectors.prd.md](queries-vectors.prd.md), 17.4):*
+
+- *CS1: el operando de distancia es el miembro `distance` de un operando sobre una columna vector,
+  `{"metric": ..., "to": {"param": i}}` (VQ3). CS4: hay parámetros vector, que solo valen como vector consulta de una
+  distancia (VQ2).*
+- *CS3 y CS12: las versiones de VQ14 (`query/1.2`, `plan/1.2`, `explain/1.2`, `execution/1.3`, `store/1.2`, y
+  `result/1.1` y `comparison/1.1`, que escriben un vector `i8` con su escala); `result/1.1` lleva el miembro `exact`,
+  después de `truncated`, cuando la sentencia tiene un `nearest` (VQ11).*
+- *CS7: el camino aproximado se permite con `"approximate": true` en el nodo `nearest` y exige el resultado de VQ6:
+  cada fila devuelta pasa, aparece una vez y lleva su distancia exacta, en el orden de VQ5, y son `min(k, filas que
+  pasan)`. CS8: el `k` de `nearest` va de 0 a 10.000 (VQ5, VQ13).*
+- *CS14: 17.4 no se compara con SQLite, que no tiene vectores sin extensiones; su informe de cierre compara W38, W39 y
+  un umbral de distancia con PostgreSQL con pgvector, con el script de VI15 y sin umbral (VQ16).*
+- *«Salida» y AC-CS10: la columna vector que da `nearest` se devuelve en una copia propia de la aplicación, aunque no
+  haya desbordado a disco, porque `nearest` guarda sus candidatas mientras busca. Las columnas que se leen encima con
+  `key_lookup`, y la columna vector de una consulta sin `nearest`, siguen sin copia («Salida» de 17.4).*
+
 ### Estado de partida
 
 Verificado el 2026-11-28 en el código, en los PRD de los ascendientes y en los documentos de diseño. *Anotación del

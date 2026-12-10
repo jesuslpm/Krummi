@@ -81,6 +81,17 @@ CU8, CU9, CU10, CU12, CU14 (el orden de la admisión), CU20 (`store/1.1` y los �
 la tabla de códigos: las operaciones, operandos, parámetros, normalización, forma escrita y códigos de TJ2–TJ13 y TJ18;
 `eq` e `in` se admiten sobre `json` (TJ8).*
 
+*Anotación del 2026-12-10 desde los vectores en las consultas
+([queries-vectors.prd.md](queries-vectors.prd.md), 17.4): CU2: el nodo `nearest` va en la cadena después de `scan` y
+del `filter` opcional, en lugar de `sort` y `limit`, y puede llevar encima `project`; con `sort`, `limit` o `aggregate`
+en la misma cadena es `invalid_chain` (VQ5). CU3, CU8, CU9, CU10 y CU12: un operando sobre una columna vector puede
+llevar `distance`, que admite lo que admite una columna `f64` en los filtros, en `columns` (con `as` obligatorio), en
+las claves de orden y en los agregados (VQ3, VQ4). CU4: `execution/1.3` (VQ14). CU5 y CU6: hay parámetros vector, con
+sus formas (VQ2). CU7 y la forma escrita: la normalización y el orden de los miembros de VQ12. CU14: al ejecutar,
+junto con `count`, `offset` y los patrones de `like`, se comprueban un `k` nulo o mayor que 10.000 y un vector
+consulta cero con `cosine` (VQ13). CU19 y la tabla de códigos: los códigos de 17.4 (VQ13). CU20: la descripción de un
+almacén con algún índice vectorial es `store/1.2`, con `metric` después de `col` (VQ14).*
+
 ### Formas de los valores
 
 | Tipo | Forma que escribe Krummi | También acepta | Rechaza (todo lo demás; por ejemplo) |
