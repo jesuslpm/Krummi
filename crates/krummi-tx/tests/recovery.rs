@@ -620,8 +620,8 @@ fn ac_j9_a_failed_transfer_refuses_writes_and_recovery_brings_everything_back() 
     })));
     std::thread::scope(|s| {
         let committer = s.spawn(|| {
-            // Resumes the passes even when the commit panics, so the hook still releases this thread and the join
-            // reports the panic instead of the test hanging.
+            // Resumes the passes even when the commit panics. A pass then reaches the hook if there is a version to
+            // transfer ("a", or "b" once published), and the join reports the panic instead of the test hanging.
             struct Resume<'e>(&'e Engine);
             impl Drop for Resume<'_> {
                 fn drop(&mut self) {
