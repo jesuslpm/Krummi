@@ -1201,13 +1201,24 @@ fn vq1_the_default_name_of_an_aggregate_of_a_distance_does_not_depend_on_the_cal
         min(col("f").distance(VectorMetric::L2, &to)),
         min(col("f").distance(VectorMetric::L2, &to)),
     ]);
-    let error = twice.run(&read, &ExecuteOptions::default()).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::InvalidDocument, "{error}");
-    assert_eq!(
-        error.query().and_then(|q| q.code),
-        Some(krummi::DocumentCode::DuplicateName),
-        "{error}"
-    );
+    // R3-duplicate-distance-aggregates-now-fail of the T3 review: two aggregates of one function over distances to equal
+    // query vectors give the same value, as `min(n)` twice does, and get the same default name, as `min(n)` twice does;
+    // `named` tells them apart.
+    let plain_twice = table("v").aggregate([min(col("n")), min(col("n"))]);
+    let named = table("v").aggregate([
+        min(col("f").distance(VectorMetric::L2, &to)),
+        min(col("f").distance(VectorMetric::L2, &to)).named("again"),
+    ]);
+    assert!(named.run(&read, &ExecuteOptions::default()).is_ok());
+    for built in [twice, plain_twice] {
+        let error = built.run(&read, &ExecuteOptions::default()).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidDocument, "{error}");
+        assert_eq!(
+            error.query().and_then(|q| q.code),
+            Some(krummi::DocumentCode::DuplicateName),
+            "{error}"
+        );
+    }
 }
 
 /// VQ1, VQ2: a vector constant of a value that is not a vector fails when it is built, with invalid value; one whose

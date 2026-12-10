@@ -1,26 +1,27 @@
 //! The search of a query's or a plan's `nearest` (VQ5 to VQ7, VQ17 of the vectors in queries PRD): the rows of its input
 //! with a distance, the `k` nearest by their exact distances, ties broken by the primary key. Without a vector index it
 //! keeps them in a sort, a `top_k` by the distance's key and the primary key. With one (`index`), it also keeps the
-//! encoded primary keys of the rows that pass, in a distinct sort charged to the execution's memory budget that spills
-//! past it; while at most the threshold of VI6 pass, the sort alone gives the result, exact, and past it the search
-//! through the index among those keys gives it (VI6): approximate once the index has a generation ready in the
-//! execution's snapshot, exact while it has none. With `k` 0 or a null query vector, it never searches through the
-//! index. Each execution records the path it took in its [`Control`].
+//! encoded primary keys of the rows that pass, as the table encodes them, in a distinct sort charged to the execution's
+//! memory budget that spills past it. The distinct keys decide, once (VQ6): at most the threshold of VI6, the sort alone
+//! gives the result, exact; past it, the search through the index among those keys, approximate. It does so only when
+//! the index has a generation ready in the execution's snapshot, and never with `k` 0 or a null query vector; otherwise
+//! the sort gives the result. Each execution records the path it took in its [`Control`].
 
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::Result;
 use crate::table::key::KeyColumn;
+use crate::table::nearest::Step;
 use crate::table::value::Value;
 use crate::table::{Nearest, Neighbour};
+use crate::{Error, QueryError, Result};
 
 use super::access::TableAccess;
 use super::cursor::SortedRows;
 use super::exec::{Arg, Columns, Control, OWNED, RawRow};
 use super::extract::Extraction;
 use super::limits::ExecutionBudgets;
-use super::sort::{Sorter, SpillPlace, push_nearest};
+use super::sort::{SortedKeys, Sorter, SpillPlace, push_nearest};
 
 /// The path an execution of a `nearest` took (VQ6): the exact distance of every row that passed, or the search through
 /// its vector index. Not part of the interface: the explain reads it.
@@ -95,14 +96,16 @@ impl<'t> Start<'t> {
             self.spill,
             path.into(),
         );
+        let threshold = self.table.vector_threshold();
         Ok(Some(Through {
-            threshold: self.table.vector_threshold(),
+            threshold,
             table: self.table,
             through: self.through,
             vector: self.vector,
             k,
             keys: keys.distinct(),
-            passed: 0,
+            pushed: 0,
+            count_at: threshold.saturating_add(1),
         }))
     }
 }
@@ -114,14 +117,24 @@ struct Through<'t> {
     vector: Value<'static>,
     k: usize,
     keys: Sorter<'t>,
-    /// The rows that passed with a vector, each time its input gave them.
-    passed: u64,
+    /// The rows with a vector its input gave, each time it gave them: as many as the distinct keys, or more when the
+    /// input repeats a key (VQ8).
+    pushed: u64,
+    /// The rows pushed at which the distinct keys are counted next, while the exact search is kept.
+    count_at: u64,
     threshold: u64,
+}
+
+/// Whether `distinct` primary keys of rows that pass are past `threshold`, that of VI6, when the search goes through the
+/// index: the one decision of the threshold of a `nearest` (VQ6); at most so many, the exact search decides.
+fn past_threshold(distinct: u64, threshold: u64) -> bool {
+    distinct > threshold
 }
 
 /// The search of a `nearest`, fed the rows that pass one at a time.
 pub(crate) struct NearestSearch<'t> {
-    /// The exact search: dropped once more rows passed than the threshold, when the search through the index decides.
+    /// The exact search: dropped once more distinct keys than the threshold passed, when the search through the index
+    /// decides.
     exact: Option<Sorter<'t>>,
     /// The position of the distance in the rows.
     distance: usize,
@@ -172,11 +185,18 @@ impl<'t> NearestSearch<'t> {
                 key[place] = columns.value(&row, at).into_owned();
             }
             through.keys.push(&OWNED, RawRow::Owned(key), control)?;
-            through.passed += 1;
-            if through.passed > through.threshold
-                && let Some(exact) = self.exact.take()
-            {
-                exact.discard(control);
+            through.pushed += 1;
+            // Past the threshold of pushes, the distinct keys are counted, at least: a repeated key counts once. While
+            // they are not past it, the next count waits until the pushes double, so the counts take time in
+            // proportion to the pushes (RR14).
+            if self.exact.is_some() && through.pushed >= through.count_at {
+                let distinct = through.keys.distinct_at_least(control)?;
+                if past_threshold(distinct, through.threshold)
+                    && let Some(exact) = self.exact.take()
+                {
+                    exact.discard(control);
+                }
+                through.count_at = through.pushed.saturating_mul(2);
             }
         }
         match &mut self.exact {
@@ -188,16 +208,27 @@ impl<'t> NearestSearch<'t> {
     /// The rows it found, the nearest first, after recording its path in `control`.
     pub(crate) fn finish(self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
         let (rows, taken) = match (self.exact, self.through) {
-            // At most the threshold passed, or there is no search through the index: the exact distances decide.
-            (Some(exact), through) => {
-                if let Some(through) = through {
-                    through.keys.discard(control);
-                }
-                (exact.finish(columns, control)?, NearestPath::Exact)
-            }
-            (None, Some(through)) => through_index(through, control)?,
+            (Some(exact), None) => (exact.finish(columns, control)?, NearestPath::Exact),
             (None, None) => {
                 unreachable!("the exact search is dropped only for a search through the index")
+            }
+            // The distinct keys decide (VQ6): at most the threshold, the exact search, which is kept while they are;
+            // past it, the index.
+            (exact, Some(through)) => {
+                let keys = through.keys.finish_keys(&OWNED, control)?;
+                match exact {
+                    Some(exact) if !past_threshold(keys.count(), through.threshold) => {
+                        drop(keys);
+                        (exact.finish(columns, control)?, NearestPath::Exact)
+                    }
+                    exact => {
+                        if let Some(exact) = exact {
+                            exact.discard(control);
+                        }
+                        let found = (through.table, &through.through, through.vector, through.k);
+                        through_index(found, &keys, &self.path, control)?
+                    }
+                }
             }
         };
         control.nearest_paths.push((self.path, taken));
@@ -205,50 +236,67 @@ impl<'t> NearestSearch<'t> {
     }
 }
 
-/// The rows a search through an index found, read by their primary keys as they are given.
+/// The rows a search through an index found, read by their primary keys as they are given; each was counted as
+/// examined when the search gave it (VQ17).
 struct Found<'t> {
     table: Rc<dyn TableAccess<'t> + 't>,
     rows: std::vec::IntoIter<Neighbour>,
+    path: Arc<str>,
 }
 
 impl<'t> Iterator for Found<'t> {
     type Item = Result<RawRow<'t>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let neighbour = self.rows.next()?;
-            // A row of the snapshot that the search found, which is never missing.
-            match self.table.get(&neighbour.key) {
-                Ok(Some(row)) => return Some(Ok(RawRow::Table(row))),
-                Ok(None) => continue,
-                Err(error) => return Some(Err(error)),
+        let neighbour = self.rows.next()?;
+        Some(match self.table.get(&neighbour.key) {
+            Ok(Some(row)) => Ok(RawRow::Table(row)),
+            // The search read the row in this snapshot, which the execution's transaction holds: one missing is damage.
+            Ok(None) => {
+                let damaged = Error::Damaged {
+                    folder: None,
+                    page: None,
+                };
+                Err(QueryError::engine(damaged, Some(self.path.as_ref().into())).into())
             }
-        }
+            Err(error) => Err(error),
+        })
     }
 }
 
-/// The search through the index among the keys of the rows that passed (VI6): its failures, and those of the keys, are
-/// the execution's.
+/// The search of `table` through the index `through` among the keys `keys` of the rows that passed, of the `k` nearest
+/// to `vector` (VI6): its failures, and those of the keys, are the execution's. Each row it reads by its primary key is examined,
+/// each key it reads to know whether a candidate passes is a unit of work, and each row it gives, which is read again,
+/// is examined when it is given (VQ17).
 fn through_index<'t>(
-    through: Through<'t>,
+    (table, through, vector, k): (
+        Rc<dyn TableAccess<'t> + 't>,
+        &ThroughIndex,
+        Value<'static>,
+        usize,
+    ),
+    keys: &SortedKeys,
+    path: &Arc<str>,
     control: &mut Control,
 ) -> Result<(SortedRows<'t>, NearestPath)> {
-    let keys = through.keys.finish_keys(&OWNED, control)?;
-    let query = Nearest::new(through.vector, through.k);
-    let found =
-        (through.table).nearest_among(&through.through.index, &query, &keys, &mut || {
-            control.examine()
-        })?;
-    drop(keys);
-    let path = match found.exact {
+    let query = Nearest::new(vector, k);
+    let found = table.nearest_among(&through.index, &query, keys, &mut |step| match step {
+        Step::Row => control.examine(),
+        Step::Key => control.tick(),
+    })?;
+    for _ in &found.rows {
+        control.examine()?;
+    }
+    let taken = match found.exact {
         true => NearestPath::Exact,
         false => NearestPath::Approximate,
     };
     let rows = Found {
-        table: through.table,
+        table,
         rows: found.rows.into_iter(),
+        path: Arc::clone(path),
     };
-    Ok((Box::new(rows), path))
+    Ok((Box::new(rows), taken))
 }
 
 /// What a sort stage or operator does with the rows that pass: sort them, or search the `nearest` among them.

@@ -9,13 +9,14 @@
 mod support;
 
 use krummi::query::{ExecutionLimits, Explain, NearestPath};
-use krummi::table::json::Json;
+use krummi::table::json::{Json, JsonRead, JsonStep};
 use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
-    Column, Detail, DocumentCode as C, ErrorKind, IndexDefinition, IndexKey, IndexMode, Schema,
-    Store, StoreOptions, TableMode, VectorIndexDefinition, VectorIndexState, VectorMetric,
+    Collation, Column, Detail, DocumentCode as C, ElementKey, ErrorKind, IndexDefinition,
+    IndexElements, IndexKey, IndexMode, Schema, Store, StoreOptions, TableMode,
+    VectorIndexDefinition, VectorIndexState, VectorMetric,
 };
-use krummi_query::{ExecuteOptions, Statement};
+use krummi_query::{CancelToken, ExecuteOptions, Statement};
 use support::documents::plan_refs_of;
 use support::s;
 
@@ -649,4 +650,337 @@ fn vq17_the_keys_of_the_rows_that_pass_spill() {
     assert_eq!(rows, want);
     let passing = ROWS as usize - ROWS as usize / 50;
     assert_vq6(&rows, 10, passing, |_| true, |id| vector_of(id).unwrap());
+}
+
+/// A primary key of a table `p` of [`keyed`]: its columns, their names in the key, and their values for row `id`.
+struct KeyShape {
+    name: &'static str,
+    columns: Vec<Column>,
+    key: &'static [&'static str],
+    values: fn(i64) -> Vec<(&'static str, Value<'static>)>,
+}
+
+/// The primary keys whose text a collation folds: a `ci` key, a `ci_ai` key with accents and a composite key with a
+/// `ci` text part.
+fn folded_keys() -> Vec<KeyShape> {
+    let text = |name: &'static str, collation: Collation| {
+        Column::new(name, ColumnType::String)
+            .not_null()
+            .with_collation(collation)
+    };
+    vec![
+        KeyShape {
+            name: "ci",
+            columns: vec![text("a", Collation::Ci)],
+            key: &["a"],
+            values: |id| vec![("a", s(&format!("Ab{id}")))],
+        },
+        KeyShape {
+            name: "ci_ai",
+            columns: vec![text("a", Collation::CiAi)],
+            key: &["a"],
+            values: |id| vec![("a", s(&format!("Ñandú{id}é")))],
+        },
+        KeyShape {
+            name: "ci and i32",
+            columns: vec![
+                text("a", Collation::Ci),
+                Column::new("b", ColumnType::I32).not_null(),
+            ],
+            key: &["a", "b"],
+            values: |id| {
+                vec![
+                    ("a", s(&format!("Ab{}", id % 37))),
+                    ("b", Value::I32((id / 37) as i32)),
+                ]
+            },
+        },
+    ]
+}
+
+/// A temporary store with `p (<shape's key>, id i64, v vector f32 4, g i32)` keyed by `shape`, holding `rows` rows whose
+/// `v` is [`vector_of`] their `id` and whose `g` is `id % 10`, and the vector index `near` over `v` with `l2`, ready. The
+/// threshold of VI6 is 10.
+fn keyed(shape: &KeyShape, rows: i64) -> Store {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    store.set_vector_search_threshold(Some(10));
+    store.set_vector_training_rows(Some(10_000));
+    let mut columns = shape.columns.clone();
+    columns.extend([
+        Column::new("id", ColumnType::I64).not_null(),
+        Column::new("v", ColumnType::Vector(vector_type())),
+        Column::new("g", ColumnType::I32),
+    ]);
+    let schema = Schema::new(columns, shape.key);
+    let mut write = store.write().unwrap();
+    let p = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..rows {
+        let mut row = (shape.values)(id);
+        row.extend([
+            ("id", Value::I64(id)),
+            ("v", vector_of(id).map_or(Value::Null, |v| f32s(&v))),
+            ("g", Value::I32((id % 10) as i32)),
+        ]);
+        write.insert_row(&p, &row).unwrap();
+    }
+    write.commit().unwrap();
+    create_index(&store, "near", "v", VectorMetric::L2);
+    wait_state(&store, VectorIndexState::Ready);
+    store
+}
+
+/// VQ6 with a primary key whose text its collation folds: the keys of the rows that pass are encoded as the table
+/// encodes its primary key, so the approximate path of a query, and of a plan with `index`, gives `min(k, passing)`
+/// rows that pass, as with an `i64` key.
+#[test]
+fn vq6_the_keys_of_the_rows_that_pass_are_folded_as_the_table_folds_them() {
+    const ROWS: i64 = 3_000;
+    let passes = |id: i64| id % 10 < 3 && vector_of(id).is_some();
+    let passing = (0..ROWS).filter(|&id| passes(id)).count();
+    let predicate = r#"{"op":"lt","col":"g","value":{"param":2}}"#;
+    for shape in folded_keys() {
+        let store = keyed(&shape, ROWS);
+        let statement = prepare(&store, &query(Some(predicate), r#",{"type":"i32"}"#, true));
+        let (rows, paths) = execute(&store, &statement, 40, &[Value::I32(3)]);
+        assert_eq!(paths, [NearestPath::Approximate], "{}", shape.name);
+        assert_vq6(&rows, 40, passing, passes, |id| vector_of(id).unwrap());
+        // The plan of the same search, with `index`.
+        let key = shape
+            .key
+            .iter()
+            .map(|c| format!(r#","{c}""#))
+            .collect::<String>();
+        let root = format!(
+            r#"{{"op":"project","columns":["id","g",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{{"op":"key_lookup","table":"p","cols":["id","g","v"],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"index":"near","input":{{"op":"filter","predicate":{predicate},"input":{{"op":"table_scan","table":"p","ranges":[{{}}],"dir":"forward","cols":["v","g"{key}]}}}}}}}}}}"#
+        );
+        let mut columns = vec!["id", "g", "v"];
+        columns.extend(shape.key);
+        let doc = format!(
+            r#"{{"krummi":"plan/1.2","refs":{},"params":[{PARAMS},{{"type":"i32"}}],"root":{root}}}"#,
+            plan_refs_of(&store, "p", &columns, &["near"])
+        );
+        let plan = prepare(&store, &doc);
+        let (plan_rows, paths) = execute(&store, &plan, 40, &[Value::I32(3)]);
+        assert_eq!(paths, [NearestPath::Approximate], "{}: {doc}", shape.name);
+        assert_eq!(plan_rows, rows, "{}", shape.name);
+    }
+}
+
+/// VQ17: the rows examined of a query through a vector index count the rows the scan decodes, those the search reads by
+/// their keys to rerank its candidates (2k, at least 20, as all pass) and the `k` it gives, which are read again; the
+/// exact path, only those of the scan.
+#[test]
+fn vq17_the_rows_a_search_through_an_index_reads_are_examined() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let permitted = prepare(&store, &query(None, "", true));
+    let exact = prepare(&store, &query(None, "", false));
+    let examined = |statement: &Statement, k: u64| {
+        let read = store.read().unwrap();
+        let mut args = statement.args();
+        args.set(0, f32s(&QUERY)).unwrap();
+        args.set(1, Value::U64(k)).unwrap();
+        let mut cursor = statement
+            .execute(&read, &args, &ExecuteOptions::default())
+            .unwrap();
+        let rows = support::rows(&mut cursor).len() as u64;
+        let paths: Vec<NearestPath> = cursor.nearest_paths().iter().map(|(_, p)| *p).collect();
+        (rows, cursor.rows_examined(), paths)
+    };
+    for k in [3u64, 10, 40] {
+        let reranked = (2 * k).max(20);
+        assert_eq!(
+            examined(&permitted, k),
+            (
+                k,
+                ROWS as u64 + reranked + k,
+                vec![NearestPath::Approximate]
+            ),
+            "k {k}"
+        );
+        assert_eq!(
+            examined(&exact, k),
+            (k, ROWS as u64, vec![NearestPath::Exact]),
+            "k {k}"
+        );
+    }
+}
+
+/// The rows of `statement` with the query vector, `k` and `more` values in a new read, its paths and its rows examined.
+fn examined_with(
+    store: &Store,
+    statement: &Statement,
+    k: u64,
+    more: &[Value<'static>],
+) -> (Vec<Vec<Value<'static>>>, Vec<NearestPath>, u64) {
+    let read = store.read().unwrap();
+    let mut args = statement.args();
+    let values = [f32s(&QUERY), Value::U64(k)]
+        .into_iter()
+        .chain(more.iter().cloned());
+    for (at, v) in values.enumerate() {
+        args.set(at, v).unwrap();
+    }
+    let mut cursor = statement
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    let rows = support::rows(&mut cursor);
+    let paths = cursor.nearest_paths().iter().map(|(_, p)| *p).collect();
+    (rows, paths, cursor.rows_examined())
+}
+
+/// R2-threshold-decided-twice-with-different-counts of the T3 review (VQ6, VQ8): a plan whose `nearest` reads each row
+/// twice, through a multi-entry index, with fewer distinct rows than the threshold of VI6 and more pushes, takes the
+/// exact path with the exact search it kept: the same rows and the same rows examined as without `index`.
+#[test]
+fn vq6_the_threshold_counts_each_primary_key_once() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 4_000, true);
+    {
+        let mut write = store.write().unwrap();
+        let p = write.open_table("p").unwrap();
+        let tags = IndexDefinition::new("by_tag", Vec::new()).with_elements(IndexElements::new(
+            "doc",
+            vec![JsonStep::Name("tags".to_owned())],
+            vec![ElementKey::new(
+                Vec::new(),
+                JsonRead::String(Collation::Binary),
+            )],
+        ));
+        write.create_index(&p, &tags, IndexMode::CreateNew).unwrap();
+        write.commit().unwrap();
+    }
+    // Each row has two tags: the index scan gives it twice.
+    let by_tag =
+        r#"{"op":"index_scan","index":"by_tag","ranges":[{}],"dir":"forward","cols":["id"]}"#;
+    let input = format!(r#"{{"op":"key_lookup","table":"p","cols":["id","v"],"input":{by_tag}}}"#);
+    let doc = |index: &str| {
+        let root = format!(
+            r#"{{"op":"project","columns":["id","g",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{{"op":"key_lookup","table":"p","cols":["id","g","v"],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}}{index},"input":{input}}}}}}}"#
+        );
+        let indexes: &[&str] = if index.is_empty() {
+            &["by_tag"]
+        } else {
+            &["by_tag", "near"]
+        };
+        format!(
+            r#"{{"krummi":"plan/1.2","refs":{},"params":[{PARAMS}],"root":{root}}}"#,
+            plan_refs_of(&store, "p", &["doc", "g", "id", "v"], indexes)
+        )
+    };
+    let through = prepare(&store, &doc(r#","index":"near""#));
+    let exact = prepare(&store, &doc(""));
+    let (rows, paths, examined) = examined_with(&store, &through, 10, &[]);
+    let (want, exact_paths, exact_examined) = examined_with(&store, &exact, 10, &[]);
+    assert_eq!(paths, [NearestPath::Exact]);
+    assert_eq!(exact_paths, [NearestPath::Exact]);
+    assert_eq!(rows, want);
+    assert_eq!(examined, exact_examined);
+    let passing = ROWS as usize - ROWS as usize / 50;
+    assert_vq6(&rows, 10, passing, |_| true, |id| vector_of(id).unwrap());
+}
+
+/// R1-001, R3-spilled-key-membership-rescans-without-control and R4 of the T3 review (VQ17, RR10): the search through
+/// the index reads the keys that spilled to know which candidates pass, and the execution's cancellation stops it while
+/// it does: cancelled when it examines the last pending row, before the candidates, the execution fails with
+/// cancellation without examining another row.
+#[test]
+fn vq17_a_cancellation_stops_the_reading_of_the_keys_that_spilled() {
+    const ROWS: i64 = 3_000;
+    const PENDING: i64 = 3;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(folder.path(), &StoreOptions::default()).unwrap();
+    fill(&store, ROWS, 100, true);
+    store.pause_vector_work(true);
+    {
+        let mut write = store.write().unwrap();
+        let p = write.open_table("p").unwrap();
+        for id in ROWS..ROWS + PENDING {
+            insert(&mut write, &p, id, Some(near_query(id - ROWS)));
+        }
+        write.commit().unwrap();
+    }
+    assert_eq!(info(&store).pending, PENDING as u64);
+    let statement = prepare(&store, &query(None, "", true));
+    let limits = ExecutionLimits {
+        memory_bytes: Some(64 << 10),
+        ..ExecutionLimits::default()
+    };
+    // Without a cancellation, the keys spill and the search goes through the index.
+    let options = ExecuteOptions {
+        limits,
+        ..ExecuteOptions::default()
+    };
+    let (rows, paths) = execute_with(&store, &statement, 10, &[], &options).unwrap();
+    assert_eq!(paths, [NearestPath::Approximate]);
+    let first: Vec<i64> = rows.iter().take(3).map(|r| id_of(r)).collect();
+    assert_eq!(first, [ROWS, ROWS + 1, ROWS + 2]);
+    let cancel = CancelToken::new();
+    let options = ExecuteOptions {
+        limits,
+        cancel: Some(cancel.clone()),
+    };
+    let read = store.read().unwrap();
+    let mut args = statement.args();
+    args.set(0, f32s(&QUERY)).unwrap();
+    args.set(1, Value::U64(10)).unwrap();
+    let mut cursor = statement.execute(&read, &args, &options).unwrap();
+    // The scan examines every row, then the search reads the pending rows by their keys.
+    let last_pending = (ROWS + PENDING + PENDING) as u64;
+    let error = krummi::query::testing::with_cancel_at(last_pending, cancel, || {
+        cursor.next().err().unwrap()
+    });
+    assert_eq!(error.kind(), ErrorKind::Cancelled, "{error}");
+    assert_eq!(cursor.rows_examined(), last_pending);
+    store.pause_vector_work(false);
+}
+
+/// R3-write-transaction-nearest-among-untested of the T3 review (VQ6): in a write transaction, the search through the
+/// index sees the rows the write inserted, near the query vector, and not those it deleted.
+#[test]
+fn vq6_a_search_through_an_index_in_a_write_transaction() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let doc = query(None, "", true);
+    let mut write = store.write().unwrap();
+    let p = write.open_table("p").unwrap();
+    for id in ROWS..ROWS + 3 {
+        insert(&mut write, &p, id, Some(near_query(id - ROWS)));
+    }
+    let exact = {
+        let statement = krummi_query::prepare(&write, query(None, "", false)).unwrap();
+        let mut args = statement.args();
+        args.set(0, f32s(&QUERY)).unwrap();
+        args.set(1, Value::U64(10)).unwrap();
+        let mut cursor = statement
+            .execute(&write, &args, &ExecuteOptions::default())
+            .unwrap();
+        support::rows(&mut cursor)
+    };
+    // The rows nearest to the query vector after the inserted ones, deleted.
+    let deleted: Vec<i64> = exact.iter().skip(3).take(3).map(|r| id_of(r)).collect();
+    for &id in &deleted {
+        write.delete_row(&p, &[Value::I64(id)]).unwrap();
+    }
+    let statement = krummi_query::prepare(&write, &doc).unwrap();
+    let mut args = statement.args();
+    args.set(0, f32s(&QUERY)).unwrap();
+    args.set(1, Value::U64(10)).unwrap();
+    let mut cursor = statement
+        .execute(&write, &args, &ExecuteOptions::default())
+        .unwrap();
+    let rows = support::rows(&mut cursor);
+    let paths: Vec<NearestPath> = cursor.nearest_paths().iter().map(|(_, p)| *p).collect();
+    assert_eq!(paths, [NearestPath::Approximate]);
+    let first: Vec<i64> = rows.iter().take(3).map(|r| id_of(r)).collect();
+    assert_eq!(first, [ROWS, ROWS + 1, ROWS + 2]);
+    let passes = |id: i64| !deleted.contains(&id) && (id >= ROWS || vector_of(id).is_some());
+    let vector = |id: i64| match id >= ROWS {
+        true => near_query(id - ROWS),
+        false => vector_of(id).unwrap(),
+    };
+    let passing = ROWS as usize - ROWS as usize / 50 + 3 - deleted.len();
+    assert_vq6(&rows, 10, passing, passes, vector);
 }

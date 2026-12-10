@@ -18,7 +18,7 @@ use krummi_pager::{SortFiles, SortReader, SortRun, SortWriter};
 use crate::Result;
 use crate::table::Collation;
 use crate::table::key::KeyColumn;
-use crate::table::nearest::PassingKeys;
+use crate::table::nearest::{PassingKeys, Step};
 use crate::table::value::Value;
 
 use super::cursor::SortedRows;
@@ -106,6 +106,8 @@ pub(crate) struct Sorter<'t> {
     /// Whether it gives one row of each key, as a `nearest` does with the rows of a primary key that its input gives
     /// more than once (VQ8): their keys end with the primary key, so the rows with the same key are the same row.
     distinct: bool,
+    /// The rows of the largest run it wrote, which a distinct sort wrote without equal keys.
+    largest_run: u64,
 }
 
 impl<'t> Sorter<'t> {
@@ -130,6 +132,7 @@ impl<'t> Sorter<'t> {
             runs: Vec::new(),
             spilled: 0,
             distinct: false,
+            largest_run: 0,
         }
     }
 
@@ -303,6 +306,7 @@ impl<'t> Sorter<'t> {
         let mut writer = files.create()?;
         let mut payload = Vec::new();
         let rows = std::mem::take(&mut self.rows);
+        self.largest_run = self.largest_run.max(rows.len() as u64);
         for kept in &rows {
             // The projected values, copied only into the run's file.
             let values: Vec<Value<'_>> = self
@@ -461,6 +465,16 @@ impl<'t> Sorter<'t> {
         })
     }
 
+    /// At least how many distinct keys a distinct sort holds (RR14): its rows in memory, sorted and without equal keys
+    /// now, which gives back the memory of those it drops; or the rows of the largest run it spilled, if more. Its
+    /// failures are at its path.
+    pub(crate) fn distinct_at_least(&mut self, control: &mut Control) -> Result<u64> {
+        debug_assert!(self.distinct, "the keys of a distinct sort");
+        let path = self.path.clone();
+        (self.cut(self.rows.len(), control)).map_err(|e| at(&path, e))?;
+        Ok((self.rows.len() as u64).max(self.largest_run))
+    }
+
     /// Drops the sort, giving back the memory of its rows; dropping it removes its files.
     pub(crate) fn discard(self, control: &mut Control) {
         control.release_at(self.memory as u64, &self.path);
@@ -502,11 +516,14 @@ impl SortedKeys {
     }
 }
 
-impl PassingKeys for SortedKeys {
-    fn count(&self) -> u64 {
+impl SortedKeys {
+    /// How many there are.
+    pub(crate) fn count(&self) -> u64 {
         self.count
     }
+}
 
+impl PassingKeys for SortedKeys {
     fn each(&self, visit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         match &self.held {
             Keys::Memory { keys, .. } => keys.iter().try_for_each(|key| visit(key)),
@@ -520,19 +537,26 @@ impl PassingKeys for SortedKeys {
         }
     }
 
-    fn contains(&self, keys: &[&[u8]], out: &mut Vec<bool>) -> Result<()> {
+    fn contains(
+        &self,
+        keys: &[&[u8]],
+        out: &mut Vec<bool>,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<()> {
         out.clear();
         krummi_tx::try_reserve(out, keys.len())?;
         match &self.held {
             Keys::Memory { keys: held, .. } => out.extend(
                 (keys.iter()).map(|key| held.binary_search_by(|k| k.as_slice().cmp(key)).is_ok()),
             ),
-            // One pass over the files, both ascending.
+            // One pass over the files, both ascending, up to the last of `keys`: each key read is a unit of work, which
+            // the execution checks (RR10).
             Keys::Files { files, runs } => {
                 let mut merge = self.merge(files, runs)?;
                 let mut head = self.next(&mut merge)?;
                 for key in keys {
                     while head.as_deref().is_some_and(|h| h < *key) {
+                        on_step(Step::Key)?;
                         head = self.next(&mut merge)?;
                     }
                     out.push(head.as_deref() == Some(*key));

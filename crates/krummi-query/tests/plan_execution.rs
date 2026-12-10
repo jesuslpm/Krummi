@@ -2157,3 +2157,88 @@ fn pe4_a_dropped_input_gives_back_the_memory_of_its_sort() {
     assert_eq!(run(&top_k_empty, 32_000), Ok(0));
     assert_eq!(run(&union, 40_000), Ok(100));
 }
+
+/// T3b of the vectors in queries run (IC3 of the collation PRD, PE3): a `ci` primary key orders as the table orders its
+/// rows, by the folded text, in the operators of a plan that order by the primary key: a `key_union` gives its keys in
+/// the table's order, and a `top_k` breaks its ties by it, as the query's sort does.
+#[test]
+fn a_ci_primary_key_orders_as_the_table_in_key_union_and_top_k() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("k", ColumnType::String)
+                .not_null()
+                .with_collation(krummi::Collation::Ci),
+            Column::new("n", ColumnType::I32),
+        ],
+        &["k"],
+    );
+    let mut write = store.write().unwrap();
+    let t = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    // Unfolded, `B` would come before `a` and `D` before `c`.
+    for (k, n) in [("a", 1), ("B", 1), ("c", 2), ("D", 2)] {
+        write
+            .insert_row(&t, &[("k", s(k)), ("n", Value::I32(n))])
+            .unwrap();
+    }
+    let by_n = IndexDefinition::new("by_n", vec![IndexKey::new("n")]);
+    write.create_index(&t, &by_n, IndexMode::CreateNew).unwrap();
+    write.commit().unwrap();
+    let refs =
+        |indexes: &[&str]| support::documents::plan_refs_of(&store, "t", &["k", "n"], indexes);
+    // The keys of the rows of `doc`, a plan or a query, with the arguments `args`: their only text column.
+    let keys = |doc: &str, args: &[Value<'static>]| -> Vec<String> {
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, doc).unwrap_or_else(|e| panic!("{e}: {doc}"));
+        let mut values = statement.args();
+        for (at, value) in args.iter().enumerate() {
+            values.set(at, value.clone()).unwrap();
+        }
+        let mut cursor = statement
+            .execute(&read, &values, &ExecuteOptions::default())
+            .unwrap();
+        (rows(&mut cursor).into_iter())
+            .map(|r| {
+                let k = r.iter().find_map(|v| match v {
+                    Value::String(k) => Some(k.to_string()),
+                    _ => None,
+                });
+                k.unwrap_or_else(|| panic!("a key: {r:?}"))
+            })
+            .collect()
+    };
+    let table_order = ["a", "B", "c", "D"];
+    let plan = |indexes: &[&str], params: &str, root: &str| {
+        format!(
+            r#"{{"krummi":"plan/1","refs":{},"params":[{params}],"root":{root}}}"#,
+            refs(indexes)
+        )
+    };
+    let scan = r#"{"op":"table_scan","table":"t","ranges":[{}],"dir":"forward","cols":["k","n"]}"#;
+    assert_eq!(keys(&plan(&[], "", scan), &[]), table_order);
+    let by = |param: usize| {
+        format!(
+            r#"{{"op":"index_scan","index":"by_n","ranges":[{{"eq":[{{"param":{param}}}]}}],"dir":"forward","cols":["k"]}}"#
+        )
+    };
+    let union = format!(r#"{{"op":"key_union","inputs":[{},{}]}}"#, by(0), by(1));
+    let params = r#"{"type":"i32"},{"type":"i32"}"#;
+    let (one, two) = (Value::I32(1), Value::I32(2));
+    assert_eq!(
+        keys(&plan(&["by_n"], params, &union), &[two, one]),
+        table_order
+    );
+    // `a` and `B` tie on `n`, and so do `c` and `D`: the primary key decides, in the plan and in the query.
+    let top_k = format!(
+        r#"{{"op":"top_k","keys":[{{"col":"n","desc":false}}],"k":{{"param":0}},"input":{scan}}}"#
+    );
+    let k = [Value::U64(4)];
+    assert_eq!(
+        keys(&plan(&[], r#"{"type":"u64"}"#, &top_k), &k),
+        table_order
+    );
+    let query = r#"{"krummi":"query/1","table":"t","params":[{"type":"u64"}],"root":{"op":"limit","count":{"param":0},"input":{"op":"sort","keys":[{"col":"n"}],"input":{"op":"scan"}}}}"#;
+    assert_eq!(keys(query, &k), table_order);
+}

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::table::key::Span;
-use crate::table::nearest::PassingKeys;
+use crate::table::nearest::{PassingKeys, Step};
 use crate::table::value::Value;
 use crate::table::{
     Condition, EntryCondition, Estimate, IndexEntry, Look, Nearest, Neighbours, ReadTable,
@@ -123,13 +123,14 @@ pub trait TableAccess<'t> {
     /// Whether the vector index `index` has a generation ready (VI5).
     fn vector_generation(&self, index: &str) -> Result<bool>;
     /// The search through the vector index `index` among the rows whose encoded primary keys `keys` holds (VQ6, VQ7 of
-    /// the vectors in queries PRD); `on_row` is told before each row it reads.
+    /// the vectors in queries PRD), which are more than the threshold of VI6; `on_step` is told before each row it reads
+    /// and of the work of the keys.
     fn nearest_among(
         &self,
         index: &str,
         query: &Nearest<'_>,
         keys: &dyn PassingKeys,
-        on_row: &mut dyn FnMut() -> Result<()>,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<Neighbours>;
 }
 
@@ -225,9 +226,9 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
         index: &str,
         query: &Nearest<'_>,
         keys: &dyn PassingKeys,
-        on_row: &mut dyn FnMut() -> Result<()>,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<Neighbours> {
-        (self.tx).nearest_among(&self.table, index, query, keys, on_row)
+        (self.tx).nearest_among(&self.table, index, query, keys, on_step)
     }
 }
 
@@ -349,9 +350,9 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
         index: &str,
         query: &Nearest<'_>,
         keys: &dyn PassingKeys,
-        on_row: &mut dyn FnMut() -> Result<()>,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<Neighbours> {
-        (self.tx).nearest_among(&self.table, index, query, keys, on_row)
+        (self.tx).nearest_among(&self.table, index, query, keys, on_step)
     }
 }
 

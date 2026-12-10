@@ -284,3 +284,44 @@ CU19, PE7 and TJ18 apply unchanged.
   `Through.passed` counts duplicate pushes of a multi-entry input (result still correct); the `nearest` explain
   confidence is still exact (T4). One correction batch, T3b, fixes both blockers with the verifier's probes as
   regression tests and the L13 review findings; then one recheck limited to the two blockers.
+- **L15 (2026-12-10, T3b writer):** The two blockers of L14 and the findings of L13. Blocker 1 (S5/S6, VQ6
+  `min(k, passing)` with a folded primary key): fixed at the root; `key_columns(.., None)` (`query/plan.rs`) builds the
+  primary key columns with `KeyColumn::primary_with(ty, collation)` (`table/key.rs`), the table's own rule (`folded`,
+  then the element, IC3), so every encoded primary key of a query or a plan is the row's key; this also closes
+  `R3-primary-key-encoding-only-tested-with-i64`. Test `vq6_the_keys_of_the_rows_that_pass_are_folded_as_the_table_folds_them`
+  (the verifier's probe: `ci` key `Ab{id}`, `ci_ai` key `Ñandú{id}é`, composite `ci` text and `i32`; 3,000 rows,
+  threshold 10, `g < 3`, k 40, query and plan with `index`): RED 0 rows, GREEN 40 rows that pass, approximate. The same
+  rule now orders a `ci` primary key as the table does in the other plans that encode it: `key_union` gave
+  `["B","D","a","c"]` and now gives the table's `["a","B","c","D"]`, and a plan's `top_k` breaks ties as the query's sort
+  already did (test `a_ci_primary_key_orders_as_the_table_in_key_union_and_top_k`, RED `["B","D","a","c"]`). Blocker 2
+  (S14, VQ17): each row the search gives is examined when it gives it, before it is read again by its key; a missing
+  one is damage at the `nearest`'s path (was skipped, `R2-found-comment-contradicts-skip`). This corrects L12's default
+  "the neighbours' rows are read again by key (counted as primary reads, not as examined rows)": they are examined
+  rows. Test `vq17_the_rows_a_search_through_an_index_reads_are_examined`: RED `3020` for k 3, GREEN `N + max(2k, 20) + k`
+  for k 3, 10, 40 and `N` on the exact path. `R1-001`, `R3-spilled-key-membership-rescans-without-control`,
+  `R4-spilled-key-membership-rescan-unbounded`: fixed; the search through the index reads its probe lists ahead for the
+  caller's keys, at least as many as it read before (`Passing::lists_to_read`), so a search makes at most one pass over
+  the keys for its first probes and one per doubling up to every list (plus one for the pending rows), instead of one
+  per list; every key a pass reads is a `Step::Key` that ticks the execution's control (`PassingKeys::contains` takes
+  the step callback, which also counts `Step::Row` as examined). The passing set stays a distinct sort charged to the
+  memory budget that spills like `key_union`'s (`keyset.rs` is a union of rows, not a membership set, so it was not
+  reused). Tests: unit `a_search_among_few_keys_reads_them_a_logarithmic_number_of_times` (15 far keys, 10 lists:
+  RED 9 passes, GREEN at most 6; same result as the filter's search; a step's error stops it);
+  `vq17_a_cancellation_stops_the_reading_of_the_keys_that_spilled` (on disk, 64 KiB, 3 pending rows, cancelled at the
+  last pending row read: RED examined 3007, GREEN 3006 with cancellation); `vq17_the_keys_of_the_rows_that_pass_spill`
+  still passes. `R2-threshold-decided-twice-with-different-counts` and the verifier's `Through.passed` note: fixed; the
+  query makes the one decision of VI6 with distinct keys (`past_threshold` in `query/nearest.rs`): it keeps its exact
+  search until a count of the distinct keys (`Sorter::distinct_at_least`: those in memory deduplicated, or the largest
+  spilled run) is past the threshold, counting again when the pushes double, and at the end decides with the exact
+  count of `finish_keys`; the table no longer re-checks the threshold for keys (`PassingKeys::count` removed). Test
+  `vq6_the_threshold_counts_each_primary_key_once` (a plan reading each row twice through a multi-entry index, 2,940
+  distinct keys, threshold 4,000): RED `Approximate`, GREEN `Exact` with the rows and rows examined of the plan without
+  `index`. `R3-duplicate-distance-aggregates-now-fail`: dismissed; two aggregates of one function over distances to
+  equal query vectors give the same value and the same default name, as `min(n)` twice does; T2b chose it and its test
+  pins it, now with `min(n)` twice and the `named` way out (`vq1_the_default_name_...`). `R3-write-transaction-nearest-among-untested`:
+  test `vq6_a_search_through_an_index_in_a_write_transaction` (3 inserted rows first, 3 deleted rows absent,
+  approximate). Before: the verifier's full suite on `83952d54` (L14). After: `cargo fmt --all --check` clean, `cargo
+  clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` exit 0 (112 binaries ok; 7.6
+  `table_vector_indexes` 39 passed 1 ignored, `planner` 14 passed). Risk: item 3 (the shared primary key encoding of
+  plans changes the `key_union` and `top_k` order of `ci` keys to the table's; the table search's callback and
+  `PassingKeys` changed).

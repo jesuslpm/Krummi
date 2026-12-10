@@ -108,6 +108,15 @@ impl KeyColumn {
         }
     }
 
+    /// A primary key column of a table as the table encodes it: [`primary`](Self::primary), with its text folded under
+    /// the column's `collation` (IC3 of the collation PRD), so that the key it encodes is the row's key.
+    pub(crate) fn primary_with(ty: ColumnType, collation: Collation) -> KeyColumn {
+        KeyColumn {
+            collation,
+            ..KeyColumn::primary(ty)
+        }
+    }
+
     /// A property of the elements of a multi-entry index (TJ14, TJ16 of the text and JSON conditions PRD): of the type
     /// and the collation of its read, with nulls.
     pub(crate) fn property(key: &super::index::ElementKey) -> KeyColumn {

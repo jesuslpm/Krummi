@@ -481,7 +481,9 @@ fn conjunction(pred: Option<&Pred>) -> Vec<&Pred> {
     }
 }
 
-/// The key columns of the primary key, or of the index at `index`, with their positions in `columns`, the table's.
+/// The key columns of the primary key, or of the index at `index`, with their positions in `columns`, the table's. Those
+/// of the primary key encode it as the table does, its text folded under its collation (IC3), so that an encoded key is
+/// the row's key and keys order as the table orders them.
 pub(crate) fn key_columns(
     columns: &[BoundColumn],
     schema: &TableSchema,
@@ -499,7 +501,8 @@ pub(crate) fn key_columns(
             .iter()
             .map(|id| {
                 let at = position(*id);
-                (at, KeyColumn::primary(columns[at].kind.ty))
+                let kind = columns[at].kind;
+                (at, KeyColumn::primary_with(kind.ty, kind.collation))
             })
             .collect(),
         Some(i) => schema.indexes()[i]
