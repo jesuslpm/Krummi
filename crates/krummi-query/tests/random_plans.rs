@@ -1763,13 +1763,19 @@ fn element_name(element: VectorElement) -> &'static str {
     }
 }
 
+/// The metrics' names, as a query writes them.
+const METRIC_NAMES: [&str; 4] = ["l2", "dot", "cosine", "hamming"];
+
+/// The metric of a name of [`METRIC_NAMES`], as Krummi reads it.
 fn metric_of(name: &str) -> VectorMetric {
-    match name {
-        "l2" => VectorMetric::L2,
-        "dot" => VectorMetric::Dot,
-        "cosine" => VectorMetric::Cosine,
-        _ => VectorMetric::Hamming,
-    }
+    VectorMetric::from_name(name).expect("a metric's name")
+}
+
+/// The name of `metric`, as Krummi writes it.
+fn metric_name(metric: VectorMetric) -> &'static str {
+    (METRIC_NAMES.into_iter())
+        .find(|name| *name == metric.to_string())
+        .expect("a metric's name")
 }
 
 /// A store with the generated tables of 17.4 (VQ17): each with one or two vector columns of [`VECTOR_TYPES`], one or two
@@ -1955,8 +1961,9 @@ impl Builder<'_> {
         self.leaf(&col, kind)
     }
 
-    /// The columns of a projection of `table`: some of its columns, `id` among them, and distances; with `own`, also the
-    /// distance of a `nearest`. Each distance's position among the columns goes to `distances`.
+    /// The columns of a projection of `table`: some of its columns and distances, with `own` maybe also the distance of
+    /// a `nearest`, and `id` alone when it would project nothing else. Each distance's position among the columns goes
+    /// to `distances`.
     fn projection(
         &mut self,
         table: &TableSpec,
@@ -2034,12 +2041,7 @@ fn generate_vectors(rng: &mut Rng, table: &TableSpec) -> Generated {
         let ((col, ty), metric) = match &table.vector_index {
             Some((col, metric)) if permitted && b.rng.chance(80) => {
                 let at = vectors.iter().position(|(c, _)| c == col).unwrap();
-                let name = match metric {
-                    VectorMetric::L2 => "l2",
-                    VectorMetric::Dot => "dot",
-                    _ => "cosine",
-                };
-                (vectors[at].clone(), Some(name))
+                (vectors[at].clone(), Some(metric_name(*metric)))
             }
             _ => (b.rng.pick(&vectors).clone(), None),
         };
@@ -2050,6 +2052,7 @@ fn generate_vectors(rng: &mut Rng, table: &TableSpec) -> Generated {
         } else {
             "nearest_exact"
         });
+        // Without `project`, the distances are not among the columns.
         let project = b
             .rng
             .chance(60)
@@ -2061,7 +2064,6 @@ fn generate_vectors(rng: &mut Rng, table: &TableSpec) -> Generated {
             ),
             None => input,
         };
-        // Without `project`, the distances are not among the columns.
         let k = b.params.len();
         b.params.push(r#"{"type":"u64"}"#.to_owned());
         b.args.push(Arg::Scalar(Value::U64(b.rng.below(30) as u64)));

@@ -839,20 +839,41 @@ fn run(
         pages: cursor.pages_read(),
         ..work(cursor.rows_examined())
     };
+    // What is kept counts in the place of the copies, as for the rows kept as they are read: each altered row gives back
+    // what its copy counts, as its row would have been admitted, before what is kept of it counts, so that the budget
+    // never counts the rows kept and all the copies at once. The hook may add rows, which give back nothing past the
+    // copies that were counted.
+    let mut counted = whole_bytes;
     if let Some(alter) = alter
         && read.is_ok()
     {
         alter(&mut whole);
-        for values in &whole {
-            let kept = keys.keep(|at| values[at].clone(), &columns, role);
+        for values in std::mem::take(&mut whole) {
+            let kept = keys.keep(|at| values[at].reborrow(), &columns, role);
+            let back = copy_bytes(&values).min(counted);
+            drop(values);
+            counted -= back;
+            budget.give(back);
             budget.take(kept.bytes())?;
             rows.push(kept);
         }
     }
-    // What was kept counts in the place of the copies, as for the rows kept as they were read.
     drop(whole);
-    budget.give(whole_bytes);
+    budget.give(counted);
     Ok((work, read.map(|()| Ran { columns, rows })))
+}
+
+/// What the test hook's copy of a row of a candidate's result with the values `values` counts: what
+/// [`Keys::admitted`] admits for that row, measured on its values.
+fn copy_bytes(values: &[Value<'_>]) -> u64 {
+    let length = |value: &Value<'_>| match value {
+        Value::String(s) => s.len(),
+        Value::Bytes(b) | Value::Vector(b) => b.len(),
+        Value::Json(j) => j.as_bytes().len(),
+        _ => 0,
+    } as u64;
+    let lengths: u64 = values.iter().map(length).sum();
+    (size_of::<Kept>() as u64).saturating_add(lengths.saturating_mul(2))
 }
 
 /// R and its window: what Q and C are compared with.
@@ -1135,11 +1156,8 @@ mod tests {
         let keys = Keys::of(&query, &shape);
         let statement = crate::prepare(&read, text).unwrap();
         let args = statement.args();
-        let used = || {
-            let mut budget = Budget {
-                limit: u64::MAX,
-                used: 0,
-            };
+        let within = |limit: u64| {
+            let mut budget = Budget { limit, used: 0 };
             let role = (Role::Candidate, &keys);
             let (_, ran) = super::run(
                 &read,
@@ -1148,14 +1166,29 @@ mod tests {
                 &ExecuteOptions::default(),
                 role,
                 &mut budget,
-            )
-            .unwrap();
-            (budget.used, ran.unwrap().rows.len())
+            )?;
+            Ok::<_, krummi::Error>((budget.used, ran.unwrap().rows.len()))
         };
+        let used = || within(u64::MAX).unwrap();
         let plain = used();
         assert_eq!(plain.1, 50);
         assert!(plain.0 > 0);
         assert_eq!(crate::with_altered_candidate(|_| {}, used), plain);
+        // R3-peak-budget-altered-candidate of the T6 review: while the hook's rows are kept, each gives back what its
+        // copy counted, so the budget never counts the rows kept and all the copies at once. The least budget of the
+        // read without the hook is its peak; with the hook, which holds every copy, half the rows kept more is enough
+        // (counting both, it needed about twice the rows kept).
+        let (mut low, mut high) = (0, 4 * plain.0);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match within(mid) {
+                Ok(_) => high = mid,
+                Err(_) => low = mid + 1,
+            }
+        }
+        let limit = low + plain.0 / 2;
+        let altered = crate::with_altered_candidate(|_| {}, || within(limit));
+        assert_eq!(altered.unwrap(), plain, "peak {low}, limit {limit}");
     }
 
     fn ran(keys: &[&str]) -> Ran {
