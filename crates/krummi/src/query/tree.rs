@@ -38,7 +38,7 @@ use super::lower::{
 };
 use super::metrics::measured;
 use super::model::AggregateFn;
-use super::nearest::{NearestSearch, Sorting, Start, ThroughIndex, query_vector};
+use super::nearest::{Members, NearestSearch, Sorting, Start, ThroughIndex, query_vector};
 use super::plan::{Source, key_columns, keyed_source, ranges};
 use super::sort::{Sorter, SpillPlace};
 
@@ -751,6 +751,8 @@ impl Node {
                             k: remaining,
                             budgets: context.budgets,
                             spill: context.spill.clone(),
+                            // A plan's input may give a primary key more than once (VQ8).
+                            members: Members::Keys,
                         });
                         let sorter = sorter.distinct();
                         Sorting::Nearest(NearestSearch::new(
@@ -1138,11 +1140,15 @@ struct Sort<'t> {
 impl<'t> Source<'t> for Sort<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
         if let Some((mut input, mut sorter)) = self.input.take() {
-            while let Some(row) = input.next(control)? {
-                sorter.push(&self.columns, row, control)?;
+            // Each row is read in the place of the previous one, which the sort did not keep (RR14).
+            let mut more = sorter.begin(control)?;
+            let mut slot = RawRow::Vacant;
+            while more && input.next_into(control, &mut slot)? {
+                more = sorter.push(&self.columns, &mut slot, control)?;
             }
+            drop(slot);
             drop(input);
-            self.rows = Some(sorter.finish(&self.columns, control)?);
+            self.rows = Some(sorter.finish(&self.columns, None, control)?);
         }
         let Some(row) = self.rows.as_mut().and_then(Iterator::next).transpose()? else {
             // Consumed: the rows give their memory back.

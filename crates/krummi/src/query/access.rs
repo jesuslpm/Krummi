@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::table::key::Span;
-use crate::table::nearest::{PassingKeys, Step};
+use crate::table::nearest::{Among, Step};
 use crate::table::value::Value;
 use crate::table::{
     Condition, EntryCondition, Estimate, IndexEntry, Look, Nearest, Neighbours, ReadTable,
@@ -122,16 +122,23 @@ pub trait TableAccess<'t> {
     fn vector_threshold(&self) -> u64;
     /// Whether the vector index `index` has a generation ready (VI5).
     fn vector_generation(&self, index: &str) -> Result<bool>;
-    /// The search through the vector index `index` among the rows whose encoded primary keys `keys` holds (VQ6, VQ7 of
-    /// the vectors in queries PRD), which are more than the threshold of VI6; `on_step` is told before each row it reads
-    /// and of the work of the keys.
+    /// The search through the vector index `index` among the rows of `among`, whose encoded primary keys the caller
+    /// holds or which it tells by their rows (VQ6, VQ7 of the vectors in queries PRD), which are more than the threshold
+    /// of VI6; `on_step` is told before each row it reads and of the work of the keys and of the lists.
     fn nearest_among(
         &self,
         index: &str,
         query: &Nearest<'_>,
-        keys: &dyn PassingKeys,
+        among: Among<'_>,
         on_step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<Neighbours>;
+    /// How many rows have a vector, when the vector index `index` has a generation ready: the rows that pass its search
+    /// without a filter (VI6); `None` without a generation ready. `on_step` is told before each row it reads.
+    fn vector_rows(
+        &self,
+        index: &str,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<Option<u64>>;
 }
 
 fn rows<'t, I: RefillRows<'t> + 't>(scan: I, reverse: bool) -> Rows<'t> {
@@ -225,10 +232,17 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
         &self,
         index: &str,
         query: &Nearest<'_>,
-        keys: &dyn PassingKeys,
+        among: Among<'_>,
         on_step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<Neighbours> {
-        (self.tx).nearest_among(&self.table, index, query, keys, on_step)
+        (self.tx).nearest_among(&self.table, index, query, among, on_step)
+    }
+    fn vector_rows(
+        &self,
+        index: &str,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<Option<u64>> {
+        (self.tx).vector_rows(&self.table, index, on_step)
     }
 }
 
@@ -349,10 +363,17 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
         &self,
         index: &str,
         query: &Nearest<'_>,
-        keys: &dyn PassingKeys,
+        among: Among<'_>,
         on_step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<Neighbours> {
-        (self.tx).nearest_among(&self.table, index, query, keys, on_step)
+        (self.tx).nearest_among(&self.table, index, query, among, on_step)
+    }
+    fn vector_rows(
+        &self,
+        index: &str,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<Option<u64>> {
+        (self.tx).vector_rows(&self.table, index, on_step)
     }
 }
 

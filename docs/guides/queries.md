@@ -442,8 +442,11 @@ with its own path for its memory and spill failures.
 `"approximate": true` **permits** the approximate path; it does not name an index. Without it the planner never reads
 a vector index. With it, when the table has a vector index on the same column with the same metric, the plan always
 uses it, whatever the index's state, and its plan's `nearest` names it in `index`; how the plan finds the rows that
-pass is still decided by cost. Each execution then keeps the primary keys of the rows that pass (charged to its memory
-and spilled past it, at the `nearest`'s path) and searches as the vector index's own search does: when at most the
+pass is still decided by cost. Each execution then tells the rows that pass and searches as the vector index's own
+search does. A query's input gives each row once, so it reads its input only until one row more than the search
+threshold has passed (with no filter it takes the count from the index without reading the table), and the search asks
+the whole filter of each row it reads through the index; a plan's input may repeat a row, so a plan keeps the primary
+keys of the rows that pass (charged to its memory and spilled past it, at the `nearest`'s path). When at most the
 search threshold of rows pass, or the index has no generation ready in the execution's snapshot, it computes the exact
 distance of every row that passes and the result is exact; when more pass, it probes the index considering only the
 rows that pass, widening the probe until it has `min(k, rows that pass)`, reranks them with their exact distances and
@@ -456,8 +459,8 @@ planned again (with or without `index`) and a prepared plan that uses the index 
 training, building, updating, rebuilding and publishing a generation do not, and each execution searches with the
 generation its snapshot sees.
 
-The rows examined of the approximate path count every row the execution decodes: those of the scan, those the search
-reads by their keys to rerank its candidates, and the `k` it gives, which are read again; the codes of the vector
+The rows examined of the approximate path count every row the execution decodes: those of the input it read, those
+the search reads by their keys to rerank its candidates, and the `k` it gives, which are read again; the codes of the vector
 index are not rows and do not count. Reading the lists of the index is work the execution's deadline and cancellation
 stop. The explanation with execution writes the path each `nearest` took (`"path"` in its entry of `nodes`), and the
 cursor says whether the result was exact: `cursor.exact()` is `None` before the first read and after a failure or a

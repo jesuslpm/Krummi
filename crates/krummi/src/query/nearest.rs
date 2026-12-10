@@ -1,27 +1,32 @@
 //! The search of a query's or a plan's `nearest` (VQ5 to VQ7, VQ17 of the vectors in queries PRD): the rows of its input
 //! with a distance, the `k` nearest by their exact distances, ties broken by the primary key. Without a vector index it
-//! keeps them in a sort, a `top_k` by the distance's key and the primary key. With one (`index`), it also keeps the
-//! encoded primary keys of the rows that pass, as the table encodes them, in a distinct sort charged to the execution's
-//! memory budget that spills past it. The distinct keys decide, once (VQ6): at most the threshold of VI6, the sort alone
-//! gives the result, exact; past it, the search through the index among those keys, approximate. It does so only when
-//! the index has a generation ready in the execution's snapshot, and never with `k` 0 or a null query vector; otherwise
-//! the sort gives the result. Each execution records the path it took in its [`Control`].
+//! keeps them in a sort, a `top_k` by the distance's key and the primary key, which admits a row only when it can still
+//! be among the `k` nearest. With one (`index`), the rows that pass decide, once (VQ6): at most the threshold of VI6, the
+//! sort alone gives the result, exact; past it, the search through the index among them, approximate. It does so only
+//! when the index has a generation ready in the execution's snapshot, and never with `k` 0 or a null query vector;
+//! otherwise the sort gives the result. How the search tells the rows that pass depends on its input ([`Members`]): a
+//! plan's input may give a row more than once (VQ8), so a plan keeps the encoded primary keys of the rows that pass, as
+//! the table encodes them, in a distinct sort charged to the execution's memory budget that spills past it. A query's
+//! input gives each row once, so a query counts its rows only up to the threshold, or takes the index's count when
+//! every row of the table passes, and the search through the index asks the query's predicate of each row it reads.
+//! Each execution records the path it took in its [`Control`].
 
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::table::TableRow;
 use crate::table::key::KeyColumn;
-use crate::table::nearest::Step;
+use crate::table::nearest::{Among, PassingRows, Step};
 use crate::table::value::Value;
 use crate::table::{Nearest, Neighbour};
 use crate::{Error, QueryError, Result};
 
 use super::access::TableAccess;
 use super::cursor::SortedRows;
-use super::exec::{Arg, Columns, Control, OWNED, RawRow};
+use super::exec::{Arg, Columns, Control, OWNED, Predicate, RawRow};
 use super::extract::Extraction;
 use super::limits::ExecutionBudgets;
-use super::sort::{SortedKeys, Sorter, SpillPlace, push_nearest};
+use super::sort::{Sorter, SpillPlace, push_nearest};
 
 /// The path an execution of a `nearest` took (VQ6, VQ10 of the vectors in queries PRD), which its explanation with
 /// execution writes as its `path`.
@@ -75,7 +80,21 @@ pub(crate) fn query_vector<'a>(
     }
 }
 
-/// What starting the search through an index needs, at the first row that passes.
+/// How the search through an index of a `nearest` knows the rows that pass (VQ6, VQ7 of the vectors in queries PRD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Members {
+    /// By their encoded primary keys, kept in a distinct sort charged to the execution's memory budget that spills like
+    /// `key_union`'s: a plan's input may give a primary key more than once (VQ8), and only its keys tell the rows it
+    /// gave.
+    Keys,
+    /// By their rows, which the query's whole filter tells ([`QueryRows`]): a query's input gives each row once (a scan,
+    /// an index scan of one entry per row, or a union that gives each row once), so the rows that pass are counted as
+    /// they come, and past the threshold of VI6 the search needs no more of them. Without a filter (`filtered` false)
+    /// every row with a vector passes, and the index counts them without reading the table, as the search of 7.6 does.
+    Rows { filtered: bool },
+}
+
+/// What starting the search through an index needs, before its input gives a row.
 pub(crate) struct Start<'t> {
     pub table: Rc<dyn TableAccess<'t> + 't>,
     pub through: ThroughIndex,
@@ -83,13 +102,15 @@ pub(crate) struct Start<'t> {
     pub k: u64,
     pub budgets: ExecutionBudgets,
     pub spill: Option<SpillPlace>,
+    pub members: Members,
 }
 
 impl<'t> Start<'t> {
-    /// The search through the index for the `k` nearest to the query vector among the rows that pass, whose primary
-    /// keys it keeps with its failures at `path`; none when it would find nothing (`k` 0, a null query vector) or the
-    /// index has no generation ready in the execution's snapshot, when the search is exact whatever passes (VI5).
-    fn begin(self, path: &str) -> Result<Option<Through<'t>>> {
+    /// The search through the index for the `k` nearest to the query vector among the rows that pass, with its failures
+    /// at `path`; none when it would find nothing (`k` 0, a null query vector), when the index has no generation ready
+    /// in the execution's snapshot, when the search is exact whatever passes (VI5), and when a query without a filter
+    /// has at most the threshold of VI6 rows with a vector, whose exact search decides.
+    fn begin(self, path: &str, control: &mut Control) -> Result<Option<Through<'t>>> {
         let k = usize::try_from(self.k).unwrap_or(usize::MAX);
         if k == 0
             || self.vector == Value::Null
@@ -97,44 +118,70 @@ impl<'t> Start<'t> {
         {
             return Ok(None);
         }
-        let keys = (self.through.primary.iter())
-            .map(|&(_, place, column)| (place, column))
-            .collect();
-        let project = self.through.primary.iter().map(|&(_, place, _)| place);
-        let keys = Sorter::new(
-            keys,
-            project.collect(),
-            u64::MAX,
-            self.budgets,
-            self.spill,
-            path.into(),
-        );
         let threshold = self.table.vector_threshold();
+        let passing = match self.members {
+            Members::Keys => {
+                let keys = (self.through.primary.iter())
+                    .map(|&(_, place, column)| (place, column))
+                    .collect();
+                let project = self.through.primary.iter().map(|&(_, place, _)| place);
+                let keys = Sorter::new(
+                    keys,
+                    project.collect(),
+                    u64::MAX,
+                    self.budgets,
+                    self.spill,
+                    path.into(),
+                );
+                Passing::Keys {
+                    keys: Box::new(keys.distinct()),
+                    pushed: 0,
+                    count_at: threshold.saturating_add(1),
+                }
+            }
+            Members::Rows { filtered: true } => Passing::Rows { passed: 0 },
+            Members::Rows { filtered: false } => {
+                let rows = self
+                    .table
+                    .vector_rows(&self.through.index, &mut step(control))?;
+                match rows {
+                    Some(rows) if past_threshold(rows, threshold) => Passing::Rows { passed: rows },
+                    _ => return Ok(None),
+                }
+            }
+        };
         Ok(Some(Through {
             threshold,
             table: self.table,
             through: self.through,
             vector: self.vector,
             k,
-            keys: keys.distinct(),
-            pushed: 0,
-            count_at: threshold.saturating_add(1),
+            passing,
         }))
     }
 }
 
-/// The search through a vector index of an execution, with the primary keys of the rows that passed.
+/// What a search through an index counts or keeps of the rows that pass, as [`Members`] says.
+enum Passing<'t> {
+    Keys {
+        keys: Box<Sorter<'t>>,
+        /// The rows with a vector its input gave, each time it gave them: as many as the distinct keys, or more when the
+        /// input repeats a key (VQ8).
+        pushed: u64,
+        /// The rows pushed at which the distinct keys are counted next, while the exact search is kept.
+        count_at: u64,
+    },
+    /// The rows with a vector that passed, each once, up to one past the threshold.
+    Rows { passed: u64 },
+}
+
+/// The search through a vector index of an execution, with what it knows of the rows that passed.
 struct Through<'t> {
     table: Rc<dyn TableAccess<'t> + 't>,
     through: ThroughIndex,
     vector: Value<'static>,
     k: usize,
-    keys: Sorter<'t>,
-    /// The rows with a vector its input gave, each time it gave them: as many as the distinct keys, or more when the
-    /// input repeats a key (VQ8).
-    pushed: u64,
-    /// The rows pushed at which the distinct keys are counted next, while the exact search is kept.
-    count_at: u64,
+    passing: Passing<'t>,
     threshold: u64,
 }
 
@@ -142,6 +189,37 @@ struct Through<'t> {
 /// index: the one decision of the threshold of a `nearest` (VQ6); at most so many, the exact search decides.
 fn past_threshold(distinct: u64, threshold: u64) -> bool {
     distinct > threshold
+}
+
+/// What a search through an index tells of its work, counted by the execution's `control` (VQ17): each row it reads by
+/// its primary key is examined; each key of the caller's it reads, and each entry of a list, is a unit of work.
+fn step<'c>(control: &'c mut Control) -> impl FnMut(Step) -> Result<()> + 'c {
+    |step| match step {
+        Step::Row => control.examine(),
+        Step::Key | Step::Entry => control.tick(),
+    }
+}
+
+/// The rows that pass a query's whole filter (VQ7 of the vectors in queries PRD), told to the search through an index by
+/// evaluating the query's predicate on each row it considers, as the query's cursor evaluates it on the rows of its
+/// input: every row without a predicate. The search considers only those with a vector, whose distance is not null.
+pub(crate) struct QueryRows<'a> {
+    pub predicate: Option<&'a Predicate<'a>>,
+    pub columns: &'a Columns,
+}
+
+impl PassingRows for QueryRows<'_> {
+    fn meets<'r>(&self, row: TableRow<'r>) -> (TableRow<'r>, bool) {
+        let Some(predicate) = self.predicate else {
+            return (row, true);
+        };
+        let row = RawRow::Table(row);
+        let passes = predicate.passes(self.columns, &row);
+        match row {
+            RawRow::Table(row) => (row, passes),
+            _ => unreachable!("the table row just wrapped"),
+        }
+    }
 }
 
 /// The search of a `nearest`, fed the rows that pass one at a time.
@@ -159,7 +237,7 @@ pub(crate) struct NearestSearch<'t> {
 
 impl<'t> NearestSearch<'t> {
     /// The search with the exact search `exact` of the distance at `distance`, and with `start` the search through an
-    /// index, which begins at the first row.
+    /// index, which begins before the first row.
     pub(crate) fn new(
         exact: Sorter<'t>,
         distance: usize,
@@ -175,53 +253,101 @@ impl<'t> NearestSearch<'t> {
         }
     }
 
-    /// Adds `row`, which passed, whose columns `columns` reads.
+    /// Begins the search, before its input gives a row: whether it needs its input's rows, which a query without a
+    /// filter whose rows with a vector are past the threshold of VI6 does not, since the index counted them.
+    pub(crate) fn begin(&mut self, control: &mut Control) -> Result<bool> {
+        if let Some(start) = self.start.take() {
+            self.through = start.begin(&self.path, control)?;
+            if let Some(Through {
+                passing: Passing::Rows { passed },
+                threshold,
+                ..
+            }) = &self.through
+                && past_threshold(*passed, *threshold)
+                && let Some(exact) = self.exact.take()
+            {
+                exact.discard(control);
+            }
+        }
+        Ok(self.wants_rows())
+    }
+
+    /// Whether it needs more of its input's rows: not once it searches through the index among rows its query's
+    /// predicate tells.
+    fn wants_rows(&self) -> bool {
+        self.exact.is_some()
+            || matches!(&self.through, Some(t) if matches!(t.passing, Passing::Keys { .. }))
+    }
+
+    /// Adds the row in `slot`, which passed, whose columns `columns` reads, taking it out of the slot only when it
+    /// keeps it: whether it needs more rows.
     pub(crate) fn push(
         &mut self,
         columns: &Columns,
-        row: RawRow<'t>,
+        slot: &mut RawRow<'t>,
         control: &mut Control,
-    ) -> Result<()> {
-        if let Some(start) = self.start.take() {
-            self.through = start.begin(&self.path)?;
-        }
+    ) -> Result<bool> {
         if let Some(through) = &mut self.through {
             let index = &through.through;
             // A row without a vector is never a neighbour.
-            if columns.value(&row, index.column) == Value::Null {
-                return Ok(());
+            if columns.value(slot, index.column) == Value::Null {
+                return Ok(true);
             }
-            let mut key = Vec::new();
-            krummi_tx::try_reserve(&mut key, index.width)?;
-            key.resize(index.width, Value::Null);
-            for &(at, place, _) in &index.primary {
-                key[place] = columns.value(&row, at).into_owned();
-            }
-            through.keys.push(&OWNED, RawRow::Owned(key), control)?;
-            through.pushed += 1;
-            // Past the threshold of pushes, the distinct keys are counted, at least: a repeated key counts once. While
-            // they are not past it, the next count waits until the pushes double, so the counts take time in
-            // proportion to the pushes (RR14).
-            if self.exact.is_some() && through.pushed >= through.count_at {
-                let distinct = through.keys.distinct_at_least(control)?;
-                if past_threshold(distinct, through.threshold)
-                    && let Some(exact) = self.exact.take()
-                {
-                    exact.discard(control);
+            match &mut through.passing {
+                Passing::Keys {
+                    keys,
+                    pushed,
+                    count_at,
+                } => {
+                    let mut key = Vec::new();
+                    krummi_tx::try_reserve(&mut key, index.width)?;
+                    key.resize(index.width, Value::Null);
+                    for &(at, place, _) in &index.primary {
+                        key[place] = columns.value(slot, at).into_owned();
+                    }
+                    keys.push(&OWNED, RawRow::Owned(key), control)?;
+                    *pushed += 1;
+                    // Past the threshold of pushes, the distinct keys are counted, at least: a repeated key counts once.
+                    // While they are not past it, the next count waits until the pushes double, so the counts take time
+                    // in proportion to the pushes (RR14).
+                    if self.exact.is_some() && *pushed >= *count_at {
+                        let distinct = keys.distinct_at_least(control)?;
+                        if past_threshold(distinct, through.threshold)
+                            && let Some(exact) = self.exact.take()
+                        {
+                            exact.discard(control);
+                        }
+                        *count_at = pushed.saturating_mul(2);
+                    }
                 }
-                through.count_at = through.pushed.saturating_mul(2);
+                // Each row once: past the threshold, the index decides, among the rows the predicate tells.
+                Passing::Rows { passed } => {
+                    *passed += 1;
+                    if past_threshold(*passed, through.threshold) {
+                        if let Some(exact) = self.exact.take() {
+                            exact.discard(control);
+                        }
+                        return Ok(false);
+                    }
+                }
             }
         }
-        match &mut self.exact {
-            Some(exact) => push_nearest(exact, columns, row, self.distance, control),
-            None => Ok(()),
+        if let Some(exact) = &mut self.exact {
+            push_nearest(exact, columns, slot, self.distance, control)?;
         }
+        Ok(self.wants_rows())
     }
 
     /// The rows it found, the nearest first, recording its path in `control`: the exact one once its exact search
     /// gave them, the approximate one when it begins to search through the index, so that a failure while it searches
-    /// there still took that path (VQ10). A failure before either records none: it did not get to search.
-    pub(crate) fn finish(self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
+    /// there still took that path (VQ10). A failure before either records none: it did not get to search. `rows` tells
+    /// the rows that pass when it searches among them by their rows ([`Members::Rows`]).
+    pub(crate) fn finish(
+        self,
+        columns: &Columns,
+        rows: Option<&dyn PassingRows>,
+        control: &mut Control,
+    ) -> Result<SortedRows<'t>> {
         let exact = match (self.exact, self.through) {
             (Some(exact), None) => exact,
             (None, None) => {
@@ -230,9 +356,16 @@ impl<'t> NearestSearch<'t> {
             // The distinct keys decide (VQ6): at most the threshold, the exact search, which is kept while they are;
             // past it, the index.
             (exact, Some(through)) => {
-                let keys = through.keys.finish_keys(&OWNED, control)?;
+                let (keys, past) = match through.passing {
+                    Passing::Keys { keys, .. } => {
+                        let keys = (*keys).finish_keys(&OWNED, control)?;
+                        let past = past_threshold(keys.count(), through.threshold);
+                        (Some(keys), past)
+                    }
+                    Passing::Rows { passed } => (None, past_threshold(passed, through.threshold)),
+                };
                 match exact {
-                    Some(exact) if !past_threshold(keys.count(), through.threshold) => {
+                    Some(exact) if !past => {
                         drop(keys);
                         exact
                     }
@@ -240,11 +373,16 @@ impl<'t> NearestSearch<'t> {
                         if let Some(exact) = exact {
                             exact.discard(control);
                         }
+                        let among = match (&keys, rows) {
+                            (Some(keys), _) => Among::Keys(keys),
+                            (None, Some(rows)) => Among::Rows(rows),
+                            (None, None) => unreachable!("a search by rows is told its rows"),
+                        };
                         let recorded = control.nearest_paths.len();
                         (control.nearest_paths)
                             .push((Arc::clone(&self.path), NearestPath::Approximate));
                         let found = (through.table, &through.through, through.vector, through.k);
-                        let (rows, taken) = through_index(found, &keys, &self.path, control)?;
+                        let (rows, taken) = through_index(found, among, &self.path, control)?;
                         control.nearest_paths[recorded].1 = taken;
                         return Ok(rows);
                     }
@@ -285,10 +423,10 @@ impl<'t> Iterator for Found<'t> {
     }
 }
 
-/// The search of `table` through the index `through` among the keys `keys` of the rows that passed, of the `k` nearest
-/// to `vector` (VI6): its failures, and those of the keys, are the execution's. Each row it reads by its primary key is examined,
-/// each key it reads to know whether a candidate passes is a unit of work, and each row it gives, which is read again,
-/// is examined when it is given (VQ17).
+/// The search of `table` through the index `through` among the rows `among` that passed, of the `k` nearest to
+/// `vector` (VI6): its failures, and those of the keys, are the execution's. Each row it reads by its primary key is
+/// examined, each key it reads to know whether a candidate passes and each entry of a list is a unit of work, and each
+/// row it gives, which is read again, is examined when it is given (VQ17).
 fn through_index<'t>(
     (table, through, vector, k): (
         Rc<dyn TableAccess<'t> + 't>,
@@ -296,15 +434,12 @@ fn through_index<'t>(
         Value<'static>,
         usize,
     ),
-    keys: &SortedKeys,
+    among: Among<'_>,
     path: &Arc<str>,
     control: &mut Control,
 ) -> Result<(SortedRows<'t>, NearestPath)> {
     let query = Nearest::new(vector, k);
-    let found = table.nearest_among(&through.index, &query, keys, &mut |step| match step {
-        Step::Row => control.examine(),
-        Step::Key | Step::Entry => control.tick(),
-    })?;
+    let found = table.nearest_among(&through.index, &query, among, &mut step(control))?;
     for _ in &found.rows {
         control.examine()?;
     }
@@ -331,24 +466,39 @@ pub(crate) enum Sorting<'t> {
 }
 
 impl<'t> Sorting<'t> {
-    /// Adds `row`, which passed, whose columns `columns` reads.
-    pub(crate) fn push(
-        &mut self,
-        columns: &Columns,
-        row: RawRow<'t>,
-        control: &mut Control,
-    ) -> Result<()> {
+    /// Begins, before the input gives a row: whether it needs the input's rows.
+    pub(crate) fn begin(&mut self, control: &mut Control) -> Result<bool> {
         match self {
-            Sorting::Rows(sorter) => sorter.push(columns, row, control),
-            Sorting::Nearest(search) => search.push(columns, row, control),
+            Sorting::Rows(_) => Ok(true),
+            Sorting::Nearest(search) => search.begin(control),
         }
     }
 
-    /// The rows in order.
-    pub(crate) fn finish(self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
+    /// Adds the row in `slot`, which passed, whose columns `columns` reads, taking it out of the slot only when it
+    /// keeps it: whether it needs more rows.
+    pub(crate) fn push(
+        &mut self,
+        columns: &Columns,
+        slot: &mut RawRow<'t>,
+        control: &mut Control,
+    ) -> Result<bool> {
+        match self {
+            Sorting::Rows(sorter) => sorter.push_from(columns, slot, control).map(|()| true),
+            Sorting::Nearest(search) => search.push(columns, slot, control),
+        }
+    }
+
+    /// The rows in order; `rows` tells a `nearest`'s search the rows that pass when it searches among them by their
+    /// rows.
+    pub(crate) fn finish(
+        self,
+        columns: &Columns,
+        rows: Option<&dyn PassingRows>,
+        control: &mut Control,
+    ) -> Result<SortedRows<'t>> {
         match self {
             Sorting::Rows(sorter) => sorter.finish(columns, control),
-            Sorting::Nearest(search) => search.finish(columns, control),
+            Sorting::Nearest(search) => search.finish(columns, rows, control),
         }
     }
 }
@@ -362,7 +512,7 @@ mod tests {
     use super::Found;
     use crate::query::access::{Entries, Rows, TableAccess};
     use crate::table::key::Span;
-    use crate::table::nearest::{PassingKeys, Step};
+    use crate::table::nearest::{Among, Step};
     use crate::table::value::Value;
     use crate::table::{
         Condition, EntryCondition, Estimate, Look, Nearest, Neighbour, Neighbours, TableRow,
@@ -437,9 +587,16 @@ mod tests {
             &self,
             _: &str,
             _: &Nearest<'_>,
-            _: &dyn PassingKeys,
+            _: Among<'_>,
             _: &mut dyn FnMut(Step) -> Result<()>,
         ) -> Result<Neighbours> {
+            unreachable!("only rows are read")
+        }
+        fn vector_rows(
+            &self,
+            _: &str,
+            _: &mut dyn FnMut(Step) -> Result<()>,
+        ) -> Result<Option<u64>> {
             unreachable!("only rows are read")
         }
     }

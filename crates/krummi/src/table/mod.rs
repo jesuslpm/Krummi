@@ -70,7 +70,7 @@ pub(crate) use index_scan::Order;
 pub use index_scan::{IndexEntry, ReadIndexEntries, WriteIndexEntries};
 pub use key::{Direction, Nulls};
 #[doc(hidden)]
-pub use nearest::DEFAULT_PROBE_SHARE;
+pub use nearest::{DEFAULT_PROBE_SHARE, EXACT_THRESHOLD, reranked};
 pub use nearest::{Nearest, Neighbour, Neighbours};
 pub(crate) use projection::Projections;
 pub use projection::{ProjectedColumn, ProjectedRow, Projection};

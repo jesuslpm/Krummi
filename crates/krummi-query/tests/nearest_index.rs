@@ -10,6 +10,7 @@ mod support;
 
 use krummi::query::{ExecutionLimits, Explain, NearestPath};
 use krummi::table::json::{Json, JsonRead, JsonStep};
+use krummi::table::reranked;
 use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
     Collation, Column, Detail, DocumentCode as C, ElementKey, ErrorKind, IndexDefinition,
@@ -730,8 +731,22 @@ fn ac_vq11_a_plan_nearest_through_an_index() {
     assert_eq!(q.found, Some(Detail::Null), "{e}");
 }
 
-/// VQ17: the keys of the rows that pass are charged to the memory budget: past it, a temporary store fails with limit
-/// exceeded at the `nearest`'s path, and a store on disk spills them and gives the same rows.
+/// A `plan/1.2` of the search of [`query`] without a filter through the vector index `near`: its `nearest` reads the rows
+/// of a `table_scan`, and keeps their primary keys to know the rows that pass, as a plan's input may repeat them (VQ8).
+fn plan_through_index(store: &Store) -> String {
+    let root = format!(
+        r#"{{"op":"project","columns":["id","g",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{{"op":"key_lookup","table":"p","cols":["id","g","v"],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"index":"near","input":{{"op":"table_scan","table":"p","ranges":[{{}}],"dir":"forward","cols":["v","id"]}}}}}}}}"#
+    );
+    format!(
+        r#"{{"krummi":"plan/1.2","refs":{},"params":[{PARAMS}],"root":{root}}}"#,
+        plan_refs_of(store, "p", &["id", "g", "v"], &["near"])
+    )
+}
+
+/// VQ17: the keys of the rows that pass a plan's `nearest` through an index are charged to the memory budget: past it, a
+/// temporary store fails with limit exceeded at the `nearest`'s path, and a store on disk spills them and gives the same
+/// rows. A query's `nearest`, whose input gives each row once, keeps no keys: it gives those rows within the same budget
+/// in a temporary store too.
 #[test]
 fn vq17_the_keys_of_the_rows_that_pass_spill() {
     const ROWS: i64 = 3_000;
@@ -742,27 +757,33 @@ fn vq17_the_keys_of_the_rows_that_pass_spill() {
         },
         ..ExecuteOptions::default()
     };
-    let doc = query(None, "", true);
     let temporary = store(ROWS, 100, true);
-    let statement = prepare(&temporary, &doc);
-    let e = execute_with(&temporary, &statement, 10, &[], &options)
+    let plan = prepare(&temporary, &plan_through_index(&temporary));
+    let e = execute_with(&temporary, &plan, 10, &[], &options)
         .err()
         .unwrap();
     assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
     assert_eq!(
         e.query().unwrap().path.as_deref(),
-        Some("/root/input"),
+        Some("/root/input/input"),
         "{e}"
     );
+    let statement = prepare(&temporary, &query(None, "", true));
+    let (_, paths) = execute_with(&temporary, &statement, 10, &[], &options).unwrap();
+    assert_eq!(paths, [NearestPath::Approximate]);
     drop(temporary);
     let folder = tempfile::tempdir().unwrap();
     let on_disk = Store::open(folder.path(), &StoreOptions::default()).unwrap();
     fill(&on_disk, ROWS, 100, true);
-    let statement = prepare(&on_disk, &doc);
-    let (want, _) = execute(&on_disk, &statement, 10, &[]);
-    let (rows, paths) = execute_with(&on_disk, &statement, 10, &[], &options).unwrap();
+    let plan = prepare(&on_disk, &plan_through_index(&on_disk));
+    let (want, _) = execute(&on_disk, &plan, 10, &[]);
+    let (rows, paths) = execute_with(&on_disk, &plan, 10, &[], &options).unwrap();
     assert_eq!(paths, [NearestPath::Approximate]);
     assert_eq!(rows, want);
+    // The query asks the same of the same index (each store trains its own), so it finds the same rows.
+    let statement = prepare(&on_disk, &query(None, "", true));
+    let (query_rows, _) = execute_with(&on_disk, &statement, 10, &[], &options).unwrap();
+    assert_eq!(rows, query_rows, "the same data and the same search");
     let passing = ROWS as usize - ROWS as usize / 50;
     assert_vq6(&rows, 10, passing, |_| true, |id| vector_of(id).unwrap());
 }
@@ -883,9 +904,10 @@ fn vq6_the_keys_of_the_rows_that_pass_are_folded_as_the_table_folds_them() {
     }
 }
 
-/// VQ17: the rows examined of a query through a vector index count the rows the scan decodes, those the search reads by
-/// their keys to rerank its candidates (2k, at least 20, as all pass) and the `k` it gives, which are read again; the
-/// exact path, only those of the scan.
+/// VQ17: the rows examined of a query through a vector index count every row the execution decodes: those the search
+/// reads by their keys to rerank its candidates ([`reranked`]`(k)` of them, as all pass) and the `k` it gives, which are
+/// read again. Without a filter, the index counts the rows that pass (every row with a vector, past the threshold of
+/// VI6), so the scan reads none (W39 of VQ16); the exact path examines only those of the scan.
 #[test]
 fn vq17_the_rows_a_search_through_an_index_reads_are_examined() {
     const ROWS: i64 = 3_000;
@@ -904,14 +926,10 @@ fn vq17_the_rows_a_search_through_an_index_reads_are_examined() {
         (rows.len() as u64, cursor.rows_examined(), paths)
     };
     for k in [3u64, 10, 40] {
-        let reranked = (2 * k).max(20);
+        let reread = reranked(k as usize) as u64 + k;
         assert_eq!(
             examined(&permitted, k),
-            (
-                k,
-                ROWS as u64 + reranked + k,
-                vec![NearestPath::Approximate]
-            ),
+            (k, reread, vec![NearestPath::Approximate]),
             "k {k}"
         );
         assert_eq!(
@@ -919,6 +937,73 @@ fn vq17_the_rows_a_search_through_an_index_reads_are_examined() {
             (k, ROWS as u64, vec![NearestPath::Exact]),
             "k {k}"
         );
+    }
+}
+
+/// VQ7 and VQ17: with a filter, a query's input gives each row once, so the rows that pass are counted as the scan gives
+/// them; once one more than the threshold of VI6 passed, the search goes through the index, telling each candidate by
+/// the query's predicate, and the scan reads no more rows. Its result is that of VQ6 over every row that passes.
+#[test]
+fn vq17_a_filtered_search_reads_its_input_only_past_the_threshold() {
+    const ROWS: i64 = 3_000;
+    const THRESHOLD: u64 = 10;
+    let store = store(ROWS, THRESHOLD, true);
+    let statement = prepare(
+        &store,
+        &query(
+            Some(r#"{"op":"lt","col":"g","value":{"param":2}}"#),
+            r#",{"type":"i32"}"#,
+            true,
+        ),
+    );
+    let passes = |id: i64| id % 100 < 30 && vector_of(id).is_some();
+    let passing = (0..ROWS).filter(|&id| passes(id)).count();
+    for k in [3u64, 40] {
+        let (rows, paths, examined) = examined_with(&store, &statement, k, &[Value::I32(30)]);
+        assert_eq!(paths, [NearestPath::Approximate], "k {k}");
+        assert_vq6(&rows, k as usize, passing, passes, |id| {
+            vector_of(id).unwrap()
+        });
+        // The input gives at least one more row than the threshold, the search reads at least the candidates it
+        // reranks, and the rows it gives are read again; far fewer than the table.
+        let least = THRESHOLD + 1 + reranked(k as usize) as u64 + k;
+        assert!(
+            (least..ROWS as u64).contains(&examined),
+            "k {k}: {examined} rows examined, at least {least}"
+        );
+    }
+}
+
+/// VQ7: a search through the index among the rows of a filter that the source's ranges hold exactly, of the primary key
+/// or of `by_g`, gives only rows that pass the filter: it asks the whole predicate of the rows it reads through the
+/// index, not only what is left of it past the ranges.
+#[test]
+fn vq7_a_search_through_the_index_keeps_the_filter_its_source_ranges_hold() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    // The predicate, its parameter's type and value, and which rows it lets pass.
+    type Case = (&'static str, &'static str, Value<'static>, fn(i64) -> bool);
+    let cases: [Case; 2] = [
+        (
+            r#"{"op":"ge","col":"id","value":{"param":2}}"#,
+            r#",{"type":"i64"}"#,
+            Value::I64(2_000),
+            |id| id >= 2_000,
+        ),
+        (
+            r#"{"op":"eq","col":"g","value":{"param":2}}"#,
+            r#",{"type":"i32"}"#,
+            Value::I32(8),
+            |id| id % 100 == 8,
+        ),
+    ];
+    for (predicate, param, value, filter) in cases {
+        let statement = prepare(&store, &query(Some(predicate), param, true));
+        let passes = |id: i64| filter(id) && vector_of(id).is_some();
+        let passing = (0..ROWS).filter(|&id| passes(id)).count();
+        let (rows, paths) = execute(&store, &statement, 5, &[value]);
+        assert_eq!(paths, [NearestPath::Approximate], "{predicate}");
+        assert_vq6(&rows, 5, passing, passes, |id| vector_of(id).unwrap());
     }
 }
 
@@ -949,13 +1034,12 @@ fn vq17_the_usage_counters_of_a_nearest_count_the_primary_key_and_not_the_vector
         (delta, paths)
     };
     for k in [3u64, 40] {
-        let reread = (2 * k).max(20) + k;
+        // The search reads by their keys the candidates it reranks, all of which pass, then the `k` rows it gives, each a
+        // seek and an entry; the scan, which reads no row without a filter, opens no scan.
+        let reread = reranked(k as usize) as u64 + k;
         assert_eq!(
             used(&permitted, k),
-            (
-                [reread, 1, ROWS as u64 + reread],
-                vec![NearestPath::Approximate]
-            ),
+            ([reread, 0, reread], vec![NearestPath::Approximate]),
             "k {k}"
         );
         assert_eq!(
@@ -1039,8 +1123,8 @@ fn vq6_the_threshold_counts_each_primary_key_once() {
     assert_vq6(&rows, 10, passing, |_| true, |id| vector_of(id).unwrap());
 }
 
-/// R1-001, R3-spilled-key-membership-rescans-without-control and R4 of the T3 review (VQ17, RR10): the search through
-/// the index reads the keys that spilled to know which candidates pass, and the execution's cancellation stops it while
+/// R1-001, R3-spilled-key-membership-rescans-without-control and R4 of the T3 review (VQ17, RR10): a plan's search
+/// through the index (a query keeps no keys) reads the keys that spilled to know which candidates pass, and the execution's cancellation stops it while
 /// it does: cancelled when it examines the last pending row, before the candidates, the execution fails with
 /// cancellation without examining another row.
 #[test]
@@ -1060,7 +1144,8 @@ fn vq17_a_cancellation_stops_the_reading_of_the_keys_that_spilled() {
         write.commit().unwrap();
     }
     assert_eq!(info(&store).pending, PENDING as u64);
-    let statement = prepare(&store, &query(None, "", true));
+    // A plan's `nearest`, which keeps the keys of the rows that pass (VQ8).
+    let statement = prepare(&store, &plan_through_index(&store));
     let limits = ExecutionLimits {
         memory_bytes: Some(64 << 10),
         ..ExecutionLimits::default()

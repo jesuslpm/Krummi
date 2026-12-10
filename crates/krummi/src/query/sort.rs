@@ -108,6 +108,12 @@ pub(crate) struct Sorter<'t> {
     distinct: bool,
     /// The rows of the largest run it wrote, which a distinct sort wrote without equal keys.
     largest_run: u64,
+    /// The greatest key a row may have to be among the first `keep`, once `keep` rows were kept with keys no greater
+    /// (cut back in memory or written to a run): a row with a greater key, or an equal one in a distinct sort, is left
+    /// out before it is measured or admitted, so that a top-k admits and charges only the rows that may stay (RR14).
+    bound: Option<Vec<u8>>,
+    /// The key of the row being pushed, encoded in place of the previous one's.
+    scratch: Vec<u8>,
 }
 
 impl<'t> Sorter<'t> {
@@ -133,6 +139,8 @@ impl<'t> Sorter<'t> {
             spilled: 0,
             distinct: false,
             largest_run: 0,
+            bound: None,
+            scratch: Vec::new(),
         }
     }
 
@@ -149,32 +157,76 @@ impl<'t> Sorter<'t> {
         row: RawRow<'t>,
         control: &mut Control,
     ) -> Result<()> {
-        self.push_with(columns, row, None, control)
+        self.push_from(columns, &mut { row }, control)
     }
 
-    /// Adds a row whose first key has the value `lead`, which the caller already computed, as a `nearest` does with its
-    /// distance: its key reads it in place of computing it again.
+    /// Adds the row in `slot`, which passed the filter, taking it out of the slot only when the sort keeps it: a row
+    /// left out stays there, so that the source reads the next row into its place without building another.
+    pub(crate) fn push_from(
+        &mut self,
+        columns: &Columns,
+        slot: &mut RawRow<'t>,
+        control: &mut Control,
+    ) -> Result<()> {
+        self.push_with(columns, slot, None, control)
+    }
+
+    /// Adds the row in `slot` as [`push_from`](Self::push_from) does, whose first key has the value `lead`, which the
+    /// caller already computed, as a `nearest` does with its distance: its key reads it in place of computing it again.
     pub(crate) fn push_lead(
         &mut self,
         columns: &Columns,
-        row: RawRow<'t>,
+        slot: &mut RawRow<'t>,
         lead: &Value<'_>,
         control: &mut Control,
     ) -> Result<()> {
-        self.push_with(columns, row, Some(lead), control)
+        self.push_with(columns, slot, Some(lead), control)
+    }
+
+    /// Whether the row in `slot`, whose first key is `lead` when given, is known to fall past the first `keep` rows by its
+    /// first key alone, which is encoded into the scratch buffer when it is of a type of a few bytes: greater than the
+    /// first key of [`bound`](Self::bound). The keys of index keys are encoded each with a form no other value's form
+    /// starts with, so the bound's bytes up to the length of that encoding decide it; an equal first key does not.
+    fn past_bound(
+        &mut self,
+        columns: &Columns,
+        slot: &RawRow<'t>,
+        lead: Option<&Value<'_>>,
+    ) -> bool {
+        let (Some(bound), Some((at, column))) = (&self.bound, self.keys.first()) else {
+            return false;
+        };
+        let value = match lead {
+            Some(lead) => lead.reborrow(),
+            None => columns.held(slot, *at),
+        };
+        // Only values of a few bytes, which encode without folding and without allocating in proportion to the row.
+        if matches!(
+            value,
+            Value::String(_) | Value::Bytes(_) | Value::Json(_) | Value::Vector(_)
+        ) {
+            return false;
+        }
+        self.scratch.clear();
+        column
+            .encode(&value, &mut self.scratch)
+            .expect("a value of its column");
+        let prefix = &bound[..self.scratch.len().min(bound.len())];
+        self.scratch.as_slice() > prefix
     }
 
     fn push_with(
         &mut self,
         columns: &Columns,
-        row: RawRow<'t>,
+        slot: &mut RawRow<'t>,
         lead: Option<&Value<'_>>,
         control: &mut Control,
     ) -> Result<()> {
         control.tick()?;
-        if self.keep == 0 {
+        if self.keep == 0 || self.past_bound(columns, slot, lead) {
             return Ok(());
         }
+        let row = std::mem::replace(slot, RawRow::Vacant);
         let (key_len, bytes) = self.measure(columns, &row, lead, control)?;
         // A sort that can spill does so before its memory, or the execution's, passes the budget (CS8); for the
         // execution's, only once its own rows make a run worth a file, so that other operators' memory does not turn
@@ -264,6 +316,17 @@ impl<'t> Sorter<'t> {
             self.rows.dedup_by(|a, b| a.key == b.key);
         }
         self.rows.truncate(keep);
+        // The first `keep` rows of the sort have keys no greater than the last of these, when they are that many.
+        if let Some(last) = self.rows.last()
+            && self.rows.len() as u64 == self.keep
+            && self.bound.as_ref().is_none_or(|bound| last.key < *bound)
+        {
+            let mut bound = self.bound.take().unwrap_or_default();
+            bound.clear();
+            krummi_tx::try_reserve(&mut bound, last.key.len())?;
+            bound.extend_from_slice(&last.key);
+            self.bound = Some(bound);
+        }
         let before = self.memory;
         self.memory = self.rows.iter().map(|kept| kept.cost).sum();
         control.release_at((before - self.memory) as u64, &self.path);
@@ -567,22 +630,22 @@ impl PassingKeys for SortedKeys {
     }
 }
 
-/// Adds `row` to the search of a `nearest` (VQ5, VQ8 of the vectors in queries PRD), whose first key is the distance at
-/// the position `distance`: computed once, and the row left out when it is null, since a row without a distance is
-/// never a neighbour.
+/// Adds the row in `slot` to the search of a `nearest` (VQ5, VQ8 of the vectors in queries PRD), as
+/// [`Sorter::push_from`] does, whose first key is the distance at the position `distance`: computed once, and the row
+/// left out when it is null, since a row without a distance is never a neighbour.
 pub(crate) fn push_nearest<'t>(
     sorter: &mut Sorter<'t>,
     columns: &Columns,
-    row: RawRow<'t>,
+    slot: &mut RawRow<'t>,
     distance: usize,
     control: &mut Control,
 ) -> Result<()> {
-    let value = columns.value(&row, distance).into_owned();
+    let value = columns.value(slot, distance).into_owned();
     #[cfg(feature = "test-hooks")]
     super::exec::testing::nearest_distance();
     match value {
         Value::Null => Ok(()),
-        value => sorter.push_lead(columns, row, &value, control),
+        value => sorter.push_lead(columns, slot, &value, control),
     }
 }
 

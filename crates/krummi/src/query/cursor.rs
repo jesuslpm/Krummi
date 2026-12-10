@@ -17,7 +17,7 @@ use super::access::TableAccess;
 use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
 use super::compare::ColumnKind;
 use super::exec::{Accumulator, Arg, Columns, Control, Patterns, Predicate, RawRow};
-use super::nearest::{NearestSearch, Sorting, Start, query_vector};
+use super::nearest::{Members, NearestSearch, QueryRows, Sorting, Start, query_vector};
 use super::plan::{LookupKeys, Source};
 use super::record::{Ended, Outcome, Recorder};
 use super::sort::{Sorter, SpillPlace};
@@ -255,6 +255,10 @@ impl<'t> Cursor<'t> {
                                 k: remaining,
                                 budgets: exec.control.budgets,
                                 spill: exec.spill,
+                                // A query's input gives each row once, and its predicate is its whole filter (VQ7).
+                                members: Members::Rows {
+                                    filtered: bound.predicate.is_some(),
+                                },
                             });
                             Sorting::Nearest(NearestSearch::new(sorter, *distance, path, start))
                         }
@@ -439,7 +443,10 @@ impl<'t> Cursor<'t> {
         } else {
             self.started = true;
             self.control.check()?;
-            if let Some(pred) = self.bound.predicate.as_ref().filter(|_| self.filter) {
+            // A `nearest` asks its whole predicate of the rows it reads through its index, also when the source's
+            // ranges hold exactly the rows that pass.
+            let whole = matches!(&self.stage, Stage::ToSort { sorter, .. } if matches!(**sorter, Sorting::Nearest(_)));
+            if let Some(pred) = (self.bound.predicate.as_ref()).filter(|_| self.filter || whole) {
                 let paths = &self.bound.paths;
                 let path = paths.filter.as_deref().unwrap_or(&paths.scan);
                 self.patterns =
@@ -568,15 +575,33 @@ impl<'t> Cursor<'t> {
                     else {
                         unreachable!("the stage just matched")
                     };
-                    while let Some(row) = source.next(&mut self.control)? {
-                        if passes(&self.columns, &row) {
+                    // Each row is read in the place of the previous one, which the sort did not keep (RR14); a
+                    // `nearest` that searches through its index among the rows its predicate tells needs no more of them.
+                    let mut more = sorter.begin(&mut self.control)?;
+                    let mut slot = RawRow::Vacant;
+                    while more && source.next_into(&mut self.control, &mut slot)? {
+                        if passes(&self.columns, &slot) {
                             self.tally.passed += 1;
-                            sorter.push(&self.columns, row, &mut self.control)?;
+                            more = sorter.push(&self.columns, &mut slot, &mut self.control)?;
                         }
                     }
-                    self.tally.ended = true;
+                    self.tally.ended = more;
+                    drop(slot);
                     drop(source);
-                    let rows = sorter.finish(&self.columns, &mut self.control)?;
+                    // The rows the search through the index may give are those of the whole predicate, not only of
+                    // what is left of it past the source's ranges (VQ7).
+                    let whole = self.bound.predicate.as_ref().map(|pred| Predicate {
+                        pred,
+                        kinds: &self.kinds,
+                        args: &self.args,
+                        lists: &self.lists,
+                        patterns: &self.patterns,
+                    });
+                    let rows = QueryRows {
+                        predicate: whole.as_ref(),
+                        columns: &self.columns,
+                    };
+                    let rows = sorter.finish(&self.columns, Some(&rows), &mut self.control)?;
                     self.stage = Stage::Sorted {
                         rows,
                         skip,
