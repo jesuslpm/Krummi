@@ -167,6 +167,8 @@ fn ac_cu3_an_in_list_with_repeated_values_minus_zero_nan_and_folded_texts_gives_
     assert_eq!(ids(texts, &set), [1, 3, 4]);
 }
 
+/// The description of a store has the members and order of CU20; its table with a vector index makes it `store/1.2`,
+/// with the index's `metric` after `col` (VQ14 of the vectors in queries PRD); without one it keeps `store/1`.
 #[test]
 fn ac_cu14_the_description_of_the_store_has_the_members_and_order_of_cu20() {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
@@ -230,7 +232,7 @@ fn ac_cu14_the_description_of_the_store_has_the_members_and_order_of_cu20() {
     let col = |s: &krummi::table::TableSchema, n: &str| id(s.column(n).unwrap().id);
     let expected = format!(
         concat!(
-            r#"{{"krummi":"store/1","tables":["#,
+            r#"{{"krummi":"store/1.2","tables":["#,
             r#"{{"name":"a","id":"{}","schema_version":1,"schema_state":"{}","index_state":"{}","columns":[{{"name":"k","id":"{}","type":{{"type":"u8"}},"nullable":false}}],"primary_key":["k"],"indexes":[],"vector_indexes":[]}},"#,
             r#"{{"name":"b","id":"{}","schema_version":1,"schema_state":"{}","index_state":"{}","columns":["#,
             r#"{{"name":"id","id":"{}","type":{{"type":"i64"}},"nullable":false}},"#,
@@ -241,7 +243,7 @@ fn ac_cu14_the_description_of_the_store_has_the_members_and_order_of_cu20() {
             r#"{{"name":"v","id":"{}","type":{{"type":"vector","element":"f32","dim":4,"cosine":true}},"nullable":true}},"#,
             r#"{{"name":"doc","id":"{}","type":{{"type":"json"}},"nullable":true}}],"#,
             r#""primary_key":["id"],"indexes":[{{"name":"ix_name","id":"{}","unique":false,"keys":[{{"col":"name","desc":true,"nulls":"last"}},{{"col":"amount","desc":false,"nulls":"first"}}],"include":["flag"]}}],"#,
-            r#""vector_indexes":[{{"name":"vx","id":"{}","col":"v"}}]}}]}}"#
+            r#""vector_indexes":[{{"name":"vx","id":"{}","col":"v","metric":"cosine"}}]}}]}}"#
         ),
         id(ta.table_id()),
         id(ta.schema_state()),
@@ -272,8 +274,8 @@ fn ac_cu14_the_description_of_the_store_has_the_members_and_order_of_cu20() {
 
 /// AC-TJ14 (TJ19): a store with a multi-entry index is described as `store/1.1`, which adds to that index its
 /// `elements` after its ordinary key columns, with every member written, also an empty path, and each read written as a
-/// column's type descriptor; the description passes the JSON Schema of `store/1.1`. Without one, the description is
-/// still `store/1` (above).
+/// column's type descriptor; the description passes the JSON Schema of `store`. Without one nor a vector index, the
+/// description is still `store/1` (`ac_vq14_a_store_with_a_vector_index_is_store_1_2_with_its_metric` in `vectors.rs`).
 #[test]
 fn ac_tj14_a_multi_entry_index_is_described_in_store_1_1() {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();

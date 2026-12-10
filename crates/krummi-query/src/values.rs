@@ -484,41 +484,47 @@ pub(crate) fn write(value: &Value<'_>) -> String {
 }
 
 /// The text of `value`, the value of a parameter of type `ty`, as Krummi writes it in documents: a vector in the form of
-/// VQ2, the list of its elements or, for `i8`, an object with its `scale` and its `elements`; any other value as
-/// [`write`] writes it.
+/// VQ2 ([`vector_form`]); any other value as [`write`] writes it.
 pub(crate) fn write_param(value: &Value<'_>, ty: ParamType) -> String {
     match (value, ty) {
-        (Value::Vector(bytes), ParamType::Vector(vector)) => match vector.element {
-            VectorElement::I8 => {
-                let dim = usize::from(vector.dimension);
-                let scale = (bytes.get(dim..dim + 4))
-                    .map_or(0.0, |b| f32::from_le_bytes(b.try_into().expect("4 bytes")));
-                format!(
-                    "{{\"scale\":{},\"elements\":{}}}",
-                    float_text(f64::from(scale), true),
-                    vector_text(bytes, &vector)
-                )
-            }
-            _ => vector_text(bytes, &vector),
-        },
+        (Value::Vector(bytes), ParamType::Vector(vector)) => vector_form(bytes, &vector),
         _ => write(value),
     }
 }
 
-/// The text of `value`, of a column of type `ty`, as Krummi writes it in the rows of `result/1` and `comparison/1` (CU6
-/// and PE17 of the plans and explain PRD): every type as [`write`] writes it, a vector as the list of its elements and a
-/// JSON document as itself, its bytes as stored, without escaping. A null of the column and a stored JSON `null` are
-/// both `null`.
+/// The text of `value`, of a column of type `ty`, as Krummi writes it in the rows of `result` and `comparison` (CU6
+/// and PE17 of the plans and explain PRD, VQ14 of the vectors in queries PRD): every type as [`write`] writes it, a
+/// vector in the form of VQ2 ([`vector_form`]) and a JSON document as itself, its bytes as stored, without escaping. A
+/// null of the column and a stored JSON `null` are both `null`.
 pub(crate) fn write_typed(value: &Value<'_>, ty: &ColumnType) -> String {
     match (value, ty) {
-        (Value::Vector(bytes), ColumnType::Vector(vector)) => vector_text(bytes, vector),
+        (Value::Vector(bytes), ColumnType::Vector(vector)) => vector_form(bytes, vector),
         (Value::Json(document), _) => String::from_utf8_lossy(document.as_bytes()).into_owned(),
         _ => write(value),
     }
 }
 
-/// A vector as the list of its elements in order (PE17): `f32` in the form of `f32` of CU6, `f16` as the shortest
-/// number that reads back as the same `f16`, `i8` as an integer (without the vector's scale) and `bit` as 0 or 1.
+/// A vector of type `vector` in the form of VQ2, the one Krummi writes in every document: the list of its elements
+/// or, for `i8`, an object with its `scale`, an `f32` in the form of CU6 (`+0` for `-0`), and its `elements` (VQ14,
+/// which corrects PE17: `result/1.1` and `comparison/1.1` no longer lose the scale).
+fn vector_form(bytes: &[u8], vector: &VectorType) -> String {
+    match vector.element {
+        VectorElement::I8 => {
+            let dim = usize::from(vector.dimension);
+            let scale = (bytes.get(dim..dim + 4))
+                .map_or(0.0, |b| f32::from_le_bytes(b.try_into().expect("4 bytes")));
+            format!(
+                "{{\"scale\":{},\"elements\":{}}}",
+                float_text(f64::from(scale), true),
+                vector_text(bytes, vector)
+            )
+        }
+        _ => vector_text(bytes, vector),
+    }
+}
+
+/// The elements of a vector in order (PE17): `f32` in the form of `f32` of CU6, `f16` as the shortest number that
+/// reads back as the same `f16`, `i8` as an integer (its scale is [`vector_form`]'s) and `bit` as 0 or 1.
 /// Every element type writes the whole elements `bytes` holds, at most its dimension: a shorter buffer, which a stored
 /// vector never is, gives fewer elements rather than a panic.
 fn vector_text(bytes: &[u8], vector: &VectorType) -> String {

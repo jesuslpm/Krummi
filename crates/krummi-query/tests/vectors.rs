@@ -1327,3 +1327,236 @@ fn ac_vq14_constructs_of_17_4_fail_in_earlier_versions() {
         assert!(valid(&schema(DocumentKind::Query), &parse(&doc)), "{doc}");
     }
 }
+
+/// The bounded execution of the query `statement` with the values `args`, a JSON list, at most 100 rows, checked
+/// against the JSON Schema of `result`.
+fn bounded(store: &Store, statement: &str, args: &str) -> String {
+    let read = store.read().unwrap();
+    let doc = format!(r#"{{"krummi":"execution/1.3","statement":{statement},"args":{args}}}"#);
+    let result = krummi_query::execute_bounded(&read, &doc, 100, &ExecuteOptions::default())
+        .unwrap_or_else(|e| panic!("{e}: {doc}"));
+    let schema: serde_json::Value =
+        serde_json::from_str(&json_schema(DocumentKind::Result)).unwrap();
+    assert!(
+        valid(&schema, &serde_json::from_str(&result).unwrap()),
+        "{result}"
+    );
+    result
+}
+
+/// The texts of the items of the JSON array `text`, which holds no strings with brackets, braces or commas.
+fn items(text: &str) -> Vec<&str> {
+    let inner = &text[1..text.len() - 1];
+    let (mut depth, mut from, mut out) = (0, 0, Vec::new());
+    for (at, c) in inner.char_indices() {
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&inner[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if !inner.is_empty() {
+        out.push(&inner[from..]);
+    }
+    out
+}
+
+/// A `query/1` of `v` projecting `columns` of the rows from the `id` of parameter 0 on, by `id`.
+fn from_id(columns: &str) -> String {
+    format!(
+        r#"{{"krummi":"query/1","table":"v","params":[{{"type":"i64"}}],"root":{{"op":"project","columns":{columns},"input":{{"op":"sort","keys":[{{"col":"id"}}],"input":{{"op":"filter","predicate":{{"op":"ge","col":"id","value":{{"param":0}}}},"input":{{"op":"scan"}}}}}}}}}}"#
+    )
+}
+
+/// AC-VQ14 and AC-CS12 with the forms of VQ2 (VQ14): a result with an `i8` vector column is `result/1.1`, without
+/// `exact`, and writes each of its values with its scale, `{"scale", "elements"}`, a `-0` scale as `+0`; each vector of
+/// every element type it writes reads back as a value of a parameter of its type and is written again with the same
+/// bytes. A result without an `i8` column stays `result/1`, its vectors the lists of their elements.
+#[test]
+fn ac_vq14_a_result_with_an_i8_column_writes_its_scale_in_result_1_1() {
+    let store = store(false);
+    {
+        let mut write = store.write().unwrap();
+        let t = write.open_table("v").unwrap();
+        let row = [("id", Value::I64(ROWS)), ("q", i8s(&[1, -2, 3, -4], -0.0))];
+        write.insert_row(&t, &row).unwrap();
+        write.commit().unwrap();
+    }
+    let from = ROWS - 8;
+    let result = bounded(
+        &store,
+        &from_id(r#"["id","q","f","h","b"]"#),
+        &format!(r#"["{from}"]"#),
+    );
+    assert!(result.starts_with(r#"{"krummi":"result/1.1","#), "{result}");
+    assert!(result.ends_with(r#""truncated":false}"#), "{result}");
+    assert!(
+        result.contains(r#",{"scale":0.0,"elements":[1,-2,3,-4]},null,null,null]"#),
+        "{result}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+    let rows = json["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 9);
+    let types = vector_columns();
+    for (row, id) in rows.iter().zip(from..) {
+        let Value::Vector(bytes) = value("q", id) else {
+            assert_eq!(row[1], serde_json::Value::Null, "{id}");
+            continue;
+        };
+        if id == ROWS {
+            continue;
+        }
+        let elements: Vec<i8> = bytes[..4].iter().map(|b| *b as i8).collect();
+        let scale = f32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        assert_eq!(
+            row[1],
+            serde_json::json!({"scale": scale, "elements": elements}),
+            "{id}"
+        );
+    }
+    // Each vector, as the value of a parameter of its type, is written again with the same bytes.
+    let texts: Vec<Vec<&str>> = items(support::member(&result, "rows").unwrap())
+        .into_iter()
+        .map(items)
+        .collect();
+    for (at, name) in [(1, "q"), (2, "f"), (3, "h"), (4, "b")] {
+        let (_, ty, _) = types.iter().find(|(n, _, _)| *n == name).unwrap();
+        let descriptor = descriptor(ty);
+        for row in &texts {
+            let args = format!("[{}]", row[at]);
+            assert_eq!(
+                rewritten_args(&[&descriptor], &args).unwrap(),
+                args,
+                "{name}"
+            );
+        }
+    }
+    // Without an `i8` column, `result/1`.
+    let result = bounded(
+        &store,
+        &from_id(r#"["id","f","h","b"]"#),
+        &format!(r#"["{from}"]"#),
+    );
+    assert!(result.starts_with(r#"{"krummi":"result/1","#), "{result}");
+}
+
+/// AC-VQ14 (VQ14): a comparison whose results have an `i8` vector column is `comparison/1.1`, and the row of a
+/// difference writes its vectors with their scale; one whose results have none stays `comparison/1`. Both pass the
+/// JSON Schema of `comparison`.
+#[test]
+fn ac_vq14_a_comparison_with_an_i8_column_is_comparison_1_1() {
+    let store = store(false);
+    let read = store.read().unwrap();
+    let schema: serde_json::Value =
+        serde_json::from_str(&json_schema(DocumentKind::Comparison)).unwrap();
+    let compare = |columns: &str| {
+        let doc = format!(
+            r#"{{"krummi":"execution/1","statement":{},"args":["990"]}}"#,
+            from_id(columns)
+        );
+        let out = krummi_query::compare(&read, &doc, &doc, &ExecuteOptions::default()).unwrap();
+        assert!(
+            valid(&schema, &serde_json::from_str(&out).unwrap()),
+            "{out}"
+        );
+        out
+    };
+    let same = compare(r#"["id","q"]"#);
+    assert!(
+        same.starts_with(r#"{"krummi":"comparison/1.1","verdict":"admissible","#),
+        "{same}"
+    );
+    let changed = krummi_query::with_altered_candidate(
+        |rows| rows[0][1] = i8s(&[9, 9, 9, 9], 2.0),
+        || compare(r#"["id","q"]"#),
+    );
+    assert!(
+        changed.starts_with(r#"{"krummi":"comparison/1.1","verdict":"not_admissible","difference":{"kind":"row","row":["990",{"scale":2.0,"elements":[9,9,9,9]}]}"#),
+        "{changed}"
+    );
+    // Krummi does not read a `comparison/1.1` either (PE22).
+    let execution = format!(
+        r#"{{"krummi":"execution/1","statement":{},"args":["990"]}}"#,
+        from_id(r#"["id"]"#)
+    );
+    support::not_read_anywhere(&store, &same, &execution);
+    let plain = compare(r#"["id","f"]"#);
+    assert!(
+        plain.starts_with(r#"{"krummi":"comparison/1","verdict":"admissible","#),
+        "{plain}"
+    );
+}
+
+/// AC-VQ14 (VQ14, CU20): a store with a vector index is described as `store/1.2`, each vector index with its `metric`
+/// after `col`; without one it keeps its version, `store/1`. The JSON Schema of `store` takes both, and refuses a
+/// `metric` before `store/1.2` and a vector index without it from `store/1.2` on.
+#[test]
+fn ac_vq14_a_store_with_a_vector_index_is_store_1_2_with_its_metric() {
+    let store = store(false);
+    let schema: serde_json::Value =
+        serde_json::from_str(&json_schema(DocumentKind::Store)).unwrap();
+    let describe = || {
+        let read = store.read().unwrap();
+        let described = krummi_query::describe_store(&read).unwrap();
+        assert!(
+            valid(&schema, &serde_json::from_str(&described).unwrap()),
+            "{described}"
+        );
+        described
+    };
+    let before = describe();
+    assert!(before.starts_with(r#"{"krummi":"store/1","#), "{before}");
+    assert!(before.ends_with(r#""vector_indexes":[]}]}"#), "{before}");
+    {
+        let mut write = store.write().unwrap();
+        let t = write.open_table("v").unwrap();
+        for (name, column, metric) in [
+            ("v_f", "f", VectorMetric::Dot),
+            ("v_c", "c", VectorMetric::Cosine),
+        ] {
+            let definition = krummi::VectorIndexDefinition::new(name, column, metric);
+            write
+                .create_vector_index(&t, &definition, IndexMode::CreateNew)
+                .unwrap();
+        }
+        write.commit().unwrap();
+    }
+    store.wait_vector_idle();
+    let after = describe();
+    let read = store.read().unwrap();
+    let t = read.describe_table("v").unwrap();
+    let id = |name: &str| {
+        let index = t.vector_indexes().iter().find(|i| i.name == name).unwrap();
+        format!("{:016x}", index.id)
+    };
+    assert!(after.starts_with(r#"{"krummi":"store/1.2","#), "{after}");
+    let indexes: Vec<String> = (t.vector_indexes().iter())
+        .map(|i| match i.name.as_str() {
+            "v_f" => format!(
+                r#"{{"name":"v_f","id":"{}","col":"f","metric":"dot"}}"#,
+                id("v_f")
+            ),
+            _ => format!(
+                r#"{{"name":"v_c","id":"{}","col":"c","metric":"cosine"}}"#,
+                id("v_c")
+            ),
+        })
+        .collect();
+    let want = format!(r#""vector_indexes":[{}]}}]}}"#, indexes.join(","));
+    assert!(after.ends_with(&want), "{after}");
+    let value = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+    let earlier = after.replace(r#""krummi":"store/1.2""#, r#""krummi":"store/1.1""#);
+    assert!(!valid(&schema, &value(&earlier)), "{earlier}");
+    let without = after.replace(r#","metric":"dot""#, "");
+    assert!(!valid(&schema, &value(&without)), "{without}");
+    let unknown = after.replace(r#""metric":"dot""#, r#""metric":"far""#);
+    assert!(!valid(&schema, &value(&unknown)), "{unknown}");
+    let old = without
+        .replace(r#","metric":"cosine""#, "")
+        .replace(r#""krummi":"store/1.2""#, r#""krummi":"store/1""#);
+    assert!(valid(&schema, &value(&old)), "{old}");
+}

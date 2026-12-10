@@ -1441,3 +1441,190 @@ fn vq11_a_bounded_result_with_a_nearest_says_whether_it_was_exact() {
         r#"{"krummi":"result/1.1","columns":[],"rows":[],"truncated":false}"#
     ));
 }
+
+/// What the test hook of the comparison does to the candidate's rows.
+type Alter = fn(&mut Vec<Vec<Value<'static>>>);
+
+/// The `plan` member of the explanation `doc`, which ends where its braces do.
+fn plan_of(doc: &str) -> &str {
+    let from = doc.find(r#""plan":"#).expect("a plan") + r#""plan":"#.len();
+    let mut depth = 0;
+    for (at, c) in doc[from..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &doc[from..=from + at];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("the plan does not end: {doc}")
+}
+
+/// The comparison of the candidate `candidate`, an execution document, with the reference query `query` executed
+/// with `args`, in a new read, as its verdict and its difference; after `alter` changed C's rows when there is one.
+fn compared(
+    store: &Store,
+    query: &str,
+    candidate: &str,
+    args: &str,
+    alter: Option<Alter>,
+) -> (String, Option<String>) {
+    let read = store.read().unwrap();
+    let reference = format!(r#"{{"krummi":"execution/1.3","statement":{query},"args":{args}}}"#);
+    let run = || {
+        krummi_query::compare(&read, candidate, &reference, &ExecuteOptions::default())
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let doc = match alter {
+        Some(alter) => krummi_query::with_altered_candidate(alter, run),
+        None => run(),
+    };
+    let json: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let schema = krummi_query::json_schema(krummi_query::DocumentKind::Comparison);
+    let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    assert!(support::schema::valid(&schema, &json), "{doc}");
+    assert!(doc.starts_with(r#"{"krummi":"comparison/1","#), "{doc}");
+    let verdict = json["verdict"].as_str().unwrap().to_owned();
+    (verdict, json.get("difference").map(|d| d.to_string()))
+}
+
+/// The candidate of AC-VQ13: the plan of the explanation of the query `query`, executed with `args`.
+fn plan_candidate(store: &Store, query: &str, args: &str) -> String {
+    let statement = prepare(store, query);
+    let doc = explained(store, &statement);
+    format!(
+        r#"{{"krummi":"execution/1.3","statement":{},"args":{args}}}"#,
+        plan_of(&doc)
+    )
+}
+
+/// A query of `p` projecting `columns` of the `k` (parameter 1) rows nearest to the query vector (parameter 0), with
+/// `"approximate": approximate`.
+fn projecting(columns: &str, approximate: bool) -> String {
+    format!(
+        r#"{{"krummi":"query/1.2","table":"p","params":[{PARAMS}],"root":{{"op":"project","columns":{columns},"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"approximate":{approximate},"input":{{"op":"scan"}}}}}}}}"#
+    )
+}
+
+/// AC-VQ13 (VQ15): a reference with a `nearest` with the permission, projecting the primary key and the distance, over
+/// 3,000 rows with the threshold of VI6 at 10, so that Q and the plan of its explanation take the approximate path: the
+/// candidate is admissible; altered by the test hook, removing a row and adding one that does not pass give `count`,
+/// changing a row's distance `row`, repeating a row and swapping two `order`. Projecting only `g`, where many rows that
+/// pass have the same value, a candidate repeating a row of an equal one, or swapping two rows, is admissible.
+#[test]
+fn ac_vq13_a_reference_with_a_nearest_with_the_permission_is_judged_by_visible_values() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let args = r#"[[50,50,50,50],"10"]"#;
+    let query = projecting(
+        &format!(r#"["id",{{"col":"v",{DISTANCE},"as":"d"}}]"#),
+        true,
+    );
+    let candidate = plan_candidate(&store, &query, args);
+    assert!(candidate.contains(r#""index":"near""#), "{candidate}");
+    let (_, paths) = execute(&store, &prepare(&store, &query), 10, &[]);
+    assert_eq!(paths, [NearestPath::Approximate]);
+    let judged = |alter| compared(&store, &query, &candidate, args, alter);
+    assert_eq!(judged(None), ("admissible".to_owned(), None));
+    let difference = |text: &str| ("not_admissible".to_owned(), Some(text.to_owned()));
+    // Row 7 has a null vector: it does not pass.
+    let alterations: [(Alter, &str); 5] = [
+        (
+            |rows| drop(rows.pop()),
+            r#"{"expected":"10","found":"9","kind":"count"}"#,
+        ),
+        (
+            |rows| rows.push(vec![Value::I64(7), Value::Null]),
+            r#"{"expected":"10","found":"11","kind":"count"}"#,
+        ),
+        (
+            |rows| {
+                let Value::F64(d) = rows[3][1] else { panic!() };
+                rows[3][1] = Value::F64(d + 0.5);
+            },
+            "",
+        ),
+        (
+            |rows| rows[5] = rows[4].clone(),
+            r#"{"kind":"order","position":"5"}"#,
+        ),
+        (|rows| rows.swap(2, 3), r#"{"kind":"order","position":"3"}"#),
+    ];
+    for (alter, want) in alterations {
+        let got = judged(Some(alter));
+        if want.is_empty() {
+            assert_eq!(got.0, "not_admissible");
+            let row = got.1.unwrap();
+            assert!(row.starts_with(r#"{"kind":"row","row":["#), "{row}");
+        } else {
+            assert_eq!(got, difference(want));
+        }
+    }
+    // Only `g`: a row repeated where an equal one passes later, and two rows swapped, are admissible.
+    let only_g = projecting(r#"["g"]"#, true);
+    let candidate = plan_candidate(&store, &only_g, args);
+    let judged = |alter| compared(&store, &only_g, &candidate, args, alter);
+    assert_eq!(judged(None), ("admissible".to_owned(), None));
+    assert_eq!(
+        judged(Some(|rows| rows[1] = rows[0].clone())).0,
+        "admissible"
+    );
+    assert_eq!(judged(Some(|rows| rows.swap(0, 1))).0, "admissible");
+    // A value no row that passes has is a row.
+    let (verdict, row) = judged(Some(|rows| rows[0] = vec![Value::I32(1_000)]));
+    assert_eq!(verdict, "not_admissible");
+    assert_eq!(row.as_deref(), Some(r#"{"kind":"row","row":[1000]}"#));
+}
+
+/// VQ15 without the permission: Q and C are judged by CS7, where `nearest` is a sort without ties, so its exact result
+/// is one sequence: the plan of the explanation is admissible, a repeated `g` that another row has is `order` (with the
+/// permission it would be admissible), and a `k` past the rows that pass, a `k` of 0 and a null query vector compare
+/// their counts.
+#[test]
+fn vq15_without_the_permission_a_nearest_is_a_sort_without_ties() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let args = r#"[[50,50,50,50],"10"]"#;
+    let only_g = projecting(r#"["g"]"#, false);
+    let candidate = plan_candidate(&store, &only_g, args);
+    assert!(!candidate.contains(r#""index""#), "{candidate}");
+    let judged = |alter| compared(&store, &only_g, &candidate, args, alter);
+    assert_eq!(judged(None), ("admissible".to_owned(), None));
+    // The first two rows have other values of `g`.
+    let (verdict, difference) = judged(Some(|rows| rows[1] = rows[0].clone()));
+    assert_eq!(verdict, "not_admissible");
+    assert_eq!(
+        difference.as_deref(),
+        Some(r#"{"kind":"order","position":"1"}"#)
+    );
+    let ordered = projecting(r#"["g"]"#, true);
+    let permitted = plan_candidate(&store, &ordered, args);
+    let (verdict, _) = compared(
+        &store,
+        &ordered,
+        &permitted,
+        args,
+        Some(|rows| rows[1] = rows[0].clone()),
+    );
+    assert_eq!(verdict, "admissible");
+    // Every row that passes, none, and none with a null query vector.
+    let passing = ROWS - ROWS / 50;
+    for args in [
+        format!(r#"[[50,50,50,50],"{}"]"#, passing + 5),
+        r#"[[50,50,50,50],"0"]"#.to_owned(),
+        r#"[null,"10"]"#.to_owned(),
+    ] {
+        for (query, approximate) in [(&only_g, false), (&ordered, true)] {
+            let c = plan_candidate(&store, query, &args);
+            assert_eq!(
+                compared(&store, query, &c, &args, None),
+                ("admissible".to_owned(), None),
+                "{args} {approximate}"
+            );
+        }
+    }
+}

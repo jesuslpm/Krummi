@@ -123,7 +123,12 @@ const ADDED: &[(&str, usize)] = &[
     ("distance", VECTORS),
     // The node of a query and the operator of a plan of the nearest neighbours (VQ5, VQ8).
     ("nearest", VECTORS),
+    // The metric of a vector index in the description of a store (VQ14).
+    (VECTOR_INDEX_METRIC, VECTORS),
 ];
+
+/// The construct of the `metric` of a vector index in [`ADDED`]: a store with a vector index is `store/1.2`.
+pub(crate) const VECTOR_INDEX_METRIC: &str = "metric of a vector index";
 
 /// The construct of an `index_scan` of a multi-entry index in [`ADDED`].
 pub(crate) const MULTI_ENTRY_INDEX: &str = "multi-entry index";

@@ -1,8 +1,10 @@
 //! The description of a store, `store/1` (CU20 of the single-table queries PRD): its tables in the order of their
 //! names' bytes, each with its identity, schema version and state tokens, its columns in schema order with their
 //! descriptors, its primary key, its indexes and its vector indexes. Only Krummi writes it. `store/1.1` (TJ19 of the
-//! text and JSON conditions PRD) adds to each multi-entry index its `elements`, after its ordinary key columns; a store
-//! without them is still described as `store/1`, with the same bytes.
+//! text and JSON conditions PRD) adds to each multi-entry index its `elements`, after its ordinary key columns, and
+//! `store/1.2` (VQ14 of the vectors in queries PRD) to each vector index its `metric`, after its column, so that a tool
+//! knows which distance its approximate path serves; a store without them is still described as `store/1` or
+//! `store/1.1`, with the same bytes.
 
 use std::fmt::Write as _;
 
@@ -172,17 +174,18 @@ fn table(out: &mut String, name: &str, schema: &TableSchema) {
         let column = v.column.name.as_str();
         let _ = write!(
             out,
-            r#"{{"name":{},"id":{},"col":{}}}"#,
+            r#"{{"name":{},"id":{},"col":{},"metric":{}}}"#,
             string(&v.name),
             id(v.id),
-            string(column)
+            string(column),
+            string(&v.metric.to_string())
         );
     }
     out.push_str("]}");
 }
 
-/// The description of the store that `tx` sees (CU20), in the lowest version that has its constructs: `store/1.1` when
-/// a table has a multi-entry index, `store/1` otherwise (TJ19).
+/// The description of the store that `tx` sees (CU20), in the lowest version that has its constructs: `store/1.2` when
+/// a table has a vector index (VQ14), else `store/1.1` when one has a multi-entry index (TJ19), `store/1` otherwise.
 pub fn describe_store(tx: &dyn QueryTx) -> Result<String> {
     let mut names = tx.table_names()?;
     names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
@@ -190,11 +193,14 @@ pub fn describe_store(tx: &dyn QueryTx) -> Result<String> {
         .map(|name| tx.table_schema(name))
         .collect::<Result<Vec<_>>>()?;
     let multi_entry = (schemas.iter()).any(|s| s.indexes().iter().any(|i| i.is_multi_entry()));
-    let release = if multi_entry {
-        version::added("elements")
-    } else {
-        version::FIRST
-    };
+    let vector = (schemas.iter()).any(|s| !s.vector_indexes().is_empty());
+    let release = [
+        (multi_entry, version::added("elements")),
+        (vector, version::added(version::VECTOR_INDEX_METRIC)),
+    ]
+    .into_iter()
+    .filter_map(|(has, release)| has.then_some(release))
+    .fold(version::FIRST, usize::max);
     let mut out = format!(
         r#"{{"krummi":{},"tables":["#,
         string(&version::written(Kind::Store, release))

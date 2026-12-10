@@ -212,6 +212,7 @@ fn ac_pe12_every_type_is_written_in_the_forms_of_cu6_and_pe17() {
     write.commit().unwrap();
 
     let result = bounded(&store, ALL, 10).unwrap();
+    assert!(result.starts_with(r#"{"krummi":"result/1.1","#), "{result}");
     let mut first: Vec<String> = vec![value_text(&Value::I64(1))];
     first.extend(scalars.iter().map(|(_, _, v)| value_text(v)));
     first.extend([
@@ -225,7 +226,8 @@ fn ac_pe12_every_type_is_written_in_the_forms_of_cu6_and_pe17() {
             value_text(&Value::F64(1.0)),
             value_text(&Value::F64(0.1))
         ),
-        "[1,-1,127]".to_owned(),
+        // With its scale, in the form of VQ2, which makes the result `result/1.1` (VQ14 corrects PE17).
+        r#"{"scale":0.5,"elements":[1,-1,127]}"#.to_owned(),
         "[1,0,1,0,0,0,0,0,0,1,0,0,0,0,0,0]".to_owned(),
         document.to_owned(),
     ]);

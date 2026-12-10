@@ -181,6 +181,11 @@ fn pattern(p: &str, text: &str) -> bool {
         "^explain/1\\.([2-9]|[1-9][0-9]+)$" => text
             .strip_prefix("explain/1.")
             .is_some_and(|minor| digits(minor) && minor != "0" && minor != "1"),
+        // A store from 1.2 on, which may have the metric of a vector index, and one up to 1.1, which may not (VQ14).
+        "^store/1\\.([2-9]|[1-9][0-9]+)$" => text
+            .strip_prefix("store/1.")
+            .is_some_and(|minor| digits(minor) && minor != "0" && minor != "1"),
+        "^store/1(\\.[01])?$" => matches!(text, "store/1" | "store/1.0" | "store/1.1"),
         // A statement of 1.0 or 1.1, which an execution up to 1.2 and an explanation up to 1.1 hold.
         "^(query|plan)/1(\\.[01])?$" => matches!(
             text,

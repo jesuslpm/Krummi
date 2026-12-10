@@ -1,31 +1,46 @@
 //! The comparison of a candidate statement with a reference query (PE16 of the plans and explain PRD) and its
-//! `comparison/1` document. Krummi executes three times, in this order: the reference query with the reference plan (a
+//! `comparison` document. Krummi executes three times, in this order: the reference query with the reference plan (a
 //! whole `table_scan`, `filter`, `sort` without a limit and `project` or `aggregate`), which gives R; the reference
 //! query with the plan Krummi chooses, which gives Q; and the candidate, which gives C. Q must be admissible against R
 //! (CS7), else the verdict is an engine defect; then C is admissible or not.
+//!
+//! A reference with a `nearest` (VQ15 of the vectors in queries PRD) has as its reference plan the rows that pass (its
+//! filter met and a distance that is not null) sorted by their exact distance, as `sort` compares it (the square in
+//! `l2`), and then by the primary key: the order of VQ5, without ties. Without the permission of the approximate path,
+//! Q and C are its first `k` rows by CS7; with it, they are judged with the required result of VQ6 by their visible
+//! values ([`Reference::pairing`]).
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::time::Instant;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use krummi::query::{
-    Aggregate, AggregateFn, ArgRef, Args, ColumnRef, Expr, NameRef, Op, Operator, Origin, Output,
-    Pinned, Place, Plan, PrepareLimits, Projected, Query, QueryTx, Range, ResultColumn, Role, Row,
-    Scan, ScanDir, SortKey, Statement, TableRef,
+    Aggregate, AggregateFn, ArgRef, Args, ColumnRef, Expr, NameRef, Nearest, Op, Operand, Operator,
+    Origin, Output, Pinned, Place, Plan, PrepareLimits, Projected, Query, QueryTx, Range,
+    ResultColumn, Role, Row, Scan, ScanDir, SortKey, Statement, TableRef,
 };
+use krummi::table::Nulls;
 use krummi::table::collation::fold;
 use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
-use crate::bounded::row_text;
+use crate::bounded::{comparison_version, values_text};
 use crate::json::Json;
 use crate::version::{self, Kind};
 use crate::{ExecuteOptions, Prepared, read, values};
 
+/// What the test hook of [`with_altered_candidate`] does to C's rows.
+type Alteration = Rc<dyn Fn(&mut Vec<Vec<Value<'static>>>)>;
+
 thread_local! {
     /// Whether the test hook alters Q on this thread.
     static ALTERED: Cell<bool> = const { Cell::new(false) };
+    /// What the test hook does to C's rows on this thread.
+    static CANDIDATE: RefCell<Option<Alteration>> = const { RefCell::new(None) };
 }
 
 /// A test hook, not part of the interface (PE23): runs `f` with every comparison on this thread dropping the last row
@@ -42,11 +57,32 @@ pub fn with_altered_reference<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// A test hook, not part of the interface (AC-VQ13 of the vectors in queries PRD): runs `f` with every comparison on
+/// this thread passing C's rows, read whole with the values of its columns, through `alter` before comparing them, so
+/// that a test can remove a row, add one, change a value, repeat a row or swap two. The rows `alter` gives must have
+/// C's columns.
+#[doc(hidden)]
+pub fn with_altered_candidate<R>(
+    alter: impl Fn(&mut Vec<Vec<Value<'static>>>) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<Alteration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CANDIDATE.with(|c| c.replace(previous));
+        }
+    }
+    let _restore = Restore(CANDIDATE.with(|c| c.replace(Some(Rc::new(alter)))));
+    f()
+}
+
 /// Compares, in the snapshot of `tx`, the candidate `candidate`, an `execution/1` or `execution/1.1` document of a
 /// query or a plan, with the reference `reference`, an execution document of a query, each with its values and its
-/// limits, and writes the `comparison/1` document (PE16): `verdict`, `engine_defect` when Q is not admissible against
+/// limits, and writes the `comparison` document (PE16): `verdict`, `engine_defect` when Q is not admissible against
 /// R, else `not_admissible` or `admissible` for C; `difference`, the first difference of Q or C, missing when C is
-/// admissible; and the work of C and of Q in `candidate` and `reference`. `options` gives the batch size and the
+/// admissible; and the work of C and of Q in `candidate` and `reference`. It is `comparison/1.1` when Q or C has an
+/// `i8` vector column, whose values it writes with their scale, and `comparison/1` otherwise (VQ14). `options` gives the batch size and the
 /// cancellation token of the three executions, and the budgets that their documents do not give.
 ///
 /// R and Q run with the reference's limits, C with its own; the three results count together in the reference's
@@ -109,8 +145,10 @@ pub fn compare(
         ran: &r_ran,
         width: shape.width,
         window,
+        pairing: shape.pairing,
     };
     let defect = reference.difference(&q_ran, &mut budget)?;
+    let mut c_columns = None;
     let (c_work, c_difference) = match crate::prepare_execution(tx, candidate.as_ref(), options) {
         Err(e) => (Work::default(), Some(candidate_error(e)?)),
         Ok(Prepared {
@@ -127,7 +165,11 @@ pub fn compare(
                 &mut budget,
             )?;
             match ran {
-                Ok(ran) => (work, reference.difference(&ran, &mut budget)?),
+                Ok(ran) => {
+                    let difference = reference.difference(&ran, &mut budget)?;
+                    c_columns = Some(ran.columns);
+                    (work, difference)
+                }
                 Err(e) => (work, Some(candidate_error(e)?)),
             }
         }
@@ -137,7 +179,11 @@ pub fn compare(
         (None, Some(d)) => ("not_admissible", Some(d)),
         (None, None) => ("admissible", None),
     };
-    let mut out = format!("{{\"krummi\":\"comparison/1\",\"verdict\":\"{verdict}\"");
+    let results = std::iter::once(q_ran.columns.as_slice()).chain(c_columns.as_deref());
+    let mut out = format!(
+        "{{\"krummi\":\"{}\",\"verdict\":\"{verdict}\"",
+        comparison_version(results)
+    );
     if let Some(difference) = difference {
         out.push_str(",\"difference\":");
         difference.write(&mut out);
@@ -221,14 +267,19 @@ struct Shape {
     paths: Vec<(String, String)>,
     width: usize,
     /// The positions among R's columns of the query's sort keys, in their order: found where R puts them, not by
-    /// their names, which a result column of the query may share.
+    /// their names, which a result column of the query may share. For a `nearest`, those of its distance and of the
+    /// primary key's columns.
     sort: Vec<usize>,
+    /// Whether the query has a `nearest` with the permission of the approximate path, whose results are judged with
+    /// the required result of VQ6 ([`Reference::pairing`]).
+    pairing: bool,
 }
 
 impl Shape {
     /// The reference plan of `query` in `tx` (PE16): a whole `table_scan` of every column, the query's `filter`, its
     /// `sort` without a limit, and its `project`, with the sort keys it does not project after its columns, or its
-    /// `aggregate`.
+    /// `aggregate`. A `nearest` (VQ15) stands as a `sort` by its distance and then by the primary key, over the rows that
+    /// pass: its `filter` with the condition that the distance is not null.
     fn of(tx: &dyn QueryTx, query: &Query) -> Result<Shape> {
         let schema = tx.table_schema(&query.table)?;
         let nodes = query.chain.paths();
@@ -242,8 +293,19 @@ impl Shape {
                 width = aggregates.len();
                 layers.push((aggregate(aggregates), nodes.aggregate.clone()));
             }
-            Output::Rows { sort, project, .. } => {
-                let keys = sort.as_deref().unwrap_or_default();
+            Output::Rows {
+                sort,
+                project,
+                nearest,
+                ..
+            } => {
+                let ordered = match nearest {
+                    Some(n) => Some((nearest_keys(n, &schema), nodes.nearest.clone())),
+                    None => sort.clone().map(|keys| (keys, nodes.sort.clone())),
+                };
+                let keys = ordered
+                    .as_ref()
+                    .map_or(&[][..], |(keys, _)| keys.as_slice());
                 // Rows without `project` project every column, and the extractions they sort by after them.
                 let every = || {
                     let place = || Place::new("", 0);
@@ -287,17 +349,19 @@ impl Shape {
                             .expect("a sort key of a bound query is a column of its table")
                     }));
                 }
-                if let Some(keys) = sort {
+                if let Some((keys, node)) = ordered {
                     let op = Op::Sort {
-                        keys: keys.clone(),
+                        keys,
                         input: pending(),
                     };
-                    layers.push((op, nodes.sort.clone()));
+                    layers.push((op, node));
                 }
             }
         }
-        if let Some(filter) = &query.chain.filter {
-            layers.push((filter_op(&filter.predicate), nodes.filter.clone()));
+        // Without a filter, the one that keeps the rows with a distance stands for the `nearest`.
+        if let Some(predicate) = &passing(query) {
+            let node = nodes.filter.clone().or_else(|| nodes.nearest.clone());
+            layers.push((filter_op(predicate), node));
         }
         let path = |depth: usize| format!("/root{}", "/input".repeat(depth));
         let scan_path = path(layers.len());
@@ -360,11 +424,16 @@ impl Shape {
             root,
             multi_entry: false,
         };
+        let pairing = matches!(
+            &query.chain.output,
+            Output::Rows { nearest: Some(n), .. } if n.approximate
+        );
         Ok(Shape {
             plan,
             paths,
             width,
             sort: sort_at,
+            pairing,
         })
     }
 
@@ -385,6 +454,57 @@ impl Shape {
         };
         under(error, "/reference/statement")
     }
+}
+
+/// The sort keys that stand for `nearest` in the reference plan (VQ5): its distance, ascending, as `sort` compares it
+/// (the square in `l2`, VQ4), then the columns of the primary key of `schema`, ascending, which break its ties. Each is
+/// at the `nearest`'s column, so that a failure names a place of the query.
+fn nearest_keys(nearest: &Nearest, schema: &krummi::table::TableSchema) -> Vec<SortKey> {
+    let at = &nearest.col.col.at;
+    let distance = SortKey {
+        col: nearest.col.clone(),
+        desc: false,
+        nulls: Nulls::Last,
+    };
+    let names = schema.primary_key();
+    let primary = names.iter().map(|name| SortKey {
+        col: Operand::column(ColumnRef {
+            name: (*name).to_owned(),
+            at: at.clone(),
+        }),
+        desc: false,
+        nulls: Nulls::First,
+    });
+    std::iter::once(distance).chain(primary).collect()
+}
+
+/// The predicate of the rows that pass the query: its filter's and, with a `nearest`, the condition that its distance
+/// is not null (VQ5: a row without a distance is never a neighbour), at the `nearest`'s column; `None` when every row
+/// passes.
+fn passing(query: &Query) -> Option<Expr> {
+    let filter = query.chain.filter.as_ref().map(|f| f.predicate.clone());
+    let Output::Rows {
+        nearest: Some(nearest),
+        ..
+    } = &query.chain.output
+    else {
+        return filter;
+    };
+    let at = &nearest.col.col.at;
+    let distance = Expr::Not {
+        arg: Box::new(Expr::IsNull {
+            col: nearest.col.clone(),
+            at: at.clone(),
+        }),
+        at: at.clone(),
+    };
+    Some(match filter {
+        Some(predicate) => Expr::And {
+            at: predicate.at().clone(),
+            args: vec![predicate, distance],
+        },
+        None => distance,
+    })
 }
 
 /// The input a layer of the reference plan holds until the layer below it, or the scan, is put in its place.
@@ -422,8 +542,8 @@ fn copied_args(r: &Statement, q: &Args) -> Result<Args> {
     Ok(args)
 }
 
-/// The window of R the result is: the rows from the query's `offset` and as many as its `count`, of the `len` rows of
-/// R.
+/// The window of R the result is: the rows from the query's `offset` and as many as its `count`, or the first `k` of a
+/// `nearest`, of the `len` rows of R.
 fn window(query: &Query, args: &Args, len: usize) -> std::ops::Range<usize> {
     let value = |p: Option<&krummi::query::ParamRef>| {
         p.and_then(|p| match args.get(p.index) {
@@ -432,6 +552,10 @@ fn window(query: &Query, args: &Args, len: usize) -> std::ops::Range<usize> {
         })
     };
     let (offset, count) = match &query.chain.output {
+        Output::Rows {
+            nearest: Some(nearest),
+            ..
+        } => (None, value(Some(&nearest.k))),
         Output::Rows {
             limit: Some(limit), ..
         } => (value(limit.offset.as_ref()), value(limit.count.as_ref())),
@@ -524,14 +648,19 @@ impl Keys {
         (size_of::<Kept>() as u64).saturating_add(reads)
     }
 
-    /// What a run keeps of `row`, of a result with `columns`: its equality key over the result's columns and, for R,
-    /// its sort keys, or for Q and C, its written form.
-    fn keep(&self, row: &Row<'_, '_>, columns: &[ResultColumn], role: Role) -> Kept {
+    /// What a run keeps of a row of a result with `columns`, whose value at each position `value` gives: its equality
+    /// key over the result's columns and, for R, its sort keys, or for Q and C, its written form.
+    fn keep<'v>(
+        &self,
+        value: impl Fn(usize) -> Value<'v>,
+        columns: &[ResultColumn],
+        role: Role,
+    ) -> Kept {
         let reference = role == Role::Reference;
         let width = if reference { self.width } else { columns.len() };
         let mut key = Vec::new();
         for (at, column) in columns.iter().enumerate().take(width) {
-            let value = row.value(at).expect("a value per column");
+            let value = value(at);
             let text = match self.folded.get(at) {
                 Some(true) => Text::Folded,
                 _ => Text::Written,
@@ -542,11 +671,10 @@ impl Keys {
         if reference {
             // Sort keys compare as `sort` compares them: a text by its collation (CU8, CU10).
             for &at in &self.sort {
-                let value = row.value(at).expect("a value per column");
-                push_key(&mut group, &value, &columns[at], Text::Folded);
+                push_key(&mut group, &value(at), &columns[at], Text::Folded);
             }
         }
-        let written = (!reference).then(|| row_text(row, columns));
+        let written = (!reference).then(|| values_text(&value, columns));
         Kept {
             key,
             group,
@@ -672,7 +800,12 @@ fn run(
         Err(error) => return Ok((work(0), Err(error))),
     };
     let columns = cursor.columns().to_vec();
+    let alter = match role {
+        Role::Candidate => CANDIDATE.with(|c| c.borrow().clone()),
+        _ => None,
+    };
     let mut rows = Vec::new();
+    let mut whole = Vec::new();
     let read = loop {
         match cursor.next() {
             Ok(Some(row)) => {
@@ -680,7 +813,17 @@ fn run(
                 // was kept counts in their place.
                 let admitted = keys.admitted(&row, &columns, role);
                 budget.take(admitted)?;
-                let kept = keys.keep(&row, &columns, role);
+                if alter.is_some() {
+                    // The test hook's copy of the row stays counted in the budget.
+                    let value = |at| row.value(at).expect("a value per column").into_owned();
+                    whole.push((0..columns.len()).map(value).collect::<Vec<_>>());
+                    continue;
+                }
+                let kept = keys.keep(
+                    |at| row.value(at).expect("a value per column"),
+                    &columns,
+                    role,
+                );
                 budget.give(admitted);
                 budget.take(kept.bytes())?;
                 rows.push(kept);
@@ -693,6 +836,16 @@ fn run(
         pages: cursor.pages_read(),
         ..work(cursor.rows_examined())
     };
+    if let Some(alter) = alter
+        && read.is_ok()
+    {
+        alter(&mut whole);
+        for values in &whole {
+            let kept = keys.keep(|at| values[at].clone(), &columns, role);
+            budget.take(kept.bytes())?;
+            rows.push(kept);
+        }
+    }
     Ok((work, read.map(|()| Ran { columns, rows })))
 }
 
@@ -701,6 +854,8 @@ struct Reference<'r> {
     ran: &'r Ran,
     width: usize,
     window: std::ops::Range<usize>,
+    /// Whether they are judged with the required result of VQ6 ([`Reference::pairing`]) rather than by CS7.
+    pairing: bool,
 }
 
 /// The first difference of a result from R (PE16).
@@ -742,14 +897,21 @@ fn walk_bytes(rows: usize) -> u64 {
         + slot(size_of::<(&[u8], u64)>())
 }
 
+/// An upper bound of the bytes the walk of [`Reference::pairing`] holds for `rows` rows of R: a position per row.
+fn pairing_bytes(rows: usize) -> u64 {
+    rows as u64 * size_of::<usize>() as u64
+}
+
 impl Reference<'_> {
     /// The first difference of `found` from R, in this order: its columns, its number of rows, then, in one walk, a
     /// row out of order or a row R does not have (CS7, PE16). The walk splits R's rows in groups with the same sort keys
     /// and goes through the positions of the result from 0: each takes, among the rows not yet taken of the group of
     /// R's window row at that position, one equal to its own, so each row of R is taken once. The first position that
-    /// cannot is `order` when its row is still among R's untaken rows, in another group, and `row` otherwise.
+    /// cannot is `order` when its row is still among R's untaken rows, in another group, and `row` otherwise. With
+    /// [`pairing`](Self::pairing), the walk is that of VQ15.
     ///
-    /// The walk's own structures count in the comparison's `budget` while it runs (see [`walk_bytes`]).
+    /// The walk's own structures count in the comparison's `budget` while it runs (see [`walk_bytes`] and
+    /// [`pairing_bytes`]).
     fn difference(&self, found: &Ran, budget: &mut Budget) -> Result<Option<Difference>> {
         let columns = &self.ran.columns[..self.width];
         if found.columns != columns {
@@ -762,11 +924,61 @@ impl Reference<'_> {
                 found: found.rows.len() as u64,
             }));
         }
+        if self.pairing {
+            let held = pairing_bytes(self.ran.rows.len());
+            budget.take(held)?;
+            let difference = self.pairing(found);
+            budget.give(held);
+            return difference;
+        }
         let held = walk_bytes(self.ran.rows.len());
         budget.take(held)?;
         let difference = self.walk(found);
         budget.give(held);
         Ok(difference)
+    }
+
+    /// The walk of VQ15 over the result `found`, which has as many rows as the window, `min(k, rows that pass)`: R's
+    /// rows are the rows that pass in the order of VQ5, and `found` is admissible when a selection of that many
+    /// distinct ones, in that order, projects one by one to its rows. Going through its rows from position 0, each
+    /// pairs with the first of R's rows, after the one paired before, whose visible values are equal to its own; the
+    /// first position without one gives `order` when its row is the projection of some row that passes, and `row`
+    /// otherwise. Pairing the first such row leaves the most rows for the later positions, so the walk finds a selection
+    /// whenever there is one.
+    ///
+    /// R's rows are ranked by their visible values, then by their position, so that each pairing is a binary search.
+    fn pairing(&self, found: &Ran) -> Result<Option<Difference>> {
+        let rows = &self.ran.rows;
+        let mut ranked = Vec::new();
+        ranked
+            .try_reserve_exact(rows.len())
+            .map_err(|_| Error::OutOfMemory {
+                requested: pairing_bytes(rows.len()),
+            })?;
+        ranked.extend(0..rows.len());
+        ranked.sort_unstable_by(|&a, &b| rows[a].key.cmp(&rows[b].key).then(a.cmp(&b)));
+        // The first of R's rows, at `from` or after it, whose visible values are `key`.
+        let first = |key: &[u8], from: usize| {
+            let at = ranked.partition_point(|&r| (rows[r].key.as_slice(), r) < (key, from));
+            (ranked.get(at)).filter(|&&r| rows[r].key == key).copied()
+        };
+        let mut from = 0;
+        for (position, row) in found.rows.iter().enumerate() {
+            let key = row.key.as_slice();
+            match first(key, from) {
+                Some(paired) => from = paired + 1,
+                None if first(key, 0).is_some() => {
+                    return Ok(Some(Difference::Order(position as u64)));
+                }
+                None => {
+                    let written = row.written.clone();
+                    return Ok(Some(Difference::Row(
+                        written.expect("Q and C keep their rows written"),
+                    )));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// The walk of [`difference`](Self::difference) over every row of R, not only those of its window.
@@ -811,10 +1023,10 @@ impl Reference<'_> {
 #[cfg(test)]
 mod tests {
     use krummi::query::{Place, PrepareLimits, Query, QueryLimits};
-    use krummi::table::value::ColumnType;
+    use krummi::table::value::{ColumnType, VectorElement, VectorType};
     use krummi::{Column, Schema, Store, StoreOptions, TableMode};
 
-    use super::{Budget, Difference, Kept, Ran, Reference, Shape, walk_bytes};
+    use super::{Budget, Difference, Kept, Ran, Reference, Shape, pairing_bytes, walk_bytes};
     use crate::read::{parse, places};
 
     fn query(text: &str) -> Query {
@@ -836,6 +1048,14 @@ mod tests {
                 Column::new("id", ColumnType::I64).not_null(),
                 Column::new("n", ColumnType::I32),
                 Column::new("name", ColumnType::String),
+                Column::new(
+                    "v",
+                    ColumnType::Vector(VectorType {
+                        element: VectorElement::F32,
+                        dimension: 2,
+                        cosine: false,
+                    }),
+                ),
             ],
             &["id"],
         );
@@ -848,6 +1068,8 @@ mod tests {
             r#"{"krummi":"query/1","table":"t","params":[{"type":"i32"},{"type":"u64"}],"root":{"op":"project","columns":["name"],"input":{"op":"limit","count":{"param":1},"input":{"op":"sort","keys":[{"col":"n"}],"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}}}"#,
             r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"aggregate","aggregates":[{"fn":"min","col":"name","as":"low"}],"input":{"op":"scan"}}}"#,
             r#"{"krummi":"query/1","table":"t","params":[],"root":{"op":"scan"}}"#,
+            r#"{"krummi":"query/1.2","table":"t","params":[{"type":"i32"},{"type":"vector","element":"f32","dim":2},{"type":"u64"}],"root":{"op":"project","columns":["name"],"input":{"op":"nearest","col":"v","distance":{"metric":"l2","to":{"param":1}},"k":{"param":2},"approximate":true,"input":{"op":"filter","predicate":{"op":"eq","col":"n","value":{"param":0}},"input":{"op":"scan"}}}}}"#,
+            r#"{"krummi":"query/1.2","table":"t","params":[{"type":"vector","element":"f32","dim":2},{"type":"u64"}],"root":{"op":"project","columns":["id",{"col":"v","distance":{"metric":"l2","to":{"param":0}},"as":"d"}],"input":{"op":"nearest","col":"v","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"input":{"op":"scan"}}}}"#,
         ] {
             let mut query = query(text);
             let shape = Shape::of(&read, &query).unwrap();
@@ -893,6 +1115,7 @@ mod tests {
             ran: &r,
             width: 0,
             window: 0..3,
+            pairing: false,
         };
         let used = 1_000;
         let needed = used + walk_bytes(3);
@@ -914,5 +1137,59 @@ mod tests {
             reference.difference(&ran(&["a"]), &mut budget),
             Ok(Some(Difference::Count { .. }))
         ));
+    }
+
+    /// The walk of VQ15: each row of the result pairs with the first row of R, after the one paired before, with its
+    /// visible values; a repeated or swapped row whose values another row of R also has pairs with that one; the first
+    /// row without a pair is `order` when R has its values and `row` when it does not. The walk counts in the budget.
+    #[test]
+    fn the_walk_of_vq15_pairs_each_row_with_the_first_equal_one_after_the_last() {
+        let r = ran(&["a", "b", "a", "c", "b"]);
+        let difference = |found: &[&str]| {
+            let reference = Reference {
+                ran: &r,
+                width: 0,
+                window: 0..found.len(),
+                pairing: true,
+            };
+            let mut budget = Budget {
+                limit: pairing_bytes(5),
+                used: 0,
+            };
+            let difference = reference.difference(&ran(found), &mut budget).unwrap();
+            assert_eq!(budget.used, 0);
+            match difference {
+                None => "admissible".to_owned(),
+                Some(Difference::Order(at)) => format!("order {at}"),
+                Some(Difference::Row(row)) => format!("row {row}"),
+                Some(_) => "other".to_owned(),
+            }
+        };
+        // R's first rows, a selection that skips some, a repetition and a swap of equal values.
+        assert_eq!(difference(&["a", "b", "a"]), "admissible");
+        assert_eq!(difference(&["b", "c", "b"]), "admissible");
+        assert_eq!(difference(&["a", "a", "b"]), "admissible");
+        assert_eq!(difference(&["b", "a", "b"]), "admissible");
+        // A third `a` or a second `c` has no row left; a `c` before `a` leaves none after it.
+        assert_eq!(difference(&["a", "a", "a"]), "order 2");
+        assert_eq!(difference(&["c", "c", "a"]), "order 1");
+        assert_eq!(difference(&["c", "a", "b"]), "order 1");
+        assert_eq!(difference(&["a", "d", "b"]), "row d");
+        // Past the budget, the walk fails before it starts.
+        let reference = Reference {
+            ran: &r,
+            width: 0,
+            window: 0..1,
+            pairing: true,
+        };
+        let mut budget = Budget {
+            limit: pairing_bytes(5) - 1,
+            used: 0,
+        };
+        let error = reference
+            .difference(&ran(&["a"]), &mut budget)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), krummi::ErrorKind::LimitExceeded);
     }
 }

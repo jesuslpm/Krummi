@@ -421,3 +421,39 @@ CU19, PE7 and TJ18 apply unchanged.
   execution exact, approximate and failed: same bytes, schema valid). `R2-dead-question-mark-on-path`: fixed; an invalid
   `path` now makes the entry `None` (its fault already fails the document) instead of a `?` that never fired.
   `R2-result-version-param-misnamed`: fixed, `with_exact`. Guide: the path of a failed execution.
+- **L21 (2026-12-10, T5 writer):** `store/1.2`, the `i8` scale in `result/1.1` and `comparison/1.1`, and the comparison
+  of a reference with `nearest` (S11, S12). Documents: `describe_store` writes each vector index as `{"name", "id",
+  "col", "metric"}` and the store as `store/1.2` when a table has one (`version::VECTOR_INDEX_METRIC`, a construct of
+  17.4 in `ADDED`, so the store's version is the highest release among its constructs), else `store/1.1` or `store/1`
+  with their bytes. One vector form, `values::vector_form` (VQ2: the list, or `{"scale","elements"}` for `i8`, the scale
+  an `f32` with `+0` for `-0`), now writes parameters and the rows of `result` and `comparison`. `bounded.rs` keeps the
+  one version rule of both: `result_version(with_exact, columns)` gives `result/1.1` with `exact` or an `i8` vector
+  column, `comparison_version` gives `comparison/1.1` when Q's or C's columns have one. Schemas: `store/1.2`
+  (`metric` only from 1.2 on, and required there; the tests' validator gained the two store version patterns),
+  `comparison/1.1`. Comparison (`comparison.rs`): the reference plan of a query with `nearest` is a `table_scan`, the
+  query's filter and `not is_null` of the distance (the rows that pass), a `sort` by the distance (the square in `l2`,
+  the same sort key code as any distance sort) and then the primary key columns (the order of VQ5, without ties), and
+  its `project`, so R is the rows that pass in VQ5 order and the window its first `k`. Without the permission the CS7
+  walk applies unchanged (its groups are single rows: one sequence). With it, `Reference::pairing` is VQ15's greedy
+  walk: R's rows ranked by their visible values and position, each row of the result pairs by binary search with the
+  first equal one after the last pair (`O(n log n)`, one `usize` per row charged to the budget, reserved fallibly);
+  greedy earliest pairing finds a selection whenever one exists. Test hook `with_altered_candidate(alter, f)` (hidden):
+  C's rows, read whole as values, pass through `alter` before they are kept. Tests: `ac_vq13_a_reference_with_a_nearest_with_the_permission_is_judged_by_visible_values`
+  (3,000 rows, threshold 10, approximate path; the plan of the explanation admissible; remove a row and add row 7, whose
+  vector is null, `count`; a distance + 0.5 `row`; repeat `order` 5; swap 2 and 3 `order` 3; projecting only `g`,
+  repeat and swap admissible, an unknown value `row`), `vq15_without_the_permission_a_nearest_is_a_sort_without_ties`
+  (CS7: the repeat is `order` 1, admissible with the permission; `k` past the rows that pass, 0 and a null query vector
+  admissible), unit `the_walk_of_vq15_pairs_each_row_with_the_first_equal_one_after_the_last` and two `nearest` queries
+  in `every_place_of_the_reference_plan_maps_to_the_query`; in `vectors.rs` AC-VQ14 for `store/1.2` (`dot` and `cosine`
+  indexes; `store/1` before; the schema refuses `metric` in `store/1.1` and a 1.2 index without it), `result/1.1` with an
+  `i8` column (scales, a `-0` scale written `0.0`; AC-CS12: every vector of the four element types it writes rewrites
+  with the same bytes as a parameter; without `i8` `result/1`) and `comparison/1.1` (admissible, a `row` difference with
+  the scale, not read by Krummi; without `i8` `comparison/1`). RED: AC-VQ13 and the CS7 test gave `engine_defect` with
+  `count` 3000 vs 10 (L10's noted bug), the three AC-VQ14 tests failed on the versions and forms. Existing behavior
+  changed as VQ14 says, and its tests updated: AC-CU14's store with a cosine vector index is now `store/1.2` with its
+  `metric`, AC-PE12's `i8` value has its scale in a `result/1.1`; the other 17.1–17.3 comparison, result and store tests
+  still pass with their bytes. Defaults: a comparison is `comparison/1.1` when Q's or C's columns (C's when it ran) have
+  an `i8` vector column, also when admissible; the reference plan's added condition and keys are placed at the
+  `nearest`'s column, and without a query filter that filter stands for the `nearest` node in R's error paths. Guide:
+  result and comparison versions, the vector forms in rows, the comparison of a `nearest`, `describe_store` and the
+  schema kinds.

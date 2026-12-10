@@ -1,6 +1,6 @@
 //! The JSON Schemas of the kinds of documents (CU20 of the single-table queries PRD; U6 of design document 11; PE17;
 //! TJ19 of the text and JSON conditions PRD; VQ14 of the vectors in queries PRD), each of its current version:
-//! `query/1.2`, `plan/1.2`, `execution/1.3`, `explain/1.2`, `store/1.1`, `result/1.1` and `comparison/1`, draft 2020-12,
+//! `query/1.2`, `plan/1.2`, `execution/1.3`, `explain/1.2`, `store/1.2`, `result/1.1` and `comparison/1.1`, draft 2020-12,
 //! for generators and documentation. A document
 //! of an earlier version is valid against the schema of its kind too. They describe the grammar and the members; Krummi's
 //! validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading
@@ -9,7 +9,8 @@
 //! `query/1`, which the reader also rejects (TJ19). It ties to a version only what a document holds and a store's
 //! multi-entry indexes: an `execution/1` holds a query of 17.1, an `execution/1.1` a query or a plan of 17.1 and 17.2,
 //! an `execution/1.2` one of 17.1 to 17.3, an `explain/1` a plan and a query of 17.2, an `explain/1.1` those of 17.2 and
-//! 17.3, and only a `store/1.1` or later has an index with `elements`, and a `result/1.1` its `exact`. They are not
+//! 17.3; only a `store/1.1` or later has an index with `elements`, and from `store/1.2` on every vector index has its
+//! `metric`, which an earlier one has not; and a `result/1.1` has its `exact` or an `i8` vector column. They are not
 //! distributed as files.
 
 /// The kinds that have a JSON Schema. `Execution` describes `execution/1.3`, whose statement is a query or a plan; a
@@ -386,8 +387,8 @@ pub fn json_schema(kind: DocumentKind) -> String {
       {{"properties": {{"krummi": {{"pattern": "^execution/1\\.([3-9]|[1-9][0-9]+)$"}}}}}}]}}],
   "$defs": {{"u64": {{"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}, {defs}, {PLAN_DEFS}}}}}"##
         ),
-        DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1.1",
-  "title": "store/1.1", "type": "object",
+        DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1.2",
+  "title": "store/1.2", "type": "object",
   "properties": {
     "krummi": {"type": "string", "pattern": "^store/1(\\.(0|[1-9][0-9]*))?$"},
     "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}}
@@ -395,6 +396,10 @@ pub fn json_schema(kind: DocumentKind) -> String {
   "required": ["krummi", "tables"], "additionalProperties": false,
   "anyOf": [{"properties": {"krummi": {"pattern": "^store/1\\.[1-9][0-9]*$"}}},
     {"properties": {"tables": {"items": {"properties": {"indexes": {"items": {"not": {"required": ["elements"]}}}}}}}}],
+  "allOf": [{"anyOf": [{"properties": {"krummi": {"pattern": "^store/1\\.([2-9]|[1-9][0-9]+)$"}}},
+      {"properties": {"tables": {"items": {"properties": {"vector_indexes": {"items": {"not": {"required": ["metric"]}}}}}}}}]},
+    {"anyOf": [{"properties": {"krummi": {"pattern": "^store/1(\\.[01])?$"}}},
+      {"properties": {"tables": {"items": {"properties": {"vector_indexes": {"items": {"required": ["metric"]}}}}}}}]}],
   "$defs": {
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     @COLUMN_TYPE@
@@ -428,7 +433,8 @@ pub fn json_schema(kind: DocumentKind) -> String {
           "include": {"type": "array", "items": {"type": "string"}}},
           "required": ["name", "id", "unique", "keys", "include"], "additionalProperties": false}},
         "vector_indexes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"},
-          "id": {"$ref": "#/$defs/identity"}, "col": {"type": "string"}}, "required": ["name", "id", "col"],
+          "id": {"$ref": "#/$defs/identity"}, "col": {"type": "string"},
+          "metric": {"enum": ["l2", "dot", "cosine", "hamming"]}}, "required": ["name", "id", "col"],
           "additionalProperties": false}}
       },
       "required": ["name", "id", "schema_version", "schema_state", "index_state", "columns", "primary_key", "indexes",
@@ -461,10 +467,10 @@ pub fn json_schema(kind: DocumentKind) -> String {
     {RESULT_DEFS}}}}}"##
         ),
         DocumentKind::Comparison => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/comparison/1",
-  "title": "comparison/1", "type": "object",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/comparison/1.1",
+  "title": "comparison/1.1", "type": "object",
   "properties": {{
-    "krummi": {{"const": "comparison/1"}},
+    "krummi": {{"enum": ["comparison/1", "comparison/1.1"]}},
     "verdict": {{"enum": ["admissible", "not_admissible", "engine_defect"]}},
     "difference": {{"$ref": "#/$defs/difference"}},
     "candidate": {{"$ref": "#/$defs/work"}},
