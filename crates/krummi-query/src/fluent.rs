@@ -1,10 +1,12 @@
 //! The fluent API (CU1 of the single-table queries PRD, TJ1 of the text and JSON conditions PRD): a query built in Rust
 //! writes the document Krummi writes for the same query in JSON, without `bind`, byte for byte, with the lowest version
 //! that has its constructs (`query/1`, or `query/1.1` with `prefix`, `like`, `exists`, a `path` or a `read`, or a JSON
-//! constant). Each constant it receives is a parameter of its own, without a name, of the type of the Rust constant (an
-//! `i32` gives an `i32`, a text a `string`, a JSON value a `json`), numbered in the order in which they appear while it
-//! is built: each call's constants after those of the calls before it, a filter's from left to right. The document is the query as it was built, not normalized: `ne` is written as `not` of `eq` and
-//! `between` as `and` of `ge` and `le`.
+//! constant, or `query/1.2` with a distance or a vector constant). Each constant it receives is a parameter of its own,
+//! without a name, of the type of the Rust constant (an `i32` gives an `i32`, a text a `string`, a JSON value a `json`,
+//! a [`VectorConstant`] a vector of its element and dimension, VQ1), numbered in the order in which they appear while it
+//! is built: each call's constants after those of the calls before it, a filter's from left to right, the query vector
+//! of a distance before the value it is compared with. The document is the query as it was built, not normalized: `ne`
+//! is written as `not` of `eq` and `between` as `and` of `ge` and `le`.
 //!
 //! ```
 //! use krummi::table::value::{ColumnType, Value};
@@ -43,9 +45,9 @@ use krummi::query::{
     self as model, AggregateFn, CmpOp, ColumnRef, ParamRef, ParamType, Place, Quantifier, QueryTx,
     ScalarType, TextOp,
 };
-use krummi::table::Nulls;
 use krummi::table::json::{JsonRead, JsonStep};
-use krummi::table::value::{Decimal, Value};
+use krummi::table::value::{Decimal, Value, VectorElement};
+use krummi::table::{Nulls, VectorMetric};
 use krummi::{Result, ids};
 
 use crate::{Args, Cursor, ExecuteOptions, Statement, explain};
@@ -172,6 +174,76 @@ impl From<&[u8]> for Constant {
     }
 }
 
+/// A query vector, the `to` of a distance (VQ1, VQ2): its element, its dimension and its value in the layout of a
+/// vector column's values (N4), or null. Its parameter is a vector of its element and dimension. A value that is not
+/// valid for that type (another length, a NaN or an infinity) or a dimension that a vector cannot have fails when the
+/// query is prepared, with invalid value or `invalid_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorConstant {
+    element: VectorElement,
+    dim: u16,
+    value: Option<Vec<u8>>,
+}
+
+impl VectorConstant {
+    /// The vector `value` of `dim` elements of `element`, in the layout of a vector column's values, or null.
+    pub fn new(element: VectorElement, dim: u16, value: Value<'_>) -> VectorConstant {
+        let value = match value {
+            Value::Vector(bytes) => Some(bytes.into_owned()),
+            _ => None,
+        };
+        VectorConstant {
+            element,
+            dim,
+            value,
+        }
+    }
+
+    /// The null vector of `dim` elements of `element`: every distance to it is null (VQ3).
+    pub fn null(element: VectorElement, dim: u16) -> VectorConstant {
+        VectorConstant {
+            element,
+            dim,
+            value: None,
+        }
+    }
+
+    /// Its parameter's type and value.
+    fn constant(&self) -> Constant {
+        let value = match &self.value {
+            Some(bytes) => Value::Vector(Cow::Owned(bytes.clone())),
+            None => Value::Null,
+        };
+        Constant {
+            ty: ParamType::vector(self.element, self.dim),
+            value: ConstantValue::Scalar(value),
+        }
+    }
+}
+
+/// An `f32` vector of the elements of `v`, as many as its dimension.
+impl From<&[f32]> for VectorConstant {
+    fn from(v: &[f32]) -> VectorConstant {
+        VectorConstant {
+            element: VectorElement::F32,
+            dim: u16::try_from(v.len()).unwrap_or(u16::MAX),
+            value: Some(v.iter().flat_map(|x| x.to_le_bytes()).collect()),
+        }
+    }
+}
+
+impl<const N: usize> From<&[f32; N]> for VectorConstant {
+    fn from(v: &[f32; N]) -> VectorConstant {
+        VectorConstant::from(&v[..])
+    }
+}
+
+impl From<Vec<f32>> for VectorConstant {
+    fn from(v: Vec<f32>) -> VectorConstant {
+        VectorConstant::from(&v[..])
+    }
+}
+
 /// A condition on a column or an extraction, built with [`col`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Condition {
@@ -189,15 +261,17 @@ pub enum Condition {
     Not(Box<Condition>),
 }
 
-/// A column of the query's table, or an extraction of a JSON column with [`Col::path`] and [`Col::read`] (TJ5, TJ6):
-/// the operand of a condition, a sort key, a projected column or an aggregate. Inside the condition of [`any`] or
-/// [`all`], also an element operand from [`elem`] (TJ11).
+/// A column of the query's table, an extraction of a JSON column with [`Col::path`] and [`Col::read`] (TJ5, TJ6), or
+/// the distance of a vector column to a query vector with [`Col::distance`] (VQ3): the operand of a condition, a sort
+/// key, a projected column or an aggregate. Inside the condition of [`any`] or [`all`], also an element operand from
+/// [`elem`] (TJ11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Col {
     name: String,
     path: Option<Vec<JsonStep>>,
     read: Option<JsonRead>,
     elem: bool,
+    distance: Option<(VectorMetric, VectorConstant)>,
 }
 
 /// The column `name`.
@@ -207,6 +281,7 @@ pub fn col(name: impl Into<String>) -> Col {
         path: None,
         read: None,
         elem: false,
+        distance: None,
     }
 }
 
@@ -218,6 +293,7 @@ pub fn elem<S: Into<JsonStep>>(steps: impl IntoIterator<Item = S>) -> Col {
         path: Some(steps.into_iter().map(Into::into).collect()),
         read: None,
         elem: true,
+        distance: None,
     }
 }
 
@@ -256,7 +332,16 @@ impl Col {
         }
     }
 
-    /// The projected column of this extraction, with the result column `name` (TJ13).
+    /// The distance of this vector column to the query vector `to` with `metric` (VQ3): an `f64`, null when the
+    /// column's value or `to` is null. `to` is a constant of its own, a vector parameter.
+    pub fn distance(self, metric: VectorMetric, to: impl Into<VectorConstant>) -> Col {
+        Col {
+            distance: Some((metric, to.into())),
+            ..self
+        }
+    }
+
+    /// The projected column of this extraction or distance, with the result column `name` (TJ13, VQ4).
     pub fn named(self, name: impl Into<String>) -> Column {
         Column {
             col: self,
@@ -264,7 +349,13 @@ impl Col {
         }
     }
 
-    fn operand(&self) -> model::Operand {
+    /// How many constants it has: its query vector's.
+    fn constants(&self) -> usize {
+        usize::from(self.distance.is_some())
+    }
+
+    /// Its operand, with `param` giving the parameter of its query vector.
+    fn operand(&self, param: &mut dyn FnMut(&Constant) -> ParamRef) -> model::Operand {
         model::Operand {
             col: ColumnRef {
                 name: self.name.clone(),
@@ -273,6 +364,12 @@ impl Col {
             path: self.path.clone(),
             read: self.read,
             elem: self.elem,
+            distance: self.distance.as_ref().map(|(metric, to)| model::Distance {
+                metric: *metric,
+                to: param(&to.constant()),
+                metric_at: Place::default(),
+                holder: Place::default(),
+            }),
         }
     }
 
@@ -424,13 +521,34 @@ pub fn count_rows() -> Aggregate {
 }
 
 /// An aggregate named `{fn}_{operand}`, the operand as explain writes it: the column's name, then for an extraction its
-/// path and read, such as `min_doc["a"]::i64`, so that the aggregates of other extractions of a column have other names.
+/// path and read, such as `min_doc["a"]::i64`, so that the aggregates of other extractions of a column have other names;
+/// and for a distance its metric, such as `min_emb_l2`.
 fn aggregate(func: AggregateFn, column: impl Into<Col>) -> Aggregate {
     let column = column.into();
+    let plain = Col {
+        distance: None,
+        ..column.clone()
+    };
+    let mut name = format!(
+        "{}_{}",
+        func.name(),
+        explain::operand(&plain.operand(&mut |_| unreachable_param()))
+    );
+    if let Some((metric, _)) = &column.distance {
+        name = format!("{name}_{metric}");
+    }
     Aggregate {
         func,
-        name: format!("{}_{}", func.name(), explain::operand(&column.operand())),
+        name,
         col: Some(column),
+    }
+}
+
+/// The parameter of an operand without constants, which no call asks for.
+fn unreachable_param() -> ParamRef {
+    ParamRef {
+        index: 0,
+        at: Place::default(),
     }
 }
 
@@ -471,10 +589,13 @@ pub struct QueryBuilder {
     project: Option<Vec<Column>>,
     aggregates: Option<Vec<Aggregate>>,
     /// The order of the calls that gave constants, for their numbers (CU1): each filter's call and its number of
-    /// constants, and the calls of the latest `limit` and `offset`.
+    /// constants, and the calls of the latest `limit`, `offset`, `sort`, `project` and `aggregate`.
     filter_calls: Vec<(u32, usize)>,
     count_call: u32,
     offset_call: u32,
+    sort_call: u32,
+    project_call: u32,
+    aggregate_call: u32,
     calls: u32,
 }
 
@@ -485,15 +606,39 @@ enum Call {
     Filter(usize),
     Count,
     Offset,
+    Sort,
+    Project,
+    Aggregate,
 }
 
-/// The number of the parameter of each constant of a query built with the fluent API: those of the filter, in the
-/// order in which `build` takes them, and those of `count` and `offset`.
+/// The number of the parameter of each constant of a query built with the fluent API: those of the filter, of the sort
+/// keys, of the projection and of the aggregates, each in the order in which `build` takes them, and those of `count`
+/// and `offset`.
 struct Numbering {
     filter: Vec<usize>,
+    sort: Vec<usize>,
+    project: Vec<usize>,
+    aggregates: Vec<usize>,
     count: usize,
     offset: usize,
     total: usize,
+}
+
+/// A source of parameters that numbers its constants with `numbers`, in order, and puts each in `constants` at its
+/// number.
+fn numbered<'c>(
+    numbers: &'c [usize],
+    constants: &'c mut [Option<Constant>],
+) -> impl FnMut(&Constant) -> ParamRef + 'c {
+    let mut numbers = numbers.iter().copied();
+    move |c| {
+        let index = numbers.next().expect("a number for each constant");
+        constants[index] = Some(c.clone());
+        ParamRef {
+            index,
+            at: Place::default(),
+        }
+    }
 }
 
 /// Krummi writes no execution document it could not read back (TJ18, as PE27): a `json` constant embedded in the `args`
@@ -538,17 +683,24 @@ pub fn table(name: impl Into<String>) -> QueryBuilder {
         filter_calls: Vec::new(),
         count_call: 0,
         offset_call: 0,
+        sort_call: 0,
+        project_call: 0,
+        aggregate_call: 0,
         calls: 0,
     }
 }
 
-/// How many constants `c` has: one for each comparison and each `in`, the parameters `build_with` gives it.
+/// How many constants `c` has: one for each comparison and each `in`, and one for each distance, the parameters
+/// `build_with` gives it.
 fn constants_of(c: &Condition) -> usize {
     match c {
-        Condition::Cmp(..) | Condition::In(..) | Condition::Text(..) => 1,
-        Condition::IsNull(_) | Condition::Exists(_) => 0,
+        Condition::Cmp(_, col, _) | Condition::In(col, _) | Condition::Text(_, col, _) => {
+            1 + col.constants()
+        }
+        Condition::IsNull(col) | Condition::Exists(col) => col.constants(),
         Condition::And(args) | Condition::Or(args) => args.iter().map(constants_of).sum(),
-        Condition::Not(arg) | Condition::Quantified(_, _, arg) => constants_of(arg),
+        Condition::Not(arg) => constants_of(arg),
+        Condition::Quantified(_, col, arg) => col.constants() + constants_of(arg),
     }
 }
 
@@ -571,6 +723,8 @@ impl QueryBuilder {
     pub fn sort(self, keys: impl IntoIterator<Item = SortKey>) -> QueryBuilder {
         QueryBuilder {
             sort: Some(keys.into_iter().collect()),
+            sort_call: self.calls,
+            calls: self.calls + 1,
             ..self
         }
     }
@@ -599,6 +753,8 @@ impl QueryBuilder {
     pub fn project<S: Into<Column>>(self, columns: impl IntoIterator<Item = S>) -> QueryBuilder {
         QueryBuilder {
             project: Some(columns.into_iter().map(Into::into).collect()),
+            project_call: self.calls,
+            calls: self.calls + 1,
             ..self
         }
     }
@@ -608,6 +764,8 @@ impl QueryBuilder {
     pub fn aggregate(self, aggregates: impl IntoIterator<Item = Aggregate>) -> QueryBuilder {
         QueryBuilder {
             aggregates: Some(aggregates.into_iter().collect()),
+            aggregate_call: self.calls,
+            calls: self.calls + 1,
             ..self
         }
     }
@@ -627,14 +785,31 @@ impl QueryBuilder {
         if self.offset.is_some() {
             calls.push((self.offset_call, 1, Call::Offset));
         }
+        let cols = |cols: &mut dyn Iterator<Item = &Col>| cols.map(Col::constants).sum::<usize>();
+        let sort = cols(&mut self.sort.iter().flatten().map(|k| &k.col));
+        let project = cols(&mut self.project.iter().flatten().map(|c| &c.col));
+        let aggregates = cols(
+            &mut self
+                .aggregates
+                .iter()
+                .flatten()
+                .filter_map(|a| a.col.as_ref()),
+        );
+        calls.push((self.sort_call, sort, Call::Sort));
+        calls.push((self.project_call, project, Call::Project));
+        calls.push((self.aggregate_call, aggregates, Call::Aggregate));
         calls.sort_by_key(|c| c.0);
         let mut bases = vec![0; self.filter_calls.len()];
         let (mut count, mut offset, mut next) = (0, 0, 0);
+        let (mut sort_base, mut project_base, mut aggregate_base) = (0, 0, 0);
         for (_, n, call) in calls {
             match call {
                 Call::Filter(k) => bases[k] = next,
                 Call::Count => count = next,
                 Call::Offset => offset = next,
+                Call::Sort => sort_base = next,
+                Call::Project => project_base = next,
+                Call::Aggregate => aggregate_base = next,
             }
             next += n;
         }
@@ -646,6 +821,9 @@ impl QueryBuilder {
             .collect();
         Numbering {
             filter,
+            sort: (sort_base..sort_base + sort).collect(),
+            project: (project_base..project_base + project).collect(),
+            aggregates: (aggregate_base..aggregate_base + aggregates).collect(),
             count,
             offset,
             total: next,
@@ -663,73 +841,59 @@ impl QueryBuilder {
     fn build_with(&self, numbering: &Numbering) -> (model::Query, Vec<Option<Constant>>) {
         let mut constants: Vec<Option<Constant>> = vec![None; numbering.total];
         let place = Place::default;
-        let mut filter_numbers = numbering.filter.iter().copied();
-        let mut param = |c: &Constant, constants: &mut Vec<Option<Constant>>| {
-            let index = filter_numbers.next().expect("a number for each constant");
-            constants[index] = Some(c.clone());
-            ParamRef { index, at: place() }
-        };
-        fn expr(
-            c: &Condition,
-            constants: &mut Vec<Option<Constant>>,
-            param: &mut dyn FnMut(&Constant, &mut Vec<Option<Constant>>) -> ParamRef,
-        ) -> model::Expr {
+        fn expr(c: &Condition, param: &mut dyn FnMut(&Constant) -> ParamRef) -> model::Expr {
             let at = Place::default();
             match c {
+                // The query vector of a distance before the value it is compared with, in the document's order.
                 Condition::Cmp(op, col, value) => model::Expr::Cmp {
                     op: *op,
-                    col: col.operand(),
-                    value: param(value, constants),
+                    col: col.operand(param),
+                    value: param(value),
                     at,
                 },
                 Condition::In(col, values) => model::Expr::In {
-                    col: col.operand(),
-                    values: param(values, constants),
+                    col: col.operand(param),
+                    values: param(values),
                     at,
                 },
                 Condition::Text(op, col, value) => model::Expr::Text {
                     op: *op,
-                    col: col.operand(),
-                    value: param(value, constants),
+                    col: col.operand(param),
+                    value: param(value),
                     at,
                 },
                 Condition::IsNull(col) => model::Expr::IsNull {
-                    col: col.operand(),
+                    col: col.operand(param),
                     at,
                 },
                 Condition::Exists(col) => model::Expr::Exists {
-                    col: col.operand(),
+                    col: col.operand(param),
                     at,
                 },
                 Condition::And(args) => model::Expr::And {
-                    args: args.iter().map(|a| expr(a, constants, param)).collect(),
+                    args: args.iter().map(|a| expr(a, param)).collect(),
                     at,
                 },
                 Condition::Or(args) => model::Expr::Or {
-                    args: args.iter().map(|a| expr(a, constants, param)).collect(),
+                    args: args.iter().map(|a| expr(a, param)).collect(),
                     at,
                 },
                 Condition::Not(arg) => model::Expr::Not {
-                    arg: Box::new(expr(arg, constants, param)),
+                    arg: Box::new(expr(arg, param)),
                     at,
                 },
                 Condition::Quantified(quantifier, array, condition) => model::Expr::Quantified {
                     quantifier: *quantifier,
-                    array: array.operand(),
-                    condition: Box::new(expr(condition, constants, param)),
+                    array: array.operand(param),
+                    condition: Box::new(expr(condition, param)),
                     at,
                 },
             }
         }
+        // `constants_of` counted, call by call, the constants that `expr` numbers.
         let filter = self.filter.as_ref().map(|c| model::Filter {
-            predicate: expr(c, &mut constants, &mut param),
+            predicate: expr(c, &mut numbered(&numbering.filter, &mut constants)),
         });
-        drop(param);
-        // `constants_of` counted, call by call, the constants that `expr` just numbered.
-        debug_assert!(
-            filter_numbers.next().is_none(),
-            "a number for each constant"
-        );
         // The limit's constants, also beside an aggregate, where they make the chain invalid.
         let mut limit_ref = |v: Option<u64>, index: usize| {
             v.map(|v| {
@@ -739,33 +903,40 @@ impl QueryBuilder {
         };
         let count = limit_ref(self.count, numbering.count);
         let offset = limit_ref(self.offset, numbering.offset);
+        let mut param = numbered(&numbering.sort, &mut constants);
+        let sort = self.sort.as_ref().map(|keys| {
+            (keys.iter())
+                .map(|k| model::SortKey {
+                    col: k.col.operand(&mut param),
+                    desc: k.desc,
+                    nulls: k.nulls,
+                })
+                .collect()
+        });
+        drop(param);
+        let mut param = numbered(&numbering.project, &mut constants);
+        let project = self.project.as_ref().map(|cols| {
+            (cols.iter())
+                .map(|c| model::Projected {
+                    col: c.col.operand(&mut param),
+                    alias: c.name.clone().map(|name| (name, place())),
+                })
+                .collect()
+        });
+        drop(param);
         let rows = model::Output::Rows {
-            sort: self.sort.as_ref().map(|keys| {
-                keys.iter()
-                    .map(|k| model::SortKey {
-                        col: k.col.operand(),
-                        desc: k.desc,
-                        nulls: k.nulls,
-                    })
-                    .collect()
-            }),
+            sort,
             limit: (count.is_some() || offset.is_some()).then_some(model::Limit { count, offset }),
-            project: self.project.as_ref().map(|cols| {
-                (cols.iter())
-                    .map(|c| model::Projected {
-                        col: c.col.operand(),
-                        alias: c.name.clone().map(|name| (name, place())),
-                    })
-                    .collect()
-            }),
+            project,
         };
+        let mut param = numbered(&numbering.aggregates, &mut constants);
         let output = match &self.aggregates {
             Some(aggregates) => model::Output::Aggregate(
                 aggregates
                     .iter()
                     .map(|a| model::Aggregate {
                         func: a.func,
-                        col: a.col.as_ref().map(Col::operand),
+                        col: a.col.as_ref().map(|c| c.operand(&mut param)),
                         name: a.name.clone(),
                         at: place(),
                         name_at: place(),
@@ -774,6 +945,7 @@ impl QueryBuilder {
             ),
             None => rows,
         };
+        drop(param);
         let params = constants
             .iter()
             .flatten()
@@ -814,6 +986,7 @@ impl QueryBuilder {
             aggregates: None,
             ..self.clone()
         };
+        let rows_doc = crate::write::query(&rows.build_with(&self.numbering()).0);
         // The filter's chain alone, with the numbers its constants have in the whole query.
         let below = QueryBuilder {
             table: self.table.clone(),
@@ -823,7 +996,7 @@ impl QueryBuilder {
         };
         let below_doc = crate::write::query(&below.build_with(&self.numbering()).0);
         let (rows_root, below_root, aggregate_root) =
-            (root(&rows.document()), root(&below_doc), root(&doc));
+            (root(&rows_doc), root(&below_doc), root(&doc));
         let at = rows_root.rfind(&below_root).expect("the filter's chain");
         let chained = format!(
             "{}{aggregate_root}{}",

@@ -21,11 +21,11 @@ use crate::{Error, Result};
 use super::access::{QueryTx, TableAccess};
 use super::bind::{
     BoundAggregate, BoundColumn, BoundKey, First, Pred, ResultColumn, admits, aggregate_type,
-    bound_columns, compile, identity, invalid, leaf_mismatch, leaves, operand_kind, result_column,
-    text_types,
+    bound_columns, compile, computed_kind, distance_of, identity, invalid, leaf_mismatch, leaves,
+    operand_kind, result_column, text_types,
 };
 use super::compare::{ColumnKind, matches};
-use super::extract::{Extraction, kind_of, number};
+use super::extract::{Extraction, kind_of, number, number_distance};
 use super::model::{AggregateFn, ColumnRef, Operand, Param, ParamRef, ParamType, Place, SortKey};
 use super::normalize::normalize;
 use super::operators::{EqValue, Op, Operator, Plan, Range, RangeBound, Scan, ScanDir, TableRef};
@@ -475,8 +475,22 @@ pub(crate) fn top_k_output(
     taken
 }
 
-/// [`Binder::place`], numbering in `extractions`.
-fn place(extractions: &mut Vec<Extraction>, input: &Bound, at: usize, operand: &Operand) -> usize {
+/// [`Binder::place`], numbering in `extractions`; a sort key's distance (`key`) as the key it compares (VQ4).
+fn place(
+    extractions: &mut Vec<Extraction>,
+    input: &Bound,
+    at: usize,
+    operand: &Operand,
+    key: bool,
+) -> usize {
+    if let Some(d) = &operand.distance {
+        // A distance of a column that is not a vector failed its type check, and its position is never read.
+        let Some(ColumnType::Vector(vector)) = input.op.output.get(at).map(|c| c.kind.ty) else {
+            return at;
+        };
+        return input.op.output.len()
+            + number_distance(extractions, at, distance_of(d, vector, key));
+    }
     if !operand.is_extraction() {
         return at;
     }
@@ -538,8 +552,8 @@ impl Binder<'_> {
 
     /// The position of `operand`, over the column at `at` of `input`, in `input`'s columns: that column's, or past them
     /// its extraction's (TJ6), numbered across the whole plan.
-    fn place(&mut self, input: &Bound, at: usize, operand: &Operand) -> usize {
-        place(&mut self.extractions, input, at, operand)
+    fn place(&mut self, input: &Bound, at: usize, operand: &Operand, key: bool) -> usize {
+        place(&mut self.extractions, input, at, operand, key)
     }
 
     /// An `unavailable_column` at `col`, which `gives` does not have.
@@ -615,6 +629,7 @@ impl Binder<'_> {
                         name,
                         &column.kind,
                         &at,
+                        self.params,
                         self.prefix,
                     );
                     if let Some(ty) = kind.map(|k| k.ty).filter(|ty| !ty.is_orderable()) {
@@ -625,7 +640,7 @@ impl Binder<'_> {
                             format!("column {name} of type {ty} has no order"),
                         );
                     }
-                    self.place(input, c, &key.col)
+                    self.place(input, c, &key.col, true)
                 }
                 Resolved::Unknown(c) => c,
                 Resolved::Missing => {
@@ -700,6 +715,7 @@ impl Binder<'_> {
         let ok = match ty {
             ParamType::Scalar(s) => matches(s, &cty),
             ParamType::List(s) => list && matches(s, &cty),
+            ParamType::Vector(_) => false,
         };
         if !ok {
             let expected = if list {
@@ -1037,7 +1053,7 @@ impl Binder<'_> {
                         .iter()
                         .position(|c| c.name == o.col.name)
                         .unwrap_or(0);
-                    place(extractions, &bound, at, o)
+                    place(extractions, &bound, at, o, false)
                 };
                 let predicate = compile(
                     &normalize(predicate),
@@ -1060,7 +1076,7 @@ impl Binder<'_> {
                 for p in columns {
                     let col = &p.col.col;
                     match resolve(&bound, &col.name) {
-                        Resolved::Known(at) | Resolved::Unknown(at) if p.col.is_extraction() => {
+                        Resolved::Known(at) | Resolved::Unknown(at) if p.col.is_computed() => {
                             let column = &bound.op.output[at];
                             let kind = match bound.known[at] {
                                 true => operand_kind(
@@ -1069,18 +1085,19 @@ impl Binder<'_> {
                                     &col.name,
                                     &column.kind,
                                     &Place::new(o.at.path.clone(), col.at.order),
+                                    self.params,
                                     self.prefix,
                                 ),
                                 false => None,
                             };
-                            let position = self.place(&bound, at, &p.col);
+                            let position = self.place(&bound, at, &p.col, false);
                             // A new column for the operators above, read at its extraction's position in the rows
                             // (TJ14, PE5), which may be null in any row.
                             let number = position - bound.op.output.len();
                             positions.push(position);
                             output.push(OutColumn {
                                 name: p.name().to_owned(),
-                                kind: kind.unwrap_or(kind_of(p.col.read)),
+                                kind: kind.or(computed_kind(&p.col)).unwrap_or(column.kind),
                                 nullable: true,
                                 table: Some(self.columns.len() + number),
                             });
@@ -1152,6 +1169,7 @@ impl Binder<'_> {
                                     &col.name,
                                     &column.kind,
                                     &place,
+                                    self.params,
                                     self.prefix,
                                 ) else {
                                     output.push(placeholder(&a.name));
@@ -1177,7 +1195,11 @@ impl Binder<'_> {
                                         ),
                                     );
                                 }
-                                (Some(self.place(&bound, at, operand)), Some(kind), true)
+                                (
+                                    Some(self.place(&bound, at, operand, false)),
+                                    Some(kind),
+                                    true,
+                                )
                             }
                             Resolved::Unknown(at) => (Some(at), None, false),
                             Resolved::Missing => {

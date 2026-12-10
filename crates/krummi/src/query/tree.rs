@@ -30,7 +30,7 @@ use super::cursor::SortedRows;
 use super::exec::{
     Accumulator, Arg, Columns, Control, Held, Patterns, Predicate, RawRow, extended,
 };
-use super::extract::Extraction;
+use super::extract::{Extraction, Queries};
 use super::keyset::{Combine, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::limits::ExecutionBudgets;
 use super::lower::{
@@ -469,6 +469,8 @@ pub(crate) struct Context<'t> {
     pub kinds: Arc<[ColumnKind]>,
     /// The plan's extractions, which the rows of the table hold past its columns.
     pub extractions: Arc<[Extraction]>,
+    /// The query vectors of its distances, for the execution's values.
+    pub queries: Queries,
     pub values: Rc<Values>,
     pub budgets: ExecutionBudgets,
     pub spill: Option<SpillPlace>,
@@ -546,7 +548,8 @@ impl Node {
         let table_columns = || Columns::Table(Arc::clone(&context.rows));
         // The rows of the table, which also hold the extractions past its columns.
         let width = context.kinds.len() - context.extractions.len();
-        let rows = |columns: Columns| extended(columns, width, &context.extractions);
+        let rows =
+            |columns: Columns| extended(columns, width, &context.extractions, &context.queries);
         match self {
             Node::Scan {
                 path,

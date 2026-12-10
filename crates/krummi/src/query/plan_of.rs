@@ -15,8 +15,8 @@ use crate::table::TableSchema;
 
 use super::bind::{Bound as BoundQuery, Pred};
 use super::model::{
-    Aggregate, ColumnRef, Expr, Limit, NodePaths, Operand, Output, ParamRef, Place, Projected,
-    Query, SortKey,
+    Aggregate, ColumnRef, Distance, Expr, Limit, NodePaths, Operand, Output, ParamRef, Place,
+    Projected, Query, SortKey,
 };
 use super::operators::{
     EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
@@ -57,7 +57,7 @@ enum Layer<'q> {
     Limit(&'q Limit),
     Sort(&'q [SortKey]),
     Aggregate(&'q [Aggregate]),
-    Filter(Expr),
+    Filter(Box<Expr>),
 }
 
 /// The access path a plan writes. Each keyed path comes with the columns of its prefix the values fix, `None` for all
@@ -251,8 +251,18 @@ impl<'a> Writer<'a> {
     /// `o` with its column at `{path}/col`, or its element at `{path}/elem`.
     fn operand(&mut self, o: &Operand, path: &str) -> Operand {
         let member = if o.elem { "elem" } else { "col" };
+        let holder = o.distance.as_ref().map(|_| self.place(path.to_owned()));
+        let col = self.column(&o.col.name, format!("{path}/{member}"));
+        // A distance after its column, with the places of the plan's document (VQ12).
+        let distance = (o.distance.as_ref().zip(holder)).map(|(d, holder)| Distance {
+            metric: d.metric,
+            metric_at: self.place(format!("{path}/distance/metric")),
+            to: self.param(d.to.index, format!("{path}/distance/to")),
+            holder,
+        });
         Operand {
-            col: self.column(&o.col.name, format!("{path}/{member}")),
+            col,
+            distance,
             ..o.clone()
         }
     }
@@ -309,7 +319,7 @@ impl<'a> Writer<'a> {
                 }),
             };
             if let Some(predicate) = predicate {
-                layers.push(Layer::Filter(predicate));
+                layers.push(Layer::Filter(Box::new(predicate)));
             }
         }
         layers

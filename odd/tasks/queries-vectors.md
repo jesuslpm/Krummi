@@ -125,3 +125,28 @@ CU19, PE7 and TJ18 apply unchanged.
   `filter.meets`, `pending_top`); a set of passing primary keys replaces it there. One distance: normalize the query
   vector as `nearest.rs` does, then `metric.distance(Exact::new(..).key(row)) + 0.0`. `result/1` and
   `comparison/1` are hard-coded strings outside `RELEASES`.
+- **L6 (2026-12-10, T1 writer):** Vector parameters, the distance operand and the 17.4 release (S1, S2, S3, S9, S10
+  for the type and value errors, S11 for `query/1.2` and `execution/1.3`). Engine: `ParamType::Vector`, `Operand.distance`
+  (`model::Distance`: metric, `to`, places of `metric` and of the holder); a distance is an extraction with
+  `DistanceOf` (`extract.rs`), its query vectors prepared once per execution in `Queries` (owned `Exact` of each
+  vector argument, `try_reserve`), the value `metric.distance(key) + 0.0`, a sort key's `l2` the kernel square; type
+  checks in `bind.rs` `distance_kind` (holder, `metric`, `to`), `vector_outside`, `repeated_distance`
+  (`duplicate_name` in the type phase), the cosine zero vector as a `ValueCheck::NonZero` in the document-order
+  sequence (queries and plans); `bind_plan.rs`, `plan_of.rs`, `normalize.rs` (after the plain operand, by metric code,
+  then `to`), `statement.rs` (`Args::set` normalizes a vector as a nullable column value; `check_refs` and
+  `clear_orders` know distances). Documents: `version.rs` release 17.4 (`query/1.2`, `execution/1.3`, `plan/1.2`,
+  `explain/1.2`, `store/1.2`) with `vector` and `distance`; reader, writer (`distance` after `col`; descriptors from
+  `ParamType::descriptor`), `values.rs` `read_vector`/`write_param` (f16 rounded once: a decimal whose `f64` lands on
+  an `f16` midpoint is compared exactly with it), `args` of explanations and rewrites in the VQ2 form, schemas, and the
+  fluent `Col::distance` with `VectorConstant` (sort, project and aggregate calls now number their constants).
+  Tests: `crates/krummi-query/tests/vectors.rs` (AC-VQ1, AC-VQ2 without vector indexes, AC-VQ8, AC-VQ9 subset,
+  AC-VQ10, AC-VQ14); guide section *Vector distances*. RED: the new tests over the base commit (scratch copy) fail to
+  compile (8 errors: no `VectorConstant`, no `Col::distance`, no `VectorElement::name`); GREEN: 13 of 13 pass.
+  Existing tests whose current-version texts moved (`query/1.2 at most` and the others; `query/1.2` is now valid in
+  `codes.rs`) were updated. Defaults: unquoted `expected` texts stay English as in 17.3; the admitted metrics are
+  «l2 o dot», «cosine» or «hamming»; a vector parameter outside `to` fails at the reference with its descriptor in
+  `found`; the fluent default name of an aggregate of a distance adds its metric (`min_f_l2`); `plan/1.2` already
+  reads and binds distances (bind_plan, plan value checks) because the release row has every kind, but plan tests
+  are T2's. Finding: the 7.6 exact search gives `-0` for some `dot` distances; queries give `+0` as VQ3 says, and
+  AC-VQ1 compares with that normalization. Left: `nearest` (T2), vector indexes and AC-VQ2 over them (T3), explain
+  text and estimates of distances (T4), `store/1.2`, `result/1.1`, `comparison/1.1` (T5).

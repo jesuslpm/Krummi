@@ -339,6 +339,79 @@ fails with `misplaced_elem` at the operand, with the member that goes there in `
 not a list with `wrong_kind`; a quantifier without `col` or `where` with `missing_member`; and a quantifier on a column
 that is not JSON with `type_mismatch`. The `nodes` and `depth` budgets count each quantifier and its `where`.
 
+### Vector distances: `distance`
+
+From `query/1.2`, a parameter can be a **query vector**, `{"type": "vector", "element": "f32", "dim": 4}` (`f32`,
+`f16`, `i8` or `bit`, 1 to 4,096 dimensions, a multiple of 8 for `bit`), and an operand on a vector column can take a
+**distance** to it, `"distance": {"metric": "l2", "to": {"param": 0}}`. The column admits the metrics of the exact
+search of the vector indexes: `cosine` on a column with the cosine metric, `l2` and `dot` on the other `f32`, `f16` and
+`i8` columns, and `hamming` on `bit` columns. The query vector must have the column's element and dimension; a vector
+parameter anywhere else than a `to` is a `type_mismatch`, and a list of vectors an `invalid_type`.
+
+The distance is an `f64`, bit for bit the one the exact search gives (`l2` the Euclidean distance, `dot` the dot
+product negated, `cosine` one minus the cosine, `hamming` the differing bits), `+0` and never `-0`, and null when the
+column or the query vector is null. It admits what an `f64` column admits: `eq`, `lt`, `le`, `gt`, `ge` and `in` with
+`f32` or `f64` parameters, `is_null`, `not`, sort keys, `count`, `min`, `max`, `sum` and `avg`, and a projection with
+its `as`, which gives a nullable `f64` column. A sort key orders by the value the kernels compare, the square in `l2`;
+ties come in no given order in `sort` and by primary key in `top_k`. A threshold (`lt` or `le` of a distance) gives the
+same rows with any plan and never reads a vector index. Two sort keys, or two aggregates of the same `fn`, with the same
+distance fail with `duplicate_name`.
+
+```rust
+use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
+use krummi::{Column, Schema, Store, StoreOptions, TableMode, VectorMetric};
+use krummi_query::fluent::{Column as Projected, asc, col, table};
+
+fn main() -> krummi::Result<()> {
+    let store = Store::open_temporary(&StoreOptions::default())?;
+    let mut write = store.write()?;
+    let ty = VectorType { element: VectorElement::F32, dimension: 2, cosine: false };
+    let schema = Schema::new(
+        vec![Column::new("id", ColumnType::I64).not_null(), Column::new("emb", ColumnType::Vector(ty))],
+        &["id"],
+    );
+    let t = write.open_table_with("items", TableMode::CreateNew(&schema))?;
+    for (id, v) in [(1i64, [0.0f32, 1.0]), (2, [3.0, 4.0]), (3, [1.0, 1.0])] {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        write.insert_row(&t, &[("id", Value::I64(id)), ("emb", Value::Vector(bytes.into()))])?;
+    }
+    write.commit()?;
+    // The rows within 2.0 of (0, 0), nearest first, with their distance.
+    let near = |to: [f32; 2]| col("emb").distance(VectorMetric::L2, &to);
+    let query = table("items")
+        .filter(near([0.0, 0.0]).le(2.0f64))
+        .sort([asc(near([0.0, 0.0]))])
+        .project([Projected::from("id"), near([0.0, 0.0]).named("d")]);
+    assert!(query.document().starts_with(
+        r#"{"krummi":"query/1.2","table":"items","params":[{"type":"vector","element":"f32","dim":2},{"type":"f64"},"#
+    ));
+    let read = store.read()?;
+    let mut cursor = query.run(&read, &Default::default())?;
+    let mut found = Vec::new();
+    while let Some(row) = cursor.next()? {
+        found.push((row.value(0).unwrap().into_owned(), row.value(1).unwrap().into_owned()));
+    }
+    assert_eq!(found, [(Value::I64(1), Value::F64(1.0)), (Value::I64(3), Value::F64(2f64.sqrt()))]);
+    Ok(())
+}
+```
+
+In the fluent API a `VectorConstant` (from `&[f32]`, `[f32; N]`, `Vec<f32>`, or `VectorConstant::new` with an element
+and a value in the layout of a column's values) is a vector parameter of its element and dimension, numbered with the
+other constants in the order of the calls, the query vector of a distance before the value it is compared with.
+
+In `args`, a vector is the list of its elements: an `f32` or `f16` element is any JSON number, rounded once to the
+nearest value of its type and written as the shortest number that reads back as the same bits, with `-0` read as `+0`;
+`"NaN"`, `"Infinity"`, `"-Infinity"` and a number that rounds past the type's range fail. A `bit` element is `0` or
+`1`. An `i8` vector is `{"scale": 0.5, "elements": [1, -128]}`, with a finite `f32` scale, zero or negative too. A
+null is the parameter's null. Any other form, or another length, fails with invalid value at `/args/i`. A zero query
+vector of a `cosine` distance fails when the statement executes (or is explained with values) with invalid value, at
+the path of what holds the distance, with `expected` `un vector no cero (N4)` and the vector in `found`.
+
+A `metric` that is not one of the four fails with `invalid_option`; a distance on a column that is not a vector, or with
+`path`, `read` or `elem`, a metric the column does not admit, or a `to` of another type fail with `type_mismatch` at
+the operand, at `metric` or at `to`.
+
 ### Versions
 
 Krummi writes each document with the **lowest version** that has its constructs: a query with `prefix`, `like`, an
@@ -355,6 +428,11 @@ whose statement is `query/1.1` or `plan/1.1` fails with `unsupported_version` at
 catalog to tell a multi-entry index from another: a plan with an `index_scan`, alone, as an execution's statement or
 in an explanation, keeps its declared version unless its constructs need a later one, so a `plan/1.1` that reads a
 multi-entry index stays `plan/1.1` and a `plan/1` stays `plan/1`.
+
+A query with a vector parameter or a distance is `query/1.2`, and an execution of it `execution/1.3`; the documents
+without them keep their versions and bytes. A `query/1.1` with a `distance` fails with `unknown_member`, one with a
+vector parameter with `invalid_type`, and an `execution/1` to `execution/1.2` whose statement is `query/1.2` with
+`unsupported_version` at `/statement/krummi`.
 
 A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
 `string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`), `json` from `query/1.1`, or a list of one
@@ -1184,10 +1262,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `krummi_query::describe_store(&tx)` | The store description, `store/1`, or `store/1.1` when a table has a multi-entry index: each table with its identity, schema version and state, columns, primary key, indexes (with the `elements` of a multi-entry index) and vector indexes. |
 | `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or a plan in Krummi's form, or its error, without executing it. |
 | `krummi_query::rewrite(document)` | A query, plan, execution or explanation document of any version in Krummi's form, not normalized, written with the lowest version that has its constructs. |
-| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of the current version of a kind: `query/1.1`, `plan/1.1`, `execution/1.2` (which also describes `execution/1` and `execution/1.1`), `explain/1.1`, `store/1.1`, `result/1` or `comparison/1`. |
+| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of the current version of a kind: `query/1.2`, `plan/1.2`, `execution/1.3` (which also describes `execution/1` to `execution/1.2`), `explain/1.2`, `store/1.1`, `result/1` or `comparison/1`. |
 | `krummi_query::explain(&tx, &statement, how)` | The `explain/1` document of a statement, without values, with values or executed ([Explaining](#explaining)). |
 | `krummi_query::explain_text(document)` | An `explain/1` document as text for people. |
-| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, of an `execution/1.1` one, whose statement may be a plan, or of an `execution/1.2` one, whose statement may be `query/1.1` or `plan/1.1`. |
+| `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, of an `execution/1.1` one, whose statement may be a plan, of an `execution/1.2` one, whose statement may be `query/1.1` or `plan/1.1`, or of an `execution/1.3` one, whose statement may be `query/1.2`. |
 | `krummi_query::execute_bounded(&tx, document, max_rows, &options)` | The `result/1` document of an execution document, with at most `max_rows` rows, from 0 to 10,000 ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 | `krummi_query::compare(&tx, candidate, reference, &options)` | The `comparison/1` document of a candidate execution document against a reference query ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 

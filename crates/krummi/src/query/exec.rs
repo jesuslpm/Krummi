@@ -22,7 +22,7 @@ use crate::{Error, Result};
 use super::bind::{BoundAggregate, Pred, ResultColumn, TextTest};
 use super::compare::{ColumnKind, compare, float, integer};
 use super::exact::{DecimalSum, ExactSum};
-use super::extract::{Extraction, exists};
+use super::extract::{Extraction, Queries, exists};
 use super::limits::{CancelToken, ExecutionBudgets, exceeded, names};
 use super::metrics::Meter;
 use super::model::{AggregateFn, CmpOp, Quantifier};
@@ -360,12 +360,14 @@ pub(crate) enum Columns {
     Extended(Arc<Extended>),
 }
 
-/// How rows with extractions hold them: at the positions from `width` on, computed from their JSON columns.
+/// How rows with extractions hold them: at the positions from `width` on, computed from their JSON columns, or from
+/// their vector columns and the execution's `queries` for the distances.
 #[derive(Debug)]
 pub(crate) struct Extended {
     pub base: Columns,
     pub width: usize,
     pub extractions: Arc<[Extraction]>,
+    pub queries: Queries,
 }
 
 impl Extended {
@@ -382,17 +384,27 @@ impl Extended {
         {
             return value.reborrow();
         }
-        let x = &self.extractions[at - self.width];
-        match x.col {
-            Some(col) => x.apply(self.value(row, col)),
+        let number = at - self.width;
+        let x = &self.extractions[number];
+        match (x.col, &x.distance) {
+            (Some(col), Some(distance)) => {
+                (self.queries).distance(number, distance, self.value(row, col))
+            }
+            (Some(col), None) => x.apply(self.value(row, col)),
             // The property of a multi-entry index is in the entry the row is (TJ14).
-            None => self.base.value(row, at),
+            (None, _) => self.base.value(row, at),
         }
     }
 }
 
-/// `columns`, reading also the `extractions` past the table's `width` columns; as they are without extractions.
-pub(crate) fn extended(columns: Columns, width: usize, extractions: &Arc<[Extraction]>) -> Columns {
+/// `columns`, reading also the `extractions` past the table's `width` columns, the distances to the query vectors of
+/// `queries`; as they are without extractions.
+pub(crate) fn extended(
+    columns: Columns,
+    width: usize,
+    extractions: &Arc<[Extraction]>,
+    queries: &Queries,
+) -> Columns {
     if extractions.is_empty() || matches!(columns, Columns::Extended(_)) {
         return columns;
     }
@@ -400,6 +412,7 @@ pub(crate) fn extended(columns: Columns, width: usize, extractions: &Arc<[Extrac
         base: columns,
         width,
         extractions: Arc::clone(extractions),
+        queries: queries.clone(),
     }))
 }
 

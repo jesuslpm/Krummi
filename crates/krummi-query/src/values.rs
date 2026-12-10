@@ -4,7 +4,9 @@
 use std::borrow::Cow;
 
 use krummi::ids::{Ulid, Uuid};
-use krummi::query::ScalarType;
+use std::cmp::Ordering;
+
+use krummi::query::{ParamType, ScalarType};
 use krummi::table::value::{
     ColumnType, DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
     VectorElement, VectorType, f16_to_f64,
@@ -73,6 +75,132 @@ pub(crate) fn read(ty: ScalarType, node: &Node) -> Option<Value<'static>> {
         }
         _ => return None,
     })
+}
+
+/// The value of a vector parameter of type `vector` that `node` holds (VQ2): the list of its elements, or for `i8` an
+/// object with its `scale` and its `elements`; or null. `None` for a list of another length, or an element or a scale
+/// in another form or out of its domain. `f32` and `f16` elements are any JSON number, rounded to the nearest value of
+/// their type, and never `"NaN"`, `"Infinity"`, `"-Infinity"` or a number that rounds past their type's range; `-0` is
+/// read as `+0` (E7). A `bit` element is `0` or `1`. The scale of an `i8` vector is a finite `f32` in the forms of CU6.
+pub(crate) fn read_vector(vector: VectorType, node: &Node) -> Option<Value<'static>> {
+    let dim = usize::from(vector.dimension);
+    let list = |node: &Node| match &node.value {
+        Json::Array(items) if items.len() == dim => Some(items.clone()),
+        _ => None,
+    };
+    let number = |node: &Node| match &node.value {
+        Json::Number(t) => Some(t.clone()),
+        _ => None,
+    };
+    let mut bytes = Vec::with_capacity(vector.value_len());
+    match vector.element {
+        _ if node.value == Json::Null => return Some(Value::Null),
+        VectorElement::F32 => {
+            for item in list(node)? {
+                let v: f32 = number(&item)?.parse().ok()?;
+                bytes.extend_from_slice(&(finite_or_none(v)? + 0.0).to_le_bytes());
+            }
+        }
+        VectorElement::F16 => {
+            for item in list(node)? {
+                let bits = f16_of_text(&number(&item)?)?;
+                bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        VectorElement::Bit => {
+            bytes.resize(dim / 8, 0);
+            for (i, item) in list(node)?.iter().enumerate() {
+                match number(item)?.as_str() {
+                    "0" => {}
+                    "1" => bytes[i / 8] |= 1 << (i % 8),
+                    _ => return None,
+                }
+            }
+        }
+        VectorElement::I8 => {
+            let Json::Object(members) = &node.value else {
+                return None;
+            };
+            let member = |name: &str| members.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+            if members.len() != 2 {
+                return None;
+            }
+            for item in list(member("elements")?)? {
+                let Some(Value::I8(v)) = read(ScalarType::I8, &item) else {
+                    return None;
+                };
+                bytes.push(v as u8);
+            }
+            let Some(Value::F32(scale)) = read(ScalarType::F32, member("scale")?) else {
+                return None;
+            };
+            bytes.extend_from_slice(&(scale.is_finite().then_some(scale)? + 0.0).to_le_bytes());
+        }
+    }
+    Some(Value::Vector(Cow::Owned(bytes)))
+}
+
+/// The bits of the `f16` nearest to the decimal number `text`, ties to even, `+0` for `-0`; `None` when it rounds past
+/// the largest finite `f16`. The number is rounded once: a `f64` that lands on a midpoint of two `f16` values, which
+/// rounding the decimal to a `f64` may have made one, goes to the side of the decimal itself.
+fn f16_of_text(text: &str) -> Option<u16> {
+    let v: f64 = text.parse().ok()?;
+    let magnitude = v.abs();
+    let mut bits = f64_to_f16(magnitude);
+    // The value of a magnitude's bits, with infinity as 65536, the power past the largest finite `f16`.
+    let value = |bits: u16| match bits {
+        0x7C00 => 65_536.0,
+        bits => f16_to_f64(bits),
+    };
+    for neighbour in [bits.checked_sub(1), (bits < 0x7C00).then_some(bits + 1)] {
+        let Some(neighbour) = neighbour else { continue };
+        let midpoint = (value(bits) + value(neighbour)) / 2.0;
+        if magnitude == midpoint {
+            let (low, high) = (bits.min(neighbour), bits.max(neighbour));
+            bits = match compare_decimal(text.trim_start_matches('-'), midpoint) {
+                Ordering::Less => low,
+                Ordering::Greater => high,
+                Ordering::Equal => bits,
+            };
+            break;
+        }
+    }
+    let sign = if v.is_sign_negative() && bits != 0 {
+        0x8000
+    } else {
+        0
+    };
+    (bits < 0x7C00).then_some(sign | bits)
+}
+
+/// How the non-negative decimal number `text`, in JSON's form, compares with the finite `f64` `value`, exactly: `value`
+/// written with every digit it has.
+fn compare_decimal(text: &str, value: f64) -> Ordering {
+    // A number as its significant digits and the power of ten of the first: `d1 d2 ... × 10^(point - len)`.
+    fn parts(text: &str) -> Option<(Vec<u8>, i64)> {
+        let (mantissa, exponent) = match text.find(['e', 'E']) {
+            Some(at) => (&text[..at], text[at + 1..].parse::<i64>().ok()?),
+            None => (text, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).collect();
+        let leading = digits.iter().take_while(|&&d| d == b'0').count();
+        let digits = &digits[leading..];
+        let end = digits.len() - digits.iter().rev().take_while(|&&d| d == b'0').count();
+        let point = (whole.len() as i64 - leading as i64).checked_add(exponent)?;
+        Some((digits[..end].to_vec(), point))
+    }
+    // A finite `f64` has at most 1074 fractional digits, and `{:.1074}` writes them all.
+    let exact = format!("{value:.1074}");
+    let (Some((a, pa)), Some((b, pb))) = (parts(text), parts(&exact)) else {
+        return Ordering::Equal;
+    };
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => pa.cmp(&pb).then_with(|| a.cmp(&b)),
+    }
 }
 
 fn finite_or_none(v: f32) -> Option<f32> {
@@ -352,6 +480,28 @@ pub(crate) fn write(value: &Value<'_>) -> String {
                 krummi::table::json::normalize(json.as_bytes()).unwrap_or_else(|_| string("json"))
             }
         },
+    }
+}
+
+/// The text of `value`, the value of a parameter of type `ty`, as Krummi writes it in documents: a vector in the form of
+/// VQ2, the list of its elements or, for `i8`, an object with its `scale` and its `elements`; any other value as
+/// [`write`] writes it.
+pub(crate) fn write_param(value: &Value<'_>, ty: ParamType) -> String {
+    match (value, ty) {
+        (Value::Vector(bytes), ParamType::Vector(vector)) => match vector.element {
+            VectorElement::I8 => {
+                let dim = usize::from(vector.dimension);
+                let scale = (bytes.get(dim..dim + 4))
+                    .map_or(0.0, |b| f32::from_le_bytes(b.try_into().expect("4 bytes")));
+                format!(
+                    "{{\"scale\":{},\"elements\":{}}}",
+                    float_text(f64::from(scale), true),
+                    vector_text(bytes, &vector)
+                )
+            }
+            _ => vector_text(bytes, &vector),
+        },
+        _ => write(value),
     }
 }
 

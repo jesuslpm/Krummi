@@ -169,6 +169,18 @@ fn pattern(p: &str, text: &str) -> bool {
         "^execution/1\\.([2-9]|[1-9][0-9]+)$" => text
             .strip_prefix("execution/1.")
             .is_some_and(|minor| digits(minor) && minor != "0" && minor != "1"),
+        // An execution from 1.3 and an explanation from 1.2 on, which may hold a statement of 17.4 (VQ14).
+        "^execution/1\\.([3-9]|[1-9][0-9]+)$" => text
+            .strip_prefix("execution/1.")
+            .is_some_and(|minor| digits(minor) && !["0", "1", "2"].contains(&minor)),
+        "^explain/1\\.([2-9]|[1-9][0-9]+)$" => text
+            .strip_prefix("explain/1.")
+            .is_some_and(|minor| digits(minor) && minor != "0" && minor != "1"),
+        // A statement of 1.0 or 1.1, which an execution up to 1.2 and an explanation up to 1.1 hold.
+        "^(query|plan)/1(\\.[01])?$" => matches!(
+            text,
+            "query/1" | "query/1.0" | "query/1.1" | "plan/1" | "plan/1.0" | "plan/1.1"
+        ),
         // A statement of 1.0, which any execution and explanation holds.
         "^(query|plan)/1(\\.0)?$" => {
             matches!(text, "query/1" | "query/1.0" | "plan/1" | "plan/1.0")

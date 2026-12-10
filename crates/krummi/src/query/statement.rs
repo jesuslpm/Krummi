@@ -12,13 +12,14 @@ use crate::table::TableSchema;
 use crate::table::json::Json;
 use crate::table::projection::{ReadAs, RowColumns, other_type, out_of_range};
 use crate::table::value::{
-    DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIME_MAX, TIMESTAMP_MAX, TIMESTAMP_MIN, Value,
+    ColumnType, DATE_MAX, DATE_MIN, DURATION_MAX, Decimal, TIME_MAX, TIMESTAMP_MAX, TIMESTAMP_MIN,
+    Value, normalize,
 };
 use crate::{Error, Result};
 
 use super::access::{QueryTx, TableAccess};
 use super::bind::{
-    Bound, BoundOutput, Pred, ResultColumn, ValueCheck, bind, check_bind, check_values,
+    Bound, BoundOutput, Pred, ResultColumn, ValueCheck, bind, check_bind, check_values, operands,
     value_checks,
 };
 use super::cursor::{Cursor, Execution, RowsFrom};
@@ -26,11 +27,12 @@ use super::exec::{Arg, Columns, Control, RawRow, cancelled, extended, normalize_
 use super::explain::{
     Admitted, Call, Chosen, Explain, ExplainCheck, Explanation, explain_plan, explain_query,
 };
+use super::extract::Queries;
 use super::limits::{
     ExecuteOptions, ExecutionBudgets, ExecutionLimits, PrepareLimits, QueryLimits, exceeded, names,
 };
 use super::metrics::{Meter, measured};
-use super::model::{Expr, Output, ParamType, Query, ScalarType};
+use super::model::{Expr, Operand, Output, ParamType, Query, ScalarType};
 use super::operators::Plan;
 use super::plan::{
     Candidates, Considered, KeyLookup, Planning, Source, candidates, choose, counts_rows, source,
@@ -213,7 +215,11 @@ fn check_refs(query: &Query, prefix: &str) -> Result<()> {
     };
     fn walk(e: &Expr, n: usize, bad: &dyn Fn(&super::model::Place) -> Error) -> Result<()> {
         match e {
-            Expr::Cmp { value: r, .. } | Expr::In { values: r, .. } if r.index >= n => {
+            Expr::Cmp { value: r, .. }
+            | Expr::In { values: r, .. }
+            | Expr::Text { value: r, .. }
+                if r.index >= n =>
+            {
                 Err(bad(&r.at))
             }
             Expr::And { args, .. } | Expr::Or { args, .. } => {
@@ -225,6 +231,15 @@ fn check_refs(query: &Query, prefix: &str) -> Result<()> {
     }
     if let Some(filter) = &query.chain.filter {
         walk(&filter.predicate, n, &bad)?;
+    }
+    // The query vector of each distance (VQ3).
+    for d in operands(&query.chain)
+        .into_iter()
+        .filter_map(|o| o.distance.as_ref())
+    {
+        if d.to.index >= n {
+            return Err(bad(&d.to.at));
+        }
     }
     if let Output::Rows {
         limit: Some(limit), ..
@@ -950,8 +965,10 @@ impl Stages<'_> {
                 true,
             ),
         };
-        // The rows also hold the query's extractions, past the table's columns.
-        let columns = extended(columns, bound.columns.len(), &bound.extractions);
+        // The rows also hold the query's extractions, past the table's columns, and its distances to the query vectors
+        // of its values.
+        let queries = Queries::new(&bound.extractions, &args)?;
+        let columns = extended(columns, bound.columns.len(), &bound.extractions, &queries);
         let sorts =
             !ordered && matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
         let exec = Execution {
@@ -1081,6 +1098,14 @@ fn shape(query: &Query, prefix: &str) -> String {
 }
 
 fn clear_orders(query: &mut Query) {
+    fn operand(o: &mut Operand) {
+        o.col.at.order = 0;
+        if let Some(d) = &mut o.distance {
+            d.to.at.order = 0;
+            d.metric_at.order = 0;
+            d.holder.order = 0;
+        }
+    }
     fn expr(e: &mut Expr) {
         match e {
             Expr::Cmp { col, value, at, .. }
@@ -1090,12 +1115,12 @@ fn clear_orders(query: &mut Query) {
                 values: value,
                 at,
             } => {
-                col.col.at.order = 0;
+                operand(col);
                 value.at.order = 0;
                 at.order = 0;
             }
             Expr::IsNull { col, at } | Expr::Exists { col, at } => {
-                col.col.at.order = 0;
+                operand(col);
                 at.order = 0;
             }
             Expr::And { args, at } | Expr::Or { args, at } => {
@@ -1112,7 +1137,7 @@ fn clear_orders(query: &mut Query) {
                 at,
                 ..
             } => {
-                array.col.at.order = 0;
+                operand(array);
                 at.order = 0;
                 expr(condition);
             }
@@ -1135,7 +1160,7 @@ fn clear_orders(query: &mut Query) {
             project,
         } => {
             for k in sort.iter_mut().flatten() {
-                k.col.col.at.order = 0;
+                operand(&mut k.col);
             }
             if let Some(limit) = limit {
                 for r in [&mut limit.count, &mut limit.offset].into_iter().flatten() {
@@ -1143,7 +1168,7 @@ fn clear_orders(query: &mut Query) {
                 }
             }
             for c in project.iter_mut().flatten() {
-                c.col.col.at.order = 0;
+                operand(&mut c.col);
                 if let Some((_, at)) = &mut c.alias {
                     at.order = 0;
                 }
@@ -1154,7 +1179,7 @@ fn clear_orders(query: &mut Query) {
                 a.at.order = 0;
                 a.name_at.order = 0;
                 if let Some(c) = &mut a.col {
-                    c.col.at.order = 0;
+                    operand(c);
                 }
             }
         }
@@ -1248,12 +1273,20 @@ impl Args {
         self.types.get(at).copied()
     }
 
-    /// Sets the parameter `at`, of a scalar type, to `value`, which must be a value of its declared type, or null
-    /// (CU5, CU6). Fails with misuse for a parameter that does not exist or is a list, and with invalid value for a
-    /// value of another type or out of its domain.
+    /// Sets the parameter `at`, of a scalar or vector type, to `value`, which must be a value of its declared type, or
+    /// null (CU5, CU6, VQ2). Fails with misuse for a parameter that does not exist or is a list, and with invalid value
+    /// for a value of another type or out of its domain: a vector of another dimension or with a NaN or an infinity,
+    /// whose `-0` become `+0` (E7).
     pub fn set(&mut self, at: usize, value: Value<'_>) -> Result<()> {
         let ty = match self.types.get(at) {
             Some(ParamType::Scalar(ty)) => *ty,
+            Some(&ParamType::Vector(vector)) => {
+                let ty = ParamType::Vector(vector);
+                let value = normalize(&ColumnType::Vector(vector), true, value)
+                    .map_err(|rule| invalid_param(at, ty, format!("{rule:?}")))?;
+                self.values[at] = Some(Arg::Scalar(value.into_owned()));
+                return Ok(());
+            }
             _ => return Err(arg_misuse("the parameter does not exist or is a list")),
         };
         let value = check_value(ty, value).map_err(|found| invalid_arg(at, ty, found))?;
@@ -1325,6 +1358,10 @@ fn arg_misuse(reason: &'static str) -> Error {
 }
 
 fn invalid_arg(at: usize, ty: ScalarType, found: String) -> Error {
+    invalid_param(at, ParamType::Scalar(ty), found)
+}
+
+fn invalid_param(at: usize, ty: ParamType, found: String) -> Error {
     QueryError::new(
         ErrorKind::InvalidValue,
         format!("the value of parameter {at} is not a valid {ty}: {found}"),

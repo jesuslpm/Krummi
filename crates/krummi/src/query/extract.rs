@@ -5,13 +5,22 @@
 //! the filters, sort keys, aggregates and projections read it as they read a column ([`Columns`](super::exec::Columns)).
 //! Its value is computed from the JSON column's each time it is read: borrowed from the row without a copy when it is
 //! JSON or a text without escapes (D11, AC-CS10), a copy otherwise.
+//!
+//! A distance operand (VQ3 of the vectors in queries PRD) is an extraction too, over its vector column: its value, a
+//! `f64` computed with the deterministic kernels of the exact search from the column's vector and the execution's query
+//! vector, which the execution prepares once ([`Queries`]).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use crate::Result;
+use crate::table::VectorMetric;
+use crate::table::distance::Exact;
 use crate::table::json::{Json, JsonKind, JsonRead, JsonStep, JsonValue};
-use crate::table::value::{ColumnType, Value};
+use crate::table::value::{ColumnType, Value, VectorType};
 
 use super::compare::ColumnKind;
+use super::exec::Arg;
 
 /// An extraction: the value at `path` of the JSON column at `col` (a position of the rows), read as JSON or with
 /// `read` (TJ6); or, for an element operand (TJ11), the value at `path` of the element of the innermost quantifier,
@@ -23,6 +32,86 @@ pub(crate) struct Extraction {
     pub read: Option<JsonRead>,
     /// Whether it starts at the element of the innermost quantifier, not at the column at `col`.
     pub elem: bool,
+    /// For a distance operand, its distance from the vector column at `col`; its `path` is empty and it has no read.
+    pub distance: Option<DistanceOf>,
+}
+
+/// The distance of an extraction (VQ3, VQ4 of the vectors in queries PRD): with `metric` from the column's vector, of
+/// type `vector`, to the query vector at the parameter `param`. With `key`, the value a sort key orders by: the key the
+/// kernels compare (the square of the Euclidean distance with `l2`), not the distance, so that two rows whose distances
+/// only round to the same `f64` do not tie (VI8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DistanceOf {
+    pub metric: VectorMetric,
+    pub param: usize,
+    pub vector: VectorType,
+    pub key: bool,
+}
+
+impl DistanceOf {
+    /// Its value for the row whose vector column is `value`, to the query vector `query`: null when either is null;
+    /// else the `f64` of the kernels, `-0` as `+0` (VQ3).
+    fn of(&self, query: Option<&Exact<'_>>, value: Value<'_>) -> Value<'static> {
+        match (query, value) {
+            (Some(query), Value::Vector(bytes)) => {
+                let key = query.key(&bytes);
+                let value = if self.key {
+                    key
+                } else {
+                    self.metric.distance(key)
+                };
+                Value::F64(value + 0.0)
+            }
+            _ => Value::Null,
+        }
+    }
+}
+
+/// The query vectors of an execution's distances, by the number of their extraction, each prepared once for all the
+/// rows (RR14): `None` for an extraction that is no distance, or whose query vector is null. Empty for an execution
+/// without distances, which allocates nothing.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Queries(Option<Arc<[Option<Exact<'static>>]>>);
+
+impl Queries {
+    /// The query vectors of the distances among `extractions`, from the values `args` of an execution. The admission of
+    /// the values gave each a normalized vector of its parameter's type, or a null; a cosine distance's is never zero.
+    pub(crate) fn new(extractions: &[Extraction], args: &[Arg]) -> Result<Queries> {
+        if extractions.iter().all(|x| x.distance.is_none()) {
+            return Ok(Queries(None));
+        }
+        let mut out = Vec::new();
+        krummi_tx::try_reserve(&mut out, extractions.len())?;
+        for x in extractions {
+            let query = match (
+                &x.distance,
+                args.get(x.distance.map_or(usize::MAX, |d| d.param)),
+            ) {
+                (Some(d), Some(Arg::Scalar(Value::Vector(bytes)))) => {
+                    let mut copy = Vec::new();
+                    krummi_tx::try_reserve(&mut copy, bytes.len())?;
+                    copy.extend_from_slice(bytes);
+                    Some(Exact::owned(d.vector, d.metric, copy))
+                }
+                _ => None,
+            };
+            out.push(query);
+        }
+        Ok(Queries(Some(out.into())))
+    }
+
+    /// The value of the distance `x`, the extraction at `number`, for the row whose vector column is `value`.
+    pub(crate) fn distance(
+        &self,
+        number: usize,
+        x: &DistanceOf,
+        value: Value<'_>,
+    ) -> Value<'static> {
+        let query = (self.0.as_ref())
+            .and_then(|q| q.get(number))
+            .and_then(Option::as_ref);
+        x.of(query, value)
+    }
 }
 
 impl Extraction {
@@ -35,12 +124,16 @@ impl Extraction {
             path: path.into(),
             read: Some(read),
             elem: false,
+            distance: None,
         }
     }
 
-    /// The kind of its values: its read's type and collation, or `json`.
+    /// The kind of its values: its read's type and collation, or `json`; a distance's is `f64`.
     pub(crate) fn kind(&self) -> ColumnKind {
-        kind_of(self.read)
+        match self.distance {
+            Some(_) => DISTANCE_KIND,
+            None => kind_of(self.read),
+        }
     }
 
     /// Its value in a row whose JSON column has `value` (TJ6): null when the column is null, the path is not there, the
@@ -79,6 +172,12 @@ impl Extraction {
     }
 }
 
+/// The kind of the values of a distance (VQ3): `f64`.
+pub(crate) const DISTANCE_KIND: ColumnKind = ColumnKind {
+    ty: ColumnType::F64,
+    collation: crate::table::Collation::Binary,
+};
+
 /// The kind of the values of an operand read with `read`, or as JSON without one.
 pub(crate) fn kind_of(read: Option<JsonRead>) -> ColumnKind {
     match read {
@@ -113,10 +212,9 @@ pub(crate) fn number(
     elem: bool,
 ) -> usize {
     let col = Some(if elem { 0 } else { col });
-    match list
-        .iter()
-        .position(|x| x.col == col && *x.path == *path && x.read == read && x.elem == elem)
-    {
+    match list.iter().position(|x| {
+        x.col == col && *x.path == *path && x.read == read && x.elem == elem && x.distance.is_none()
+    }) {
         Some(at) => at,
         None => {
             list.push(Extraction {
@@ -124,7 +222,31 @@ pub(crate) fn number(
                 path: path.into(),
                 read,
                 elem,
+                distance: None,
             });
+            list.len() - 1
+        }
+    }
+}
+
+/// The number of the extraction of the distance `distance` from the vector column at `col` in `list`, added when it
+/// is not there yet.
+pub(crate) fn number_distance(
+    list: &mut Vec<Extraction>,
+    col: usize,
+    distance: DistanceOf,
+) -> usize {
+    let x = Extraction {
+        col: Some(col),
+        path: Box::default(),
+        read: None,
+        elem: false,
+        distance: Some(distance),
+    };
+    match list.iter().position(|y| *y == x) {
+        Some(at) => at,
+        None => {
+            list.push(x);
             list.len() - 1
         }
     }

@@ -11,12 +11,13 @@ pub(crate) use plan::StatementDoc;
 pub(crate) use plan::places;
 
 use krummi::query::{
-    Aggregate, AggregateFn, Bind, Chain, CmpOp, ColumnRef, DocumentBudgets, Expr, Filter, Limit,
-    NameRef, Operand, Output, Param, ParamRef, ParamType, Place, Projected, Quantifier, Query,
-    ScalarType, SortKey, TextOp,
+    Aggregate, AggregateFn, Bind, Chain, CmpOp, ColumnRef, Distance, DocumentBudgets, Expr, Filter,
+    Limit, NameRef, Operand, Output, Param, ParamRef, ParamType, Place, Projected, Quantifier,
+    Query, ScalarType, SortKey, TextOp,
 };
 use krummi::table::json::{JsonRead, JsonStep, MAX_PATH_STEPS};
-use krummi::table::{Collation, Nulls};
+use krummi::table::value::VectorElement;
+use krummi::table::{Collation, Nulls, VectorMetric};
 use krummi::{Detail, DocumentCode, Error, QueryError};
 
 use crate::json::{self, Json, Node, SyntaxError};
@@ -111,9 +112,17 @@ fn text(t: &str) -> Option<Detail> {
     Some(Detail::Text(t.into()))
 }
 
+/// What a vector descriptor must be (VQ2): the `expected` of its `invalid_type`.
+const VECTOR_TYPE: &str = "un vector de f32, f16, i8 o bit, de 1 a 4096 dimensiones (múltiplo de 8 en bit), fuera de una lista";
+
+/// The largest dimension of a vector (N4).
+const MAX_DIM: u64 = 4096;
+
 /// The members of an object, by name.
 struct Members<'n> {
     path: String,
+    /// The object's place in the reading order.
+    order: u32,
     members: &'n [(String, Node)],
 }
 
@@ -195,6 +204,7 @@ impl<'b> Reader<'b> {
         };
         let object = Members {
             path: path.to_owned(),
+            order: node.order,
             members,
         };
         for (name, value) in members {
@@ -344,6 +354,7 @@ impl Reader<'_> {
         };
         let top = Members {
             path: String::new(),
+            order: node.order,
             members,
         };
         self.kind(&top, accepted)
@@ -638,8 +649,11 @@ impl Reader<'_> {
         // `json` parameters are of the versions that have them (TJ10, TJ19).
         let (kind, version) = self.declared;
         let json = version::has(kind, version, "json");
+        let vectors = version::has(kind, version, "vector");
         let invalid = |this: &mut Self, why: &str| {
-            let expected = if json {
+            let expected = if vectors {
+                "a type of a parameter: those of the columns, or a list of those but vectors"
+            } else if json {
                 "a type of a parameter: those of the columns but vectors, or a list of them"
             } else {
                 "a type of a parameter: those of the columns but vectors and JSON, or a list of them"
@@ -676,15 +690,41 @@ impl Reader<'_> {
                 let o = self.object(node, path, &with(&["element"]), &["element"])?;
                 let element_at = o.at("element");
                 let element = o.get("element")?;
-                if let Json::Object(m) = &element.value
-                    && m.iter()
-                        .any(|(n, v)| n == "type" && v.value == Json::String("list".into()))
-                {
+                let element_type = |name: &str| match &element.value {
+                    Json::Object(m) => m
+                        .iter()
+                        .any(|(n, v)| n == "type" && v.value == Json::String(name.into())),
+                    _ => false,
+                };
+                if element_type("list") {
                     return invalid(self, "a list of lists");
+                }
+                // A list of vectors, at the list's descriptor (VQ2).
+                if vectors && element_type("vector") {
+                    return self.invalid_vector(node, path);
                 }
                 match self.declaration(element, &element_at, false)? {
                     ParamType::Scalar(ty) => Some(ParamType::List(ty)),
-                    ParamType::List(_) => invalid(self, "a list of lists"),
+                    ParamType::List(_) | ParamType::Vector(_) => invalid(self, "a list of lists"),
+                }
+            }
+            "vector" if vectors => {
+                let o = self.object(node, path, &with(&["element", "dim"]), &["element", "dim"])?;
+                let element = match &o.get("element")?.value {
+                    Json::String(name) => VectorElement::from_name(name),
+                    _ => None,
+                };
+                let dim = match &o.get("dim")?.value {
+                    Json::Number(t) if t.bytes().all(|b| b.is_ascii_digit()) => t.parse().ok(),
+                    _ => None,
+                };
+                match (element, dim) {
+                    (Some(element), Some(dim @ 1..=MAX_DIM))
+                        if element != VectorElement::Bit || dim % 8 == 0 =>
+                    {
+                        Some(ParamType::vector(element, dim as u16))
+                    }
+                    _ => self.invalid_vector(node, path),
                 }
             }
             name => {
@@ -701,6 +741,20 @@ impl Reader<'_> {
                 Some(ParamType::Scalar(ty))
             }
         }
+    }
+
+    /// An `invalid_type` at the vector descriptor `node`, or at a list of vectors (VQ2): `found` is the descriptor.
+    fn invalid_vector<T>(&mut self, node: &Node, path: &str) -> Option<T> {
+        let found = crate::json_text(node);
+        self.fault(
+            node.order,
+            DocumentCode::InvalidType,
+            path,
+            text(VECTOR_TYPE),
+            Some(Detail::Json(found.as_str().into())),
+            format!("invalid vector descriptor at {path}: {found}"),
+        );
+        None
     }
 
     fn integer(&mut self, node: &Node, path: &str) -> Option<u64> {
@@ -753,8 +807,11 @@ impl Reader<'_> {
         let read = o.get("read").map(|r| self.read(r, &o.at("read")));
         if let (Some(min_elem), Some(elem)) = (min_elem_steps, o.get("elem")) {
             let operand = self.element(o, elem, min_elem);
+            // A distance of an element fails its type check (VQ3).
+            let distance = self.distance(o, refs);
             return Some(Operand {
                 read: read.map_or(Some(None), |r| r.map(Some))?,
+                distance: distance?,
                 ..operand?
             });
         }
@@ -762,12 +819,53 @@ impl Reader<'_> {
             .get("col")
             .and_then(|c| self.column(c, &o.at("col"), refs));
         let path = o.get("path").map(|p| self.path(p, &o.at("path"), 1));
+        let distance = self.distance(o, refs);
         Some(Operand {
             col: col?,
             path: path.map_or(Some(None), |p| p.map(Some))?,
             read: read.map_or(Some(None), |r| r.map(Some))?,
             elem: false,
+            distance: distance?,
         })
+    }
+
+    /// The `distance` of the operand `o`, if it has one (VQ3): its `metric`, one of `l2`, `dot`, `cosine` and
+    /// `hamming`, else `invalid_option`, and its `to`, a reference to a parameter. Its holder is `o`. `None` when it
+    /// failed.
+    fn distance(&mut self, o: &Members<'_>, refs: &mut Refs) -> Option<Option<Distance>> {
+        let Some(node) = o.get("distance") else {
+            return Some(None);
+        };
+        let d = self.object(
+            node,
+            &o.at("distance"),
+            &["metric", "to"],
+            &["metric", "to"],
+        )?;
+        let metric = d.get("metric").and_then(|m| {
+            let at = d.at("metric");
+            let name = self.string(m, &at)?;
+            let Some(metric) = VectorMetric::from_name(name) else {
+                self.fault(
+                    m.order,
+                    DocumentCode::InvalidOption,
+                    &at,
+                    text("l2, dot, cosine o hamming"),
+                    Some(Detail::Text(name.into())),
+                    format!("unknown metric {name}"),
+                );
+                return None;
+            };
+            Some((metric, Place::new(at, m.order)))
+        });
+        let to = (d.get("to")).and_then(|t| self.param_ref(t, &d.at("to"), refs));
+        let ((metric, metric_at), to) = (metric?, to?);
+        Some(Some(Distance {
+            metric,
+            to,
+            metric_at,
+            holder: Place::new(o.path.clone(), o.order),
+        }))
     }
 
     /// The element operand of `o`, whose `elem` is `node`, without its read: only inside a quantifier's `where`, and
@@ -794,6 +892,7 @@ impl Reader<'_> {
             path: Some(steps),
             read: None,
             elem: true,
+            distance: None,
         })
     }
 
@@ -1149,6 +1248,7 @@ impl Reader<'_> {
         // The members `path` and `read` of an operand, `elem`, and `exists`, are of the versions that have them (TJ19).
         let extractions = version::has(kind, version, "path");
         let elems = version::has(kind, version, "elem");
+        let distances = version::has(kind, version, "distance");
         // An operand with `elem` has no `col` to require, nor a `path` for `exists` (TJ11); one with neither is
         // missing `elem` inside a quantifier's `where` when it is a quantifier, else `col`.
         let element = elems && members.iter().any(|(n, _)| n == "elem");
@@ -1164,6 +1264,9 @@ impl Reader<'_> {
             }
             if extractions {
                 out.extend(["path", "read"]);
+            }
+            if distances {
+                out.push("distance");
             }
             out.extend_from_slice(members);
             out
@@ -1308,19 +1411,28 @@ impl Reader<'_> {
         })
     }
 
+    /// `members` and the members of an operand that the version being read has: `path` and `read` (TJ13) and
+    /// `distance` (VQ3).
+    fn operand_members(&self, members: &[&'static str]) -> Vec<&'static str> {
+        let (kind, version) = self.declared;
+        let mut out = members.to_vec();
+        if version::has(kind, version, "path") {
+            out.extend(["path", "read"]);
+        }
+        if version::has(kind, version, "distance") {
+            out.push("distance");
+        }
+        out
+    }
+
     fn keys(&mut self, node: &Node, path: &str, refs: &mut Refs) -> Option<Vec<SortKey>> {
         let items = self.list(node, path, "sort key")?;
         let mut out = Vec::new();
         let mut ok = true;
         for (i, item) in items.iter().enumerate() {
             let at = format!("{path}/{i}");
-            let (kind, version) = self.declared;
-            let allowed: &[&str] = if version::has(kind, version, "path") {
-                &["col", "path", "read", "desc", "nulls"]
-            } else {
-                &["col", "desc", "nulls"]
-            };
-            let Some(o) = self.object(item, &at, allowed, &["col"]) else {
+            let allowed = self.operand_members(&["col", "desc", "nulls"]);
+            let Some(o) = self.object(item, &at, &allowed, &["col"]) else {
                 ok = false;
                 continue;
             };
@@ -1357,7 +1469,8 @@ impl Reader<'_> {
             };
             match (col, desc, nulls) {
                 (Some(col), Some(desc), Some(nulls)) => {
-                    if out.iter().any(|k: &SortKey| k.col.same(&col)) {
+                    // Two keys with the same distance are a `duplicate_name` of the type phase (VQ4).
+                    if col.distance.is_none() && out.iter().any(|k: &SortKey| k.col.same(&col)) {
                         let (what, key) = if col.is_extraction() {
                             ("an operand", "sort key")
                         } else {
@@ -1436,23 +1549,30 @@ impl Reader<'_> {
         ok.then_some(out)
     }
 
-    /// An object of `columns`: an operand with `path`, `read` or both, and the name of its result column, `as`.
+    /// An object of `columns`: an operand with `path`, `read`, `distance` or more of them, and the name of its result
+    /// column, `as`.
     fn extraction_item(&mut self, item: &Node, at: &str, refs: &mut Refs) -> Option<Projected> {
-        let o = self.object(item, at, &["col", "path", "read", "as"], &["col", "as"])?;
-        if o.get("path").is_none() && o.get("read").is_none() {
+        let allowed = self.operand_members(&["col", "as"]);
+        let o = self.object(item, at, &allowed, &["col", "as"])?;
+        let computed = ["path", "read", "distance"].map(|m| o.get(m).is_some());
+        if !computed.contains(&true) {
+            let (expected, found) = match allowed.contains(&"distance") {
+                true => ("path, read or distance", "none of them"),
+                false => ("path or read", "neither"),
+            };
             self.fault(
                 last_order(item),
                 DocumentCode::MissingMember,
                 at,
-                text("path or read"),
-                text("neither"),
-                format!("the column at {at} has neither path nor read"),
+                text(expected),
+                text(found),
+                format!("the column at {at} has no {expected}"),
             );
         }
         let col = self.operand(&o, refs, None);
         let alias = (o.get("as")).and_then(|n| self.result_name(n, &o.at("as"), "a result column"));
         let (col, alias) = (col?, alias?);
-        col.is_extraction().then_some(Projected {
+        col.is_computed().then_some(Projected {
             col,
             alias: Some(alias),
         })
@@ -1518,13 +1638,8 @@ impl Reader<'_> {
         let mut ok = true;
         for (i, item) in items.iter().enumerate() {
             let at = format!("{path}/{i}");
-            let (kind, version) = self.declared;
-            let allowed: &[&str] = if version::has(kind, version, "path") {
-                &["fn", "col", "path", "read", "as"]
-            } else {
-                &["fn", "col", "as"]
-            };
-            let Some(o) = self.object(item, &at, allowed, &["fn", "as"]) else {
+            let allowed = self.operand_members(&["fn", "col", "as"]);
+            let Some(o) = self.object(item, &at, &allowed, &["fn", "as"]) else {
                 ok = false;
                 continue;
             };
@@ -1545,7 +1660,9 @@ impl Reader<'_> {
                 func
             });
             let col = (o.get("col")).and_then(|_| self.operand(&o, refs, None));
-            let extraction = o.get("path").is_some() || o.get("read").is_some();
+            let extraction = ["path", "read", "distance"]
+                .iter()
+                .any(|m| o.get(m).is_some());
             if (extraction || func.is_some_and(|f| f != AggregateFn::Count))
                 && o.get("col").is_none()
             {

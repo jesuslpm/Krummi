@@ -11,15 +11,16 @@ use crate::{Error, Result};
 
 use super::compare::{ColumnKind, matches};
 use super::exec::Arg;
-use super::extract::{Extraction, kind_of, number};
+use super::extract::{DISTANCE_KIND, DistanceOf, Extraction, kind_of, number, number_distance};
 use super::model::{
-    AggregateFn, Chain, CmpOp, ColumnRef, Expr, NodePaths, Operand, Output, Param, ParamRef,
-    ParamType, Place, Quantifier, Query, ScalarType, TextOp,
+    AggregateFn, Chain, CmpOp, ColumnRef, Distance, Expr, NodePaths, Operand, Output, Param,
+    ParamRef, ParamType, Place, Quantifier, Query, ScalarType, TextOp,
 };
 use super::normalize::normalize;
 use super::text::valid_pattern;
+use crate::table::VectorMetric;
 use crate::table::json::JsonStep;
-use crate::table::value::Value;
+use crate::table::value::{Value, VectorElement, VectorType, is_zero_vector};
 
 /// A column of a bound query's table.
 #[derive(Debug, Clone, PartialEq)]
@@ -166,7 +167,17 @@ pub(crate) enum ValueCheck {
     },
     /// The pattern of a `like`, which must be valid (TJ3).
     Pattern { param: usize, path: Box<str> },
+    /// The query vector of a distance with the cosine metric, of type `vector`, which cannot be zero (VQ13); `path` is
+    /// that of the object whose operand the distance is.
+    NonZero {
+        param: usize,
+        vector: VectorType,
+        path: Box<str>,
+    },
 }
+
+/// What `expected` says of a zero query vector of a cosine distance (VQ13).
+const NON_ZERO: &str = "un vector no cero (N4)";
 
 /// What `expected` says of an invalid `like` pattern (TJ18).
 const VALID_PATTERN: &str = "\\ followed by %, _ or \\";
@@ -195,7 +206,7 @@ pub(crate) fn pattern_checks(predicate: &Expr, prefix: &str, out: &mut Vec<(u32,
 }
 
 /// Fails with invalid value the first of `checks` whose value in `values`, every one set, is not admitted: a null
-/// `count`, `offset` or `k`, or an invalid pattern (CU14, PE8, TJ18).
+/// `count`, `offset` or `k`, an invalid pattern, or a zero query vector of a cosine distance (CU14, PE8, TJ18, VQ13).
 pub(crate) fn check_values(checks: &[ValueCheck], values: &[Option<Arg>]) -> Result<()> {
     for check in checks {
         match check {
@@ -229,9 +240,45 @@ pub(crate) fn check_values(checks: &[ValueCheck], values: &[Option<Arg>]) -> Res
                     .into());
                 }
             }
+            ValueCheck::NonZero {
+                param,
+                vector,
+                path,
+            } => {
+                if let Some(Arg::Scalar(Value::Vector(bytes))) = &values[*param]
+                    && is_zero_vector(vector, bytes)
+                {
+                    return Err(QueryError::new(
+                        krummi_pager::ErrorKind::InvalidValue,
+                        "the query vector of a distance with the cosine metric is zero",
+                    )
+                    .at(path.to_string())
+                    .expected(Detail::text(NON_ZERO))
+                    .found(Detail::Json(zero_vector_text(vector, bytes).into()))
+                    .into());
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// A zero vector of `vector`, `bytes`, in the form of VQ2, for `found`: its elements, all zero (`0.0` for `f32` and
+/// `f16`, `0` for `bit`); an `i8` one as `{"scale", "elements"}`, its scale written as the shortest number that reads
+/// back as the same `f32`.
+fn zero_vector_text(vector: &VectorType, bytes: &[u8]) -> String {
+    let dim = usize::from(vector.dimension);
+    let list = |items: Vec<String>| format!("[{}]", items.join(","));
+    match vector.element {
+        VectorElement::F32 | VectorElement::F16 => list(vec!["0.0".to_owned(); dim]),
+        VectorElement::Bit => list(vec!["0".to_owned(); dim]),
+        VectorElement::I8 => {
+            let (elements, scale) = bytes.split_at(dim.min(bytes.len()));
+            let scale = (scale.as_chunks::<4>().0.first()).map_or(0.0, |s| f32::from_le_bytes(*s));
+            let elements = elements.iter().map(|b| (*b as i8).to_string()).collect();
+            format!(r#"{{"scale":{scale:?},"elements":{}}}"#, list(elements))
+        }
+    }
 }
 
 /// An invalid document error of `code` at `at`.
@@ -273,7 +320,7 @@ impl First {
 }
 
 /// Every operand of a chain, in no particular order.
-fn operands(chain: &Chain) -> Vec<&Operand> {
+pub(crate) fn operands(chain: &Chain) -> Vec<&Operand> {
     let mut out: Vec<&Operand> = Vec::new();
     if let Some(filter) = &chain.filter {
         out.extend(
@@ -392,25 +439,32 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     used.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     used.dedup();
     let mut lists = 0;
-    // Each extraction at its number past the table's columns (TJ6).
+    // Each extraction, and each distance, at its number past the table's columns (TJ6, VQ3); a sort key's distance as
+    // the key it compares (`key`).
     let width = columns.len();
     let mut extractions = Vec::new();
-    let mut place = |operand: &Operand| {
+    let mut place = |operand: &Operand, key: bool| {
         let path = operand.path.as_deref().unwrap_or_default();
         if operand.elem {
             return width + number(&mut extractions, 0, path, operand.read, true);
         }
         let col = position(&operand.col);
+        if let Some(d) = &operand.distance {
+            let ColumnType::Vector(vector) = columns[col].kind.ty else {
+                unreachable!("the type phase checked that a distance is of a vector column")
+            };
+            let distance = distance_of(d, vector, key);
+            return width + number_distance(&mut extractions, col, distance);
+        }
         match operand.is_extraction() {
             false => col,
             true => width + number(&mut extractions, col, path, operand.read, false),
         }
     };
-    let predicate = query
-        .chain
-        .filter
-        .as_ref()
-        .map(|f| compile(&normalize(&f.predicate), &mut place, prefix, &mut lists));
+    let predicate = query.chain.filter.as_ref().map(|f| {
+        let mut position = |o: &Operand| place(o, false);
+        compile(&normalize(&f.predicate), &mut position, prefix, &mut lists)
+    });
     let (output, result) = bind_output(query, &columns, &mut place, prefix);
     let kinds = (columns.iter().map(|c| c.kind))
         .chain(extractions.iter().map(Extraction::kind))
@@ -434,8 +488,46 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     })
 }
 
-/// The values the admission of an execution of `query` checks, in the order of the document: its `count` and `offset`
-/// and its patterns (CU14, TJ18), with `prefix` before their paths.
+/// The distance of an extraction for `distance`, of a vector column of type `vector`; with `key`, of a sort key, which
+/// orders by the key the kernels compare: the square of the Euclidean distance with `l2`, the distance itself with the
+/// other metrics (VQ4).
+pub(crate) fn distance_of(distance: &Distance, vector: VectorType, key: bool) -> DistanceOf {
+    DistanceOf {
+        metric: distance.metric,
+        param: distance.to.index,
+        vector,
+        key: key && distance.metric == VectorMetric::L2,
+    }
+}
+
+/// The checks of the zero query vectors of the cosine distances of `operands` (VQ13), each with its place in the
+/// reading order and the path of the object that holds its operand, with `prefix` before it; `params` are the
+/// declarations, whose types the type phase checked.
+pub(crate) fn distance_checks<'q>(
+    operands: impl Iterator<Item = &'q Operand>,
+    params: &[Param],
+    prefix: &str,
+    out: &mut Vec<(u32, ValueCheck)>,
+) {
+    for d in operands.filter_map(|o| o.distance.as_ref()) {
+        if let (VectorMetric::Cosine, Some(ParamType::Vector(vector))) =
+            (d.metric, params.get(d.to.index).map(|p| p.ty))
+        {
+            let path = format!("{prefix}{}", d.holder.path).into();
+            out.push((
+                d.holder.order,
+                ValueCheck::NonZero {
+                    param: d.to.index,
+                    vector,
+                    path,
+                },
+            ));
+        }
+    }
+}
+
+/// The values the admission of an execution of `query` checks, in the order of the document: its `count` and `offset`,
+/// its patterns and the query vectors of its cosine distances (CU14, TJ18, VQ13), with `prefix` before their paths.
 pub(crate) fn value_checks(query: &Query, prefix: &str) -> Vec<ValueCheck> {
     let paths = query.chain.paths();
     let mut out = Vec::new();
@@ -455,6 +547,12 @@ pub(crate) fn value_checks(query: &Query, prefix: &str) -> Vec<ValueCheck> {
     if let Some(filter) = &query.chain.filter {
         pattern_checks(&filter.predicate, prefix, &mut out);
     }
+    distance_checks(
+        operands(&query.chain).into_iter(),
+        &query.params,
+        prefix,
+        &mut out,
+    );
     out.sort_by_key(|(order, _)| *order);
     out.into_iter().map(|(_, check)| check).collect()
 }
@@ -510,16 +608,21 @@ pub(crate) fn leaves(predicate: &Expr) -> Vec<&Expr> {
     out
 }
 
-/// The kind of the values of `operand`, an operand at `at` over the column `name` of `kind`; or `None` after noting
-/// in `first` its type error: a path or a read on a column that is not JSON (TJ5, TJ18).
+/// The kind of the values of `operand`, an operand at `at` over the column `name` of `kind`, with the declarations
+/// `params`; or `None` after noting in `first` its type error: a path or a read on a column that is not JSON (TJ5,
+/// TJ18), or a distance's ([`distance_kind`]).
 pub(crate) fn operand_kind(
     first: &mut First,
     operand: &Operand,
     name: &str,
     kind: &ColumnKind,
     at: &Place,
+    params: &[Param],
     prefix: &str,
 ) -> Option<ColumnKind> {
+    if let Some(distance) = &operand.distance {
+        return distance_kind(first, operand, distance, name, kind, params, prefix);
+    }
     if !operand.is_extraction() {
         return Some(*kind);
     }
@@ -545,6 +648,142 @@ pub(crate) fn operand_kind(
         return None;
     }
     Some(kind_of(operand.read))
+}
+
+/// What `expected` says of a distance over an operand that is not a vector column (VQ13).
+const DISTANCE_OPERAND: &str = "una columna vector sin path, read ni elem";
+
+/// The kind of the values of the distance operand `operand`, `distance` over the column (or element) `name` of `kind`:
+/// `f64`; or `None` after noting in `first` the first of its type errors (VQ3, VQ13), with the data of the codes of
+/// 17.4: an operand with a `path`, a `read` or an `elem`, or over a column that is not a vector, at the object that
+/// holds it; a metric the column does not admit (VI16), at `metric`; and a `to` that is not a vector parameter of the
+/// column's element and dimension, at `to`.
+fn distance_kind(
+    first: &mut First,
+    operand: &Operand,
+    distance: &Distance,
+    name: &str,
+    kind: &ColumnKind,
+    params: &[Param],
+    prefix: &str,
+) -> Option<ColumnKind> {
+    // The steps of an element operand are its `elem`, not a `path`.
+    let extra = [
+        ("path", operand.path.is_some() && !operand.elem),
+        ("read", operand.read.is_some()),
+        ("elem", operand.elem),
+    ]
+    .into_iter()
+    .find_map(|(member, there)| there.then_some(member));
+    let holder = &distance.holder;
+    let vector = match (kind.ty, extra) {
+        (ColumnType::Vector(vector), None) => vector,
+        (ty, extra) => {
+            let found = extra.map_or_else(|| ty.to_string(), str::to_owned);
+            first.note(holder.order, || {
+                let message = match extra {
+                    Some(member) => format!("a distance on {name} has a {member}"),
+                    None => {
+                        format!("a distance on column {name} of type {ty}, which is not a vector")
+                    }
+                };
+                invalid(
+                    DocumentCode::TypeMismatch,
+                    holder,
+                    prefix,
+                    DISTANCE_OPERAND,
+                    found,
+                    message,
+                )
+            });
+            return None;
+        }
+    };
+    let metric = distance.metric;
+    if !metric.fits(&vector) {
+        first.note(distance.metric_at.order, || {
+            invalid(
+                DocumentCode::TypeMismatch,
+                &distance.metric_at,
+                prefix,
+                admitted_metrics(&vector),
+                metric.to_string(),
+                format!(
+                    "column {name} of type {} does not admit the metric {metric}",
+                    kind.ty
+                ),
+            )
+        });
+        return None;
+    }
+    // The query vector's type: the column's element and dimension, cosine or not (VQ2).
+    let wanted = ParamType::vector(vector.element, vector.dimension);
+    let to = &distance.to;
+    let ty = params.get(to.index).map(|p| p.ty);
+    if ty != Some(wanted) {
+        first.note(to.at.order, || {
+            let found = ty.map_or_else(|| "no parameter".to_owned(), |ty| ty.descriptor());
+            invalid(
+                DocumentCode::TypeMismatch,
+                &to.at,
+                prefix,
+                wanted.descriptor(),
+                found,
+                format!(
+                    "the query vector of a distance on column {name} of type {} is not a {wanted} parameter",
+                    kind.ty
+                ),
+            )
+        });
+        return None;
+    }
+    Some(DISTANCE_KIND)
+}
+
+/// The metrics a vector column of `vector` admits, as `expected` names them (VI16): `hamming` on `bit`, `cosine` on a
+/// cosine column, `l2` and `dot` on the others.
+fn admitted_metrics(vector: &VectorType) -> &'static str {
+    [
+        VectorMetric::L2,
+        VectorMetric::Dot,
+        VectorMetric::Cosine,
+        VectorMetric::Hamming,
+    ]
+    .into_iter()
+    .find(|m| m.fits(vector))
+    .map_or("", |first| match first {
+        VectorMetric::L2 => "l2 o dot",
+        VectorMetric::Cosine => "cosine",
+        _ => "hamming",
+    })
+}
+
+/// Notes in `first` the type mismatch of the vector parameter at `r`, of type `ty`, where `expected` says what that
+/// place asks for (VQ2): a vector parameter is only the `to` of a distance. Whether `ty` is a vector.
+pub(crate) fn vector_outside(
+    first: &mut First,
+    r: &ParamRef,
+    ty: ParamType,
+    expected: impl FnOnce() -> String,
+    prefix: &str,
+) -> bool {
+    if !matches!(ty, ParamType::Vector(_)) {
+        return false;
+    }
+    first.note(r.at.order, || {
+        invalid(
+            DocumentCode::TypeMismatch,
+            &r.at,
+            prefix,
+            expected(),
+            ty.descriptor(),
+            format!(
+                "the vector parameter {} is used outside the to of a distance",
+                r.index
+            ),
+        )
+    });
+    true
 }
 
 /// Notes in `first` the type error of the leaf `leaf` on the column `name` of `kind` (CU5, CU8, TJ8, TJ18): an
@@ -582,7 +821,21 @@ pub(crate) fn leaf_mismatch(
         }
         return;
     }
-    let Some(kind) = operand_kind(first, operand, name, kind, leaf.at(), prefix) else {
+    // `exists` looks for a path, which a distance never has (VQ4).
+    if let (Expr::Exists { .. }, Some(_)) = (leaf, &operand.distance) {
+        first.note(leaf.at().order, || {
+            invalid(
+                DocumentCode::TypeMismatch,
+                leaf.at(),
+                prefix,
+                "an operation that a f64 admits",
+                "exists",
+                format!("exists on a distance on column {name}"),
+            )
+        });
+        return;
+    }
+    let Some(kind) = operand_kind(first, operand, name, kind, leaf.at(), params, prefix) else {
         return;
     };
     let kind = &kind;
@@ -624,8 +877,8 @@ pub(crate) fn leaf_mismatch(
     if ok {
         return;
     }
-    first.note(leaf.at().order, || {
-        let expected = if json && !admitted {
+    let expected = || {
+        if json && !admitted {
             "eq, in or is_null on a json value".to_owned()
         } else if admitted {
             format!(
@@ -635,7 +888,13 @@ pub(crate) fn leaf_mismatch(
             )
         } else {
             format!("is_null on a {} column", kind.ty)
-        };
+        }
+    };
+    if vector_outside(first, value, ty, expected, prefix) {
+        return;
+    }
+    first.note(leaf.at().order, || {
+        let expected = expected();
         invalid(
             DocumentCode::TypeMismatch,
             leaf.at(),
@@ -669,6 +928,10 @@ fn text_mismatch(
     let Some((expected, found, message)) = text_types(op.name(), like, name, &kind.ty, ty) else {
         return;
     };
+    if text_admits(like, &kind.ty) && vector_outside(first, value, ty, || expected.clone(), prefix)
+    {
+        return;
+    }
     first.note(leaf.at().order, || {
         invalid(
             DocumentCode::TypeMismatch,
@@ -691,13 +954,11 @@ pub(crate) fn text_types(
     column: &ColumnType,
     ty: ParamType,
 ) -> Option<(String, String, String)> {
-    let (admitted, columns) = if like {
-        (*column == ColumnType::String, "a string column")
+    let admitted = text_admits(like, column);
+    let columns = if like {
+        "a string column"
     } else {
-        (
-            matches!(column, ColumnType::String | ColumnType::Bytes),
-            "a string or bytes column",
-        )
+        "a string or bytes column"
     };
     if !admitted {
         Some((
@@ -713,6 +974,16 @@ pub(crate) fn text_types(
             format!("{op} with a {ty} parameter"),
             format!("{op} on column {name} of type {column} with a parameter of type {ty}"),
         ))
+    }
+}
+
+/// Whether a pattern (`like`) or a prefix takes a column of type `column`: a pattern a `string` one, a prefix a
+/// `string` or `bytes` one (TJ2, TJ3).
+pub(crate) fn text_admits(like: bool, column: &ColumnType) -> bool {
+    if like {
+        *column == ColumnType::String
+    } else {
+        matches!(column, ColumnType::String | ColumnType::Bytes)
     }
 }
 
@@ -764,13 +1035,23 @@ fn check_types(
             project,
         } => {
             let sort_at = paths.sort.clone().unwrap_or_default();
-            for key in sort.iter().flatten() {
+            let keys = sort.as_deref().unwrap_or_default();
+            for (i, key) in keys.iter().enumerate() {
                 let c = column(&key.col.col);
                 let at = Place::new(sort_at.as_str(), key.col.col.at.order);
-                let Some(kind) = operand_kind(&mut first, &key.col, &c.name, &c.kind, &at, prefix)
-                else {
+                let Some(kind) = operand_kind(
+                    &mut first,
+                    &key.col,
+                    &c.name,
+                    &c.kind,
+                    &at,
+                    &query.params,
+                    prefix,
+                ) else {
                     continue;
                 };
+                let earlier = keys[..i].iter().map(|k| &k.col);
+                repeated_distance(&mut first, &key.col, earlier, "sort key", prefix);
                 if !kind.ty.is_orderable() {
                     first.note(at.order, || {
                         mismatch(
@@ -786,12 +1067,24 @@ fn check_types(
             for p in project.iter().flatten() {
                 let c = column(&p.col.col);
                 let at = Place::new(project_at.as_str(), p.col.col.at.order);
-                operand_kind(&mut first, &p.col, &c.name, &c.kind, &at, prefix);
+                operand_kind(
+                    &mut first,
+                    &p.col,
+                    &c.name,
+                    &c.kind,
+                    &at,
+                    &query.params,
+                    prefix,
+                );
             }
             if let Some(limit) = limit {
                 let limit_at = paths.limit.clone().unwrap_or_default();
                 for r in [&limit.count, &limit.offset].into_iter().flatten() {
                     let ty = param(&query.params, r).ty;
+                    let u64 = || "a u64 parameter".to_owned();
+                    if vector_outside(&mut first, r, ty, u64, prefix) {
+                        continue;
+                    }
                     if ty != ParamType::Scalar(ScalarType::U64) {
                         first.note(r.at.order, || {
                             mismatch(
@@ -807,15 +1100,27 @@ fn check_types(
         }
         Output::Aggregate(aggregates) => {
             let node = paths.aggregate.clone().unwrap_or_default();
-            for a in aggregates {
+            for (i, a) in aggregates.iter().enumerate() {
                 let Some(operand) = &a.col else { continue };
                 let col = &operand.col;
                 let c = column(col);
                 let at = Place::new(node.as_str(), col.at.order);
-                let Some(kind) = operand_kind(&mut first, operand, &c.name, &c.kind, &at, prefix)
-                else {
+                let Some(kind) = operand_kind(
+                    &mut first,
+                    operand,
+                    &c.name,
+                    &c.kind,
+                    &at,
+                    &query.params,
+                    prefix,
+                ) else {
                     continue;
                 };
+                let earlier = (aggregates[..i].iter())
+                    .filter(|b| b.func == a.func)
+                    .filter_map(|b| b.col.as_ref());
+                let what = format!("aggregate {}", a.func.name());
+                repeated_distance(&mut first, operand, earlier, &what, prefix);
                 let ty = kind.ty;
                 if !admits(a.func, &ty) {
                     first.note(col.at.order, || {
@@ -835,6 +1140,38 @@ fn check_types(
         }
     }
     first.result()
+}
+
+/// Notes in `first` a `duplicate_name` at the distance operand `operand` when one of `earlier`, the operands of the
+/// sort keys or the aggregates of the same function before it, is the same distance (VQ4): the same column, metric
+/// and `to`. `what` names them.
+fn repeated_distance<'q>(
+    first: &mut First,
+    operand: &Operand,
+    mut earlier: impl Iterator<Item = &'q Operand>,
+    what: &str,
+    prefix: &str,
+) {
+    let Some(distance) = &operand.distance else {
+        return;
+    };
+    if !earlier.any(|o| o.same(operand)) {
+        return;
+    }
+    let holder = &distance.holder;
+    first.note(holder.order, || {
+        invalid(
+            DocumentCode::DuplicateName,
+            holder,
+            prefix,
+            format!("an operand that no other {what} has"),
+            operand.col.name.as_str(),
+            format!(
+                "the {what} repeats the distance {} on column {}",
+                distance.metric, operand.col.name
+            ),
+        )
+    });
 }
 
 /// Whether `sum` and `avg` admit a column of `ty`: the integers, the floats and `decimal` (CU12).
@@ -947,19 +1284,28 @@ pub(crate) fn result_column(name: &str, kind: ColumnKind, nullable: bool) -> Res
     }
 }
 
-/// The kind of the values of `operand`, at the position `at` of the bound operands: a column's kind at its place among
-/// `columns`, an extraction's (past them) from its `read`.
-fn kind_at(columns: &[BoundColumn], at: usize, operand: &Operand) -> ColumnKind {
-    match operand.is_extraction() {
-        true => kind_of(operand.read),
-        false => columns[at].kind,
+/// The kind of the values of a computed operand, which may be null in any row (TJ13, VQ4): an extraction's from its
+/// `read`, a distance's `f64`; `None` for a column, whose kind is the column's.
+pub(crate) fn computed_kind(operand: &Operand) -> Option<ColumnKind> {
+    match (&operand.distance, operand.is_extraction()) {
+        (Some(_), _) => Some(DISTANCE_KIND),
+        (None, true) => Some(kind_of(operand.read)),
+        (None, false) => None,
     }
 }
 
+/// The kind of the values of `operand`, at the position `at` of the bound operands: a column's kind at its place among
+/// `columns`, a computed operand's ([`computed_kind`]).
+fn kind_at(columns: &[BoundColumn], at: usize, operand: &Operand) -> ColumnKind {
+    computed_kind(operand).unwrap_or_else(|| columns[at].kind)
+}
+
+/// The output of `query` and its result's columns, with `position` giving the position of each operand (a sort key's
+/// when its flag is set).
 fn bind_output(
     query: &Query,
     columns: &[BoundColumn],
-    position: &mut dyn FnMut(&Operand) -> usize,
+    position: &mut dyn FnMut(&Operand, bool) -> usize,
     prefix: &str,
 ) -> (BoundOutput, Vec<ResultColumn>) {
     match &query.chain.output {
@@ -972,12 +1318,12 @@ fn bind_output(
                 Some(items) => {
                     let (at, result): (Vec<usize>, Vec<ResultColumn>) = (items.iter())
                         .map(|p| {
-                            let at = position(&p.col);
-                            let result = match p.col.is_extraction() {
-                                // An extraction may be null in any row (TJ13).
-                                true => result_column(p.name(), kind_of(p.col.read), true),
+                            let at = position(&p.col, false);
+                            let result = match computed_kind(&p.col) {
+                                // An extraction or a distance may be null in any row (TJ13, VQ4).
+                                Some(kind) => result_column(p.name(), kind, true),
                                 // A column's position is its place among the table's columns.
-                                false => {
+                                None => {
                                     let column = &columns[at];
                                     result_column(p.name(), column.kind, column.nullable)
                                 }
@@ -998,7 +1344,7 @@ fn bind_output(
                 .iter()
                 .flatten()
                 .map(|key| BoundKey {
-                    col: position(&key.col),
+                    col: position(&key.col, true),
                     desc: key.desc,
                     nulls: key.nulls,
                 })
@@ -1024,7 +1370,7 @@ fn bind_output(
             let bound = aggregates
                 .iter()
                 .map(|a| {
-                    let col = a.col.as_ref().map(&mut *position);
+                    let col = a.col.as_ref().map(|o| position(o, false));
                     let kind = (a.col.as_ref())
                         .zip(col)
                         .map(|(o, at)| kind_at(columns, at, o));

@@ -95,6 +95,29 @@ pub enum VectorElement {
     Bit,
 }
 
+impl VectorElement {
+    /// Its name in a type, such as `f32`.
+    pub fn name(self) -> &'static str {
+        match self {
+            VectorElement::F32 => "f32",
+            VectorElement::F16 => "f16",
+            VectorElement::I8 => "i8",
+            VectorElement::Bit => "bit",
+        }
+    }
+
+    /// The element of its name.
+    pub fn from_name(name: &str) -> Option<VectorElement> {
+        Some(match name {
+            "f32" => VectorElement::F32,
+            "f16" => VectorElement::F16,
+            "i8" => VectorElement::I8,
+            "bit" => VectorElement::Bit,
+            _ => return None,
+        })
+    }
+}
+
 /// The type of a vector column: its element, its dimension and whether it declares the cosine metric (N4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VectorType {
@@ -230,14 +253,13 @@ impl fmt::Display for ColumnType {
                 return write!(f, "decimal({precision}, {scale})");
             }
             ColumnType::Vector(vector) => {
-                let element = match vector.element {
-                    VectorElement::F32 => "f32",
-                    VectorElement::F16 => "f16",
-                    VectorElement::I8 => "i8",
-                    VectorElement::Bit => "bit",
-                };
                 let cosine = if vector.cosine { ", cosine" } else { "" };
-                return write!(f, "vector({element}, {}{cosine})", vector.dimension);
+                return write!(
+                    f,
+                    "vector({}, {}{cosine})",
+                    vector.element.name(),
+                    vector.dimension
+                );
             }
         };
         f.write_str(name)
@@ -542,7 +564,7 @@ fn normalize_vector<'a>(
 }
 
 /// Whether a normalized vector is zero: all its elements are `+0` (no `-0` is left), or an `i8` vector's scale is.
-fn is_zero_vector(vector: &VectorType, bytes: &[u8]) -> bool {
+pub(crate) fn is_zero_vector(vector: &VectorType, bytes: &[u8]) -> bool {
     let dim = usize::from(vector.dimension);
     match vector.element {
         VectorElement::I8 => {

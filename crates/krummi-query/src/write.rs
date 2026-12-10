@@ -31,7 +31,8 @@ fn operand_release(o: &Operand) -> usize {
         .read
         .as_ref()
         .map_or(version::FIRST, |_| version::added("read"));
-    path.max(read)
+    let distance = (o.distance.as_ref()).map_or(version::FIRST, |_| version::added("distance"));
+    path.max(read).max(distance)
 }
 
 /// The release whose versions have every construct of `e` (TJ19).
@@ -67,16 +68,17 @@ fn aggregates_release(list: &[Aggregate]) -> usize {
         .fold(version::FIRST, usize::max)
 }
 
-/// The release of declarations: the first with `json` parameters when one is.
+/// The release of declarations: the first with `json` parameters when one is, with vector parameters when one is.
 fn params_release(params: &[Param]) -> usize {
-    let json = |p: &Param| match p.ty {
-        ParamType::Scalar(ty) | ParamType::List(ty) => ty == ScalarType::Json,
-    };
-    if params.iter().any(json) {
-        version::added("json")
-    } else {
-        version::FIRST
-    }
+    (params.iter())
+        .map(|p| match p.ty {
+            ParamType::Scalar(ScalarType::Json) | ParamType::List(ScalarType::Json) => {
+                version::added("json")
+            }
+            ParamType::Vector(_) => version::added("vector"),
+            ParamType::Scalar(_) | ParamType::List(_) => version::FIRST,
+        })
+        .fold(version::FIRST, usize::max)
 }
 
 /// The release whose versions have every construct of `query`: Krummi writes it with that release's version.
@@ -185,29 +187,10 @@ fn params(out: &mut String, params: &[Param]) {
     out.push(']');
 }
 
-fn scalar(out: &mut String, ty: ScalarType) {
-    match ty {
-        ScalarType::Decimal { precision, scale } => {
-            let _ = write!(
-                out,
-                "{{\"type\":\"decimal\",\"precision\":{precision},\"scale\":{scale}"
-            );
-        }
-        other => {
-            let _ = write!(out, "{{\"type\":{}", string(other.name()));
-        }
-    }
-}
-
+/// A declaration: the type's descriptor (VQ12), with its `name` last.
 fn descriptor(out: &mut String, ty: ParamType, name: Option<&str>) {
-    match ty {
-        ParamType::Scalar(s) => scalar(out, s),
-        ParamType::List(s) => {
-            out.push_str("{\"type\":\"list\",\"element\":");
-            scalar(out, s);
-            out.push('}');
-        }
-    }
+    let descriptor = ty.descriptor();
+    out.push_str(descriptor.strip_suffix('}').unwrap_or(&descriptor));
     if let Some(name) = name {
         let _ = write!(out, ",\"name\":{}", string(name));
     }
@@ -254,6 +237,12 @@ fn operand_members(out: &mut String, o: &Operand) {
         (false, steps) => {
             out.push_str("\"col\":");
             col(out, &o.col);
+            // The distance right after its column (VQ12).
+            if let Some(d) = &o.distance {
+                let _ = write!(out, ",\"distance\":{{\"metric\":\"{}\",\"to\":", d.metric);
+                param_ref(out, &d.to);
+                out.push('}');
+            }
             if let Some(steps) = steps {
                 let _ = write!(out, ",\"path\":{}", path(steps));
             }

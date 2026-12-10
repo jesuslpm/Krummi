@@ -256,13 +256,13 @@ impl Shape {
                         })
                         .collect::<Vec<_>>()
                 };
-                let extracted = keys.iter().any(|k| k.col.is_extraction());
+                let extracted = keys.iter().any(|k| k.col.is_computed());
                 if project.is_some() || extracted {
                     let mut columns = project.clone().unwrap_or_else(every);
                     width = columns.len();
                     for (i, key) in keys.iter().enumerate() {
                         let at = key_position(&columns, key).unwrap_or_else(|| {
-                            columns.push(match key.col.is_extraction() {
+                            columns.push(match key.col.is_computed() {
                                 true => Projected {
                                     col: key.col.clone(),
                                     alias: Some((sort_key_name(i), key.col.col.at.clone())),
@@ -472,11 +472,11 @@ struct Keys {
     width: usize,
 }
 
-/// The position among `columns` of the one `key` sorts by: the same column, or the same extraction.
+/// The position among `columns` of the one `key` sorts by: the same column, or the same extraction or distance.
 fn key_position(columns: &[Projected], key: &SortKey) -> Option<usize> {
     columns.iter().position(|p| match &p.alias {
-        Some(_) => key.col.is_extraction() && p.col.same(&key.col),
-        None => !key.col.is_extraction() && p.col.col.name == key.col.col.name,
+        Some(_) => key.col.is_computed() && p.col.same(&key.col),
+        None => !key.col.is_computed() && p.col.col.name == key.col.col.name,
     })
 }
 

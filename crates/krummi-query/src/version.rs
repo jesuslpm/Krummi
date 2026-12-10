@@ -59,8 +59,9 @@ type Release = [Option<Version>; 5];
 /// The releases of the documents, oldest first: 17.1, with `query/1`, `execution/1` and `store/1`; 17.2, with `plan/1`,
 /// `explain/1` and `execution/1.1`, whose statement may be a plan; and 17.3, with `query/1.1`, `plan/1.1`,
 /// `explain/1.1` and `execution/1.2`, which add the text and JSON conditions, and `store/1.1`, which adds the
-/// multi-entry indexes (TJ19).
-const RELEASES: [Release; 3] = [
+/// multi-entry indexes (TJ19); and 17.4, with `query/1.2`, `plan/1.2`, `explain/1.2`, `execution/1.3` and `store/1.2`,
+/// which add the vectors in queries (VQ14).
+const RELEASES: [Release; 4] = [
     [Some((1, 0)), Some((1, 0)), None, None, Some((1, 0))],
     [
         Some((1, 0)),
@@ -76,6 +77,13 @@ const RELEASES: [Release; 3] = [
         Some((1, 1)),
         Some((1, 1)),
     ],
+    [
+        Some((1, 2)),
+        Some((1, 3)),
+        Some((1, 2)),
+        Some((1, 2)),
+        Some((1, 2)),
+    ],
 ];
 
 /// The first release, 17.1: that of every construct not in [`ADDED`], and of the documents without one.
@@ -83,6 +91,9 @@ pub(crate) const FIRST: usize = 0;
 
 /// The release of 17.3, the text and JSON conditions.
 const TEXT_JSON: usize = 2;
+
+/// The release of 17.4, the vectors in queries.
+const VECTORS: usize = 3;
 
 /// The constructs of `query`, `plan`, `explain` and `store` documents that a release after the first added, with that
 /// release: the one place that says which versions have them (TJ19). Every other construct is of the first release of
@@ -107,6 +118,9 @@ const ADDED: &[(&str, usize)] = &[
     ("key_union of one input", TEXT_JSON),
     // An `index_scan` of a multi-entry index, which only the catalog tells (TJ14).
     (MULTI_ENTRY_INDEX, TEXT_JSON),
+    // The type of a parameter of a query vector (VQ2) and the operand of a distance (VQ3).
+    ("vector", VECTORS),
+    ("distance", VECTORS),
 ];
 
 /// The construct of an `index_scan` of a multi-entry index in [`ADDED`].

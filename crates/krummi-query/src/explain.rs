@@ -67,7 +67,10 @@ impl ExplainDoc {
                         .get(at)
                         .expect("explain accepts no parameter without a value")
                     {
-                        ArgRef::Scalar(v) => values::write(v),
+                        ArgRef::Scalar(v) => match args.param_type(at) {
+                            Some(ty) => values::write_param(v, ty),
+                            None => values::write(v),
+                        },
                         ArgRef::List(list) => list_text(list),
                     }
                 })

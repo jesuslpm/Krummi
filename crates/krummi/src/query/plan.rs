@@ -271,7 +271,10 @@ pub(crate) enum LookupKeys {
 /// always but for an integer of another width.
 fn same_type(param: ParamType, column: &ColumnType) -> bool {
     use ScalarType as S;
-    let (ParamType::Scalar(param) | ParamType::List(param)) = param;
+    let (ParamType::Scalar(param) | ParamType::List(param)) = param else {
+        // A vector parameter is only the query vector of a distance, never a key's value (VQ2).
+        return false;
+    };
     match column {
         ColumnType::I8 => param == S::I8,
         ColumnType::I16 => param == S::I16,

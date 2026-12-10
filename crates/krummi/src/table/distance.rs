@@ -12,6 +12,8 @@
 //! 1 - cos for the cosine and the count of differing bits for Hamming), and the **distance** it reports (VI8): the key
 //! itself, except for L2, whose distance is the square root of its key, the Euclidean distance.
 
+use std::borrow::Cow;
+
 use super::value::{VectorElement, VectorType, vector_norm};
 
 /// The lanes of the fixed-order kernels (document 5, *Determinism*).
@@ -42,6 +44,17 @@ impl std::fmt::Display for VectorMetric {
 }
 
 impl VectorMetric {
+    /// The metric of its name as [`Display`](std::fmt::Display) writes it (`l2`, `dot`, `cosine`, `hamming`).
+    pub fn from_name(name: &str) -> Option<VectorMetric> {
+        Some(match name {
+            "l2" => VectorMetric::L2,
+            "dot" => VectorMetric::Dot,
+            "cosine" => VectorMetric::Cosine,
+            "hamming" => VectorMetric::Hamming,
+            _ => return None,
+        })
+    }
+
     /// Whether a column of type `vector` admits the metric: Hamming on `bit`, cosine on a cosine column, L2 and the dot
     /// product on the other columns (VI2, VI16).
     pub(crate) fn fits(self, vector: &VectorType) -> bool {
@@ -84,20 +97,36 @@ impl VectorMetric {
     }
 }
 
-/// A query vector prepared for exact distances to the values of one column: its bytes and, for the cosine, its norm.
+/// A query vector prepared for exact distances to the values of one column: its bytes, borrowed or owned, and, for the
+/// cosine, its norm.
+#[derive(Debug)]
 pub(crate) struct Exact<'q> {
     vector: VectorType,
     metric: VectorMetric,
-    query: &'q [u8],
+    query: Cow<'q, [u8]>,
     norm: f64,
 }
 
 impl<'q> Exact<'q> {
     /// Prepares `query`, a normalized value of a column of type `vector` that admits `metric`.
     pub(crate) fn new(vector: VectorType, metric: VectorMetric, query: &'q [u8]) -> Exact<'q> {
+        Exact::of(vector, metric, Cow::Borrowed(query))
+    }
+
+    /// Prepares `query` as [`new`](Self::new) does, holding it: the query vector of a distance in a query, which an
+    /// execution prepares once for all its rows (VQ3 of the vectors in queries PRD).
+    pub(crate) fn owned(
+        vector: VectorType,
+        metric: VectorMetric,
+        query: Vec<u8>,
+    ) -> Exact<'static> {
+        Exact::of(vector, metric, Cow::Owned(query))
+    }
+
+    fn of(vector: VectorType, metric: VectorMetric, query: Cow<'q, [u8]>) -> Exact<'q> {
         debug_assert!(metric.fits(&vector) && query.len() == vector.value_len());
         let norm = if metric == VectorMetric::Cosine {
-            vector_norm(&vector, query)
+            vector_norm(&vector, &query)
         } else {
             0.0
         };
@@ -113,13 +142,13 @@ impl<'q> Exact<'q> {
     /// a cosine column stores, which is the same [`vector_norm`] computes here).
     pub(crate) fn key(&self, value: &[u8]) -> f64 {
         match self.metric {
-            VectorMetric::L2 => l2_squared(&self.vector, self.query, value),
-            VectorMetric::Dot => -dot(&self.vector, self.query, value),
+            VectorMetric::L2 => l2_squared(&self.vector, &self.query, value),
+            VectorMetric::Dot => -dot(&self.vector, &self.query, value),
             VectorMetric::Cosine => {
                 let norm = vector_norm(&self.vector, value);
-                1.0 - dot(&self.vector, self.query, value) / (self.norm * norm)
+                1.0 - dot(&self.vector, &self.query, value) / (self.norm * norm)
             }
-            VectorMetric::Hamming => f64::from(hamming(self.query, value)),
+            VectorMetric::Hamming => f64::from(hamming(&self.query, value)),
         }
     }
 }

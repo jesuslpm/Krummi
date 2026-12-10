@@ -13,7 +13,8 @@ use crate::table::value::Value;
 
 use super::access::{QueryTx, TableAccess};
 use super::bind::{
-    Bound as BoundQuery, BoundOutput, Pred, ValueCheck, check_values, pattern_checks,
+    Bound as BoundQuery, BoundOutput, Pred, ValueCheck, check_values, distance_checks, leaves,
+    pattern_checks,
 };
 use super::bind_plan::{
     BoundEq, BoundNode, BoundOp, BoundPlan, bind_plan, open_plan_table, single_ref,
@@ -21,10 +22,11 @@ use super::bind_plan::{
 use super::cursor::{Cursor, Execution, RowsFrom};
 use super::exec::{Arg, Control, cancelled, normalize_list};
 use super::explain::preorder_paths;
+use super::extract::Queries;
 use super::limits::{CancelToken, ExecuteOptions, ExecutionBudgets, exceeded, names};
 use super::lower::{Lowered, LoweredRows, Slot, inputs, lower};
 use super::metrics::Meter;
-use super::model::NodePaths;
+use super::model::{Expr, NodePaths, Operand, Param};
 use super::operators::{Op, Operator, Plan};
 use super::plan::{counts_rows, max_points};
 use super::record::Taken;
@@ -408,6 +410,7 @@ impl CompiledPlan {
             rows: Arc::clone(&self.rows),
             kinds: Arc::clone(&bound.kinds),
             extractions: Arc::clone(&bound.extractions),
+            queries: Queries::new(&bound.extractions, &kept)?,
             values: Rc::new(Values { args: kept, lists }),
             budgets,
             spill: spill.clone(),
@@ -463,9 +466,9 @@ pub(crate) enum PlanRows {
 
 /// The values an execution of `plan` admits before its budgets, in the order they appear in the document (PE8, TJ18):
 /// the parameters of `count` and `offset` of each `limit` and of `k` and `offset` of each `top_k`, which cannot be null,
-/// and the patterns of the `like` expressions of its filters.
+/// the patterns of the `like` expressions of its filters, and the query vectors of its cosine distances (VQ13).
 fn value_checks(plan: &Plan, prefix: &str) -> Vec<ValueCheck> {
-    fn walk(o: &Operator, prefix: &str, out: &mut Vec<(u32, ValueCheck)>) {
+    fn walk(o: &Operator, params: &[Param], prefix: &str, out: &mut Vec<(u32, ValueCheck)>) {
         let (refs, message) = match &o.op {
             Op::Limit { limit, .. } => (
                 [limit.count.as_ref(), limit.offset.as_ref()],
@@ -484,6 +487,18 @@ fn value_checks(plan: &Plan, prefix: &str) -> Vec<ValueCheck> {
             };
             out.push((r.at.order, check));
         }
+        let operands: Vec<&Operand> = match &o.op {
+            Op::Filter { predicate, .. } => (leaves(predicate).into_iter())
+                .filter_map(Expr::operand)
+                .collect(),
+            Op::Project { columns, .. } => columns.iter().map(|p| &p.col).collect(),
+            Op::Sort { keys, .. } | Op::TopK { keys, .. } => keys.iter().map(|k| &k.col).collect(),
+            Op::Aggregate { aggregates, .. } => {
+                aggregates.iter().filter_map(|a| a.col.as_ref()).collect()
+            }
+            _ => Vec::new(),
+        };
+        distance_checks(operands.into_iter(), params, prefix, out);
         match &o.op {
             Op::Filter { predicate, .. } => pattern_checks(predicate, prefix, out),
             // The pattern of a `like_prefix`, at its interval (TJ18).
@@ -501,11 +516,11 @@ fn value_checks(plan: &Plan, prefix: &str) -> Vec<ValueCheck> {
             _ => {}
         }
         for input in o.op.inputs() {
-            walk(input, prefix, out);
+            walk(input, params, prefix, out);
         }
     }
     let mut out = Vec::new();
-    walk(&plan.root, prefix, &mut out);
+    walk(&plan.root, &plan.params, prefix, &mut out);
     out.sort_by_key(|(order, _)| *order);
     out.into_iter().map(|(_, check)| check).collect()
 }

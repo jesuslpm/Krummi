@@ -184,6 +184,16 @@ pub(crate) fn compare_operands(a: &Operand, b: &Operand) -> Ordering {
             (Some(_), None) => Ordering::Greater,
             (Some(x), Some(y)) => x.descriptor().as_bytes().cmp(y.descriptor().as_bytes()),
         })
+        // An operand with a distance after the same operand without one; then by metric, in the order `l2`, `dot`,
+        // `cosine`, `hamming`, and by the number of the query vector's parameter (VQ12).
+        .then_with(|| match (&a.distance, &b.distance) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => {
+                (x.metric.code().cmp(&y.metric.code())).then(x.to.index.cmp(&y.to.index))
+            }
+        })
 }
 
 /// The order of the arguments of a normalized `and` or `or` (CU7, TJ12); `Equal` only for the same expression.

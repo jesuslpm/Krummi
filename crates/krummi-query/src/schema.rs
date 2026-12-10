@@ -1,18 +1,19 @@
 //! The JSON Schemas of the kinds of documents (CU20 of the single-table queries PRD; U6 of design document 11; PE17;
-//! TJ19 of the text and JSON conditions PRD), each of its current version: `query/1.1`, `plan/1.1`, `execution/1.2`,
-//! `explain/1.1`, `store/1.1`, `result/1` and `comparison/1`, draft 2020-12, for generators and documentation. A document
+//! TJ19 of the text and JSON conditions PRD; VQ14 of the vectors in queries PRD), each of its current version:
+//! `query/1.2`, `plan/1.2`, `execution/1.3`, `explain/1.2`, `store/1.1`, `result/1` and `comparison/1`, draft 2020-12,
+//! for generators and documentation. A document
 //! of an earlier version is valid against the schema of its kind too. They describe the grammar and the members; Krummi's
 //! validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading
 //! order are not in them. Nor are most rules of versions: a schema takes any `1.N`, a later one too, which the reader
 //! rejects, and takes the constructs of the current version in a document of an earlier one, such as a `prefix` in a
 //! `query/1`, which the reader also rejects (TJ19). It ties to a version only what a document holds and a store's
 //! multi-entry indexes: an `execution/1` holds a query of 17.1, an `execution/1.1` a query or a plan of 17.1 and 17.2,
-//! an `explain/1` a plan and a query of 17.2, and only a `store/1.1` or later has an index with `elements`. They are not
-//! distributed as files.
+//! an `execution/1.2` one of 17.1 to 17.3, an `explain/1` a plan and a query of 17.2, an `explain/1.1` those of 17.2 and
+//! 17.3, and only a `store/1.1` or later has an index with `elements`. They are not distributed as files.
 
-/// The kinds that have a JSON Schema. `Execution` describes `execution/1.2`, whose statement is a query or a plan; a
-/// document of `execution/1` is valid against it too, with a query of 17.1, and one of `execution/1.1` with a query or
-/// a plan of 17.1 and 17.2 (PE22, TJ19).
+/// The kinds that have a JSON Schema. `Execution` describes `execution/1.3`, whose statement is a query or a plan; a
+/// document of `execution/1` is valid against it too, with a query of 17.1, one of `execution/1.1` with a query or a
+/// plan of 17.1 and 17.2, and one of `execution/1.2` with one of 17.1 to 17.3 (PE22, TJ19, VQ14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentKind {
     Query,
@@ -39,7 +40,10 @@ const QUERY_DEFS: &str = r##""param_type": {
           "maximum": 38}, "scale": {"type": "integer", "minimum": 0, "maximum": 38}, "name": {"type": "string"}},
           "required": ["type", "precision", "scale"], "additionalProperties": false},
         {"type": "object", "properties": {"type": {"const": "list"}, "element": {"$ref": "#/$defs/element_type"},
-          "name": {"type": "string"}}, "required": ["type", "element"], "additionalProperties": false}
+          "name": {"type": "string"}}, "required": ["type", "element"], "additionalProperties": false},
+        {"type": "object", "properties": {"type": {"const": "vector"}, "element": {"enum": ["f32", "f16", "i8", "bit"]},
+          "dim": {"type": "integer", "minimum": 1, "maximum": 4096}, "name": {"type": "string"}},
+          "required": ["type", "element", "dim"], "additionalProperties": false}
       ]
     },
     "element_type": {
@@ -70,19 +74,24 @@ const QUERY_DEFS: &str = r##""param_type": {
     },
     "ref": {"type": "object", "properties": {"param": {"type": "integer", "minimum": 0}}, "required": ["param"],
       "additionalProperties": false},
+    "distance": {"type": "object", "properties": {"metric": {"enum": ["l2", "dot", "cosine", "hamming"]},
+      "to": {"$ref": "#/$defs/ref"}}, "required": ["metric", "to"], "additionalProperties": false},
     "identity": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     "expr": {
       "oneOf": [
         {"type": "object", "properties": {"op": {"enum": ["eq", "lt", "le", "gt", "ge", "prefix", "like"]},
           "col": {"type": "string"}, "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"},
-          "read": {"$ref": "#/$defs/read"}, "value": {"$ref": "#/$defs/ref"}}, "required": ["op", "value"],
+          "read": {"$ref": "#/$defs/read"}, "distance": {"$ref": "#/$defs/distance"}, "value": {"$ref": "#/$defs/ref"}},
+          "required": ["op", "value"],
           "allOf": [{"$ref": "#/$defs/operand"}], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "in"}, "col": {"type": "string"},
           "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
-          "values": {"$ref": "#/$defs/ref"}}, "required": ["op", "values"], "allOf": [{"$ref": "#/$defs/operand"}],
+          "distance": {"$ref": "#/$defs/distance"}, "values": {"$ref": "#/$defs/ref"}}, "required": ["op", "values"],
+          "allOf": [{"$ref": "#/$defs/operand"}],
           "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "is_null"}, "col": {"type": "string"},
-          "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"}},
+          "elem": {"$ref": "#/$defs/elem"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
+          "distance": {"$ref": "#/$defs/distance"}},
           "required": ["op"], "allOf": [{"$ref": "#/$defs/operand"}], "additionalProperties": false},
         {"type": "object", "properties": {"op": {"const": "exists"}, "col": {"type": "string"},
           "elem": {"$ref": "#/$defs/elem", "minItems": 1}, "path": {"$ref": "#/$defs/path"}}, "required": ["op"],
@@ -100,16 +109,17 @@ const QUERY_DEFS: &str = r##""param_type": {
     },
     "sort_keys": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
       "col": {"type": "string"}, "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
-      "desc": {"type": "boolean"}, "nulls": {"enum": ["first", "last"]}},
+      "distance": {"$ref": "#/$defs/distance"}, "desc": {"type": "boolean"}, "nulls": {"enum": ["first", "last"]}},
       "required": ["col"], "additionalProperties": false}},
     "aggregates": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
       "fn": {"enum": ["count", "min", "max", "sum", "avg"]}, "col": {"type": "string"},
-      "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"},
+      "path": {"$ref": "#/$defs/path"}, "read": {"$ref": "#/$defs/read"}, "distance": {"$ref": "#/$defs/distance"},
       "as": {"type": "string", "minLength": 1}}, "required": ["fn", "as"], "additionalProperties": false}},
     "columns": {"type": "array", "minItems": 1, "items": {"oneOf": [{"type": "string"},
       {"type": "object", "properties": {"col": {"type": "string"}, "path": {"$ref": "#/$defs/path"},
-        "read": {"$ref": "#/$defs/read"}, "as": {"type": "string", "minLength": 1}},
-        "required": ["col", "as"], "anyOf": [{"required": ["path"]}, {"required": ["read"]}],
+        "read": {"$ref": "#/$defs/read"}, "distance": {"$ref": "#/$defs/distance"},
+        "as": {"type": "string", "minLength": 1}}, "required": ["col", "as"],
+        "anyOf": [{"required": ["path"]}, {"required": ["read"]}, {"required": ["distance"]}],
         "additionalProperties": false}]}},
     "names": {"type": "array", "items": {"type": "string"}},
     "nonempty_names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
@@ -318,12 +328,12 @@ pub fn json_schema(kind: DocumentKind) -> String {
     let defs = QUERY_DEFS.replace("@SCALARS@", SCALARS);
     match kind {
         DocumentKind::Plan => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/plan/1.1",
-  "title": "plan/1.1", "$ref": "#/$defs/plan", "$defs": {{{defs}, {PLAN_DEFS}}}}}"##
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/plan/1.2",
+  "title": "plan/1.2", "$ref": "#/$defs/plan", "$defs": {{{defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Explain => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/explain/1.1",
-  "title": "explain/1.1", "type": "object",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/explain/1.2",
+  "title": "explain/1.2", "type": "object",
   "properties": {{
     "krummi": {{"type": "string", "pattern": "^explain/1(\\.(0|[1-9][0-9]*))?$"}},
     "plan": {{"$ref": "#/$defs/plan"}},
@@ -332,18 +342,21 @@ pub fn json_schema(kind: DocumentKind) -> String {
     "diagnostics": {{"$ref": "#/$defs/diagnostics"}}
   }},
   "required": ["krummi", "plan", "diagnostics"], "additionalProperties": false,
-  "anyOf": [{{"properties": {{"krummi": {{"pattern": "^explain/1\\.[1-9][0-9]*$"}}}}}},
-    {{"properties": {{"plan": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}},
-      "query": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}}}}}}],
+  "allOf": [{{"anyOf": [{{"properties": {{"krummi": {{"pattern": "^explain/1\\.[1-9][0-9]*$"}}}}}},
+      {{"properties": {{"plan": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}},
+        "query": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}}}}}}]}},
+    {{"anyOf": [{{"properties": {{"krummi": {{"pattern": "^explain/1\\.([2-9]|[1-9][0-9]+)$"}}}}}},
+      {{"properties": {{"plan": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.[01])?$"}}}}}},
+        "query": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.[01])?$"}}}}}}}}}}]}}],
   "$defs": {{{EXPLAIN_DEFS}, {defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Query => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/query/1.1",
-  "title": "query/1.1", "$ref": "#/$defs/query", "$defs": {{{defs}}}}}"##
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/query/1.2",
+  "title": "query/1.2", "$ref": "#/$defs/query", "$defs": {{{defs}}}}}"##
         ),
         DocumentKind::Execution => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/execution/1.2",
-  "title": "execution/1.2", "type": "object",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/execution/1.3",
+  "title": "execution/1.3", "type": "object",
   "properties": {{
     "krummi": {{"type": "string", "pattern": "^execution/1(\\.(0|[1-9][0-9]*))?$"}},
     "statement": {{"oneOf": [{{"$ref": "#/$defs/query"}}, {{"$ref": "#/$defs/plan"}}]}},
@@ -357,7 +370,9 @@ pub fn json_schema(kind: DocumentKind) -> String {
   "allOf": [{{"anyOf": [{{"properties": {{"statement": {{"$ref": "#/$defs/query"}}}}}},
       {{"properties": {{"krummi": {{"pattern": "^execution/1\\.[1-9][0-9]*$"}}}}}}]}},
     {{"anyOf": [{{"properties": {{"statement": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.0)?$"}}}}}}}}}},
-      {{"properties": {{"krummi": {{"pattern": "^execution/1\\.([2-9]|[1-9][0-9]+)$"}}}}}}]}}],
+      {{"properties": {{"krummi": {{"pattern": "^execution/1\\.([2-9]|[1-9][0-9]+)$"}}}}}}]}},
+    {{"anyOf": [{{"properties": {{"statement": {{"properties": {{"krummi": {{"pattern": "^(query|plan)/1(\\.[01])?$"}}}}}}}}}},
+      {{"properties": {{"krummi": {{"pattern": "^execution/1\\.([3-9]|[1-9][0-9]+)$"}}}}}}]}}],
   "$defs": {{"u64": {{"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}, {defs}, {PLAN_DEFS}}}}}"##
         ),
         DocumentKind::Store => r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/store/1.1",

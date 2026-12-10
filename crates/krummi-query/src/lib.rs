@@ -258,6 +258,9 @@ fn read_arg(at: usize, ty: ParamType, node: &Node) -> Result<ArgValue> {
         ParamType::Scalar(s) => values::read(s, node)
             .map(ArgValue::Scalar)
             .ok_or_else(invalid),
+        ParamType::Vector(vector) => values::read_vector(vector, node)
+            .map(ArgValue::Scalar)
+            .ok_or_else(invalid),
         ParamType::List(s) => match &node.value {
             Json::Null => Ok(ArgValue::List(None)),
             Json::Array(items) => items
@@ -571,7 +574,7 @@ pub fn rewrite(document: impl AsRef<[u8]>) -> Result<String> {
 /// The value of an argument in Krummi's form.
 fn canonical_arg(at: usize, ty: ParamType, node: &Node) -> Result<String> {
     Ok(match read_arg(at, ty, node)? {
-        ArgValue::Scalar(v) => values::write(&v),
+        ArgValue::Scalar(v) => values::write_param(&v, ty),
         ArgValue::List(list) => explain::list_text(list.as_deref()),
     })
 }

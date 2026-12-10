@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use krummi::Result;
 use krummi::query::QueryTx;
 use krummi::table::json::JsonStep;
-use krummi::table::value::{ColumnType, UuidOrder, VectorElement};
+use krummi::table::value::{ColumnType, UuidOrder};
 use krummi::table::{Collation, Direction, Nulls, SchemaElements, TableSchema};
 
 use crate::values::string;
@@ -43,12 +43,7 @@ pub(crate) fn column_type(ty: &ColumnType, collation: Option<Collation>) -> Stri
         ),
         ColumnType::Vector(v) => format!(
             r#"{{"type":"vector","element":"{}","dim":{},"cosine":{}}}"#,
-            match v.element {
-                VectorElement::F32 => "f32",
-                VectorElement::F16 => "f16",
-                VectorElement::I8 => "i8",
-                VectorElement::Bit => "bit",
-            },
+            v.element.name(),
             v.dimension,
             v.cosine
         ),

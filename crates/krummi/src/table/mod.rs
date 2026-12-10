@@ -6,7 +6,7 @@ mod bulk;
 pub mod catalog;
 pub mod collation;
 mod collation_tables;
-mod distance;
+pub(crate) mod distance;
 #[cfg(test)]
 mod distance_tests;
 mod estimate;

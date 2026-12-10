@@ -428,12 +428,12 @@ fn tj19_rewrite_and_validate_do_not_take_a_store_document() {
             (
                 "rewrite",
                 krummi_query::rewrite(&doc).unwrap_err(),
-                "query/1.1 at most or plan/1.1 at most or execution/1.2 at most or explain/1.1 at most",
+                "query/1.2 at most or plan/1.2 at most or execution/1.3 at most or explain/1.2 at most",
             ),
             (
                 "validate",
                 krummi_query::validate(&read, &doc).unwrap_err(),
-                "query/1.1 at most or plan/1.1 at most",
+                "query/1.2 at most or plan/1.2 at most",
             ),
         ] {
             let q = error.query().unwrap();

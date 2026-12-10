@@ -6,8 +6,9 @@
 //! type phases report the first failure as the document was written (CU19), also after normalization reorders the
 //! predicate.
 
-use crate::table::Nulls;
 use crate::table::json::{JsonRead, JsonStep};
+use crate::table::value::{ColumnType, VectorElement, VectorType};
+use crate::table::{Nulls, VectorMetric};
 
 /// A query of one table: `query/1` without its kind and version.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,11 +60,46 @@ pub struct Param {
     pub at: Place,
 }
 
-/// The type of a parameter: a value of a scalar type, or a list of them for `in` (CU5).
+/// The type of a parameter: a value of a scalar type, a list of them for `in` (CU5), or a vector, the query vector of a
+/// distance (VQ2 of the vectors in queries PRD), whose type never has the cosine metric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ParamType {
     Scalar(ScalarType),
     List(ScalarType),
+    Vector(VectorType),
+}
+
+impl ParamType {
+    /// The type of a vector parameter with `element` and `dimension`.
+    pub fn vector(element: VectorElement, dimension: u16) -> ParamType {
+        ParamType::Vector(VectorType {
+            element,
+            dimension,
+            cosine: false,
+        })
+    }
+
+    /// Its descriptor as Krummi writes it in a document, without a name, such as `{"type":"list","element":
+    /// {"type":"u8"}}` or `{"type":"vector","element":"f32","dim":3}` (VQ12).
+    pub fn descriptor(&self) -> String {
+        fn scalar(ty: ScalarType) -> String {
+            match ty {
+                ScalarType::Decimal { precision, scale } => {
+                    format!(r#"{{"type":"decimal","precision":{precision},"scale":{scale}}}"#)
+                }
+                other => format!(r#"{{"type":"{}"}}"#, other.name()),
+            }
+        }
+        match *self {
+            ParamType::Scalar(ty) => scalar(ty),
+            ParamType::List(ty) => format!(r#"{{"type":"list","element":{}}}"#, scalar(ty)),
+            ParamType::Vector(vector) => format!(
+                r#"{{"type":"vector","element":"{}","dim":{}}}"#,
+                vector.element.name(),
+                vector.dimension
+            ),
+        }
+    }
 }
 
 /// The types of the values of parameters: those of N4 but vectors, with no ordering or collation of their own (CU5),
@@ -163,6 +199,7 @@ impl std::fmt::Display for ParamType {
         match self {
             ParamType::Scalar(ty) => ty.fmt(f),
             ParamType::List(ty) => write!(f, "list of {ty}"),
+            ParamType::Vector(vector) => ColumnType::Vector(*vector).fmt(f),
         }
     }
 }
@@ -204,7 +241,8 @@ pub struct ColumnRef {
 /// The operand of an expression, a sort key, a projected column or an aggregate (TJ5, TJ6 of the text and JSON
 /// conditions PRD): a column, or an extraction of a JSON column, the value at its `path` read as JSON or with its
 /// `read`. Without both it is the column, as in 17.1. Inside the `where` of a quantifier it may be an element operand
-/// (`elem`, TJ11): the value at its `path` from the element of the innermost quantifier.
+/// (`elem`, TJ11): the value at its `path` from the element of the innermost quantifier. With a `distance`, it is the
+/// distance from its vector column to a query vector (VQ3 of the vectors in queries PRD).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operand {
     /// Its column; for an element operand, an empty name where its `elem` member is.
@@ -215,6 +253,8 @@ pub struct Operand {
     pub read: Option<JsonRead>,
     /// Whether it is an element operand, whose `path` starts at the element of the innermost quantifier.
     pub elem: bool,
+    /// Its distance, when it is a distance operand.
+    pub distance: Option<Distance>,
 }
 
 impl Operand {
@@ -225,6 +265,7 @@ impl Operand {
             path: None,
             read: None,
             elem: false,
+            distance: None,
         }
     }
 
@@ -233,13 +274,38 @@ impl Operand {
         self.path.is_some() || self.read.is_some()
     }
 
-    /// Whether it is the same operand as `other`, wherever each is: the same column or element, path and read.
+    /// Whether its value is computed from its column's rather than the column's own: an extraction or a distance.
+    pub fn is_computed(&self) -> bool {
+        self.is_extraction() || self.distance.is_some()
+    }
+
+    /// Whether it is the same operand as `other`, wherever each is: the same column or element, path and read, and
+    /// the same distance (metric and parameter of `to`), or none.
     pub fn same(&self, other: &Operand) -> bool {
         self.elem == other.elem
             && self.col.name == other.col.name
             && self.path == other.path
             && self.read == other.read
+            && match (&self.distance, &other.distance) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.metric == b.metric && a.to.index == b.to.index,
+                _ => false,
+            }
     }
+}
+
+/// The `distance` of an operand (VQ3 of the vectors in queries PRD): `{"metric": ..., "to": {"param": i}}`, the distance
+/// with `metric` from the operand's vector column to the query vector, the vector parameter `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Distance {
+    pub metric: VectorMetric,
+    /// The reference to the vector parameter of the query vector.
+    pub to: ParamRef,
+    /// Where its `metric` member is.
+    pub metric_at: Place,
+    /// Where the object whose operand it is: the expression, the sort key, the element of `columns` or the aggregate,
+    /// which its errors name (VQ13).
+    pub holder: Place,
 }
 
 /// A column of a projection (CU9, TJ13): a column by its name, or an operand with the name of its result column, its
