@@ -26,10 +26,10 @@ informe: `80534c66`.
   interfaz pública de los scripts, contra repositorios y una base de Engram desechables.
 - **Revisiones y verificación:**
   - RDD: tres revisiones, todas aprobadas (ver *Revisiones RDD*).
-  - Codex: dos rondas. La primera ([informe](../../docs/reviews/worktree-shared-engram/2026-12-10-code.md)) dejó
-    R1 abierto. El seguimiento ([informe](../../docs/reviews/worktree-shared-engram/2026-12-10-code-02.md)) lo
+  - Codex: dos rondas. La primera ([informe](../../../docs/reviews/worktree-shared-engram/2026-12-10-code.md)) dejó
+    R1 abierto. El seguimiento ([informe](../../../docs/reviews/worktree-shared-engram/2026-12-10-code-02.md)) lo
     verificó resuelto y aprobó. Resoluciones:
-    [2026-12-10-code-resolutions.md](../../docs/reviews/worktree-shared-engram/2026-12-10-code-resolutions.md).
+    [2026-12-10-code-resolutions.md](../../../docs/reviews/worktree-shared-engram/2026-12-10-code-resolutions.md).
   - No se corrieron los checks de cargo porque no cambió Rust.
 - **Hallazgos corregidos por el camino:**
   - R1 de Codex: una base vieja sin `config.json` creaba la copia en otro proyecto sin avisar. Ahora esa base se

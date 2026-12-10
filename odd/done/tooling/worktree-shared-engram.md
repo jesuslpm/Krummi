@@ -51,8 +51,8 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
   before this change keep orphaned `krummi-<n>` projects): documented in `docs/worktrees.md`; the real store has
   `krummi-queries-single-table` (37 obs), left for the user. R3-002 SUGGESTION (plain removal not run with the fake
   Engram): fixed in the AC-W10 test. Fixes in `0c5b70f0`.
-- **L6** (2026-12-10) Codex R1 ([report](../../docs/reviews/worktree-shared-engram/2026-12-10-code.md),
-  [resolutions](../../docs/reviews/worktree-shared-engram/2026-12-10-code-resolutions.md)): `findings`, R1 major
+- **L6** (2026-12-10) Codex R1 ([report](../../../docs/reviews/worktree-shared-engram/2026-12-10-code.md),
+  [resolutions](../../../docs/reviews/worktree-shared-engram/2026-12-10-code-resolutions.md)): `findings`, R1 major
   (a base without `.engram/config.json` creates a copy outside the shared project) → fixed in `0c5b70f0`, test
   first (RED 44/1, GREEN 45/0). Default taken without asking (run rule): refuse such a base rather than write the
   config into the copy, which would leave it dirty. Codex's reproduction folder
@@ -67,7 +67,7 @@ tracked `.engram/config.json` stays clean in a copy and its memories reach the g
   deletes it. Suite after the fixes: 45 passed, 0 failed.
 - **L8** (2026-12-10) RDD of `2a3f360d..66effe5d` (assess: `medium`, `under_budget`; last slice). Lens
   reliability; lineage `review-a3d903332ea9c0b5`; approved with no findings, acknowledged (`authority: burned`).
-- **L9** (2026-12-10) Codex R2, follow-up ([report](../../docs/reviews/worktree-shared-engram/2026-12-10-code-02.md)):
+- **L9** (2026-12-10) Codex R2, follow-up ([report](../../../docs/reviews/worktree-shared-engram/2026-12-10-code-02.md)):
   `approved`, R1 verified resolved, no regressions. The loop ends after two rounds.
 - **L10** (2026-12-10) Closing: [closing report](worktree-shared-engram-report.md); 10 catalog rows in
   `docs/methodology/review-findings.tsv` (`review_patterns.py check`: valid, 1473 findings); every repeated
