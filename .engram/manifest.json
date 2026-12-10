@@ -32,6 +32,14 @@
       "sessions": 5,
       "memories": 66,
       "prompts": 0
+    },
+    {
+      "id": "ba4cf2f9",
+      "created_by": "jesus.lopez",
+      "created_at": "2026-12-10T11:45:26.5607731Z",
+      "sessions": 4,
+      "memories": 5,
+      "prompts": 0
     }
   ]
 }
