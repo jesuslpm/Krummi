@@ -9,7 +9,7 @@ use krummi::query::{
 };
 use krummi::{Detail, DocumentCode};
 
-use super::{Reader, Refs, text};
+use super::{Reader, Refs, operations, text};
 use crate::json::{self, Json, Node};
 use crate::version::{self, EXECUTION_OF_PLANS, Kind, Version};
 
@@ -287,9 +287,21 @@ const REF_MEMBERS: &[&str] = &[
     "indexes",
 ];
 
-/// The names of the operators, for `unknown_op`; with `nearest` from the version that has it (VQ14).
-const OPERATORS: &str = "table_scan, index_scan, key_lookup, filter, project, sort, limit, aggregate, top_k, key_union or key_intersect";
-const OPERATORS_NEAREST: &str = "table_scan, index_scan, key_lookup, filter, project, sort, limit, aggregate, top_k, nearest, key_union or key_intersect";
+/// The names of the operators, for `unknown_op`; `nearest` only from the version that has it (VQ14).
+const OPERATORS: &[&str] = &[
+    "table_scan",
+    "index_scan",
+    "key_lookup",
+    "filter",
+    "project",
+    "sort",
+    "limit",
+    "aggregate",
+    "top_k",
+    "nearest",
+    "key_union",
+    "key_intersect",
+];
 
 impl Reader<'_> {
     /// The statement of an execution document of `version` (`None` when its own `krummi` failed) at `path`: a plan
@@ -774,11 +786,7 @@ impl Reader<'_> {
                     op_node.order,
                     DocumentCode::UnknownOp,
                     &op_at,
-                    text(if nearest {
-                        OPERATORS_NEAREST
-                    } else {
-                        OPERATORS
-                    }),
+                    text(&operations(OPERATORS, nearest)),
                     Some(Detail::Text(other.into())),
                     format!("unknown operator {other}"),
                 );

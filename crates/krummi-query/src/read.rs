@@ -112,6 +112,38 @@ fn text(t: &str) -> Option<Detail> {
     Some(Detail::Text(t.into()))
 }
 
+/// The `expected` of an `unknown_op`: `names` as "a, b or c", without `nearest` when the version does not have it
+/// (VQ14), so that one list says which operations each version has.
+fn operations(names: &[&str], nearest: bool) -> String {
+    let names: Vec<&str> = (names.iter().copied())
+        .filter(|n| nearest || *n != "nearest")
+        .collect();
+    match names.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// The nodes of a query (CU2, VQ5), in the order `unknown_op` names them.
+const NODES: &[&str] = &[
+    "scan",
+    "filter",
+    "aggregate",
+    "sort",
+    "limit",
+    "nearest",
+    "project",
+];
+
+/// The first `sort`, `limit` or `aggregate` of a query's chain, with where it is, for the `invalid_chain` of a
+/// `nearest` in the same chain (VQ5).
+struct OrderingNode<'n> {
+    order: u32,
+    path: String,
+    op: &'n str,
+}
+
 /// What a vector descriptor must be (VQ2): the `expected` of its `invalid_type`.
 const VECTOR_TYPE: &str = "un vector de f32, f16, i8 o bit, de 1 a 4096 dimensiones (múltiplo de 8 en bit), fuera de una lista";
 
@@ -1087,8 +1119,8 @@ impl Reader<'_> {
         let (mut filter, mut sort, mut limit, mut project, mut aggregates, mut nearest) =
             (None, None, None, None, None, None);
         let has_nearest = version::has(self.declared.0, self.declared.1, "nearest");
-        // The first `sort`, `limit` or `aggregate` read, with where it is, and whether a `nearest` was (VQ5).
-        let mut ordering: Option<(u32, String, &str)> = None;
+        // The first `sort`, `limit` or `aggregate` read, and whether a `nearest` was (VQ5).
+        let mut ordering: Option<OrderingNode<'_>> = None;
         let mut nearest_seen = false;
         let mut node = root;
         let mut at = path.to_owned();
@@ -1134,11 +1166,7 @@ impl Reader<'_> {
                         op_node.order,
                         DocumentCode::UnknownOp,
                         &op_at,
-                        text(if has_nearest {
-                            "scan, filter, aggregate, sort, limit, nearest or project"
-                        } else {
-                            "scan, filter, aggregate, sort, limit or project"
-                        }),
+                        text(&operations(NODES, has_nearest)),
                         Some(Detail::Text(other.into())),
                         format!("unknown operation {other}"),
                     );
@@ -1148,24 +1176,38 @@ impl Reader<'_> {
             self.removed(op_node, &op_at, op);
             // A `nearest` with a `sort`, a `limit` or an `aggregate` in the same chain: at the first of those (VQ5).
             let orders = matches!(op, "sort" | "limit" | "aggregate");
-            let with_nearest = match (op, &ordering) {
-                ("nearest", Some((order, path, found))) => Some((*order, path.clone(), *found)),
-                (_, _) if orders && nearest_seen => Some((node.order, at.clone(), op)),
+            let conflict = match (op, &ordering) {
+                ("nearest", Some(first)) => Some(OrderingNode {
+                    path: first.path.clone(),
+                    ..*first
+                }),
+                _ if orders && nearest_seen => Some(OrderingNode {
+                    order: node.order,
+                    path: at.clone(),
+                    op,
+                }),
                 _ => None,
             };
-            if let Some((order, path, found)) = with_nearest {
+            if let Some(conflict) = conflict {
                 self.fault(
-                    order,
+                    conflict.order,
                     DocumentCode::InvalidChain,
-                    &path,
+                    &conflict.path,
                     text("nearest sin sort, limit ni aggregate"),
-                    Some(Detail::Text(found.into())),
-                    format!("the node {found} at {path} is in a chain with a nearest"),
+                    Some(Detail::Text(conflict.op.into())),
+                    format!(
+                        "the node {} at {} is in a chain with a nearest",
+                        conflict.op, conflict.path
+                    ),
                 );
                 return None;
             }
             if orders && ordering.is_none() {
-                ordering = Some((node.order, at.clone(), op));
+                ordering = Some(OrderingNode {
+                    order: node.order,
+                    path: at.clone(),
+                    op,
+                });
             }
             nearest_seen |= op == "nearest";
             // Out of place: not below the node above it, a repeated rank, or sort, limit or project with an aggregate.

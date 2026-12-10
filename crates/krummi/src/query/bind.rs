@@ -185,11 +185,8 @@ pub(crate) enum ValueCheck {
 /// What `expected` says of a zero query vector of a cosine distance (VQ13).
 const NON_ZERO: &str = "un vector no cero (N4)";
 
-/// The greatest `k` of a `nearest` (VQ5): the ceiling of CS8.
-pub(crate) const MAX_NEAREST_K: u64 = 10_000;
-
-/// What `expected` says of a null `k` of a `nearest`, or one greater than [`MAX_NEAREST_K`] (VQ13).
-const NEAREST_K: &str = "de 0 a 10000";
+/// The greatest `k` of a `nearest` (VQ5): the ceiling of CS8, the most neighbours a search of 7.6 returns.
+pub(crate) const MAX_NEAREST_K: u64 = crate::table::nearest::MAX_K as u64;
 
 /// What `expected` says of an invalid `like` pattern (TJ18).
 const VALID_PATTERN: &str = "\\ followed by %, _ or \\";
@@ -260,12 +257,13 @@ pub(crate) fn check_values(checks: &[ValueCheck], values: &[Option<Arg>]) -> Res
                     }
                     _ => continue,
                 };
+                // What `expected` says (VQ13): «de 0 a 10000», from the ceiling itself.
                 return Err(QueryError::new(
                     krummi_pager::ErrorKind::InvalidValue,
-                    "the k of a nearest is null or greater than 10000",
+                    format!("the k of a nearest is null or greater than {MAX_NEAREST_K}"),
                 )
                 .at(path.to_string())
-                .expected(Detail::text(NEAREST_K))
+                .expected(Detail::text(format!("de 0 a {MAX_NEAREST_K}")))
                 .found(found)
                 .into());
             }

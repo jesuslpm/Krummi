@@ -25,7 +25,7 @@ pub mod key;
 mod maintain;
 #[cfg(test)]
 mod malformed_tests;
-mod nearest;
+pub(crate) mod nearest;
 pub mod projection;
 #[cfg(test)]
 mod projection_tests;

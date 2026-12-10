@@ -1135,7 +1135,7 @@ fn ac_vq10_the_fluent_api_writes_the_document_of_its_json() {
     );
     assert_eq!(rows, from_json);
     assert_eq!(rows.len(), 5);
-    // The default names of the aggregates of distances, and a null query vector.
+    // The default names of the aggregates of distances, and a null query vector: one query vector, number 0.
     let null = VectorConstant::null(VectorElement::F32, 4);
     let aggregated = table("v").aggregate([
         count(col("f").distance(VectorMetric::L2, null.clone())),
@@ -1145,8 +1145,8 @@ fn ac_vq10_the_fluent_api_writes_the_document_of_its_json() {
     let doc = aggregated.document();
     for name in [
         r#""as":"count_f_l2_0""#,
-        r#""as":"min_f_l2_1""#,
-        r#""as":"max_f_dot_2""#,
+        r#""as":"min_f_l2_0""#,
+        r#""as":"max_f_dot_0""#,
     ] {
         assert!(doc.contains(name), "{doc}");
     }
@@ -1166,6 +1166,47 @@ fn ac_vq10_the_fluent_api_writes_the_document_of_its_json() {
         two.document().contains(r#""as":"min_f_l2_1""#),
         "{}",
         two.document()
+    );
+}
+
+/// VQ1, VQ4: the default name of an aggregate of a distance numbers its query vector among the aggregates' query
+/// vectors, so it does not depend on the order of the calls that built the query; two aggregates of one function over
+/// the same distance have one name, as two over the same column do.
+#[test]
+fn vq1_the_default_name_of_an_aggregate_of_a_distance_does_not_depend_on_the_calls() {
+    let store = store(false);
+    let read = store.read().unwrap();
+    let to = [0.5f32, -1.0, 0.25, 2.0];
+    let other = [1.0f32, 0.0, 0.0, 0.0];
+    let aggregates = || {
+        [
+            min(col("f").distance(VectorMetric::L2, &to)),
+            min(col("f").distance(VectorMetric::L2, &other)),
+            max(col("f").distance(VectorMetric::L2, &to)),
+        ]
+    };
+    let filter_first = table("v").filter(col("n").ge(0i32)).aggregate(aggregates());
+    let aggregate_first = table("v").aggregate(aggregates()).filter(col("n").ge(0i32));
+    let names = |built: &krummi_query::fluent::QueryBuilder| {
+        let mut cursor = built.run(&read, &ExecuteOptions::default()).unwrap();
+        let names: Vec<String> = cursor.columns().iter().map(|c| c.name.clone()).collect();
+        while cursor.next().unwrap().is_some() {}
+        names
+    };
+    let expected = ["min_f_l2_0", "min_f_l2_1", "max_f_l2_0"];
+    assert_eq!(names(&filter_first), expected);
+    assert_eq!(names(&aggregate_first), expected);
+    // The same function over the same distance twice: one name, as `min(n)` twice.
+    let twice = table("v").aggregate([
+        min(col("f").distance(VectorMetric::L2, &to)),
+        min(col("f").distance(VectorMetric::L2, &to)),
+    ]);
+    let error = twice.run(&read, &ExecuteOptions::default()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidDocument, "{error}");
+    assert_eq!(
+        error.query().and_then(|q| q.code),
+        Some(krummi::DocumentCode::DuplicateName),
+        "{error}"
     );
 }
 

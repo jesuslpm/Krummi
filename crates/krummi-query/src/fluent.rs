@@ -543,9 +543,11 @@ fn aggregate(func: AggregateFn, column: impl Into<Col>) -> Aggregate {
 /// The default name of an aggregate of `func` over `operand`: `count` for `count(*)`, else `{fn}_{operand}`, the
 /// operand as explain writes it: the column's name, then for an extraction its path and read, such as
 /// `min_doc["a"]::i64`, so that the aggregates of other extractions of a column have other names; and for a distance its
-/// metric and the number of the parameter of its query vector, such as `min_emb_l2_0`, so that two distances of a
-/// column that differ in their query vector, which are two operands (VQ4), have other names too.
-fn default_name(func: AggregateFn, operand: Option<&model::Operand>) -> String {
+/// metric and `vector`, the number of its query vector among the distinct query vectors of the aggregates
+/// ([`vector_numbers`]), such as `min_emb_l2_0`, so that two distances of a column that differ in their query vector,
+/// which are two operands (VQ4), have other names too. The number depends on the aggregates alone, not on the order of
+/// the calls that built the query, as the parameter's number would.
+fn default_name(func: AggregateFn, operand: Option<&model::Operand>, vector: usize) -> String {
     let Some(operand) = operand else {
         return func.name().to_owned();
     };
@@ -555,9 +557,24 @@ fn default_name(func: AggregateFn, operand: Option<&model::Operand>) -> String {
     };
     let name = format!("{}_{}", func.name(), explain::operand(&plain));
     match &operand.distance {
-        Some(d) => format!("{name}_{}_{}", d.metric, d.to.index),
+        Some(d) => format!("{name}_{}_{vector}", d.metric),
         None => name,
     }
+}
+
+/// The number of the query vector of each aggregate of a distance among the distinct query vectors of `aggregates`, in
+/// the order they first appear; 0 for the others.
+fn vector_numbers(aggregates: &[Aggregate]) -> Vec<usize> {
+    let mut seen: Vec<&VectorConstant> = Vec::new();
+    (aggregates.iter())
+        .map(|a| match a.col.as_ref().and_then(|c| c.distance.as_ref()) {
+            Some((_, to)) => seen.iter().position(|v| *v == to).unwrap_or_else(|| {
+                seen.push(to);
+                seen.len() - 1
+            }),
+            None => 0,
+        })
+        .collect()
 }
 
 pub fn count(column: impl Into<Col>) -> Aggregate {
@@ -988,14 +1005,13 @@ impl QueryBuilder {
         let mut param = numbered(&numbering.aggregates, &mut constants);
         let output = match &self.aggregates {
             Some(aggregates) => model::Output::Aggregate(
-                aggregates
-                    .iter()
-                    .map(|a| {
+                (aggregates.iter().zip(vector_numbers(aggregates)))
+                    .map(|(a, vector)| {
                         let col = a.col.as_ref().map(|c| c.operand(&mut param));
                         model::Aggregate {
                             func: a.func,
                             name: (a.name.clone())
-                                .unwrap_or_else(|| default_name(a.func, col.as_ref())),
+                                .unwrap_or_else(|| default_name(a.func, col.as_ref(), vector)),
                             col,
                             at: place(),
                             name_at: place(),

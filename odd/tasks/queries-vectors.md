@@ -219,3 +219,15 @@ CU19, PE7 and TJ18 apply unchanged.
   `nearest`'s vector column (T6). Risk: item 3, shared code (the sorter's distinct and lead-key modes, node paths,
   the `u64` parameter check of `limit`); the full suite passed. Verification timing: one independent verifier after T3
   covers T1–T3 (the query engine core), instead of one per task.
+- **L11 (2026-12-10, T3 writer, T2b):** The advisory findings of L10. `R2-nearest-k-limit-duplicated-in-text`: fixed;
+  `bind.rs` derives `MAX_NEAREST_K` from `table::nearest::MAX_K` (now `pub(crate) mod nearest`) and builds the
+  message and `expected` «de 0 a 10000» from it; no behavior change, pinned by the existing `k` tests.
+  `R3-aggregate-default-name-depends-on-call-order`: fixed; the default name numbers each distinct query vector
+  among the aggregates in their order (`vector_numbers` in `fluent.rs`), so `filter` before `aggregate` no longer
+  shifts it; RED `vq1_the_default_name_of_an_aggregate_of_a_distance_does_not_depend_on_the_calls`: left
+  `["min_f_l2_1","min_f_l2_2","max_f_l2_3"]`, GREEN after; the existing names became `count_f_l2_0`, `min_f_l2_0`,
+  `max_f_dot_0`; two identical aggregates still fail with `DuplicateName`. `R2-chain-nearest-conflict-shadowing`:
+  fixed, refactor only; the chain keeps an `OrderingNode { order, path, op }` instead of a tuple whose `path`
+  shadowed the outer one. `R2-operator-list-duplicated`: fixed, refactor only; one `OPERATORS` list per reader with
+  `nearest`, and `operations(names, nearest)` drops it for versions before 1.2. `cargo test -p krummi-query`: all
+  suites passed. Docs: `queries.md` describes the new numbering.

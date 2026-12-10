@@ -400,8 +400,9 @@ In the fluent API a `VectorConstant` (from `&[f32]`, `[f32; N]`, `Vec<f32>`, `Ve
 `VectorConstant::new` with an element and a value in the layout of a column's values, which fails with invalid value
 for a value that is neither a vector nor a null) is a vector parameter of its element and dimension, numbered with the
 other constants in the order of the calls, the query vector of a distance before the value it is compared with. The
-default name of an aggregate of a distance adds its metric and the number of its query vector's parameter
-(`min_emb_l2_0`), so two distances that differ only in their query vector have different names.
+default name of an aggregate of a distance adds its metric and the number of its query vector among the distinct
+query vectors of the aggregates, in their order (`min_emb_l2_0`), so two distances that differ only in their query
+vector have different names, and the name does not depend on the calls made before `aggregate`.
 
 In `args`, a vector is the list of its elements: an `f32` or `f16` element is any JSON number, rounded once to the
 nearest value of its type and written as the shortest number that reads back as the same bits, with `-0` read as `+0`;
