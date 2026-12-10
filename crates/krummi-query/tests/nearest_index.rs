@@ -1234,6 +1234,98 @@ fn vq10_the_path_of_a_nearest_is_read_back() {
     );
 }
 
+/// R3-path-lost-on-failed-explained-execution and R4-failed-explain-reports-exact-path of the T4 review (VQ10): an
+/// explained execution that fails while its `nearest` searches through the index, past its budget of rows examined,
+/// still took the approximate path; one that fails in the scan, before the `nearest` searched, took the exact one (it
+/// did not get to search). Both explanations read back with the same bytes.
+#[test]
+fn vq10_a_failed_execution_keeps_the_path_its_nearest_took() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let statement = prepare(&store, &query(None, "", true));
+    let read = store.read().unwrap();
+    let args = args_of(&statement, 10, &[]);
+    // The scan examines every row; the search through the index examines the rows it reranks, past the first five.
+    for (examined, path) in [(ROWS as u64 + 5, "approximate"), (5, "exact")] {
+        let options = ExecuteOptions {
+            limits: ExecutionLimits {
+                rows_examined: Some(examined),
+                ..ExecutionLimits::default()
+            },
+            ..ExecuteOptions::default()
+        };
+        let doc =
+            krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+        assert!(doc.contains(r#""outcome":"failed""#), "{doc}");
+        assert!(doc.contains(r#""class":"limit_exceeded""#), "{doc}");
+        assert_eq!(nearest_path(&doc), path, "{doc}");
+        assert_eq!(krummi_query::rewrite(&doc).unwrap(), doc);
+    }
+}
+
+/// R4-reader-requires-path-on-existing-explain-1-2 of the T4 review (VQ10, PE22): every `explain/1.2` the writer gives
+/// of a `nearest` reads back with the same bytes and passes the JSON Schema of `explain`: of a query and of a plan with
+/// `index`, without values, with values, and with an execution that took either path or failed. Without execution no
+/// entry has `path`; with one, the `nearest`'s entry always has it.
+#[test]
+fn vq10_every_explanation_of_a_nearest_is_read_back() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let query_statement = prepare(&store, &query(None, "", true));
+    let plan = format!(
+        r#"{{"krummi":"plan/1.2","refs":{},"params":[{PARAMS}],"root":{{"op":"project","columns":["id","g",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{{"op":"key_lookup","table":"p","cols":["id","g","v"],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"index":"near","input":{{"op":"table_scan","table":"p","ranges":[{{}}],"dir":"forward","cols":["v","id"]}}}}}}}}}}"#,
+        plan_refs_of(&store, "p", &["g", "id", "v"], &["near"])
+    );
+    let plan_statement = prepare(&store, &plan);
+    let schema = krummi_query::json_schema(krummi_query::DocumentKind::Explain);
+    let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    let read = store.read().unwrap();
+    let failing = ExecuteOptions {
+        limits: ExecutionLimits {
+            rows_examined: Some(5),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let plain = ExecuteOptions::default();
+    for statement in [&query_statement, &plan_statement] {
+        for (k, options) in [
+            (10, None),
+            (10, Some(&plain)),
+            (0, Some(&plain)),
+            (10, Some(&failing)),
+        ] {
+            let args = args_of(statement, k, &[]);
+            let mut docs = vec![(
+                krummi_query::explain(&read, statement, Explain::WithValues(&args)).unwrap(),
+                false,
+            )];
+            if k == 10 && options.is_none() {
+                let without = krummi_query::explain(&read, statement, Explain::WithoutValues);
+                docs.push((without.unwrap(), false));
+            }
+            if let Some(options) = options {
+                let how = Explain::Executed(&args, options);
+                docs.push((krummi_query::explain(&read, statement, how).unwrap(), true));
+            }
+            for (doc, executed) in docs {
+                assert!(doc.starts_with(r#"{"krummi":"explain/1.2","#), "{doc}");
+                assert_eq!(krummi_query::rewrite(&doc).unwrap(), doc);
+                assert!(
+                    support::schema::valid(&schema, &serde_json::from_str(&doc).unwrap()),
+                    "{doc}"
+                );
+                match executed {
+                    true => {
+                        assert!(["exact", "approximate"].contains(&nearest_path(&doc).as_str()))
+                    }
+                    false => assert!(!doc.contains(r#""path":""#), "{doc}"),
+                }
+            }
+        }
+    }
+}
+
 /// VQ11: the cursor does not know whether the result is exact before its first read, nor after a failure; it knows it
 /// from the first read, also when that read is the end; and an execution without `nearest` is exact.
 #[test]
@@ -1335,5 +1427,17 @@ fn vq11_a_bounded_result_with_a_nearest_says_whether_it_was_exact() {
     ));
     assert!(!wrong(
         r#"{"krummi":"result/1.1","columns":[],"rows":[],"truncated":false,"exact":true}"#
+    ));
+    // R3-result-1-1-exact-not-required of the T4 review (VQ14): a `result/1.1` without `exact` is one with an `i8`
+    // vector column, not one of another column.
+    let column = |element: &str| {
+        format!(
+            r#"{{"krummi":"result/1.1","columns":[{{"name":"v","type":{{"type":"vector","element":"{element}","dim":2,"cosine":false}},"nullable":true}}],"rows":[],"truncated":false}}"#
+        )
+    };
+    assert!(wrong(&column("f32")));
+    assert!(!wrong(&column("i8")));
+    assert!(wrong(
+        r#"{"krummi":"result/1.1","columns":[],"rows":[],"truncated":false}"#
     ));
 }

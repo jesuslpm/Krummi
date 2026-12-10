@@ -399,3 +399,25 @@ CU19, PE7 and TJ18 apply unchanged.
   They go to T4b, done by T5's writer before T5. Default kept for the closing report: an execution without
   `nearest` follows the cursor rule of VQ11 (unknown before the first read and after a failure, exact once read);
   the PRD's «siempre exacta» is read as its known answer.
+- **L20 (2026-12-10, T5 writer, T4b):** The advisory findings of L19. `R3-path-lost-on-failed-explained-execution` and
+  `R4-failed-explain-reports-exact-path`: fixed; the search recorded its path only once it had found its rows, so an
+  explained execution that failed while its `nearest` searched through the index (a budget of rows examined, a
+  cancellation, a store error) wrote `"exact"`. Now `NearestSearch::finish` records the approximate path when it begins
+  to search through the index (past the threshold, a ready generation in the snapshot: the table then always takes the
+  approximate path) and keeps what the table search says when it ends; a `nearest` with no record did not get to search,
+  which VQ10 calls exact. Test `vq10_a_failed_execution_keeps_the_path_its_nearest_took` (`rows_examined` past the scan:
+  RED `"exact"`, GREEN `"approximate"`; failing in the scan: `"exact"`; both read back with the same bytes). The cursor
+  is unchanged: after a failure it does not know (VQ11). `R2-path-name-overloaded`: fixed, the closure's names are
+  `op_path` and `taken_path`, the field `nearest_path`. `R3-result-1-1-exact-not-required`: fixed as far as a JSON
+  Schema can; the document does not say whether its statement had a `nearest`, so the schema cannot require `exact` for
+  it, but a `result/1.1` without `exact` must have an `i8` vector column (VQ14: the only other reason for 1.1); test
+  extended in `vq11_a_bounded_result_with_a_nearest_says_whether_it_was_exact` (RED: a `result/1.1` without `exact` and
+  without columns passed); the tests' validator gained `contains`. `R2-schema-false-subschema-uncommented`: a comment
+  says the `false` subschema forbids `exact` in `result/1`. `R4-reader-requires-path-on-existing-explain-1-2`:
+  dismissed with evidence; the reader requires `path` only on an executed `nearest`'s entry, which every writer of
+  `explain/1.2` gives (`node_measures` always gives a `nearest` its path; records write none and are not explanations),
+  and an explanation without execution neither has nor needs it. Test
+  `vq10_every_explanation_of_a_nearest_is_read_back` (a query and a plan with `index`, without values, with values, with
+  execution exact, approximate and failed: same bytes, schema valid). `R2-dead-question-mark-on-path`: fixed; an invalid
+  `path` now makes the entry `None` (its fault already fails the document) instead of a `?` that never fired.
+  `R2-result-version-param-misnamed`: fixed, `with_exact`. Guide: the path of a failed execution.

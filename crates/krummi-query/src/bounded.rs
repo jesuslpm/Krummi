@@ -82,9 +82,9 @@ pub fn execute_bounded(
 }
 
 /// The version of a `result` document (VQ14 of the vectors in queries PRD): the lowest that has its members, so that
-/// the results of 17.1 to 17.3 keep their bytes. `result/1.1` adds `exact`, which it has when `exact` is true.
-pub(crate) fn result_version(exact: bool) -> &'static str {
-    if exact { "result/1.1" } else { "result/1" }
+/// the results of 17.1 to 17.3 keep their bytes. `result/1.1` adds `exact`, which the document has when `with_exact`.
+pub(crate) fn result_version(with_exact: bool) -> &'static str {
+    if with_exact { "result/1.1" } else { "result/1" }
 }
 
 /// Whether `statement` has a `nearest` (VQ5, VQ8 of the vectors in queries PRD), whose result may be approximate.

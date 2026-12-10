@@ -1,7 +1,7 @@
 //! A small JSON Schema validator for the tests, of the keywords Krummi's schemas use: `$ref` to `#/$defs/...`,
 //! `type`, `properties`, `required`, `additionalProperties` (a boolean or a schema), `items`, `minItems`, `enum`,
 //! `const`, `oneOf`, `anyOf`, `allOf`, `not`, `pattern` (only the anchored forms Krummi's schemas have), `minLength`,
-//! `maxItems`, `minimum` and `maximum`. It says whether a document is valid, not why.
+//! `maxItems`, `contains`, `minimum` and `maximum`. It says whether a document is valid, not why.
 
 #![allow(dead_code)]
 
@@ -109,6 +109,11 @@ fn check(root: &Value, schema: &Value, v: &Value) -> bool {
         }
         if let Some(item) = s.get("items")
             && !items.iter().all(|i| check(root, item, i))
+        {
+            return false;
+        }
+        if let Some(item) = s.get("contains")
+            && !items.iter().any(|i| check(root, item, i))
         {
             return false;
         }

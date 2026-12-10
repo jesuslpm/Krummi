@@ -283,8 +283,9 @@ impl Reader<'_> {
             let spill = m
                 .get("spill_bytes")
                 .and_then(|n| self.u64_text(n, &m.at("spill_bytes")));
+            // `None` when its `path` is not one, which faulted; `Some(None)` when it has none.
             let taken = match m.get("path") {
-                Some(n) => Some(self.nearest_path(n, &m.at("path"))),
+                Some(n) => self.nearest_path(n, &m.at("path")).map(Some),
                 None => Some(None),
             };
             Some(Some(NodeMeasures {

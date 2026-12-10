@@ -438,6 +438,10 @@ pub fn json_schema(kind: DocumentKind) -> String {
   }
 }"##
         .replace("@COLUMN_TYPE@", COLUMN_TYPE),
+        // A `result/1` has no `exact`: the subschema `false`, which no value meets, forbids the member. A `result/1.1`
+        // is written for a statement with a `nearest`, with `exact` (VQ11), or for a result with an `i8` vector column,
+        // whose values have their scale (VQ14): one without `exact` has such a column. Whether the statement had a
+        // `nearest`, which would require `exact`, the document does not say, so the schema cannot check it.
         DocumentKind::Result => format!(
             r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/result/1.1",
   "title": "result/1.1", "type": "object",
@@ -449,7 +453,10 @@ pub fn json_schema(kind: DocumentKind) -> String {
     "exact": {{"type": "boolean"}}
   }},
   "required": ["krummi", "columns", "rows", "truncated"], "additionalProperties": false,
-  "anyOf": [{{"properties": {{"krummi": {{"const": "result/1.1"}}}}}}, {{"properties": {{"exact": false}}}}],
+  "allOf": [{{"anyOf": [{{"properties": {{"krummi": {{"const": "result/1.1"}}}}}}, {{"properties": {{"exact": false}}}}]}},
+    {{"anyOf": [{{"properties": {{"krummi": {{"const": "result/1"}}}}}}, {{"required": ["exact"]}},
+      {{"properties": {{"columns": {{"contains": {{"properties": {{"type": {{"properties": {{"element": {{"const": "i8"}}}},
+        "required": ["element"]}}}}}}}}}}}}]}}],
   "$defs": {{{COLUMN_TYPE}
     {RESULT_DEFS}}}}}"##
         ),

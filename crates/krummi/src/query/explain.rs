@@ -619,10 +619,12 @@ pub(crate) fn node_measures(
             out[c].completed = node.ended;
             out[c].time_us = micros(node.time);
         }
-        let path = matches!(op.node, BoundNode::Nearest { .. }).then(|| {
+        // A `nearest` without a recorded path did not get to search, so it took the exact one (VQ10): the search
+        // records the approximate path as soon as it begins to search through the index.
+        let nearest_path = matches!(op.node, BoundNode::Nearest { .. }).then(|| {
             (taken.iter())
-                .find(|(path, _)| **path == *op.path)
-                .map_or(NearestPath::Exact, |&(_, path)| path)
+                .find(|(op_path, _)| **op_path == *op.path)
+                .map_or(NearestPath::Exact, |&(_, taken_path)| taken_path)
         });
         out[at] = NodeMeasures {
             rows,
@@ -630,7 +632,7 @@ pub(crate) fn node_measures(
             time_us: micros(time),
             memory_bytes: node.peak,
             spill_bytes: node.spill,
-            path,
+            path: nearest_path,
         };
     }
     (ops.iter().map(|(op, _)| op.path.clone()))

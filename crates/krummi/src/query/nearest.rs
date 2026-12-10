@@ -218,10 +218,12 @@ impl<'t> NearestSearch<'t> {
         }
     }
 
-    /// The rows it found, the nearest first, after recording its path in `control`.
+    /// The rows it found, the nearest first, recording its path in `control`: the exact one once its exact search
+    /// gave them, the approximate one when it begins to search through the index, so that a failure while it searches
+    /// there still took that path (VQ10). A failure before either records none: it did not get to search.
     pub(crate) fn finish(self, columns: &Columns, control: &mut Control) -> Result<SortedRows<'t>> {
-        let (rows, taken) = match (self.exact, self.through) {
-            (Some(exact), None) => (exact.finish(columns, control)?, NearestPath::Exact),
+        let exact = match (self.exact, self.through) {
+            (Some(exact), None) => exact,
             (None, None) => {
                 unreachable!("the exact search is dropped only for a search through the index")
             }
@@ -232,19 +234,25 @@ impl<'t> NearestSearch<'t> {
                 match exact {
                     Some(exact) if !past_threshold(keys.count(), through.threshold) => {
                         drop(keys);
-                        (exact.finish(columns, control)?, NearestPath::Exact)
+                        exact
                     }
                     exact => {
                         if let Some(exact) = exact {
                             exact.discard(control);
                         }
+                        let recorded = control.nearest_paths.len();
+                        (control.nearest_paths)
+                            .push((Arc::clone(&self.path), NearestPath::Approximate));
                         let found = (through.table, &through.through, through.vector, through.k);
-                        through_index(found, &keys, &self.path, control)?
+                        let (rows, taken) = through_index(found, &keys, &self.path, control)?;
+                        control.nearest_paths[recorded].1 = taken;
+                        return Ok(rows);
                     }
                 }
             }
         };
-        control.nearest_paths.push((self.path, taken));
+        let rows = exact.finish(columns, control)?;
+        control.nearest_paths.push((self.path, NearestPath::Exact));
         Ok(rows)
     }
 }

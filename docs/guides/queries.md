@@ -778,8 +778,9 @@ had to give: under a `limit` that stopped it, the `table_scan` of a `count(*)` t
 `key_intersect` no longer needed, it is not; an operator that was never read has its rows at zero and is not
 completed, even a `limit` or a `top_k` of 0 rows. A `nearest` is completed when it gave its `k` rows or every row that
 passed, and its entry ends with `path`, after `spill_bytes`: `"approximate"` when it probed lists of a generation of
-its vector index, even all of them, and `"exact"` otherwise (without `index`, without a ready generation, with few rows
-passing, with `k` 0, with a null query vector, or when it never searched). No other operator has `path`. Counts, times and
+its vector index, even all of them, also when the execution failed while it searched there, and `"exact"` otherwise
+(without `index`, without a ready generation, with few rows passing, with `k` 0, with a null query vector, or when it
+never searched, as when the execution failed before it). No other operator has `path`. Counts, times and
 bytes are `u64` in their text form; `est_rows` and `cost` are numbers.
 
 `search_truncated` says whether the planning used up its budget and kept the best plan it had found; it is false for
