@@ -95,8 +95,9 @@ CU19, PE7 and TJ18 apply unchanged.
 | T1 | S1, S2, S3, S9, S10 (type and value errors of S1–S3), S11 (query/1.2, execution/1.3) | delegated (writer, context backstop) | done | `56fd72f7`, `0cfdb307`; see L6–L7 |
 | T1b | S1, S3, S9 (T1 review findings) | delegated (T2's writer, context backstop) | done | `cc6d61fb`; see L8 |
 | T2 | S4, S6 (exact `nearest`, `top_k` with distance), S10 (`k`), S11 (plan/1.2), S14 (memory, spill, hook) | delegated (writer, context backstop) | done | `b8fef70c`, `2271a921`; see L9–L10 |
-| T2b | S3, S4, S9 (T2 review findings) | delegated (T3's writer, context backstop) | pending | |
-| T3 | S5, S6 (`index`, refs), S14 (passing set) | delegated (writer, context backstop) | pending | |
+| T2b | S3, S4, S9 (T2 review findings) | delegated (T3's writer, context backstop) | done | `b144a052`; see L11 |
+| T3 | S5, S6 (`index`, refs), S14 (passing set) | delegated (writer, context backstop; risk items 3 and 4: independent verifier of T1–T3) | done | `83952d54`; see L12–L13 |
+| T3b | S5, S14 (T3 review findings, verifier probes) | delegated (fresh writer, context backstop) | pending | |
 | T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | pending | |
 | T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | pending | |
 | T6 | S14 (generators, counters, zero copy) | delegated (writer, context backstop) | pending | |
@@ -258,3 +259,15 @@ CU19, PE7 and TJ18 apply unchanged.
   each `nearest` is recorded in `Control::nearest_paths` and read with the hidden `Cursor::nearest_paths`; the
   explain `path`, the text explain and the cursor's exact API are T4's. Test hook: `Store::stop_vector_work_in`
   with its guard `VectorWorkStop` (a later guard replaces an earlier one). Risk: items 3 and 4.
+- **L13 (2026-12-10):** T2b and T3 reviewed together, `075213cd..83952d54` (about 2,250 lines), lenses risk, resilience,
+  readability, reliability, approved (`review-896ba455a6c2c4f8`); advisory findings: WARNING `R1-001`
+  (`query/sort.rs:530-539`), `R3-spilled-key-membership-rescans-without-control` (`sort.rs:531-539`) and
+  `R4-spilled-key-membership-rescan-unbounded` (`sort.rs:532-538`), the same point from three lenses: a membership
+  check against spilled passing keys rescans the spill, unbounded and without the cancellation control;
+  `R2-found-comment-contradicts-skip` (`query/nearest.rs:220-223`), `R2-threshold-decided-twice-with-different-counts`
+  (`nearest.rs:175-179`), `R3-duplicate-distance-aggregates-now-fail` (`fluent.rs:567-578`),
+  `R3-primary-key-encoding-only-tested-with-i64` (`bind.rs:555-568`); SUGGESTION
+  `R3-write-transaction-nearest-among-untested` (`access.rs:341-355`). They go to T3b with the verifier's findings.
+  Spot check: the full suite passed in the writer's run (112 binaries); the RDD review ran on the same tree. Risk:
+  items 3 (shared sorter, cursor, refs) and 4 (the index state seen by an execution), so an independent verifier
+  (sonnet/high) checks T1–T3 against S1–S6, S9, S10 and their parts of S11 and S14.
