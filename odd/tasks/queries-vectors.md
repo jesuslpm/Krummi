@@ -100,10 +100,10 @@ CU19, PE7 and TJ18 apply unchanged.
 | T3b | S5, S14 (T3 review findings, verifier probes) | delegated (fresh writer, context backstop) | done (verifier recheck PASS, L16) | `a978773d`; see L15–L16 |
 | T3c | S5, S14 (T3b review findings) | delegated (T4's writer, context backstop) | done | `d2bbe61b`; see L17 |
 | T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | done | `6c1d6b50`; see L18–L19 |
-| T4b | S7, S8, S11 (T4 review findings) | delegated (T5's writer, context backstop) | pending | |
-| T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | pending | |
-| T6 | S14 (generators, counters, zero copy) | delegated (writer, context backstop) | pending | |
-| T7 | S13 | inline (runner) plus delegated bench writer | pending | |
+| T4b | S7, S8, S11 (T4 review findings) | delegated (T5's writer, context backstop) | done | `421d5c2b`; see L20 |
+| T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | done | `2a3d74c3`; see L21–L22 |
+| T6 | S14 (generators, counters, zero copy), S12 (T5 review findings) | delegated (writer, parallel units with T7) | in progress | |
+| T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | in progress | |
 | T8 | S15 | inline | pending | |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
@@ -457,3 +457,10 @@ CU19, PE7 and TJ18 apply unchanged.
   `nearest`'s column, and without a query filter that filter stands for the `nearest` node in R's error paths. Guide:
   result and comparison versions, the vector forms in rows, the comparison of a `nearest`, `describe_store` and the
   schema kinds.
+- **L22 (2026-12-10):** T4b and T5 reviewed together, `9e4de60b..2a3d74c3` (about 1,200 lines), lenses risk,
+  readability, reliability, approved (`review-f9c2d42a2fe90df3`); advisory findings in `comparison.rs`: WARNING
+  `R3-001` (553-559), SUGGESTION `R3-002` (816-821), `R2-pairing-field-and-method-share-name` (857-858); added to T6's
+  scope. Route: T6 (engine and query crates, tests, fuzz) and T7 (bench, ann-lab, bench scripts and docs) are
+  independent units with disjoint surfaces, each with several minutes of work, so two writers run in parallel in this
+  tree (writer trigger, parallelism): each commits only its own paths and leaves this document to the parent; one seam
+  check (the full suite) runs after both.
