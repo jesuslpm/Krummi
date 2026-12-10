@@ -23,3 +23,15 @@ Status: claimed, unverified until a follow-up review.
 Review record: [2026-12-10-code.md](2026-12-10-code.md), wrapper status `approved`, `threadId`
 `01a25f98-d518-7862-ae5f-5e006589573a`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer
 `krummi-review-critical` `gpt-6-astra` / `xhigh`.
+
+## 2026-12-10 (verification)
+
+Follow-up [2026-12-10-code-02.md](2026-12-10-code-02.md) over `5502813f..2594d1ad`: the report's verdict is
+"Approved for the requested follow-up scope; no findings remain open." For the comment it says "**Comment
+correction verified.**", and for the empty-commit ordering "**Inherited limitation confirmed; unchanged.**". The
+wrapper status is `violation`, with `unexpectedChanges: ['refs']`, which is never an approval. The changed ref
+was `refs/heads/feat/queries-vectors`. Another session committed `1fb84fa1` on it at 11:03:06 +0000, during the
+run, from the worktree copy `krummi-queries-vectors`, which shares refs with this repository. The branch's
+reflog shows the commit. Codex made no change besides its report, and nothing was reverted. `threadId`
+`01a25f9d-2bd6-7f92-90ee-fd5e907087c4`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer `krummi-review`
+`gpt-6.1-sol` / `high`.
