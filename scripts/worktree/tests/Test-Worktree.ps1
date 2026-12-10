@@ -9,7 +9,8 @@
     processes through their public interface with -Root <scenario>\wt, -ClaudeProjectsDir
     <scenario>\claude-projects and -NoOpen, and Engram runs against a throwaway database (ENGRAM_DATA_DIR). The
     tests never touch the real repository's branches, C:\wt, the real Claude Code memory, the real Engram
-    database.
+    database. The fixture's main copy tracks .engram/config.json with a project name unique to the run, as the
+    repository tracks it with krummi: every copy shares that project.
 
     Each test prints PASS or FAIL with its name. The script exits with 1 when any test fails.
 
@@ -31,6 +32,7 @@ $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $SourceDir '..\..')).Path
 $P = 'wtt-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 $TestRoot = Join-Path (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp') $P
 $OriginalEngramDataDir = $env:ENGRAM_DATA_DIR
+$SharedProject = "$P-krummi"
 
 $script:Passed = 0
 $script:Failures = New-Object System.Collections.Generic.List[string]
@@ -151,11 +153,31 @@ function Get-EngramProjectList {
     return @($names)
 }
 
-function New-EngramProject {
-    <# A project exists in Engram once something is saved in it. #>
-    param([string]$Project)
-    $null = Invoke-Engram -Arguments @('save', 'worktree test', "memory of $Project", '--project', $Project)
-    Assert-True (@(Get-EngramProjectList) -contains $Project) "could not create the Engram project $Project"
+function New-SharedMemory {
+    <# Saves a memory with a unique token from -Cwd, as an agent there would, and returns the token. #>
+    param([string]$Token, [string]$Cwd)
+    Push-Location -LiteralPath $Cwd
+    try { $null = Invoke-Engram -Arguments @('save', 'worktree test', "$Token memory") } finally { Pop-Location }
+    return $Token
+}
+
+function Test-SharedMemory {
+    <# Whether a search run from -Cwd, as an agent there would, finds the token in the shared project. #>
+    param([string]$Token, [string]$Cwd)
+    Push-Location -LiteralPath $Cwd
+    try { return ((@(Invoke-Engram -Arguments @('search', $Token)) -join ' ') -match [regex]::Escape("project: $SharedProject")) }
+    finally { Pop-Location }
+}
+
+function New-FakeEngram {
+    <# A folder with an engram.cmd that only leaves a marker file and fails: put it first in PATH to prove a
+       script never runs Engram. Returns the folder; the marker is <folder>\engram-ran. #>
+    param([string]$Label)
+    $bin = Join-Path $TestRoot "fake-engram-$Label"
+    New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    $marker = Join-Path $bin 'engram-ran'
+    [System.IO.File]::WriteAllText((Join-Path $bin 'engram.cmd'), "@echo off`r`necho %*>> `"$marker`"`r`nexit /b 1`r`n")
+    return $bin
 }
 
 function Invoke-Tool {
@@ -203,6 +225,8 @@ function New-Fixture {
     Get-ChildItem -LiteralPath $SourceDir -File | Copy-Item -Destination $scripts
     Copy-Item -LiteralPath (Join-Path $RepoRoot '.gitignore') -Destination $main
     [System.IO.File]::WriteAllText((Join-Path $main 'README.md'), "fixture`n")
+    New-Item -ItemType Directory -Path (Join-Path $main '.engram') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $main '.engram\config.json'), "{`n  `"project_name`": `"$SharedProject`"`n}`n")
     $null = Invoke-GitIn -Path $main -Arguments @('add', '-A')
     $null = Invoke-GitIn -Path $main -Arguments @('commit', '-q', '-m', 'init')
 
@@ -255,18 +279,19 @@ function Invoke-Script {
 }
 
 function New-Copy {
-    param($Fixture, [string]$Name, [string]$Base, [string]$Cwd, [string]$Scripts, [hashtable]$Environment = @{})
+    param($Fixture, [string]$Name, [string]$Base, [string]$Cwd, [string]$Scripts, [hashtable]$Environment = @{}, [switch]$Open)
     # -Name:<value> so that a value starting with '-' is not read as a parameter.
-    $arguments = @("-Name:$Name", '-Root', $Fixture.Root, '-NoOpen')
+    $arguments = @("-Name:$Name", '-Root', $Fixture.Root)
+    if (-not $Open) { $arguments += '-NoOpen' }
     if ($Base) { $arguments += @('-Base', $Base) }
     return Invoke-Script -Fixture $Fixture -Script 'New-Worktree.ps1' -Arguments $arguments -Cwd $Cwd -Scripts $Scripts -Environment $Environment
 }
 
 function Remove-Copy {
-    param($Fixture, [string]$Name, [switch]$Discard, [string]$Cwd, [string]$Scripts)
+    param($Fixture, [string]$Name, [switch]$Discard, [string]$Cwd, [string]$Scripts, [hashtable]$Environment = @{})
     $arguments = @("-Name:$Name", '-Root', $Fixture.Root, '-ClaudeProjectsDir', $Fixture.Claude)
     if ($Discard) { $arguments += '-Discard' }
-    return Invoke-Script -Fixture $Fixture -Script 'Remove-Worktree.ps1' -Arguments $arguments -Cwd $Cwd -Scripts $Scripts
+    return Invoke-Script -Fixture $Fixture -Script 'Remove-Worktree.ps1' -Arguments $arguments -Cwd $Cwd -Scripts $Scripts -Environment $Environment
 }
 
 function Merge-Copy {
@@ -277,8 +302,8 @@ function Merge-Copy {
 }
 
 function Remove-RehearsalOf {
-    param($Fixture, [string]$Base, [string]$Cwd, [string]$Scripts)
-    return Invoke-Script -Fixture $Fixture -Script 'Remove-Rehearsal.ps1' -Arguments @('-Base', $Base, '-Root', $Fixture.Root, '-ClaudeProjectsDir', $Fixture.Claude) -Cwd $Cwd -Scripts $Scripts
+    param($Fixture, [string]$Base, [string]$Cwd, [string]$Scripts, [hashtable]$Environment = @{})
+    return Invoke-Script -Fixture $Fixture -Script 'Remove-Rehearsal.ps1' -Arguments @('-Base', $Base, '-Root', $Fixture.Root, '-ClaudeProjectsDir', $Fixture.Claude) -Cwd $Cwd -Scripts $Scripts -Environment $Environment
 }
 
 function Add-Commit {
@@ -302,12 +327,12 @@ function New-ClaudeMemory {
 }
 
 function Get-ListRow {
-    <# The row of Get-Worktrees for a change: Name, Branch, Base, Merged, Folder, Engram. #>
+    <# The row of Get-Worktrees for a change: Name, Branch, Base, Merged, Folder. #>
     param($Result, [string]$Name)
     foreach ($line in $Result.Lines) {
         $cells = @($line.Trim() -split '\s+')
-        if ($cells.Count -eq 6 -and $cells[1] -ceq "feat/$Name") {
-            return [pscustomobject]@{ Name = $cells[0]; Branch = $cells[1]; Base = $cells[2]; Merged = $cells[3]; Folder = $cells[4]; Engram = $cells[5] }
+        if ($cells.Count -eq 5 -and $cells[1] -ceq "feat/$Name") {
+            return [pscustomobject]@{ Name = $cells[0]; Branch = $cells[1]; Base = $cells[2]; Merged = $cells[3]; Folder = $cells[4] }
         }
     }
     throw "no row for '$Name' in: $($Result.Lines -join ' | ')"
@@ -373,14 +398,14 @@ try {
         Assert-Equal (Get-Content -LiteralPath (Join-Path $F1.Main '.atl\skill-registry.md') -Raw) (Get-Content -LiteralPath (Join-Path $copy1 '.atl\skill-registry.md') -Raw) 'skill registry'
         Assert-True (Test-Path -LiteralPath (Join-Path $copy1 'work') -PathType Container) 'work folder missing'
         $engram = Get-Content -LiteralPath (Join-Path $copy1 '.engram\config.json') -Raw | ConvertFrom-Json
-        Assert-Equal "krummi-$n1" $engram.project_name 'Engram project of the copy'
+        Assert-Equal $SharedProject $engram.project_name 'Engram project of the copy (the tracked one, untouched)'
         Assert-Equal 'main' (@(Invoke-GitIn -Path $F1.Main -Arguments @('config', '--get', "branch.feat/$n1.worktreebase"))[0]) 'recorded base'
         Assert-True (@(Invoke-GitIn -Path $F1.Main -Arguments @('config', '--get-all', 'worktreebase.main.created')) -contains $n1) 'copy not in worktreebase.main.created'
         Assert-Equal 0 @(Invoke-GitIn -Path $copy1 -Arguments @('status', '--porcelain')).Count 'git status of the copy'
         Assert-LineMatch $r ('^\s*Carpeta:\s+' + [regex]::Escape($copy1) + '$')
         Assert-LineMatch $r ('^\s*Rama:\s+' + [regex]::Escape("feat/$n1") + '$')
         Assert-LineMatch $r '^\s*Base:\s+main$'
-        Assert-LineMatch $r ('^\s*Proyecto Engram:\s+' + [regex]::Escape("krummi-$n1") + '$')
+        Assert-True ($r.Out -notmatch 'Engram') 'the summary names an Engram project'
         Assert-Line $r "Siguiente paso: abre '$copy1' en una ventana nueva del editor, inicia allí una sesión nueva del agente y pide el trabajo del cambio '$n1'."
     }
 
@@ -413,36 +438,31 @@ try {
         Assert-Equal 'ensayo' (Get-ListRow -Result $list -Name $n2).Base 'listed base'
     }
 
-    Test-Case 'list: every copy with branch, base, merged flag, folder and Engram project, from any copy' {
+    Test-Case 'list: every copy with branch, base, merged flag and folder, from any copy; no Engram column' {
         Add-Commit -Path $copy2 -File 'beta.txt'
         foreach ($where in @(@{ Cwd = $F1.Main; Scripts = $F1.Scripts }, @{ Cwd = $copy1; Scripts = (Join-Path $copy1 'scripts\worktree') })) {
             $r = Invoke-Script -Fixture $F1 -Script 'Get-Worktrees.ps1' -Cwd $where.Cwd -Scripts $where.Scripts
             Assert-Exit $r 0
             $row1 = Get-ListRow -Result $r -Name $n1
-            Assert-Equal "$n1|feat/$n1|main|sí|$copy1|krummi-$n1" "$($row1.Name)|$($row1.Branch)|$($row1.Base)|$($row1.Merged)|$($row1.Folder)|$($row1.Engram)" 'row 1'
+            Assert-Equal "$n1|feat/$n1|main|sí|$copy1" "$($row1.Name)|$($row1.Branch)|$($row1.Base)|$($row1.Merged)|$($row1.Folder)" 'row 1'
             $row2 = Get-ListRow -Result $r -Name $n2
-            Assert-Equal "$n2|feat/$n2|ensayo|no|$copy2|krummi-$n2" "$($row2.Name)|$($row2.Branch)|$($row2.Base)|$($row2.Merged)|$($row2.Folder)|$($row2.Engram)" 'row 2'
+            Assert-Equal "$n2|feat/$n2|ensayo|no|$copy2" "$($row2.Name)|$($row2.Branch)|$($row2.Base)|$($row2.Merged)|$($row2.Folder)" 'row 2'
+            Assert-True ($r.Out -notmatch 'Engram') 'the listing has an Engram column'
         }
     }
 
-    Test-Case 'isolation: each copy has its own ignored work folder and its own Engram project (AC-W5, AC-W6)' {
+    Test-Case 'isolation: each copy has its own ignored work folder; memories go to the shared Engram project (AC-W5, S2)' {
         [System.IO.File]::WriteAllText((Join-Path $copy1 'work\run.txt'), "copy 1`n")
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $copy2 'work\run.txt'))) 'the work folders are shared'
         foreach ($copy in @($copy1, $copy2)) {
             Assert-Equal 0 @(Invoke-GitIn -Path $copy -Arguments @('status', '--porcelain')).Count "git status of $copy"
         }
-        $token = "isolation$($P.Replace('-', ''))"
-        Push-Location -LiteralPath $copy1
-        try { $null = Invoke-Engram -Arguments @('save', 'isolation', "$token memory") } finally { Pop-Location }
+        $token = New-SharedMemory -Token "isolation$($P.Replace('-', ''))" -Cwd $copy1
         $found = @{}
-        foreach ($where in @($copy1, $copy2, $F1.Main)) {
-            Push-Location -LiteralPath $where
-            try { $found[$where] = (@(Invoke-Engram -Arguments @('search', $token)) -join ' ') -match [regex]::Escape("project: krummi-$n1") }
-            finally { Pop-Location }
-        }
-        Assert-True $found[$copy1] 'the memory is not found from its own copy'
-        Assert-True (-not $found[$copy2]) 'the memory is found from another copy'
-        Assert-True (-not $found[$F1.Main]) 'the memory is found from the main copy'
+        foreach ($where in @($copy1, $copy2, $F1.Main)) { $found[$where] = Test-SharedMemory -Token $token -Cwd $where }
+        Assert-True $found[$copy1] 'the memory is not in the shared project from its own copy'
+        Assert-True $found[$copy2] 'the memory is not found from another copy'
+        Assert-True $found[$F1.Main] 'the memory is not found from the main copy'
     }
 
     Test-Case 'create: invalid names are refused and nothing is created (AC-W3)' {
@@ -505,12 +525,20 @@ try {
         $null = Invoke-GitIn -Path $F1.Main -Arguments @('worktree', 'prune')
     }
 
-    Test-Case 'create: an existing Engram project is refused (AC-W3)' {
+    Test-Case 'create, remove and discard never run Engram; the copy stays clean (S1, S3)' {
         $name = "$P-eta"
-        New-EngramProject -Project "krummi-$name"
-        $before = Get-State -Fixture $F1
-        $r = New-Copy -Fixture $F1 -Name $name
-        Assert-Refused $r (Get-MsgExists 'el proyecto Engram' "krummi-$name") $before $F1
+        $folder = Get-Folder -Fixture $F1 -Name $name
+        $fake = New-FakeEngram -Label 'copy'
+        $environment = @{ PATH = "$fake;$env:PATH" }
+        $r = New-Copy -Fixture $F1 -Name $name -Environment $environment
+        Assert-Exit $r 0
+        Assert-Equal 0 @(Invoke-GitIn -Path $folder -Arguments @('status', '--porcelain')).Count 'git status of the copy'
+        Add-Commit -Path $folder -File 'eta.txt'
+        $r = Remove-Copy -Fixture $F1 -Name $name -Discard -Environment $environment
+        Assert-Exit $r 0
+        Assert-True ($r.Out -notmatch 'Engram') 'the discard names an Engram project'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fake 'engram-ran'))) "Engram ran: $(Get-Content -LiteralPath (Join-Path $fake 'engram-ran') -Raw -ErrorAction SilentlyContinue)"
+        $null = Invoke-GitIn -Path $F1.Main -Arguments @('tag', '-d', "exp/$name")
     }
 
     Test-Case 'create, remove and rehearsal operations are refused from a copy (AC-W14)' {
@@ -535,12 +563,12 @@ try {
         $folder = Get-Folder -Fixture $F1 -Name $name
         $fakeBin = Join-Path $TestRoot 'fake-bin'
         New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
-        $fake = "@echo off`r`nif `"%1`"==`"projects`" (`r`n  echo No projects found.`r`n  exit /b 0`r`n)`r`necho engram init is broken 1>&2`r`necho usage: engram ^<command^> [arguments] 1>&2`r`nexit /b 1`r`n"
-        [System.IO.File]::WriteAllText((Join-Path $fakeBin 'engram.cmd'), $fake)
-        $r = New-Copy -Fixture $F1 -Name $name -Environment @{ PATH = "$fakeBin;$env:PATH" }
+        $fake = "@echo off`r`necho the editor is broken 1>&2`r`nexit /b 1`r`n"
+        [System.IO.File]::WriteAllText((Join-Path $fakeBin 'code.cmd'), $fake)
+        $r = New-Copy -Fixture $F1 -Name $name -Open -Environment @{ PATH = "$fakeBin;$env:PATH" }
         Assert-Exit $r 1
         $created = "la rama 'feat/$name', la copia '$folder', la base registrada, los archivos privados, la carpeta de trabajo"
-        Assert-Line $r (Get-MsgStepFailed 'asignar el proyecto Engram' 'engram init: engram init is broken' $created $name)
+        Assert-Line $r (Get-MsgStepFailed 'abrir el editor' 'code -n: the editor is broken' $created $name)
         Assert-True (Test-Path -LiteralPath (Join-Path $folder 'work')) 'creation undid its own steps'
         Assert-True (Test-Ref -Path $F1.Main -Ref "refs/heads/feat/$name") 'creation deleted its branch'
         $r = Remove-Copy -Fixture $F1 -Name $name
@@ -626,8 +654,9 @@ try {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $F2.Main 'm2.txt'))) 'the main copy changed'
     }
 
-    Test-Case 'remove: a merged and clean copy goes; Engram project and Claude memory stay (AC-W10)' {
-        New-EngramProject -Project "krummi-$m1"
+    Test-Case 'remove: a merged and clean copy goes; shared memories and Claude memory stay (AC-W10, S3)' {
+        $token = New-SharedMemory -Token "removed$($P.Replace('-', ''))" -Cwd $F2.Main
+        Assert-True (Test-SharedMemory -Token $token -Cwd $F2.Main) 'could not save the shared memory'
         $claude = New-ClaudeMemory -Fixture $F2 -Folder $mcopy1
         $mainTip = Get-Sha -Path $F2.Main -Ref 'refs/heads/main'
         $r = Remove-Copy -Fixture $F2 -Name $m1
@@ -637,7 +666,7 @@ try {
         $registered = @(Invoke-GitIn -Path $F2.Main -Arguments @('worktree', 'list', '--porcelain')) -join "`n"
         Assert-True ($registered -notmatch [regex]::Escape("feat/$m1")) 'still registered'
         Assert-Equal 0 @(Invoke-GitIn -Path $F2.Main -Arguments @('config', '--get', "branch.feat/$m1.worktreebase") -AllowFailure).Count 'recorded base left'
-        Assert-True (@(Get-EngramProjectList) -contains "krummi-$m1") 'the Engram project was deleted'
+        Assert-True (Test-SharedMemory -Token $token -Cwd $F2.Main) 'a shared memory was deleted'
         Assert-True (Test-Path -LiteralPath (Join-Path $claude 'memory\MEMORY.md')) 'the Claude memory was deleted'
         Assert-Equal $mainTip (Get-Sha -Path $F2.Main -Ref 'refs/heads/main') 'main tip'
     }
@@ -677,8 +706,9 @@ try {
         $null = Invoke-GitIn -Path $F3.Main -Arguments @('tag', '-d', "exp/$r1")
     }
 
-    Test-Case 'discard: tags the branch tip, then the copy, branch, Engram project and Claude memory go (AC-W11)' {
-        New-EngramProject -Project "krummi-$r1"
+    Test-Case 'discard: tags the branch tip, then the copy, branch and Claude memory go; shared memories stay (AC-W11, S3)' {
+        $token = New-SharedMemory -Token "discarded$($P.Replace('-', ''))" -Cwd $F3.Main
+        Assert-True (Test-SharedMemory -Token $token -Cwd $F3.Main) 'could not save the shared memory'
         $claude = New-ClaudeMemory -Fixture $F3 -Folder $rcopy1
         $tip = Get-Sha -Path $F3.Main -Ref "refs/heads/feat/$r1"
         $r = Remove-Copy -Fixture $F3 -Name $r1 -Discard
@@ -686,7 +716,7 @@ try {
         Assert-Equal $tip (Get-Sha -Path $F3.Main -Ref "refs/tags/exp/$r1") 'exp tag'
         Assert-True (-not (Test-Path -LiteralPath $rcopy1)) 'folder left'
         Assert-True (-not (Test-Ref -Path $F3.Main -Ref "refs/heads/feat/$r1")) 'branch left'
-        Assert-True (@(Get-EngramProjectList) -notcontains "krummi-$r1") 'Engram project left'
+        Assert-True (Test-SharedMemory -Token $token -Cwd $F3.Main) 'a shared memory was deleted'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $claude 'memory'))) 'Claude memory left'
         Assert-True (Test-Path -LiteralPath (Join-Path $claude 'session.jsonl')) 'the session history was deleted'
     }
@@ -820,13 +850,11 @@ try {
         Assert-Exit (New-Copy -Fixture $F4 -Name $prd -Base 'ensayo') 0
         Add-Commit -Path (Get-Folder -Fixture $F4 -Name $prd) -File 'prd.md'
         Assert-Exit (Merge-Copy -Fixture $F4 -Name $prd) 0
-        New-EngramProject -Project "krummi-$prd"
         $null = New-ClaudeMemory -Fixture $F4 -Folder (Get-Folder -Fixture $F4 -Name $prd)
         Assert-Exit (Remove-Copy -Fixture $F4 -Name $prd) 0
         foreach ($name in @($vibe, $odd)) {
             Assert-Exit (New-Copy -Fixture $F4 -Name $name -Base 'ensayo') 0
             Add-Commit -Path (Get-Folder -Fixture $F4 -Name $name) -File "$name.txt"
-            New-EngramProject -Project "krummi-$name"
             $null = New-ClaudeMemory -Fixture $F4 -Folder (Get-Folder -Fixture $F4 -Name $name)
         }
         Assert-Exit (Merge-Copy -Fixture $F4 -Name $odd) 0
@@ -865,16 +893,20 @@ try {
         finally { $handle.Close() }
     }
 
-    Test-Case 'rehearsal discard: no copy, branch, exp/ tag, Engram project, Claude memory or base is left; main is unchanged (AC-W12)' {
-        $r = Remove-RehearsalOf -Fixture $F4 -Base 'ensayo'
+    Test-Case 'rehearsal discard: no copy, branch, exp/ tag, Claude memory or base is left; main and shared memories are unchanged (AC-W12, S3)' {
+        $token = New-SharedMemory -Token "rehearsal$($P.Replace('-', ''))" -Cwd $F4.Main
+        Assert-True (Test-SharedMemory -Token $token -Cwd $F4.Main) 'could not save the shared memory'
+        $fake = New-FakeEngram -Label 'rehearsal'
+        $r = Remove-RehearsalOf -Fixture $F4 -Base 'ensayo' -Environment @{ PATH = "$fake;$env:PATH" }
         Assert-Exit $r 0
         $worktrees = @(Invoke-GitIn -Path $F4.Main -Arguments @('worktree', 'list', '--porcelain') | Where-Object { $_ -like 'worktree *' })
         Assert-Equal 1 $worktrees.Count 'registered copies (only the main one)'
         Assert-Equal 'refs/heads/main' ((Invoke-GitIn -Path $F4.Main -Arguments @('for-each-ref', '--format=%(refname)', 'refs/heads')) -join ',') 'branches'
         Assert-Equal 0 @(Invoke-GitIn -Path $F4.Main -Arguments @('for-each-ref', '--format=%(refname)', 'refs/tags')).Count 'tags'
-        $projects = @(Get-EngramProjectList)
+        Assert-True (Test-SharedMemory -Token $token -Cwd $F4.Main) 'a shared memory was deleted'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fake 'engram-ran'))) 'the rehearsal discard ran Engram'
+        Assert-True ($r.Out -notmatch 'Engram') 'the rehearsal discard names Engram projects'
         foreach ($name in @($prd, $vibe, $odd)) {
-            Assert-True ($projects -notcontains "krummi-$name") "Engram project of $name left"
             $key = ((Get-Folder -Fixture $F4 -Name $name) -replace '[^A-Za-z0-9]', '-')
             Assert-True (-not (Test-Path -LiteralPath (Join-Path (Join-Path $F4.Claude $key) 'memory'))) "Claude memory of $name left"
             Assert-True (-not (Test-Path -LiteralPath (Get-Folder -Fixture $F4 -Name $name))) "folder of $name left"

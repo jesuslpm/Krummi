@@ -10,8 +10,9 @@ __pycache__/
 # Personal Claude Code settings
 .claude/settings.local.json
 
-# Engram: the exported memories (chunks and manifest) travel through git; the rest stays per copy
+# Engram: the project name (shared by every worktree copy) and the exported memories travel through git
 .engram/*
+!.engram/config.json
 !.engram/chunks/
 !.engram/manifest.json
 

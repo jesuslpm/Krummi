@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Shared rules of the Krummi working copies (worktrees): derived names, which copy a session runs in,
-    git queries, Engram projects, Claude Code memory and the user-facing messages.
+    git queries, Claude Code memory and the user-facing messages.
 
 .DESCRIPTION
     Imported by every script in scripts/worktree (chicago-crime PRD docs/prd/worktrees/worktrees.prd.md). Works in Windows
@@ -11,9 +11,11 @@
 
       branch          feat/<n>
       folder          <Root>\krummi-<n>        (Root defaults to C:\wt)
-      Engram project  krummi-<n>
       work folder     <copy>\work                     (ignored by git)
       discard tag     exp/<n>
+
+    Every copy shares the main copy's Engram project: the tracked .engram/config.json names it, and no script
+    runs Engram.
 
     The main copy is the one whose .git is a folder; it is the parent of `git rev-parse --git-common-dir`. The
     base of each copy is recorded in the shared repository config as branch.feat/<n>.worktreebase, and every
@@ -28,7 +30,6 @@
 Set-StrictMode -Version 2.0
 
 $script:FolderPrefix = 'krummi-'
-$script:EngramPrefix = 'krummi-'
 $script:PrivateFiles = @('.claude\settings.local.json', '.atl\skill-registry.md')
 $script:NamePattern = '^[a-z0-9]+(-[a-z0-9]+)*$'
 $script:MaxPath = 259
@@ -60,9 +61,6 @@ $script:Messages = @{
 
     # Not in the PRD table: same style.
     ToolMissing     = "No se encuentra '{0}' en el PATH. No se ha creado nada."
-    ToolMissingRm   = "No se encuentra '{0}' en el PATH. No se ha eliminado nada."
-    EngramFailed    = 'No se pudo consultar Engram: {0}. No se ha creado nada.'
-    EngramFailedRm  = 'No se pudo consultar Engram: {0}. No se ha eliminado nada.'
     NotOnFeature    = "La copia no está en una rama feat/<nombre> (está en '{0}'). No se ha cambiado nada."
     NoRecordedBase  = "La rama 'feat/{0}' no tiene base registrada. No se ha cambiado nada."
     MergeBaseGone   = "La base '{0}' no existe. No se ha cambiado nada."
@@ -294,10 +292,6 @@ function Get-CopyFolder {
     return Join-Path (ConvertTo-NormalPath $Root) ($script:FolderPrefix + $Name)
 }
 
-function Get-EngramProjectName {
-    param([Parameter(Mandatory = $true)][string]$Name)
-    return $script:EngramPrefix + $Name
-}
 
 function Get-MaxNameLength {
     <#
@@ -344,30 +338,6 @@ function Get-NamesOnBase {
         if ($line -match '^branch\.feat/(.+)\.worktreebase (.+)$' -and $Matches[2] -ceq $Base) { $Matches[1] }
     }
     return @($names)
-}
-
-# ---------------------------------------------------------------------------------------------------------------
-# Engram
-# ---------------------------------------------------------------------------------------------------------------
-
-function Get-EngramProjects {
-    <# Names of the projects Engram knows (engram projects list). Throws when Engram cannot answer. #>
-    param([Parameter(Mandatory = $true)][string]$Engram)
-    $result = Invoke-NativeTool -FilePath $Engram -Arguments @('projects', 'list')
-    if ($result.ExitCode -ne 0) { throw "engram projects list: $(Get-NativeText $result)" }
-    $names = foreach ($line in $result.Out) {
-        if ($line -match '^\s+(\S+)\s+\d+\s+obs\b') { $Matches[1] }
-    }
-    return @($names)
-}
-
-function Remove-EngramProject {
-    <# Hard-deletes an Engram project when it exists. Throws when Engram fails. #>
-    param([Parameter(Mandatory = $true)][string]$Engram, [Parameter(Mandatory = $true)][string]$Project)
-    if (@(Get-EngramProjects -Engram $Engram) -notcontains $Project) { return $false }
-    $result = Invoke-NativeTool -FilePath $Engram -Arguments @('delete', 'project', $Project, '--hard')
-    if ($result.ExitCode -ne 0) { throw "engram delete project ${Project}: $(Get-NativeText $result)" }
-    return $true
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -509,6 +479,5 @@ function Remove-CopyFolder {
 Export-ModuleMember -Function Initialize-WorktreeConsole, Get-WorktreeMessage, Exit-Worktree, Invoke-NativeTool, Get-NativeText,
     Invoke-Git, Get-GitLine, Test-GitRef, Get-StatusPaths, Get-CommandPath, ConvertTo-NormalPath, Test-SamePath, Test-PathWithin,
     Get-RepositoryContext, Get-WorktreeList, Get-SessionCopy, Get-BranchHolder, Resolve-RootPath, Test-ChangeName, Get-CopyFolder,
-    Get-EngramProjectName, Get-MaxNameLength, Get-RecordedBase, Get-CreatedNames, Get-NamesOnBase, Get-EngramProjects,
-    Remove-EngramProject, Get-DefaultClaudeProjectsDir, Get-ClaudeProjectKey, Get-ClaudeMemoryFolders, Get-PrivateFiles,
+    Get-MaxNameLength, Get-RecordedBase, Get-CreatedNames, Get-NamesOnBase, Get-DefaultClaudeProjectsDir, Get-ClaudeProjectKey, Get-ClaudeMemoryFolders, Get-PrivateFiles,
     Remove-FolderTree, Test-OwnLeftover, Remove-CopyFolder

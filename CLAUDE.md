@@ -23,6 +23,8 @@ The Engram memories of project `krummi` travel through git in `.engram/` (chunks
   `chore: export the engram memories of the krummi project`. Never export on a feature branch: each export
   appends to `manifest.json`, which would conflict between branches. A discarded branch loses no memories: the
   export compares against the manifest, so the next export on `main` writes them again.
+- Worktree copies keep the tracked `.engram/config.json`, so they share the project `krummi`: their memories
+  reach the export after the merge, and discarding a copy keeps them.
 - Push only when the user asks.
 
 ## External review reports

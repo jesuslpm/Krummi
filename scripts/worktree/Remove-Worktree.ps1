@@ -1,23 +1,22 @@
 ﻿<#
 .SYNOPSIS
     Removes a working copy: its folder, its registration and its branch. With -Discard it first tags the branch
-    as exp/<n> and also deletes the copy's Engram project and Claude Code memory. Never forces anything and never
-    stops a process.
+    as exp/<n> and also deletes the copy's Claude Code memory. Never forces anything, never stops a process and
+    never runs Engram: every copy shares the main copy's Engram project, whose memories stay.
 
 .DESCRIPTION
     Run from the MAIN copy (chicago-crime PRD docs/prd/worktrees/worktrees.prd.md, "Eliminar una copia").
 
     Without -Discard the branch must have no commit that its base lacks (the base recorded at creation); the
-    copy's Engram project and Claude Code memory are kept. With -Discard an unmerged branch is accepted: the tag
-    exp/<n> is created at its tip (refused when exp/<n> already exists elsewhere) and then the Engram project
-    krummi-<n> and the memory folder Claude Code keeps for the copy's path are deleted too (never the
-    session history).
+    copy's Claude Code memory is kept. With -Discard an unmerged branch is accepted: the tag exp/<n> is created at
+    its tip (refused when exp/<n> already exists elsewhere) and then the memory folder Claude Code keeps for the
+    copy's path is deleted too (never the session history).
 
     Always refused, touching nothing: from a copy; from inside the copy being removed; with uncommitted changes
     (modified or untracked, not ignored), also when discarding.
 
     Order: `git worktree remove` (never --force), what git could not delete, `git worktree
-    prune`, `git branch -D feat/<n>`, then, when discarding, the Engram project and the Claude Code memory.
+    prune`, `git branch -D feat/<n>`, then, when discarding, the Claude Code memory.
 
     A file in use stops the removal with its name; close what uses it and run the same command again: it
     completes whatever is left.
@@ -28,8 +27,7 @@
     Change name of the copy: folder <Root>\krummi-<Name>, branch feat/<Name>.
 
 .PARAMETER Discard
-    Remove an unmerged copy, keeping its history in the tag exp/<Name>, and delete its Engram project and Claude
-    Code memory.
+    Remove an unmerged copy, keeping its history in the tag exp/<Name>, and delete its Claude Code memory.
 
 .PARAMETER Root
     Folder that holds the copies. Default C:\wt.
@@ -88,19 +86,10 @@ if (-not $validName) { Exit-Worktree (Get-WorktreeMessage InvalidNameRm $Name) }
 
 $branchExists = Test-GitRef -Path $mainRoot -Ref "refs/heads/$branch"
 $folderExists = Test-Path -LiteralPath $folder
-$project = Get-EngramProjectName -Name $Name
-$engram = $null
-$projectExists = $false
 $memory = @()
-if ($Discard) {
-    $engram = Get-CommandPath -Name 'engram'
-    if (-not $engram) { Exit-Worktree (Get-WorktreeMessage ToolMissingRm 'engram') }
-    try { $projectExists = @(Get-EngramProjects -Engram $engram) -contains $project }
-    catch { Exit-Worktree (Get-WorktreeMessage EngramFailedRm $_.Exception.Message.TrimEnd('.')) }
-    $memory = @(Get-ClaudeMemoryFolders -ClaudeProjectsDir $ClaudeProjectsDir -CopyFolder $folder)
-}
+if ($Discard) { $memory = @(Get-ClaudeMemoryFolders -ClaudeProjectsDir $ClaudeProjectsDir -CopyFolder $folder) }
 
-if (-not $registered -and -not $folderExists -and -not $branchExists -and -not $projectExists -and $memory.Count -eq 0) {
+if (-not $registered -and -not $folderExists -and -not $branchExists -and $memory.Count -eq 0) {
     # Already removed (or never existed): repeating a removal is harmless.
     Exit-Worktree (Get-WorktreeMessage NothingToRemove $Name) -Code 0
 }
@@ -167,26 +156,18 @@ if ($branchExists) {
     $done.Add("la rama '$branch'")
 }
 
-if ($Discard) {
-    if ($projectExists) {
-        Write-Host "[worktree] eliminar el proyecto Engram $project..." -ForegroundColor Cyan
-        try { $null = Remove-EngramProject -Engram $engram -Project $project }
-        catch { Stop-Removal 'eliminar el proyecto Engram' $_.Exception.Message }
-        $done.Add("el proyecto Engram '$project'")
-    }
-    foreach ($folderOfMemory in $memory) {
-        Write-Host "[worktree] eliminar la memoria de Claude Code '$folderOfMemory'..." -ForegroundColor Cyan
-        $blocked = Remove-FolderTree -Path $folderOfMemory
-        if ($blocked) { Exit-Worktree $blocked }
-    }
+foreach ($folderOfMemory in $memory) {
+    Write-Host "[worktree] eliminar la memoria de Claude Code '$folderOfMemory'..." -ForegroundColor Cyan
+    $blocked = Remove-FolderTree -Path $folderOfMemory
+    if ($blocked) { Exit-Worktree $blocked }
 }
 
 Write-Host ''
 if ($Discard) {
     $kept = if (Test-GitRef -Path $mainRoot -Ref "refs/tags/$tag") { "su historia queda en la etiqueta $tag; " } else { '' }
-    Write-Host "Descartado '$Name': ${kept}se han eliminado la copia, su rama, el proyecto Engram '$project' y la memoria de Claude Code de '$folder'." -ForegroundColor Green
+    Write-Host "Descartado '$Name': ${kept}se han eliminado la copia, su rama y la memoria de Claude Code de '$folder'." -ForegroundColor Green
 }
 else {
-    Write-Host "Eliminado '$Name': se han eliminado la copia '$folder' y la rama '$branch'. Se conservan el proyecto Engram '$project' y la memoria de Claude Code." -ForegroundColor Green
+    Write-Host "Eliminado '$Name': se han eliminado la copia '$folder' y la rama '$branch'. Se conserva la memoria de Claude Code." -ForegroundColor Green
 }
 exit 0

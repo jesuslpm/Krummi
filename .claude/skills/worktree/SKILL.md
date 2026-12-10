@@ -11,7 +11,7 @@ metadata:
 
 Load when the developer says one of the phrases below, or asks to create, list, merge, remove or discard a
 worktree (a copy of this repository for one change) or a rehearsal base. A copy named `<n>` owns branch
-`feat/<n>`, folder `C:\wt\krummi-<n>`, Engram project `krummi-<n>`, its git-ignored `work`
+`feat/<n>`, folder `C:\wt\krummi-<n>`, its git-ignored `work`
 folder and, once discarded, tag `exp/<n>`. The scripts hold all the logic; this skill only routes.
 
 ## Hard Rules
