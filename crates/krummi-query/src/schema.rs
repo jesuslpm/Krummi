@@ -1,6 +1,6 @@
 //! The JSON Schemas of the kinds of documents (CU20 of the single-table queries PRD; U6 of design document 11; PE17;
 //! TJ19 of the text and JSON conditions PRD; VQ14 of the vectors in queries PRD), each of its current version:
-//! `query/1.2`, `plan/1.2`, `execution/1.3`, `explain/1.2`, `store/1.1`, `result/1` and `comparison/1`, draft 2020-12,
+//! `query/1.2`, `plan/1.2`, `execution/1.3`, `explain/1.2`, `store/1.1`, `result/1.1` and `comparison/1`, draft 2020-12,
 //! for generators and documentation. A document
 //! of an earlier version is valid against the schema of its kind too. They describe the grammar and the members; Krummi's
 //! validator stays the authority, and the rules that need the catalog (a column exists, a type matches) or the reading
@@ -9,7 +9,8 @@
 //! `query/1`, which the reader also rejects (TJ19). It ties to a version only what a document holds and a store's
 //! multi-entry indexes: an `execution/1` holds a query of 17.1, an `execution/1.1` a query or a plan of 17.1 and 17.2,
 //! an `execution/1.2` one of 17.1 to 17.3, an `explain/1` a plan and a query of 17.2, an `explain/1.1` those of 17.2 and
-//! 17.3, and only a `store/1.1` or later has an index with `elements`. They are not distributed as files.
+//! 17.3, and only a `store/1.1` or later has an index with `elements`, and a `result/1.1` its `exact`. They are not
+//! distributed as files.
 
 /// The kinds that have a JSON Schema. `Execution` describes `execution/1.3`, whose statement is a query or a plan; a
 /// document of `execution/1` is valid against it too, with a query of 17.1, one of `execution/1.1` with a query or a
@@ -21,7 +22,7 @@ pub enum DocumentKind {
     Store,
     Plan,
     Explain,
-    /// `result/1`, which only Krummi writes (PE15, PE22).
+    /// `result/1.1`, which only Krummi writes (PE15, PE22, VQ11); a `result/1` is valid against it too.
     Result,
     /// `comparison/1`, which only Krummi writes (PE16, PE22).
     Comparison,
@@ -266,7 +267,8 @@ const EXPLAIN_DEFS: &str = r##""u64": {"type": "string", "pattern": "^(0|[1-9][0
     "measured_node": {"type": "object", "properties": {"node": {"type": "string"}, "est_rows": {"$ref": "#/$defs/f64"},
       "confidence": {"enum": ["exact", "estimated", "average", "upper_bound"]}, "cost": {"$ref": "#/$defs/f64"},
       "rows": {"$ref": "#/$defs/u64"}, "completed": {"type": "boolean"}, "time_us": {"$ref": "#/$defs/u64"},
-      "memory_bytes": {"$ref": "#/$defs/u64"}, "spill_bytes": {"$ref": "#/$defs/u64"}},
+      "memory_bytes": {"$ref": "#/$defs/u64"}, "spill_bytes": {"$ref": "#/$defs/u64"},
+      "path": {"enum": ["approximate", "exact"]}},
       "required": ["node", "est_rows", "confidence", "cost", "rows", "completed", "time_us", "memory_bytes",
         "spill_bytes"], "additionalProperties": false},
     "execution": {"type": "object", "properties": {"outcome": {"enum": ["finished", "failed"]},
@@ -437,15 +439,17 @@ pub fn json_schema(kind: DocumentKind) -> String {
 }"##
         .replace("@COLUMN_TYPE@", COLUMN_TYPE),
         DocumentKind::Result => format!(
-            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/result/1",
-  "title": "result/1", "type": "object",
+            r##"{{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://krummi.dev/schema/result/1.1",
+  "title": "result/1.1", "type": "object",
   "properties": {{
-    "krummi": {{"const": "result/1"}},
+    "krummi": {{"enum": ["result/1", "result/1.1"]}},
     "columns": {{"$ref": "#/$defs/columns"}},
     "rows": {{"type": "array", "items": {{"type": "array"}}}},
-    "truncated": {{"type": "boolean"}}
+    "truncated": {{"type": "boolean"}},
+    "exact": {{"type": "boolean"}}
   }},
   "required": ["krummi", "columns", "rows", "truncated"], "additionalProperties": false,
+  "anyOf": [{{"properties": {{"krummi": {{"const": "result/1.1"}}}}}}, {{"properties": {{"exact": false}}}}],
   "$defs": {{{COLUMN_TYPE}
     {RESULT_DEFS}}}}}"##
         ),

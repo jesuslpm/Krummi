@@ -162,6 +162,10 @@ pub(crate) fn document_at(doc: &ExplainDoc, plan_release: usize) -> String {
                 u64_text(m.memory_bytes),
                 u64_text(m.spill_bytes)
             );
+            // Last, only in the entry of a `nearest` (VQ10).
+            if let Some(path) = m.path {
+                let _ = write!(out, ",\"path\":{}", string(path.name()));
+            }
         }
         out.push('}');
     }
@@ -240,6 +244,9 @@ pub(crate) fn text(doc: &ExplainDoc) -> String {
             if m.spill_bytes > 0 {
                 let _ = write!(out, " spill {}", bytes(m.spill_bytes));
             }
+            if let Some(path) = m.path {
+                let _ = write!(out, " path {}", path.name());
+            }
         }
         out.push('\n');
     }
@@ -304,8 +311,14 @@ fn operator_lines(doc: &ExplainDoc, op: &Operator, depth: usize, out: &mut Vec<(
                 let _ = write!(line, " offset={}", p(o));
             }
         }
+        // Its column, its metric, `k` and its index (VQ10); the query vector, which may be thousands of numbers, is
+        // left out.
         Op::Nearest { col, k, index, .. } => {
-            let _ = write!(line, " k={} by {}", p(k), operand(col));
+            let _ = write!(line, " {}", col.col.name);
+            if let Some(distance) = &col.distance {
+                let _ = write!(line, " {}", distance.metric);
+            }
+            let _ = write!(line, " k={}", p(k));
             if let Some(index) = index {
                 let _ = write!(line, " index {}", index.name);
             }

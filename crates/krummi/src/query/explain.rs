@@ -9,6 +9,7 @@
 //! node of the query that the plan's operator stands for ([`QueryPaths`]).
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::table::TableSchema;
@@ -25,6 +26,7 @@ use super::limits::{CancelToken, ExecuteOptions, ExecutionBudgets};
 use super::lower::inputs;
 use super::metrics::{Meter, NodeMeasure};
 use super::model::Query;
+use super::nearest::NearestPath;
 use super::operators::Plan;
 use super::plan::{LOOKUP, Planning, choose, counts_rows, total_cost};
 use super::plan_exec::{CompiledPlan, Opening, PlanRows};
@@ -110,6 +112,10 @@ pub struct NodeMeasures {
     pub memory_bytes: u64,
     /// The bytes it wrote to disk.
     pub spill_bytes: u64,
+    /// For a `nearest`, the path its search took (VQ10 of the vectors in queries PRD): approximate when it probed lists
+    /// of a generation of its vector index, exact in any other case, also when it never searched; `None` for the other
+    /// operators.
+    pub path: Option<NearestPath>,
 }
 
 /// What an explained execution did (PE11): finished, or failed with `error` after it started.
@@ -458,6 +464,7 @@ fn execute<'t>(
     let mut examined = 0;
     let mut meter = None;
     let mut tally = Tally::default();
+    let mut taken = Vec::new();
     let mut from = PlanRows::Source;
     let error = (|| -> Result<()> {
         let max_lookup_points = plan.then_some(call.budgets.max_lookup_points);
@@ -481,6 +488,7 @@ fn execute<'t>(
         tally = cursor.tally();
         examined = cursor.rows_examined();
         meter = cursor.control_mut().meter.take();
+        taken = std::mem::take(&mut cursor.control_mut().nearest_paths);
         read
     })()
     .err();
@@ -497,6 +505,7 @@ fn execute<'t>(
         from,
         total,
         values,
+        &taken,
     );
     let execution = ExecutionDiagnostics {
         error,
@@ -518,7 +527,8 @@ pub(crate) fn micros(d: Duration) -> u64 {
 /// What each operator of `plan` did, with its path, in preorder (PE11, PE13): the sources the meter measured; the operators the
 /// cursor's stages ran from its `tally`, with the time of the whole execution, `total`; the scan of a lookup by the
 /// primary key from the keys it read, that of the row count unread, and the index scan under a measured `key_lookup` as
-/// that lookup, which reads its entries and their rows as one source.
+/// that lookup, which reads its entries and their rows as one source. Each `nearest` has the path `taken` records for
+/// its operator's path, or the exact one when it never searched (VQ10).
 pub(crate) fn node_measures(
     plan: &BoundPlan,
     meter: Option<&Meter>,
@@ -526,6 +536,7 @@ pub(crate) fn node_measures(
     from: PlanRows,
     total: Duration,
     values: &[Option<Arg>],
+    taken: &[(Arc<str>, NearestPath)],
 ) -> Vec<(Box<str>, NodeMeasures)> {
     /// The operators in preorder, each with the positions of its inputs.
     fn preorder<'p>(op: &'p BoundOp, out: &mut Vec<(&'p BoundOp, Vec<usize>)>) -> usize {
@@ -549,6 +560,7 @@ pub(crate) fn node_measures(
             time_us: 0,
             memory_bytes: 0,
             spill_bytes: 0,
+            path: None,
         };
         ops.len()
     ];
@@ -558,13 +570,13 @@ pub(crate) fn node_measures(
         let staged = |rows: u64, completed: bool| (rows, completed, total);
         let child = children.first().map(|&c| out[c]);
         let child_done = child.is_some_and(|c| c.completed);
-        // A limit or a top_k that started and gave its count or k rows gave all it had to give, though the operator
-        // above it stopped asking before it read its input's end (PE13); one never asked did not start, and is not
-        // completed even with a count or k of 0 (PE11).
+        // A limit, a top_k or a nearest that started and gave its count or k rows gave all it had to give, though the
+        // operator above it stopped asking before it read its input's end (PE13, VQ8); one never asked did not start,
+        // and is not completed even with a count or k of 0 (PE11).
         let filled = |started: bool, rows: u64| {
             let bound = match &op.node {
                 BoundNode::Limit { count: c, .. } => *c,
-                BoundNode::TopK { k, .. } => Some(*k),
+                BoundNode::TopK { k, .. } | BoundNode::Nearest { k, .. } => Some(*k),
                 _ => None,
             };
             started && count(bound).is_some_and(|c| rows == c)
@@ -607,12 +619,18 @@ pub(crate) fn node_measures(
             out[c].completed = node.ended;
             out[c].time_us = micros(node.time);
         }
+        let path = matches!(op.node, BoundNode::Nearest { .. }).then(|| {
+            (taken.iter())
+                .find(|(path, _)| **path == *op.path)
+                .map_or(NearestPath::Exact, |&(_, path)| path)
+        });
         out[at] = NodeMeasures {
             rows,
             completed,
             time_us: micros(time),
             memory_bytes: node.peak,
             spill_bytes: node.spill,
+            path,
         };
     }
     (ops.iter().map(|(op, _)| op.path.clone()))

@@ -23,13 +23,26 @@ use super::extract::Extraction;
 use super::limits::ExecutionBudgets;
 use super::sort::{SortedKeys, Sorter, SpillPlace, push_nearest};
 
-/// The path an execution of a `nearest` took (VQ6): the exact distance of every row that passed, or the search through
-/// its vector index. Not part of the interface: the explain reads it.
-#[doc(hidden)]
+/// The path an execution of a `nearest` took (VQ6, VQ10 of the vectors in queries PRD), which its explanation with
+/// execution writes as its `path`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NearestPath {
+    /// Every other case: the exact distance of every row that passed, without `index`, without a ready generation,
+    /// with at most the threshold of VI6 passing, with `k` 0, with a null query vector, or without searching at all.
     Exact,
+    /// It probed lists of a generation of its vector index, even if it probed them all: the result may not be the `k`
+    /// exact neighbours.
     Approximate,
+}
+
+impl NearestPath {
+    /// Its name in an explanation: `"exact"` or `"approximate"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            NearestPath::Exact => "exact",
+            NearestPath::Approximate => "approximate",
+        }
+    }
 }
 
 /// What a `nearest` with a vector index reads of its rows: the index; the position of the vector column; and the

@@ -4,7 +4,7 @@
 //! (AC-VQ6); a threshold never uses it (AC-VQ2); a plan's `nearest` names it in `index` (AC-VQ11); and the keys of the
 //! rows that pass are charged to the memory budget and spill (VQ17).
 //!
-//! The path an execution took is read with the cursor's hidden accessor; its explanation is T4's.
+//! The path an execution took is what its cursor says (VQ11) and its explanation with execution writes (VQ10).
 
 mod support;
 
@@ -217,12 +217,43 @@ fn execute_with(
         args.set(at, v).unwrap();
     }
     let mut cursor = statement.execute(&read, &args, options)?;
+    try_read_all(&mut cursor)
+}
+
+/// The rows of `cursor`, read to its end, and the path its one `nearest` took as the cursor says it (VQ11): unknown
+/// before the first read, known from it, whether it gave a row or the end, and the same at the end.
+/// A failed read fails it, and the cursor no longer knows.
+fn try_read_all(
+    cursor: &mut krummi_query::Cursor<'_>,
+) -> krummi::Result<(Vec<Vec<Value<'static>>>, Vec<NearestPath>)> {
+    assert_eq!(cursor.exact(), None, "before the first read");
     let mut rows = Vec::new();
-    while let Some(row) = cursor.next()? {
+    let mut first = None;
+    loop {
+        let row = match cursor.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                assert_eq!(cursor.exact(), None, "after a failure");
+                return Err(error);
+            }
+        };
         rows.push(row.values().into_iter().map(Value::into_owned).collect());
+        first = first.or(Some(cursor.exact()));
     }
-    let paths = cursor.nearest_paths().iter().map(|(_, p)| *p).collect();
-    Ok((rows, paths))
+    let exact = cursor.exact();
+    assert!(exact.is_some(), "known at the end");
+    assert_eq!(first.unwrap_or(exact), exact, "from the first read");
+    let path = match exact {
+        Some(true) => NearestPath::Exact,
+        _ => NearestPath::Approximate,
+    };
+    Ok((rows, vec![path]))
+}
+
+/// [`try_read_all`], which does not fail.
+fn read_all(cursor: &mut krummi_query::Cursor<'_>) -> (Vec<Vec<Value<'static>>>, Vec<NearestPath>) {
+    try_read_all(cursor).unwrap()
 }
 
 fn id_of(row: &[Value<'_>]) -> i64 {
@@ -287,6 +318,82 @@ fn explained(store: &Store, statement: &Statement) -> String {
     krummi_query::explain(&read, statement, Explain::WithoutValues).unwrap()
 }
 
+/// The values of `statement`: the query vector, `k` and `more`.
+fn args_of(statement: &Statement, k: u64, more: &[Value<'static>]) -> krummi::query::Args {
+    let mut args = statement.args();
+    let values = [f32s(&QUERY), Value::U64(k)]
+        .into_iter()
+        .chain(more.iter().cloned());
+    for (at, v) in values.enumerate() {
+        args.set(at, v).unwrap();
+    }
+    args
+}
+
+/// The explanation with execution of `statement` with the query vector, `k` and `more` values, in a new read.
+fn explained_executed(
+    store: &Store,
+    statement: &Statement,
+    k: u64,
+    more: &[Value<'static>],
+) -> String {
+    let read = store.read().unwrap();
+    let args = args_of(statement, k, more);
+    let options = ExecuteOptions::default();
+    krummi_query::explain(&read, statement, Explain::Executed(&args, &options)).unwrap()
+}
+
+/// The operators of the plan of the explanation `doc`, in preorder, each its `op` with the text of its entry of `nodes`,
+/// which the entries list in the same order. The entries nest no object nor array, so each is the text between two
+/// braces.
+fn operator_entries(doc: &str) -> Vec<(String, String)> {
+    fn walk(op: &serde_json::Value, out: &mut Vec<String>) {
+        out.push(op["op"].as_str().unwrap().to_owned());
+        if let Some(input) = op.get("input") {
+            walk(input, out);
+        }
+        for input in op
+            .get("inputs")
+            .and_then(|i| i.as_array())
+            .into_iter()
+            .flatten()
+        {
+            walk(input, out);
+        }
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(doc).unwrap_or_else(|e| panic!("{e}: {doc}"));
+    let mut ops = Vec::new();
+    walk(&json["plan"]["root"], &mut ops);
+    let from = doc.find(r#""nodes":["#).expect("nodes") + r#""nodes":["#.len();
+    let to = from + doc[from..].find(']').expect("the end of nodes");
+    let entries: Vec<String> = (doc[from + 1..to - 1].split("},{"))
+        .map(|e| format!("{{{e}}}"))
+        .collect();
+    assert_eq!(ops.len(), entries.len(), "{doc}");
+    ops.into_iter().zip(entries).collect()
+}
+
+/// The `path` of the one `nearest` of the explanation with execution `doc`, written as the last member of its entry of
+/// `nodes`, which the entries of the other operators do not have (VQ10).
+fn nearest_path(doc: &str) -> String {
+    let mut paths = Vec::new();
+    for (op, entry) in operator_entries(doc) {
+        let json: serde_json::Value = serde_json::from_str(&entry).unwrap();
+        if op != "nearest" {
+            assert!(json.get("path").is_none(), "{op}: {entry}");
+            continue;
+        }
+        let path = json["path"].as_str().unwrap_or_else(|| panic!("{entry}"));
+        let last = format!(r#","path":"{path}"}}"#);
+        assert!(entry.ends_with(&last), "{entry}");
+        assert!(entry.contains(r#""spill_bytes":"#), "{entry}");
+        paths.push(path.to_owned());
+    }
+    assert_eq!(paths.len(), 1, "{doc}");
+    paths.remove(0)
+}
+
 /// AC-VQ4: over 50,000 rows with a ready index, a `nearest` without the permission has no `index` and is exact; with it,
 /// its plan has `index`; with the threshold of VI6 at 1,000, a filter that 10,000 rows pass takes the approximate path
 /// with the result of VQ6, and one that 500 pass the exact path with the exact result.
@@ -308,6 +415,12 @@ fn ac_vq4_the_permission_and_the_threshold_decide_the_path() {
         assert_eq!((0..ROWS).filter(|&id| id % 100 < g).count(), passing);
         let (rows, paths) = execute(&store, &permitted, 10, &[Value::I32(g as i32)]);
         assert_eq!(paths, [path], "g < {g}");
+        let doc = explained_executed(&store, &permitted, 10, &[Value::I32(g as i32)]);
+        let word = match path {
+            NearestPath::Approximate => "approximate",
+            NearestPath::Exact => "exact",
+        };
+        assert_eq!(nearest_path(&doc), word, "g < {g}");
         let passing = (0..ROWS).filter(|&id| passes(id)).count();
         assert_vq6(&rows, 10, passing, passes, |id| vector_of(id).unwrap());
         let (exact_rows, exact_paths) = execute(&store, &exact, 10, &[Value::I32(g as i32)]);
@@ -335,6 +448,8 @@ fn ac_vq5_the_whole_filter_applies_before_the_search() {
     let more = [s("name 1%"), Value::I64(3), s("t1"), Value::F64(60.0)];
     let (rows, paths) = execute(&store, &statement, 10, &more);
     assert_eq!(paths, [NearestPath::Approximate]);
+    let doc = explained_executed(&store, &statement, 10, &more);
+    assert_eq!(nearest_path(&doc), "approximate");
     let meets = |id: i64| {
         (format!("name {id}").starts_with("name 1") || id % 10 == 3)
             && id % 4 == 1
@@ -785,9 +900,8 @@ fn vq17_the_rows_a_search_through_an_index_reads_are_examined() {
         let mut cursor = statement
             .execute(&read, &args, &ExecuteOptions::default())
             .unwrap();
-        let rows = support::rows(&mut cursor).len() as u64;
-        let paths: Vec<NearestPath> = cursor.nearest_paths().iter().map(|(_, p)| *p).collect();
-        (rows, cursor.rows_examined(), paths)
+        let (rows, paths) = read_all(&mut cursor);
+        (rows.len() as u64, cursor.rows_examined(), paths)
     };
     for k in [3u64, 10, 40] {
         let reranked = (2 * k).max(20);
@@ -826,8 +940,7 @@ fn examined_with(
     let mut cursor = statement
         .execute(&read, &args, &ExecuteOptions::default())
         .unwrap();
-    let rows = support::rows(&mut cursor);
-    let paths = cursor.nearest_paths().iter().map(|(_, p)| *p).collect();
+    let (rows, paths) = read_all(&mut cursor);
     (rows, paths, cursor.rows_examined())
 }
 
@@ -933,6 +1046,7 @@ fn vq17_a_cancellation_stops_the_reading_of_the_keys_that_spilled() {
         cursor.next().err().unwrap()
     });
     assert_eq!(error.kind(), ErrorKind::Cancelled, "{error}");
+    assert_eq!(cursor.exact(), None, "after a cancellation (VQ11)");
     assert_eq!(cursor.rows_examined(), last_pending);
     store.pause_vector_work(false);
 }
@@ -971,8 +1085,7 @@ fn vq6_a_search_through_an_index_in_a_write_transaction() {
     let mut cursor = statement
         .execute(&write, &args, &ExecuteOptions::default())
         .unwrap();
-    let rows = support::rows(&mut cursor);
-    let paths: Vec<NearestPath> = cursor.nearest_paths().iter().map(|(_, p)| *p).collect();
+    let (rows, paths) = read_all(&mut cursor);
     assert_eq!(paths, [NearestPath::Approximate]);
     let first: Vec<i64> = rows.iter().take(3).map(|r| id_of(r)).collect();
     assert_eq!(first, [ROWS, ROWS + 1, ROWS + 2]);
@@ -983,4 +1096,244 @@ fn vq6_a_search_through_an_index_in_a_write_transaction() {
     };
     let passing = ROWS as usize - ROWS as usize / 50 + 3 - deleted.len();
     assert_vq6(&rows, 10, passing, passes, vector);
+}
+
+/// AC-VQ12 (VQ10): explained without and with values, a distance threshold counts the rows of its input, as an upper
+/// bound, and a `nearest` estimates the rows of its input without values and the fewer of `k` and them with values,
+/// always as an upper bound; with execution, the entry of each `nearest` ends with its `path`, which no other operator
+/// has, `"approximate"` when it searched through the index and `"exact"` otherwise (without the permission, with `k`
+/// 0, with a null query vector, with few rows that pass); and its text writes the `nearest` with its column, its
+/// metric, `k`, its index and its path.
+#[test]
+fn ac_vq12_the_estimates_and_the_path_of_a_distance_threshold_and_a_nearest() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let threshold = format!(r#"{{"op":"lt","col":"v",{DISTANCE},"value":{{"param":2}}}}"#);
+    let params = r#",{"type":"f64"}"#;
+    // Every row with a vector is nearer than 1,000.
+    let far = [Value::F64(1_000.0)];
+    for approximate in [false, true] {
+        let statement = prepare(&store, &query(Some(&threshold), params, approximate));
+        let read = store.read().unwrap();
+        for (k, with_values) in [(10u64, false), (10, true), (5_000, true)] {
+            let args = args_of(&statement, k, &far);
+            let how = match with_values {
+                true => Explain::WithValues(&args),
+                false => Explain::WithoutValues,
+            };
+            let doc = krummi_query::explain(&read, &statement, how).unwrap();
+            assert!(doc.starts_with(r#"{"krummi":"explain/1.2","#), "{doc}");
+            let mut seen = Vec::new();
+            for (op, entry) in operator_entries(&doc) {
+                let json: serde_json::Value = serde_json::from_str(&entry).unwrap();
+                let estimate = (
+                    json["est_rows"].as_f64().unwrap(),
+                    json["confidence"].clone(),
+                );
+                let upper = serde_json::json!("upper_bound");
+                match op.as_str() {
+                    "filter" => assert_eq!(estimate, (ROWS as f64, upper), "{doc}"),
+                    "nearest" => {
+                        let rows = match with_values {
+                            true => (k as f64).min(ROWS as f64),
+                            false => ROWS as f64,
+                        };
+                        assert_eq!(estimate, (rows, upper), "{doc}");
+                    }
+                    _ => {}
+                }
+                seen.push(op);
+            }
+            assert!(seen.contains(&"filter".to_owned()) && seen.contains(&"nearest".to_owned()));
+        }
+        drop(read);
+        // With execution: approximate only with the permission and more rows passing than the threshold of VI6.
+        let doc = explained_executed(&store, &statement, 10, &far);
+        let want = if approximate { "approximate" } else { "exact" };
+        assert_eq!(nearest_path(&doc), want, "{doc}");
+        let text = krummi_query::explain_text(&doc).unwrap();
+        let line = (text.lines())
+            .find(|l| l.trim_start().starts_with("nearest"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains(r#"nearest v l2 k="10""#), "{line}");
+        assert_eq!(line.contains("index near"), approximate, "{line}");
+        assert!(line.contains(&format!("path {want}")), "{line}");
+        // `k` 0, and few rows passing, take the exact path with the permission too.
+        let doc = explained_executed(&store, &statement, 0, &far);
+        assert_eq!(nearest_path(&doc), "exact", "{doc}");
+        let doc = explained_executed(&store, &statement, 10, &[Value::F64(3.0)]);
+        assert_eq!(nearest_path(&doc), "exact", "{doc}");
+    }
+    // Without a filter, over a scan whose rows are exact, the `nearest` is still an upper bound: some vectors are null.
+    let statement = prepare(&store, &query(None, "", true));
+    let read = store.read().unwrap();
+    let args = args_of(&statement, 10, &[]);
+    let doc = krummi_query::explain(&read, &statement, Explain::WithValues(&args)).unwrap();
+    let (_, entry) = (operator_entries(&doc).into_iter())
+        .find(|(op, _)| op == "nearest")
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&entry).unwrap();
+    assert_eq!(json["est_rows"].as_f64(), Some(10.0), "{entry}");
+    assert_eq!(json["confidence"], "upper_bound", "{entry}");
+    // A null query vector never searches.
+    let mut args = args_of(&statement, 10, &[]);
+    args.set(0, Value::Null).unwrap();
+    let options = ExecuteOptions::default();
+    let doc = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+    assert_eq!(nearest_path(&doc), "exact", "{doc}");
+}
+
+/// VQ10, PE22: an explanation with execution is read back and written again with the same bytes, the `path` of its
+/// `nearest` included, and passes the JSON Schema of `explain`; the entry of a `nearest` without its `path` lacks a member, one of another operator with a `path`
+/// has an unknown member, and a `path` other than `approximate` or `exact` is an invalid option.
+#[test]
+fn vq10_the_path_of_a_nearest_is_read_back() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let statement = prepare(&store, &query(None, "", true));
+    let doc = explained_executed(&store, &statement, 10, &[]);
+    assert_eq!(krummi_query::rewrite(&doc).unwrap(), doc);
+    let schema = krummi_query::json_schema(krummi_query::DocumentKind::Explain);
+    let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    assert!(
+        support::schema::valid(&schema, &serde_json::from_str(&doc).unwrap()),
+        "{doc}"
+    );
+    let path = r#","path":"approximate""#;
+    assert_eq!(doc.matches(path).count(), 1, "{doc}");
+    let code = |text: &str| {
+        let error = krummi_query::rewrite(text).err().unwrap();
+        let q = error.query().unwrap();
+        (q.code, q.path.as_deref().map(str::to_owned))
+    };
+    let entries = operator_entries(&doc);
+    let at = entries.iter().position(|(op, _)| op == "nearest").unwrap();
+    assert_eq!(
+        code(&doc.replace(path, "")),
+        (
+            Some(C::MissingMember),
+            Some(format!("/diagnostics/nodes/{at}"))
+        )
+    );
+    let (op, entry) = &entries[0];
+    assert_ne!(op, "nearest");
+    let with_path = entry.replace('}', &format!("{path}}}"));
+    assert_eq!(
+        code(&doc.replacen(entry.as_str(), &with_path, 1)),
+        (
+            Some(C::UnknownMember),
+            Some("/diagnostics/nodes/0/path".to_owned())
+        )
+    );
+    assert_eq!(
+        code(&doc.replace(path, r#","path":"fast""#)),
+        (
+            Some(C::InvalidOption),
+            Some(format!("/diagnostics/nodes/{at}/path"))
+        )
+    );
+}
+
+/// VQ11: the cursor does not know whether the result is exact before its first read, nor after a failure; it knows it
+/// from the first read, also when that read is the end; and an execution without `nearest` is exact.
+#[test]
+fn vq11_the_cursor_says_whether_the_result_was_exact() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let read = store.read().unwrap();
+    let statement = prepare(&store, &query(None, "", true));
+    // `k` 0: the first read is the end, and the path the exact one.
+    let mut cursor = (statement.execute(
+        &read,
+        &args_of(&statement, 0, &[]),
+        &ExecuteOptions::default(),
+    ))
+    .unwrap();
+    assert_eq!(cursor.exact(), None);
+    assert!(cursor.next().unwrap().is_none());
+    assert_eq!(cursor.exact(), Some(true));
+    // A failure of the store while the scan reads its rows.
+    let mut cursor = (statement.execute(
+        &read,
+        &args_of(&statement, 10, &[]),
+        &ExecuteOptions::default(),
+    ))
+    .unwrap();
+    let error = krummi::query::testing::with_store_error_at(5, || cursor.next().err().unwrap());
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert_eq!(cursor.exact(), None, "after a failure");
+    // A failure after the first read: what the cursor knew it no longer says.
+    let plain = prepare(
+        &store,
+        r#"{"krummi":"query/1","table":"p","params":[],"root":{"op":"project","columns":["id"],"input":{"op":"scan"}}}"#,
+    );
+    let mut cursor = plain
+        .execute(&read, &plain.args(), &ExecuteOptions::default())
+        .unwrap();
+    assert_eq!(cursor.exact(), None, "before the first read");
+    assert!(cursor.next().unwrap().is_some());
+    assert_eq!(cursor.exact(), Some(true), "without nearest");
+    let error = krummi::query::testing::with_store_error_at(5, || {
+        loop {
+            if let Err(error) = cursor.next() {
+                break error;
+            }
+        }
+    });
+    assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    assert_eq!(cursor.exact(), None, "after a failure");
+}
+
+/// VQ11, VQ14 (AC-VQ14): the bounded execution of a statement with a `nearest` writes `result/1.1` with `exact` after
+/// `truncated`, also when it is cut, and with the JSON Schema of `result`; without the permission it is exact. One without
+/// `nearest` still writes `result/1`, without `exact`; and Krummi reads neither.
+#[test]
+fn vq11_a_bounded_result_with_a_nearest_says_whether_it_was_exact() {
+    use krummi_query::{DocumentKind, json_schema};
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    let read = store.read().unwrap();
+    let schema: serde_json::Value =
+        serde_json::from_str(&json_schema(DocumentKind::Result)).unwrap();
+    let bounded = |statement: &str, args: &str, max: u64| {
+        let doc = format!(r#"{{"krummi":"execution/1.3","statement":{statement},"args":{args}}}"#);
+        let result = krummi_query::execute_bounded(&read, &doc, max, &ExecuteOptions::default())
+            .unwrap_or_else(|e| panic!("{e}: {doc}"));
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert!(support::schema::valid(&schema, &json), "{result}");
+        result
+    };
+    let args = r#"[[50,50,50,50],"10"]"#;
+    for (approximate, exact) in [(true, false), (false, true)] {
+        let statement = query(None, "", approximate);
+        for (max, truncated) in [(3, true), (10, false)] {
+            let result = bounded(&statement, args, max);
+            assert!(result.starts_with(r#"{"krummi":"result/1.1","#), "{result}");
+            let tail = format!(r#"],"truncated":{truncated},"exact":{exact}}}"#);
+            assert!(result.ends_with(&tail), "{result}");
+        }
+    }
+    let approximate = bounded(&query(None, "", true), args, 3);
+    let plain = r#"{"krummi":"query/1","table":"p","params":[],"root":{"op":"project","columns":["id"],"input":{"op":"limit","count":{"param":0},"input":{"op":"scan"}}}}"#;
+    let plain = plain.replace(r#""params":[]"#, r#""params":[{"type":"u64"}]"#);
+    let result = bounded(&plain, r#"["2"]"#, 10);
+    assert!(
+        result.starts_with(r#"{"krummi":"result/1","columns":[{"name":"id","type":{"type":"i64"},"nullable":false}],"rows":[["#),
+        "{result}"
+    );
+    assert!(result.ends_with(r#"]],"truncated":false}"#), "{result}");
+    // Krummi does not read a `result/1.1` either (PE22).
+    let execution = format!(r#"{{"krummi":"execution/1","statement":{plain},"args":["2"]}}"#);
+    support::not_read_anywhere(&store, &approximate, &execution);
+    // A `result/1` with `exact`, or a `result/1.1` without it, is not a result.
+    let wrong = |text: &str| !support::schema::valid(&schema, &serde_json::from_str(text).unwrap());
+    assert!(wrong(
+        r#"{"krummi":"result/1","columns":[],"rows":[],"truncated":false,"exact":true}"#
+    ));
+    assert!(wrong(
+        r#"{"krummi":"result/1.1","columns":[],"rows":[],"truncated":false,"exact":"yes"}"#
+    ));
+    assert!(!wrong(
+        r#"{"krummi":"result/1.1","columns":[],"rows":[],"truncated":false,"exact":true}"#
+    ));
 }

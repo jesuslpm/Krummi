@@ -8,7 +8,9 @@
 //! table. A scan of a multi-entry index estimates its entries from their statistics in the same way, and a `key_union`
 //! of one input gives at most the table's rows with its input's confidence (TJ23 of the text and JSON conditions PRD).
 //! A filter is estimated, with values, when the statistics estimate each condition of its predicate (TJ15), and
-//! otherwise counts the rows of its input. An operator's confidence is the weakest of its own and its inputs'.
+//! otherwise counts the rows of its input, as one with a condition on a distance always does (VQ10 of the vectors in
+//! queries PRD). A `nearest` gives at most its input's rows, and `k` with values, as an upper bound. An operator's
+//! confidence is the weakest of its own and its inputs'.
 
 use crate::Result;
 use crate::table::TableSchema;
@@ -211,10 +213,11 @@ impl Estimator<'_, '_> {
                 let (rows, own) = self.window(first.rows, Some(*k), *offset);
                 Estimate::new(rows, weakest(own), costs + sorting(first.rows))
             }
-            // At most its `k` rows, as a `top_k` (VQ10 refines it in the explanations of 17.4).
+            // Its input's rows, the fewer of them and `k` with values (VQ10 of the vectors in queries PRD): always an
+            // upper bound, since vector columns have no statistics to tell how many of them have a null vector.
             BoundNode::Nearest { k, .. } => {
-                let (rows, own) = self.window(first.rows, Some(*k), None);
-                Estimate::new(rows, weakest(own), costs + sorting(first.rows))
+                let (rows, _) = self.window(first.rows, Some(*k), None);
+                Estimate::new(rows, Confidence::UpperBound, costs + sorting(first.rows))
             }
             BoundNode::Aggregate { .. } => Estimate::new(1.0, weakest(Confidence::Exact), costs),
             // One input gives its rows once each (TJ14 of the text and JSON conditions PRD): at most the table's rows,

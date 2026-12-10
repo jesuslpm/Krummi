@@ -355,3 +355,36 @@ CU19, PE7 and TJ18 apply unchanged.
   `R3-collation-order-only-ci-single-column`: the test now runs through `orders_as_the_table` for a `ci` key, a
   `ci_ai` key with accents and a composite key (`ci` text, `i32`); with the binary encoding restored in `plan.rs`, both
   fail (`["B","D","a","c"]`, `["ac","ef","Áb","Éd"]`), GREEN with `primary_with`.
+- **L18 (2026-12-10, T4 writer):** Explain, cursor and bounded result (S7, S8, S11 for `explain/1.2` and `result/1.1`).
+  Engine: `NodeMeasures` gains `path: Option<NearestPath>` (public; `NearestPath` is no longer hidden and has `name()`,
+  `"exact"`/`"approximate"`); `node_measures` takes the paths the execution recorded (`Control::nearest_paths`, the one
+  source) and gives each `nearest` its own, or `Exact` when none was recorded (never searched, or failed before its
+  search ended); records (PE20) pass none and do not write it. A `nearest` is also completed when it gave its `k` rows
+  (`filled`, as `top_k`). Estimates (`diagnose.rs`): `nearest` is `min(k, input)` with values and its input without,
+  always `upper_bound`; a filter with a distance condition already counted its input as `upper_bound` (only text
+  conditions are estimated), now pinned by the test. Cursor: `Cursor::exact() -> Option<bool>`, `None` before the first
+  read and after a failure or a cancellation (stage `Failed`), else `Some(no nearest took the approximate path)`; the
+  hidden `Cursor::nearest_paths()` is removed and the tests read `exact()`. Documents: the explain writer adds `"path"`
+  after `spill_bytes` only for a `nearest` (the plan of a `nearest` is `plan/1.2`, so its explanation is already
+  `explain/1.2`; others keep their bytes); the reader requires `path` on a `nearest`'s executed entry, refuses it on
+  others (`unknown_member`) and a value other than `approximate`/`exact` (`invalid_option`); without a plan it accepts
+  it or not. Text: `nearest v l2 k=$1 index near ... act 10 0.85 ms path approximate` (column, metric, `k`, index;
+  the query vector is left out). `execute_bounded` writes `exact` after `truncated` when the statement has a `nearest`
+  (`has_nearest`: the query's `nearest` or any plan operator), and its version comes from one function,
+  `bounded::result_version`, which a later task extends for `i8` columns. Schemas: `measured_node` admits `path`;
+  `result` is `result/1.1` with `exact`, which a `result/1` may not have. Tests (`tests/nearest_index.rs`):
+  `ac_vq12_the_estimates_and_the_path_of_a_distance_threshold_and_a_nearest` (with and without values, `k` 10 and
+  5,000; executed with and without permission, `k` 0, few passing, null query vector; text line), AC-VQ4 and AC-VQ5
+  extended with the explained `path`, every execution helper now checks `exact()` is `None` before the first read and
+  the same from the first read to the end (`read_all`), `vq10_the_path_of_a_nearest_is_read_back` (rewrite bytes,
+  schema, the three reader errors), `vq11_the_cursor_says_whether_the_result_was_exact` (`k` 0 end, a store error, a
+  query without `nearest`), the cancellation test asserts `None` after it, and
+  `vq11_a_bounded_result_with_a_nearest_says_whether_it_was_exact` (truncated and not, with and without permission,
+  schema, `result/1` unchanged without `nearest`, not read by Krummi). RED: the explained `path` missing (AC-VQ4,
+  AC-VQ5, AC-VQ12 panicked at `nearest_path`), the `nearest` without filter `"confidence":"exact"`, the bounded
+  result `result/1` without `exact`; the cursor API did not compile before. GREEN after. Defaults: an execution
+  without `nearest` follows the same rule (unknown before the first read and after a failure, exact once read); the
+  bounded result writes `exact: false` if the cursor did not know, which cannot happen after a successful read. Guide
+  (`docs/guides/queries.md`): path, cursor, `result/1.1`, estimates, text; the `ci` primary key order of `key_union`
+  and `top_k` (T3b) and the examined rows of the approximate path. Checks: `cargo fmt --all --check` clean, `cargo
+  clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` exit 0 (112 test binaries ok).

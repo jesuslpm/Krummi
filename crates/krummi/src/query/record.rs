@@ -344,8 +344,16 @@ impl Recorder {
                 from,
             } => {
                 let estimates = self.estimates(&compiled.bound, &**ended.table);
-                let measures =
-                    node_measures(&compiled.bound, meter, &ended.tally, *from, total, values);
+                // A record keeps no path of a `nearest` (PE20): its nodes have their rows and completion only.
+                let measures = node_measures(
+                    &compiled.bound,
+                    meter,
+                    &ended.tally,
+                    *from,
+                    total,
+                    values,
+                    &[],
+                );
                 (Arc::clone(plan), nodes(estimates, measures, prefix), false)
             }
             Taken::Query {
@@ -372,6 +380,7 @@ impl Recorder {
                             path.from,
                             total,
                             values,
+                            &[],
                         );
                         nodes(estimates, measures, "")
                     }
@@ -533,6 +542,7 @@ fn explained_record<'e>(
                     time_us: 0,
                     memory_bytes: 0,
                     spill_bytes: 0,
+                    path: None,
                 });
                 RecordNode {
                     node: n.node.strip_prefix("/plan").unwrap_or(&n.node).to_owned(),

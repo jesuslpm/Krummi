@@ -456,6 +456,16 @@ planned again (with or without `index`) and a prepared plan that uses the index 
 training, building, updating, rebuilding and publishing a generation do not, and each execution searches with the
 generation its snapshot sees.
 
+The rows examined of the approximate path count every row the execution decodes: those of the scan, those the search
+reads by their keys to rerank its candidates, and the `k` it gives, which are read again; the codes of the vector
+index are not rows and do not count. Reading the lists of the index is work the execution's deadline and cancellation
+stop. The explanation with execution writes the path each `nearest` took (`"path"` in its entry of `nodes`), and the
+cursor says whether the result was exact: `cursor.exact()` is `None` before the first read and after a failure or a
+cancellation, and from the first read, whether it gives a row or the end, `Some(true)` when no `nearest` took the
+approximate path and `Some(false)` when one did; an execution without `nearest` reads `Some(true)`. The bounded
+execution of a statement with a `nearest` writes it as `exact` in its `result/1.1`
+([Bounded execution and comparison](#bounded-execution-and-comparison)).
+
 In the fluent API, `nearest(col, k)` takes a distance operand from `Col::distance` and `approximate_nearest(col, k)`
 also permits the approximate path; the query vector and `k` are constants numbered in the order of the calls, the
 query vector first:
@@ -494,7 +504,9 @@ A query with a vector parameter, a distance or a `nearest` is `query/1.2` (a pla
 an execution of it `execution/1.3`; the documents without them keep their versions and bytes. A `query/1.1` or
 `plan/1.1` with a `nearest` fails with `unknown_op`, a `query/1.1` with a `distance` with `unknown_member`, one with a
 vector parameter with `invalid_type`, and an `execution/1` to `execution/1.2` whose statement is `query/1.2` with
-`unsupported_version` at `/statement/krummi`.
+`unsupported_version` at `/statement/krummi`. An explanation of a statement with any of them is `explain/1.2`, and the
+`result` of a bounded execution with a `nearest` is `result/1.1`, with its `exact`; the others keep `explain/1`,
+`explain/1.1` and `result/1`.
 
 A parameter's type is that of a column (`bool`, the integers, `f32`, `f64`, `decimal` with its precision and scale,
 `string`, `bytes`, `date`, `time`, `timestamp`, `duration`, `uuid`, `ulid`), `json` from `query/1.1`, or a list of one
@@ -634,7 +646,8 @@ intervals once, in the order of the entries in its `dir`, even when the interval
 `eq` or in a bound matches no entry, and a null or empty list leaves its interval without points. `top_k` gives the
 `k` rows after `offset` in the order of its keys, ties broken by the primary key ascending; `key_union` and
 `key_intersect` give each primary key once, in ascending order, so a `key_union` of one input removes the keys its
-input repeats. `nearest` gives the rows of a query's `nearest` among those of its input, each primary key once even when
+input repeats. The primary key's order is the table's: a `ci` or `ci_ai` text key orders by its folded text, so a
+`key_union` gives `a, B, c, D` and a `top_k` breaks its ties in that order, as a query's sort does. `nearest` gives the rows of a query's `nearest` among those of its input, each primary key once even when
 its input repeats it (an `index_scan` of a multi-entry index), with its vector column as a copy, not borrowed from the
 pages; the other columns are read above it with `key_lookup`. Its `k` is checked as a query's, at the `nearest`. Its
 optional `index` names a vector index of the table over its `col` with its metric, which `refs` pins in `indexes` as
@@ -750,8 +763,10 @@ list is an upper bound. A filter estimates its predicate with the values when th
 in it (a `prefix`, and a `like` as in [Text conditions](#text-conditions-prefix-and-like)), the fewest rows of an
 `and`, the sum of an `or`, and for a `not` the rows its argument makes false, with `estimated`: those whose column is
 neither null nor true, none with a null value, which makes a condition unknown, and `not (a and b)` as `not a or not b`;
-otherwise, also with a condition on an extraction, `exists`, `all` or `any`, it counts the rows of its input with
-`upper_bound`.
+otherwise, also with a condition on an extraction, `exists`, `all` or `any`, or on a distance, it counts the rows of
+its input with `upper_bound`. Vector columns have no statistics: a `nearest` estimates the rows of its input without
+values and the fewer of them and `k` with values, always with `upper_bound`, since it does not know how many rows have
+a null vector.
 
 With execution, each entry also has the `rows` the operator gave, `completed`, its `time_us` with its inputs,
 `memory_bytes`, the most its own structures kept, and `spill_bytes`, what it wrote to disk; `execution` has its
@@ -761,7 +776,10 @@ thread (zero where the platform does not give it, and in steps of about 15 ms on
 memory and spill of the whole execution. An operator is completed when it gave every row it
 had to give: under a `limit` that stopped it, the `table_scan` of a `count(*)` the row count answers, or an input of
 `key_intersect` no longer needed, it is not; an operator that was never read has its rows at zero and is not
-completed, even a `limit` or a `top_k` of 0 rows. Counts, times and
+completed, even a `limit` or a `top_k` of 0 rows. A `nearest` is completed when it gave its `k` rows or every row that
+passed, and its entry ends with `path`, after `spill_bytes`: `"approximate"` when it probed lists of a generation of
+its vector index, even all of them, and `"exact"` otherwise (without `index`, without a ready generation, with few rows
+passing, with `k` 0, with a null query vector, or when it never searched). No other operator has `path`. Counts, times and
 bytes are `u64` in their text form; `est_rows` and `cost` are numbers.
 
 `search_truncated` says whether the planning used up its budget and kept the best plan it had found; it is false for
@@ -785,8 +803,9 @@ instrumentation an ordinary one does not have.
 `search truncated` when it was, and, executed, the outcome and the totals; then one line per operator in preorder,
 indented by its depth, with its arguments (a scan's intervals in brackets, such as `[= $1 and like_prefix $2]`, and
 each parameter as its value, else its name or `$i`), `est` with its
-confidence and, executed, `act` with the rows, `*` when not completed, its time, and its memory and spill when not
-zero. Its layout is not a contract, and Krummi does not read it:
+confidence and, executed, `act` with the rows, `*` when not completed, its time, its memory and spill when not
+zero and, for a `nearest`, `path` and its path. A `nearest` shows its column, its metric, `k` and its index, if any:
+`nearest emb l2 k="10" index items_emb  est 10 upper_bound  act 10 0.85 ms path approximate`. Its layout is not a contract, and Krummi does not read it:
 
 ```text
 explain query c, with values, executed: finished, 2 rows, 5 examined, 1 pages, cpu 0.00 ms, 0.21 ms, mem 1.4 KiB
@@ -904,8 +923,9 @@ compile. To keep a borrowed value longer, copy it (`into_owned()`, or the owned 
 the rows it needs to reach the row it lends, so `rows_examined()` after a row counts those. The errors of the execution
 come with the reads: a read that fails lends no row, the rows lent before were valid, and every read after a failure
 or a cancellation fails with misuse. `cursor.columns()` describes the result's columns: name, type, whether they may be
-null and, for text, the collation; call it before a read or once done with the row. Dropping a cursor ends its
-execution.
+null and, for text, the collation; call it before a read or once done with the row. `cursor.exact()` says, from the
+first read, whether the result was exact ([Nearest neighbours](#nearest-neighbours-nearest)). Dropping a cursor ends
+its execution.
 
 A row gives each column as a dynamic value with `row.value(at)`, or as a Rust type by its position in the result:
 `row.get::<T>(at)` gives the value and fails if it is null, and `row.get::<Option<T>>(at)` gives `None` for a null. `T`
@@ -1257,9 +1277,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Bounded execution and comparison
 
 `krummi_query::execute_bounded` executes an execution document as `execute` does, with at most `max_rows` rows, and
-writes its `result/1` document: `columns`, each `{"name", "type", "nullable"}` with the type descriptor of `store/1`;
-`rows`, each the list of its values in the order of `columns`; and `truncated`, true when the statement, with its own
-`limit`, had more rows than `max_rows`. To know whether there are more, it reads one row past `max_rows` (so one row
+writes its `result` document: `columns`, each `{"name", "type", "nullable"}` with the type descriptor of `store/1`;
+`rows`, each the list of its values in the order of `columns`; `truncated`, true when the statement, with its own
+`limit`, had more rows than `max_rows`; and, only when the statement has a `nearest`, `exact`, as the cursor says it,
+also when the result was cut. A result with `exact` is `result/1.1`
+(`{"krummi":"result/1.1","columns":[...],"rows":[...],"truncated":false,"exact":false}`); one without it stays
+`result/1`, byte for byte. To know whether there are more, it reads one row past `max_rows` (so one row
 when `max_rows` is 0), and a failure of the execution, also on that row, fails the call without the rows read. A
 `max_rows` above `krummi_query::MAX_BOUNDED_ROWS` (10,000) fails with invalid options, checked with the other options
 of the execution: after the document is prepared and before it executes, so it leaves no record. The rows of the
@@ -1336,11 +1359,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `krummi_query::describe_store(&tx)` | The store description, `store/1`, or `store/1.1` when a table has a multi-entry index: each table with its identity, schema version and state, columns, primary key, indexes (with the `elements` of a multi-entry index) and vector indexes. |
 | `krummi_query::validate(&tx, document)` | The normalized form of a query with its `bind` (the identities it uses), or a plan in Krummi's form, or its error, without executing it. |
 | `krummi_query::rewrite(document)` | A query, plan, execution or explanation document of any version in Krummi's form, not normalized, written with the lowest version that has its constructs. |
-| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of the current version of a kind: `query/1.2`, `plan/1.2`, `execution/1.3` (which also describes `execution/1` to `execution/1.2`), `explain/1.2`, `store/1.1`, `result/1` or `comparison/1`. |
+| `krummi_query::json_schema(kind)` | The JSON Schema (draft 2020-12) of the current version of a kind: `query/1.2`, `plan/1.2`, `execution/1.3` (which also describes `execution/1` to `execution/1.2`), `explain/1.2`, `store/1.1`, `result/1.1` (which also describes `result/1`) or `comparison/1`. |
 | `krummi_query::explain(&tx, &statement, how)` | The `explain/1` document of a statement, without values, with values or executed ([Explaining](#explaining)). |
 | `krummi_query::explain_text(document)` | An `explain/1` document as text for people. |
 | `krummi_query::execute(&tx, document, &options)` | The cursor of an `execution/1` document, of an `execution/1.1` one, whose statement may be a plan, of an `execution/1.2` one, whose statement may be `query/1.1` or `plan/1.1`, or of an `execution/1.3` one, whose statement may be `query/1.2`. |
-| `krummi_query::execute_bounded(&tx, document, max_rows, &options)` | The `result/1` document of an execution document, with at most `max_rows` rows, from 0 to 10,000 ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
+| `krummi_query::execute_bounded(&tx, document, max_rows, &options)` | The `result` document of an execution document, with at most `max_rows` rows, from 0 to 10,000 ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 | `krummi_query::compare(&tx, candidate, reference, &options)` | The `comparison/1` document of a candidate execution document against a reference query ([Bounded execution and comparison](#bounded-execution-and-comparison)). |
 
 A document with a `bind` pins the identities of its table and columns: if one no longer matches, also after the

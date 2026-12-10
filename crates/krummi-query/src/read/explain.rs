@@ -3,7 +3,9 @@
 //! of `nodes` only when `execution` is there, and one entry per operator of the plan, in preorder, with its pointer
 //! (`invalid_diagnostics`). The values of `args` are read after the structure, as in an execution document.
 
-use krummi::query::{Confidence, NodeDiagnostics, NodeMeasures, Op, Operator, Plan, ScalarType};
+use krummi::query::{
+    Confidence, NearestPath, NodeDiagnostics, NodeMeasures, Op, Operator, Plan, ScalarType,
+};
 use krummi::table::value::Value;
 use krummi::{Detail, DocumentCode};
 
@@ -30,14 +32,42 @@ const NODE_EXECUTED: &[&str] = &[
     "spill_bytes",
 ];
 
-// An entry with execution has the members of one without it first, in the same order (PE11).
+/// The members of the entry of a `nearest` of an explanation with execution: those of [`NODE_EXECUTED`], then its
+/// `path` (VQ10 of the vectors in queries PRD).
+const NODE_NEAREST: &[&str] = &[
+    "node",
+    "est_rows",
+    "confidence",
+    "cost",
+    "rows",
+    "completed",
+    "time_us",
+    "memory_bytes",
+    "spill_bytes",
+    "path",
+];
+
+// An entry with execution has the members of one without it first, in the same order (PE11), and that of a `nearest`
+// those of any entry with execution (VQ10).
 const _: () = {
+    assert!(starts_with(NODE_EXECUTED, NODE_ESTIMATED));
+    assert!(starts_with(NODE_NEAREST, NODE_EXECUTED));
+};
+
+/// Whether `list` starts with the texts of `prefix`, in a constant.
+const fn starts_with(list: &[&str], prefix: &[&str]) -> bool {
+    if list.len() < prefix.len() {
+        return false;
+    }
     let mut at = 0;
-    while at < NODE_ESTIMATED.len() {
-        assert!(const_eq(NODE_ESTIMATED[at], NODE_EXECUTED[at]));
+    while at < prefix.len() {
+        if !const_eq(list[at], prefix[at]) {
+            return false;
+        }
         at += 1;
     }
-};
+    true
+}
 
 /// Whether two texts are equal, in a constant.
 const fn const_eq(a: &str, b: &str) -> bool {
@@ -163,18 +193,22 @@ impl Reader<'_> {
         plan: Option<&Plan>,
     ) -> Option<Vec<NodeDiagnostics>> {
         let items = self.array(node, "/diagnostics/nodes")?;
+        let mut pointers = Vec::new();
+        if let Some(plan) = plan {
+            operator_pointers(&plan.root, "/plan/root".to_owned(), &mut pointers);
+        }
         let mut out = Vec::new();
         let mut complete = true;
         for (i, item) in items.iter().enumerate() {
-            match self.entry(item, &format!("/diagnostics/nodes/{i}"), executed) {
+            // Whether the entry's operator is a `nearest`, unknown without a plan or past its operators.
+            let nearest = pointers.get(i).map(|(_, nearest)| *nearest);
+            match self.entry(item, &format!("/diagnostics/nodes/{i}"), executed, nearest) {
                 Some(entry) => out.push(entry),
                 None => complete = false,
             }
         }
-        let plan = plan?;
-        let mut pointers = Vec::new();
-        operator_pointers(&plan.root, "/plan/root".to_owned(), &mut pointers);
-        for (i, (item, pointer)) in items.iter().zip(&pointers).enumerate() {
+        plan?;
+        for (i, (item, (pointer, _))) in items.iter().zip(&pointers).enumerate() {
             let Json::Object(members) = &item.value else {
                 continue;
             };
@@ -211,14 +245,22 @@ impl Reader<'_> {
         complete.then_some(out)
     }
 
-    /// An entry of `nodes` with exactly its members: with those of an execution when the explanation was `executed`.
-    fn entry(&mut self, node: &Node, path: &str, executed: bool) -> Option<NodeDiagnostics> {
-        let members = if executed {
-            NODE_EXECUTED
-        } else {
-            NODE_ESTIMATED
+    /// An entry of `nodes` with exactly its members: with those of an execution when the explanation was `executed`,
+    /// and then `path` when its operator is a `nearest` (VQ10); when that is not known, `path` may be there or not.
+    fn entry(
+        &mut self,
+        node: &Node,
+        path: &str,
+        executed: bool,
+        nearest: Option<bool>,
+    ) -> Option<NodeDiagnostics> {
+        let (allowed, required) = match (executed, nearest) {
+            (false, _) => (NODE_ESTIMATED, NODE_ESTIMATED),
+            (true, Some(false)) => (NODE_EXECUTED, NODE_EXECUTED),
+            (true, Some(true)) => (NODE_NEAREST, NODE_NEAREST),
+            (true, None) => (NODE_NEAREST, NODE_EXECUTED),
         };
-        let m = self.object(node, path, members, members)?;
+        let m = self.object(node, path, allowed, required)?;
         let pointer = m.get("node").and_then(|n| self.string(n, &m.at("node")));
         let est_rows = m
             .get("est_rows")
@@ -241,12 +283,17 @@ impl Reader<'_> {
             let spill = m
                 .get("spill_bytes")
                 .and_then(|n| self.u64_text(n, &m.at("spill_bytes")));
+            let taken = match m.get("path") {
+                Some(n) => Some(self.nearest_path(n, &m.at("path"))),
+                None => Some(None),
+            };
             Some(Some(NodeMeasures {
                 rows: rows?,
                 completed: completed?,
                 time_us: time?,
                 memory_bytes: memory?,
                 spill_bytes: spill?,
+                path: taken?,
             }))
         } else {
             Some(None)
@@ -380,6 +427,25 @@ impl Reader<'_> {
         }
     }
 
+    /// The `path` of a `nearest`'s entry: `approximate` or `exact` (VQ10).
+    fn nearest_path(&mut self, node: &Node, path: &str) -> Option<NearestPath> {
+        let name = self.string(node, path)?;
+        let found = [NearestPath::Approximate, NearestPath::Exact]
+            .into_iter()
+            .find(|p| p.name() == name);
+        if found.is_none() {
+            self.fault(
+                node.order,
+                DocumentCode::InvalidOption,
+                path,
+                text("approximate or exact"),
+                Some(Detail::Text(name.into())),
+                format!("{name} is not a path of a nearest"),
+            );
+        }
+        found
+    }
+
     fn confidence(&mut self, node: &Node, path: &str) -> Option<Confidence> {
         let name = self.string(node, path)?;
         let found = CONFIDENCES.into_iter().find(|c| c.name() == name);
@@ -397,10 +463,10 @@ impl Reader<'_> {
     }
 }
 
-/// The pointers of `op`, at `path`, and of its inputs, in preorder.
-fn operator_pointers(op: &Operator, path: String, out: &mut Vec<String>) {
+/// The pointers of `op`, at `path`, and of its inputs, in preorder, each with whether its operator is a `nearest`.
+fn operator_pointers(op: &Operator, path: String, out: &mut Vec<(String, bool)>) {
     let many = matches!(op.op, Op::KeyUnion { .. } | Op::KeyIntersect { .. });
-    out.push(path.clone());
+    out.push((path.clone(), matches!(op.op, Op::Nearest { .. })));
     for (i, input) in op.op.inputs().iter().enumerate() {
         let at = if many {
             format!("{path}/inputs/{i}")

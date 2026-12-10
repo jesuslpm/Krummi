@@ -311,11 +311,18 @@ impl<'t> Cursor<'t> {
         }
     }
 
-    /// Not part of the interface: the path each `nearest` of the execution took (VQ6 of the vectors in queries PRD), by
-    /// the `nearest`'s path, as each finished its search; the explain reads it.
-    #[doc(hidden)]
-    pub fn nearest_paths(&self) -> &[(Arc<str>, super::NearestPath)] {
-        &self.control.nearest_paths
+    /// Whether the result is exact (VQ11 of the vectors in queries PRD): `Some(true)` when no `nearest` of the execution
+    /// took the approximate path, `Some(false)` when one did. A `nearest` finishes its search before it gives its first
+    /// row, so the cursor knows it from its first read, whether that read gives a row or the end, and keeps it after the
+    /// end; `None` before the first read and after a failure or a cancellation. An execution without `nearest` is
+    /// always exact once read.
+    pub fn exact(&self) -> Option<bool> {
+        if !self.started || matches!(self.stage, Stage::Failed) {
+            return None;
+        }
+        let approximate = (self.control.nearest_paths.iter())
+            .any(|&(_, path)| path == super::NearestPath::Approximate);
+        Some(!approximate)
     }
 
     /// Not part of the interface: ends a bounded execution that stopped at its maximum of rows (PE15), whose record

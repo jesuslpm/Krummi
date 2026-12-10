@@ -1,8 +1,11 @@
-//! The bounded execution of an execution document (PE15 of the plans and explain PRD) and its `result/1` document, the
-//! canonical output of a result for agents and tools: its columns, its rows in the forms Krummi writes (CU6, PE17) and
-//! whether the statement had more rows than the maximum.
+//! The bounded execution of an execution document (PE15 of the plans and explain PRD) and its `result` document, the
+//! canonical output of a result for agents and tools: its columns, its rows in the forms Krummi writes (CU6, PE17),
+//! whether the statement had more rows than the maximum and, for a statement with a `nearest`, whether the result was
+//! exact (VQ11 of the vectors in queries PRD).
 
-use krummi::query::{ExecuteOptions, Origin, QueryTx, ResultColumn, Row};
+use krummi::query::{
+    ExecuteOptions, Op, Operator, Origin, Output, QueryTx, ResultColumn, Row, Statement,
+};
 use krummi::{Detail, ErrorKind, QueryError, Result};
 
 use crate::store::column_type;
@@ -11,11 +14,13 @@ use crate::values;
 /// The most rows a bounded execution returns (PE15).
 pub const MAX_BOUNDED_ROWS: u64 = 10_000;
 
-/// Executes the `execution/1` or `execution/1.1` document `document` in `tx` as [`execute`](crate::execute) does, with
-/// at most `max_rows` rows, and writes its `result/1` document (PE15): `columns`, the result's columns as the cursor
-/// describes them with the type descriptor of `store/1`; `rows`, each one the list of its values in the order of
-/// `columns` and in the forms Krummi writes (CU6, PE17), in the cursor's order; and `truncated`, true when the
-/// statement, with its own `limit`, had more than `max_rows` rows. A `max_rows` above [`MAX_BOUNDED_ROWS`] fails with
+/// Executes the execution document `document` in `tx` as [`execute`](crate::execute) does, with at most `max_rows`
+/// rows, and writes its `result` document (PE15): `columns`, the result's columns as the cursor describes them with the
+/// type descriptor of `store/1`; `rows`, each one the list of its values in the order of `columns` and in the forms
+/// Krummi writes (CU6, PE17), in the cursor's order; `truncated`, true when the statement, with its own `limit`, had
+/// more than `max_rows` rows; and, when the statement has a `nearest`, `exact`, whether no `nearest` took the
+/// approximate path, as the cursor says it (VQ11), also when the result was cut. It is written at the lowest version
+/// that has its members ([`result_version`]). A `max_rows` above [`MAX_BOUNDED_ROWS`] fails with
 /// invalid options, checked as the other options of the execution are (CU14): after the document is prepared and
 /// before it executes. To know whether there are more rows, it reads one row past `max_rows`, so one row when
 /// `max_rows` is 0; a failure of the execution, also when reading that row, fails the call, without the rows read.
@@ -51,10 +56,15 @@ pub fn execute_bounded(
         }
         rows.push(row_text(&row, &columns));
     }
+    // The cursor was read, so it knows; were it not, the result would not claim to be exact.
+    let exact = has_nearest(&prepared.statement).then(|| cursor.exact().unwrap_or(false));
     if truncated {
         cursor.end_bounded();
     }
-    let mut out = String::from("{\"krummi\":\"result/1\",\"columns\":");
+    let mut out = format!(
+        "{{\"krummi\":\"{}\",\"columns\":",
+        result_version(exact.is_some())
+    );
     write_columns(&mut out, &columns);
     out.push_str(",\"rows\":[");
     for (at, row) in rows.iter().enumerate() {
@@ -63,8 +73,36 @@ pub fn execute_bounded(
         }
         out.push_str(row);
     }
-    out.push_str(&format!("],\"truncated\":{truncated}}}"));
+    out.push_str(&format!("],\"truncated\":{truncated}"));
+    if let Some(exact) = exact {
+        out.push_str(&format!(",\"exact\":{exact}"));
+    }
+    out.push('}');
     Ok(out)
+}
+
+/// The version of a `result` document (VQ14 of the vectors in queries PRD): the lowest that has its members, so that
+/// the results of 17.1 to 17.3 keep their bytes. `result/1.1` adds `exact`, which it has when `exact` is true.
+pub(crate) fn result_version(exact: bool) -> &'static str {
+    if exact { "result/1.1" } else { "result/1" }
+}
+
+/// Whether `statement` has a `nearest` (VQ5, VQ8 of the vectors in queries PRD), whose result may be approximate.
+pub(crate) fn has_nearest(statement: &Statement) -> bool {
+    fn operator(o: &Operator) -> bool {
+        matches!(o.op, Op::Nearest { .. }) || o.op.inputs().iter().any(operator)
+    }
+    match (statement.query(), statement.plan()) {
+        (Some(query), _) => matches!(
+            &query.chain.output,
+            Output::Rows {
+                nearest: Some(_),
+                ..
+            }
+        ),
+        (None, Some(plan)) => operator(&plan.root),
+        (None, None) => false,
+    }
 }
 
 /// Writes `columns` as `result/1` describes them: `{"name", "type", "nullable"}` each, with the type descriptor of
