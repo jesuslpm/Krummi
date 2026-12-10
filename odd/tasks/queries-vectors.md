@@ -271,3 +271,16 @@ CU19, PE7 and TJ18 apply unchanged.
   Spot check: the full suite passed in the writer's run (112 binaries); the RDD review ran on the same tree. Risk:
   items 3 (shared sorter, cursor, refs) and 4 (the index state seen by an execution), so an independent verifier
   (sonnet/high) checks T1–T3 against S1–S6, S9, S10 and their parts of S11 and S14.
+- **L14 (2026-12-10):** Independent verifier of T1–T3 (sonnet/high) on `83952d54`: `cargo test --workspace` exit 0.
+  S1, S2, S3, S4, S9, S10 and the T1–T3 parts of S11 PASS; S5 FAIL, S6 PARTIAL, S14 FAIL, with two blockers.
+  (1) S5/S6, VQ6 `min(k, passing)`: with a `ci` or `ci_ai` string primary key whose text changes under folding, the
+  approximate path returns 0 rows (exact path: 40): `plan.rs:497-503` `key_columns(.., None)` builds binary
+  `KeyColumn::primary`, so `NearestSearch::push` encodes the passing keys unfolded while the table folds them
+  (`rows.rs:464-467`, IC3) and `PassingKeys::contains` never matches (the review's
+  `R3-primary-key-encoding-only-tested-with-i64` turned into a bug). (2) S14, VQ17: the neighbours' rows decoded
+  again by key in `Found::next` (`query/nearest.rs`) are not examined (observed examined = N + max(2k, 20), missing
+  the k final rows); L12's default contradicts VQ17. Advisories: the cosine-zero check takes the holder's position,
+  so it precedes `k` even when a hand-written `nearest` puts `k` before `distance` (VQ13 wording ambiguous: kept);
+  `Through.passed` counts duplicate pushes of a multi-entry input (result still correct); the `nearest` explain
+  confidence is still exact (T4). One correction batch, T3b, fixes both blockers with the verifier's probes as
+  regression tests and the L13 review findings; then one recheck limited to the two blockers.
