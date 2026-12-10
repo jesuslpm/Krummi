@@ -710,6 +710,7 @@ pub fn expected_operations(load: Load, scale: Scale) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::table_data;
+    use krummi::table::EXACT_THRESHOLD;
 
     #[test]
     fn names_and_ids_follow_the_workload_table() {
@@ -1135,9 +1136,13 @@ mod tests {
             }
         }
         // The reduced run's rows are no more than VI6's threshold, so W39 takes the exact path there; the full run's
-        // are more.
-        const VI6_THRESHOLD: u64 = 20_000;
-        const { assert!(NEAREST_ROWS_REDUCED <= VI6_THRESHOLD && NEAREST_ROWS > VI6_THRESHOLD) };
+        // are more, so it takes the approximate path, which W38's process checks of the direct operation and of the
+        // statement (the worker's test runs only the reduced run).
+        use crate::worker::vectors::approximate;
+        const { assert!(NEAREST_ROWS_REDUCED <= EXACT_THRESHOLD && NEAREST_ROWS > EXACT_THRESHOLD) };
+        assert!(approximate(Load::W39, Scale::Full));
+        assert!(!approximate(Load::W39, Scale::Reduced));
+        assert!(!approximate(Load::W38, Scale::Full) && !approximate(Load::W38, Scale::Reduced));
         for load in &Load::ALL[..37] {
             assert!(!load.is_nearest(), "{load:?}");
             assert_eq!(params(*load, Scale::Full).searches, 0, "{load:?}");

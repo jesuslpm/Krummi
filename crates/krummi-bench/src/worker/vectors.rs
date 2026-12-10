@@ -22,6 +22,7 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
+use krummi::table::EXACT_THRESHOLD;
 use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
     Column, FilterCondition, IndexDefinition, IndexKey, IndexMode, Nearest, Neighbours, Schema,
@@ -218,19 +219,20 @@ pub fn execute(
     Ok(())
 }
 
-/// Runs every search of `searches` with `statement`, the one of `load`, in a read of its own.
+/// Runs every search of `searches` with `statement`, in a read of its own: `k` is its parameter 1, and the search's
+/// category its parameter 2 when it has one, as [`EXACT`].
 pub fn query(
     store: &krummi::Store,
-    load: Load,
     statement: &NeighbourStatement,
     searches: &Searches,
 ) -> Result<Checksum> {
     let tx = store.read().map_err(cause)?;
     let mut args = statement.statement.args();
     args.set(1, Value::U64(K)).map_err(cause)?;
+    let filtered = args.len() > 2;
     let mut checksum = Checksum::new();
     for i in 0..searches.len() {
-        if load == Load::W38 {
+        if filtered {
             args.set(2, Value::U8(searches.category(i)))
                 .map_err(cause)?;
         }
@@ -271,8 +273,8 @@ pub fn direct(store: &krummi::Store, load: Load, searches: &Searches) -> Result<
     Ok(checksum)
 }
 
-/// The exact 10 nearest neighbours of every search without a filter, in key order of each: the truth the recall of
-/// the approximate path is measured against (the pgvector comparison).
+/// The keys of the exact [`K`] nearest neighbours of every search without a filter, nearest first (the order of
+/// [`Neighbours`]): the truth the recall of the approximate path is measured against (the pgvector comparison).
 pub fn exact_truth(store: &krummi::Store, searches: &Searches) -> Result<Vec<Vec<u64>>> {
     let tx = store.read().map_err(cause)?;
     let table = tx.open_table(TABLE).map_err(cause)?;
@@ -352,7 +354,8 @@ pub fn load(store: &krummi::Store, rows: u64) -> Result<u64> {
 }
 
 /// Waits until [`IX_V`] is ready with no row pending, so every search sees the same generation (as the 7.6 tests and
-/// `krummi-ann-lab` wait); fails after [`READY_LIMIT`]. Returns the lists of its generation.
+/// `krummi-ann-lab` wait); fails after [`READY_LIMIT`], or at once when the index's worker has ended without leaving it
+/// ready (as when the store refuses writes), since nothing would build it then. Returns the lists of its generation.
 pub fn wait_ready(store: &krummi::Store) -> Result<u64> {
     let started = Instant::now();
     loop {
@@ -365,6 +368,12 @@ pub fn wait_ready(store: &krummi::Store) -> Result<u64> {
                 .lists
                 .ok_or_else(|| "el índice listo no tiene listas".to_string());
         }
+        if !store.vector_work_alive() {
+            return Err(format!(
+                "el trabajador del índice vectorial terminó sin dejarlo listo: {:?} con {} filas pendientes",
+                info.state, info.pending
+            ));
+        }
         if started.elapsed() > READY_LIMIT {
             return Err(format!(
                 "el índice vectorial no quedó listo en {} s: {:?} con {} filas pendientes",
@@ -376,6 +385,12 @@ pub fn wait_ready(store: &krummi::Store) -> Result<u64> {
         drop(tx);
         std::thread::sleep(READY_POLL);
     }
+}
+
+/// Whether `load`'s statement and direct operation take the approximate path at `scale` (VQ16): W38 is always exact,
+/// and W39 takes it only when more rows pass than VI6's threshold, as in the full run.
+pub fn approximate(load: Load, scale: Scale) -> bool {
+    load == Load::W39 && params(load, scale).entries > EXACT_THRESHOLD
 }
 
 /// What W38's process prepares when its store opens: the statement of each load and the checksum its direct operation
@@ -412,10 +427,7 @@ pub(super) fn run(cx: &Context) -> Result<()> {
                     .push(prepare(store, statement_of(load))?);
                 let expected = direct(store, load, &searches)?;
                 check_count(p.searches * K, expected.rows)?;
-                // W38 is always exact; W39 takes the approximate path only when more rows pass than VI6's threshold,
-                // in the full run (VQ16).
-                let approximate = load == Load::W39 && cx.scale == Scale::Full;
-                if expected.exact == approximate {
+                if expected.exact == approximate(load, cx.scale) {
                     return Err(format!(
                         "la operación directa de la carga {} no tomó el camino esperado",
                         load.name()
@@ -431,7 +443,7 @@ pub(super) fn run(cx: &Context) -> Result<()> {
             for (i, &load) in loads.iter().enumerate() {
                 let (statement, expected) = (&prepared.statements[i], &prepared.expected[i]);
                 let statement_side = || -> Result<Duration> {
-                    let (checksum, time) = timed(|| query(store, load, statement, &searches))?;
+                    let (checksum, time) = timed(|| query(store, statement, &searches))?;
                     checksum.check(expected)?;
                     Ok(time)
                 };

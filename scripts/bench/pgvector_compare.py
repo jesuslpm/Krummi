@@ -162,9 +162,9 @@ def exact_truth(conn, queries, count, where):
     return out
 
 
-def timed_queries(conn, sql, params_of, count, truth=None):
-    """Rows per query, recall@10 against `truth` (or None), p50 and p95 of `sql` with `params_of(i)` for each of
-    `count` queries, after one warm-up pass."""
+def timed_queries(conn, sql, params_of, count, truth=None, k=None):
+    """Rows per query, recall@k against `truth` (or None), the exact `k` nearest of each query, and p50 and p95 of
+    `sql` with `params_of(i)` for each of `count` queries, after one warm-up pass."""
     with conn.cursor() as cur:
         for i in range(count):
             cur.execute(sql, params_of(i))
@@ -178,7 +178,7 @@ def timed_queries(conn, sql, params_of, count, truth=None):
             rows += len(found)
             if truth is not None:
                 hits += len({r[0] for r in found} & set(truth[i]))
-    recall = None if truth is None else hits / (10 * count)
+    recall = None if truth is None else hits / (k * count)
     return rows / count, recall, percentile(times, 50), percentile(times, 95)
 
 
@@ -230,7 +230,7 @@ def queries_main(args):
             cur.execute("VACUUM ANALYZE vecinos")
             cur.execute(f"SET ivfflat.probes = {probes}")
             cur.execute("SET ivfflat.iterative_scan = relaxed_order")
-        w39 = timed_queries(conn, nearest.format(""), lambda i: {"q": queries[i]}, count, truth)
+        w39 = timed_queries(conn, nearest.format(""), lambda i: {"q": queries[i]}, count, truth, k)
         with conn.cursor() as cur:
             cur.execute(f"EXPLAIN (COSTS OFF) {nearest.format('')}", {"q": queries[0]})
             uses_index = any("vecinos_v" in r[0] for r in cur.fetchall())
@@ -239,10 +239,10 @@ def queries_main(args):
     say(f"- Un hilo (`max_parallel_workers_per_gather = 0`); una pasada previa y {count} medidas por consulta.")
     say(f"- Carga (COPY binario, índice de `cat`): {load:.1f} s; IVFFlat de {lists} listas: {build:.1f} s; "
         f"{probes} sondeos, `ivfflat.iterative_scan = relaxed_order`; W39 usa el índice: {'sí' if uses_index else 'no'}.\n")
-    say("| Consulta | Filas por consulta | recall@10 | p50 ms | p95 ms |\n|---|---|---|---|---|")
+    say(f"| Consulta | Filas por consulta | recall@{k} | p50 ms | p95 ms |\n|---|---|---|---|---|")
     for name, (per_query, recall, p50, p95) in [
-        ("W38: exacta, k = 10, `cat = v`", w38),
-        ("W39: IVFFlat, k = 10, sin filtro", w39),
+        (f"W38: exacta, k = {k}, `cat = v`", w38),
+        (f"W39: IVFFlat, k = {k}, sin filtro", w39),
         (f"Umbral: distancia `l2` < {radius}", threshold),
     ]:
         shown = "exacto" if recall is None else f"{recall:.4f}"
