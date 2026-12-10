@@ -203,6 +203,8 @@ pub(crate) enum BoundNode {
         copy: usize,
         k: usize,
         key: Vec<usize>,
+        /// The vector index its search goes through (VQ6, VQ8), its `index`.
+        index: Option<Arc<str>>,
         input: Box<BoundOp>,
     },
     /// `keys[i]` holds the positions in the output of `inputs[i]` of the primary key's columns, in key order.
@@ -283,7 +285,12 @@ pub(crate) fn open_plan_table<'t>(
 /// each column's and each index's in the order of their names; the first that does not match fails with different
 /// schema, at its path, with the pinned value in `expected` and the current one in `found` (null for a name that no
 /// longer resolves). An index the table has and the plan does not name changes nothing.
-fn check_refs(refs: &TableRef, schema: &TableSchema, prefix: &str) -> Result<()> {
+fn check_refs(
+    refs: &TableRef,
+    schema: &TableSchema,
+    searched: &[&str],
+    prefix: &str,
+) -> Result<()> {
     let at = |member: &str| format!("{prefix}{}/{member}", refs.at.path);
     let id = |v: u64| Detail::text(identity(v));
     let table = &refs.table;
@@ -345,12 +352,32 @@ fn check_refs(refs: &TableRef, schema: &TableSchema, prefix: &str) -> Result<()>
         }
     }
     for p in &refs.indexes {
-        let found = schema.index(&p.name).map(|i| i.id);
+        // A secondary index, or a vector index that a `nearest` goes through (VQ8): for the other operators, as for an
+        // `index_scan`, a vector index is an index the table does not have.
+        let vector = || {
+            (searched.contains(&p.name.as_str()))
+                .then(|| schema.vector_index(&p.name).map(|v| v.id))
+                .flatten()
+        };
+        let found = schema.index(&p.name).map(|i| i.id).or_else(vector);
         if found != Some(p.id) {
             return Err(pinned("index", p, found));
         }
     }
     Ok(())
+}
+
+/// The `index` of each `nearest` under `op`, into `out`.
+fn searched_indexes<'p>(op: &'p Operator, out: &mut Vec<&'p str>) {
+    if let Op::Nearest {
+        index: Some(index), ..
+    } = &op.op
+    {
+        out.push(&index.name);
+    }
+    for input in op.op.inputs() {
+        searched_indexes(input, out);
+    }
 }
 
 /// Validates `plan` against the catalog `tx` sees, without executing it (PE7, PE22): its identities, its binding, its
@@ -368,7 +395,9 @@ pub fn validate_plan(tx: &dyn QueryTx, plan: &Plan, prefix: &str) -> Result<()> 
 pub(crate) fn bind_plan(plan: &Plan, schema: &TableSchema, prefix: &str) -> Result<BoundPlan> {
     let refs = single_ref(plan, prefix)?;
     check_param_refs(plan, prefix)?;
-    check_refs(refs, schema, prefix)?;
+    let mut searched = Vec::new();
+    searched_indexes(&plan.root, &mut searched);
+    check_refs(refs, schema, &searched, prefix)?;
     let columns = bound_columns(schema);
     let key = schema
         .primary_key()
@@ -673,19 +702,32 @@ impl Binder<'_> {
         out
     }
 
-    /// The `index` of a `nearest` over `col` (VQ8): in this release a plan does not search a vector index yet, so every
-    /// index is one that is not a vector index of the table over `col` with the distance's metric, a type mismatch.
-    fn vector_index(&mut self, index: &NameRef, col: &Operand) {
-        // T2 has no vector index in the refs of a plan: every index is a secondary one (*Códigos de 17.4*).
+    /// The `index` of a `nearest` over `col` (VQ8): a vector index of the table over `col` with the distance's metric,
+    /// whose search the `nearest` goes through; else a type mismatch whose `found` is the column and the metric of the
+    /// vector index, or a secondary index (*Códigos de 17.4*). `refs` pins it, so the table has it.
+    fn vector_index(&mut self, index: &NameRef, col: &Operand) -> Option<Arc<str>> {
+        let metric = col.distance.as_ref()?.metric;
+        let column = self.schema.column(&col.col.name).map(|c| c.id);
+        let found = match self.schema.vector_index(&index.name) {
+            Some(v) if Some(v.column.id) == column && v.metric == metric => {
+                return Some(index.name.as_str().into());
+            }
+            Some(v) => {
+                let name = (self.schema.column_by_id(v.column.id)).map_or("", |c| c.name.as_str());
+                format!("{name} con {}", v.metric)
+            }
+            None => "índice secundario".to_owned(),
+        };
         self.mismatch(
             &index.at,
             "un índice vectorial sobre la columna con la métrica".to_owned(),
-            "índice secundario".to_owned(),
+            found,
             format!(
-                "{} is not a vector index of the table over {}",
-                index.name, col.col.name
+                "{} is not a vector index of the table over {} with {}",
+                index.name, col.col.name, metric
             ),
         );
+        None
     }
 
     /// The positions in `input`'s output of the primary key's columns, which must come from the table (PE5): else
@@ -1343,9 +1385,9 @@ impl Binder<'_> {
                 }
                 // At its `k`, the member (*Códigos de 17.4*), not at the node as a `k` of `top_k`.
                 self.check_u64(k, &k.at, "k");
-                if let Some(index) = index {
-                    self.vector_index(index, col);
-                }
+                let index = index
+                    .as_ref()
+                    .and_then(|index| self.vector_index(index, col));
                 let key = self.key_of(&bound, input);
                 // The vector column, which the operators above read as an owned copy (VQ5), then the key's columns.
                 let mut output = Vec::with_capacity(key.len() + 1);
@@ -1371,6 +1413,7 @@ impl Binder<'_> {
                     copy,
                     k: k.index,
                     key,
+                    index,
                     input: Box::new(bound.op),
                 };
                 (node, output, known)

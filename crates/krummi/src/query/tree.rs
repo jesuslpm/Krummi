@@ -38,8 +38,9 @@ use super::lower::{
 };
 use super::metrics::measured;
 use super::model::AggregateFn;
+use super::nearest::{NearestSearch, Sorting, Start, ThroughIndex, query_vector};
 use super::plan::{Source, key_columns, keyed_source, ranges};
-use super::sort::{Sorter, SpillPlace, push_nearest};
+use super::sort::{Sorter, SpillPlace};
 
 /// The bytes a merged scan keeps for each interval's next entry beyond its key.
 const HEAD_OVERHEAD: u64 = 64;
@@ -93,7 +94,8 @@ enum Node {
         /// The `count` and `offset` of a `limit` over it, or the `k` and `offset` of a `top_k`.
         window: Option<(Option<usize>, Option<usize>)>,
         top_k: bool,
-        nearest: Option<usize>,
+        /// For a `nearest`, the position of its distance and the vector index its search goes through (VQ6, VQ8).
+        nearest: Option<(usize, Option<ThroughIndex>)>,
         input: Box<Node>,
     },
     Aggregate {
@@ -433,10 +435,20 @@ impl Builder<'_> {
                 copy,
                 k,
                 key,
+                index,
                 input,
             } => {
                 let built = self.build(input);
                 let distance = self.with_extractions(&built.layout)[*distance];
+                // The rows' vector column and primary key, which the search through the index reads (VQ6).
+                let through = index.as_ref().map(|index| ThroughIndex {
+                    index: Arc::clone(index),
+                    column: built.layout[*col],
+                    primary: (key.iter().zip(&self.primary))
+                        .map(|(&at, &(place, column))| (built.layout[at], place, column))
+                        .collect(),
+                    width: self.columns.len(),
+                });
                 // By the distance's key, then by the primary key, ascending (VQ5).
                 let mut keys = vec![(
                     distance,
@@ -456,7 +468,7 @@ impl Builder<'_> {
                     project: project.collect(),
                     window: Some((Some(*k), None)),
                     top_k: true,
-                    nearest: Some(distance),
+                    nearest: Some((distance, through)),
                     input: Box::new(built.node),
                 };
                 Built {
@@ -713,7 +725,7 @@ impl Node {
                     return Ok((Box::new(Empty), table_columns()));
                 }
                 let (input, columns) = input.open(context, control)?;
-                let mut sorter = Sorter::new(
+                let sorter = Sorter::new(
                     keys.clone(),
                     Arc::clone(project),
                     skip.saturating_add(remaining),
@@ -721,13 +733,37 @@ impl Node {
                     context.spill.clone(),
                     path.as_ref().into(),
                 );
-                if nearest.is_some() {
-                    sorter = sorter.distinct();
-                }
+                let sorting = match nearest {
+                    None => Sorting::Rows(sorter),
+                    Some((distance, through)) => {
+                        // Past the table's columns, the rows hold the plan's extractions.
+                        let width = context.kinds.len() - context.extractions.len();
+                        let start = through.as_ref().map(|through| Start {
+                            table: Rc::clone(&context.table),
+                            through: through.clone(),
+                            vector: (query_vector(
+                                &context.extractions,
+                                width,
+                                *distance,
+                                &context.values.args,
+                            ))
+                            .clone(),
+                            k: remaining,
+                            budgets: context.budgets,
+                            spill: context.spill.clone(),
+                        });
+                        let sorter = sorter.distinct();
+                        Sorting::Nearest(NearestSearch::new(
+                            sorter,
+                            *distance,
+                            Arc::clone(path),
+                            start,
+                        ))
+                    }
+                };
                 let sort = Sort {
-                    input: Some((input, sorter)),
+                    input: Some((input, sorting)),
                     columns: columns.clone(),
-                    nearest: *nearest,
                     rows: None,
                 };
                 // The `top_k`'s window; a `limit` over a sort applies its own.
@@ -1092,11 +1128,10 @@ impl<'t> Source<'t> for Limit<'t> {
     }
 }
 
-/// The rows of its input sorted, at its first read; for a `nearest`, those with a distance at the position `nearest`.
+/// The rows of its input sorted, at its first read; for a `nearest`, those its search finds.
 struct Sort<'t> {
-    input: Option<(Box<dyn Source<'t> + 't>, Sorter<'t>)>,
+    input: Option<(Box<dyn Source<'t> + 't>, Sorting<'t>)>,
     columns: Columns,
-    nearest: Option<usize>,
     rows: Option<SortedRows<'t>>,
 }
 
@@ -1104,10 +1139,7 @@ impl<'t> Source<'t> for Sort<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
         if let Some((mut input, mut sorter)) = self.input.take() {
             while let Some(row) = input.next(control)? {
-                match self.nearest {
-                    Some(at) => push_nearest(&mut sorter, &self.columns, row, at, control)?,
-                    None => sorter.push(&self.columns, row, control)?,
-                }
+                sorter.push(&self.columns, row, control)?;
             }
             drop(input);
             self.rows = Some(sorter.finish(&self.columns, control)?);

@@ -344,7 +344,12 @@ pub fn plan_refs_of(store: &Store, name: &str, columns: &[&str], indexes: &[&str
         id(table.schema_state()),
         table.version(),
         pinned(columns, &|n| table.column(n).unwrap().id),
-        pinned(indexes, &|n| table.index(n).unwrap().id),
+        // A secondary index, or a vector index that a `nearest` goes through.
+        pinned(indexes, &|n| {
+            (table.index(n).map(|i| i.id))
+                .or_else(|| table.vector_index(n).map(|v| v.id))
+                .unwrap()
+        }),
     )
 }
 

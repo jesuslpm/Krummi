@@ -610,6 +610,7 @@ fn output(
             offset,
             project: project?.into(),
             nearest: None,
+            through: None,
         },
     })
 }

@@ -231,3 +231,30 @@ CU19, PE7 and TJ18 apply unchanged.
   shadowed the outer one. `R2-operator-list-duplicated`: fixed, refactor only; one `OPERATORS` list per reader with
   `nearest`, and `operations(names, nearest)` drops it for versions before 1.2. `cargo test -p krummi-query`: all
   suites passed. Docs: `queries.md` describes the new numbering.
+- **L12 (2026-12-10, T3 writer):** The approximate path (S5, S6 with `index` and refs, S14 for the passing set).
+  Table side: `Searched::approximate` keeps one algorithm, `search(.., Passing, on_row)`, whose rows that pass are a
+  VI7 `Filter` (7.6, unchanged API) or a `PassingKeys` set of encoded primary keys (`approximate_among`); the 7.6
+  suite (`table_vector_indexes`, 39 passed) ran before and after. Query side: `query/nearest.rs` (`NearestSearch`,
+  `Sorting`) feeds the cursor's sort stage and the tree's `Sort` source; with a `ThroughIndex` it keeps the exact
+  top-k while at most the threshold pass (exact path without searching the index), and past it a distinct `Sorter`
+  of the primary keys (`finish_keys`/`SortedKeys`, charged to the memory budget, spilled to sort files and scanned by
+  merge, failures at the `nearest`'s path) goes to `TableAccess::nearest_among`; `k` 0, a null query vector or no
+  ready generation never search the index. The planner sets `through` from `nearest_index` (permission, same column
+  and metric) and `plan_of` writes it as `index` and pins it in `refs.indexes`; `bind_plan` validates a plan's
+  `index`, `check_refs` and the reader pin vector indexes. Tests (`crates/krummi-query/tests/nearest_index.rs`):
+  AC-VQ4 (50,000 rows, threshold 1,000: 10,000 pass approximate, 500 exact and equal to the exact query), AC-VQ5,
+  AC-VQ6, AC-VQ2 last part, AC-VQ11 with `index` (`far`/`near_dot` give `w con l2`/`v con dot`; `index_scan` of
+  `near` still fails with different schema at `/refs/0/indexes/near`: `check_refs` accepts a vector index only as a
+  `nearest`'s `index`, which keeps `ac_pe5_a_vector_index_in_refs_is_an_index_that_does_not_exist` green), VQ17 (64 KiB budget: limit exceeded at `/root/input` in a temporary store, spill on
+  disk with the same rows); unit test `a_search_among_keys_is_the_search_with_their_filter`. RED: before the change
+  `ac_vq9_the_errors_of_a_nearest_of_a_plan` pinned the T2 behavior and failed once `index` was pinned in refs
+  (updated: `by_g` pinned); the AC tests could not compile without `nearest_paths`/`stop_vector_work_in`. Defaults
+  (recorded here, no product question): `found` of an `index` over another column or metric is `"{column} con
+  {metric}"`; distances computed inside the table search are not counted by the AC-VQ7 hook; the table-side probe
+  pool is not charged to the budget (as in 7.6); membership scans of spilled keys do not tick the control; the
+  neighbours' rows are read again by key (counted as primary reads, not as examined rows); the exact top-k and the
+  key set are both charged while at most the threshold pass. Counters: the rows the search reads by key count as
+  primary key seeks and reads and as examined rows; vector index codes are not counted. Seams for T4: the path of
+  each `nearest` is recorded in `Control::nearest_paths` and read with the hidden `Cursor::nearest_paths`; the
+  explain `path`, the text explain and the cursor's exact API are T4's. Test hook: `Store::stop_vector_work_in`
+  with its guard `VectorWorkStop` (a later guard replaces an earlier one). Risk: items 3 and 4.

@@ -20,6 +20,7 @@ mod limits;
 mod lower;
 mod metrics;
 pub mod model;
+mod nearest;
 mod normalize;
 mod operators;
 mod plan;
@@ -48,6 +49,7 @@ pub use limits::{
     ExecutionLimits, JSON_NESTING, PrepareLimits, QueryLimits,
 };
 pub use model::*;
+pub use nearest::NearestPath;
 pub use operators::{
     EqValue, NameRef, Op, Operator, Pinned, Plan, Range, RangeBound, Scan, ScanDir, TableRef,
 };

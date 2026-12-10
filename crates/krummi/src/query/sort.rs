@@ -18,6 +18,7 @@ use krummi_pager::{SortFiles, SortReader, SortRun, SortWriter};
 use crate::Result;
 use crate::table::Collation;
 use crate::table::key::KeyColumn;
+use crate::table::nearest::PassingKeys;
 use crate::table::value::Value;
 
 use super::cursor::SortedRows;
@@ -364,6 +365,29 @@ impl<'t> Sorter<'t> {
             };
             return Ok((Box::new(rows), held));
         }
+        let (files, runs) = self.spilled_runs(columns, control)?;
+        let merge = Merge::new(&files, &runs, self.distinct)?;
+        let width = self.project.iter().max().map_or(0, |&at| at + 1);
+        let rows = MergedRows {
+            merge,
+            _files: files,
+            left: self.keep,
+            path: self.path.clone(),
+            project: Arc::clone(&self.project),
+            width,
+        };
+        Ok((Box::new(rows.map(|row| row.map(RawRow::Owned))), 0))
+    }
+}
+
+impl<'t> Sorter<'t> {
+    /// Writes the rows still in memory as a run, then merges the runs of a sort that spilled until one merge can read
+    /// them all: the files of the runs and the runs left.
+    fn spilled_runs(
+        &mut self,
+        columns: &Columns,
+        control: &mut Control,
+    ) -> Result<(SortFiles<'static>, Vec<SortRun>)> {
         if !self.rows.is_empty() {
             self.spill_run(columns, control)?;
         }
@@ -393,17 +417,129 @@ impl<'t> Sorter<'t> {
             }
             runs.push(writer.finish()?);
         }
-        let merge = Merge::new(&files, &runs, self.distinct)?;
-        let width = self.project.iter().max().map_or(0, |&at| at + 1);
-        let rows = MergedRows {
-            merge,
-            _files: files,
-            left: self.keep,
-            path: self.path.clone(),
-            project: Arc::clone(&self.project),
-            width,
-        };
-        Ok((Box::new(rows.map(|row| row.map(RawRow::Owned))), 0))
+        Ok((files, runs))
+    }
+
+    /// The distinct sort keys of the rows of a distinct sort, ascending, held where its rows were: in memory, or in its
+    /// files after it spilled (see [`SortedKeys`]). Its failures are at its path.
+    pub(crate) fn finish_keys(
+        self,
+        columns: &Columns,
+        control: &mut Control,
+    ) -> Result<SortedKeys> {
+        debug_assert!(self.distinct, "the keys of a distinct sort");
+        let path = self.path.clone();
+        self.keys(columns, control).map_err(|e| at(&path, e))
+    }
+
+    fn keys(mut self, columns: &Columns, control: &mut Control) -> Result<SortedKeys> {
+        control.check()?;
+        if self.runs.is_empty() {
+            self.cut(self.rows.len(), control)?;
+            let mut keys = Vec::new();
+            krummi_tx::try_reserve(&mut keys, self.rows.len())?;
+            keys.extend(self.rows.drain(..).map(|kept| kept.key));
+            // The keys keep the memory their rows had, which is more than theirs.
+            let held = control.holding(self.memory as u64);
+            return Ok(SortedKeys {
+                count: keys.len() as u64,
+                held: Keys::Memory { keys, _held: held },
+                path: self.path,
+            });
+        }
+        let (files, runs) = self.spilled_runs(columns, control)?;
+        let mut merge = Merge::new(&files, &runs, true)?;
+        let mut count = 0u64;
+        while merge.next_record()?.is_some() {
+            count += 1;
+            control.tick()?;
+        }
+        Ok(SortedKeys {
+            count,
+            held: Keys::Files { files, runs },
+            path: self.path,
+        })
+    }
+
+    /// Drops the sort, giving back the memory of its rows; dropping it removes its files.
+    pub(crate) fn discard(self, control: &mut Control) {
+        control.release_at(self.memory as u64, &self.path);
+    }
+}
+
+/// The distinct keys of a distinct sort, ascending (see [`Sorter::finish_keys`]): the set of encoded primary keys that a
+/// `nearest` through a vector index searches among (VQ6, VQ17 of the vectors in queries PRD). Their memory, or their
+/// files, are theirs until they are dropped. A scan of the files reads them all again; their failures are at the
+/// sort's path.
+pub(crate) struct SortedKeys {
+    count: u64,
+    held: Keys,
+    path: Box<str>,
+}
+
+enum Keys {
+    Memory {
+        keys: Vec<Vec<u8>>,
+        _held: Held,
+    },
+    Files {
+        files: SortFiles<'static>,
+        runs: Vec<SortRun>,
+    },
+}
+
+impl SortedKeys {
+    /// A merge of the files of the keys from the first.
+    fn merge(&self, files: &SortFiles<'static>, runs: &[SortRun]) -> Result<Merge> {
+        Merge::new(files, runs, true).map_err(|e| at(&self.path, e))
+    }
+
+    /// The next key of `merge`.
+    fn next(&self, merge: &mut Merge) -> Result<Option<Vec<u8>>> {
+        (merge.next_record())
+            .map(|record| record.map(|(key, ..)| key))
+            .map_err(|e| at(&self.path, e))
+    }
+}
+
+impl PassingKeys for SortedKeys {
+    fn count(&self) -> u64 {
+        self.count
+    }
+
+    fn each(&self, visit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        match &self.held {
+            Keys::Memory { keys, .. } => keys.iter().try_for_each(|key| visit(key)),
+            Keys::Files { files, runs } => {
+                let mut merge = self.merge(files, runs)?;
+                while let Some(key) = self.next(&mut merge)? {
+                    visit(&key)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn contains(&self, keys: &[&[u8]], out: &mut Vec<bool>) -> Result<()> {
+        out.clear();
+        krummi_tx::try_reserve(out, keys.len())?;
+        match &self.held {
+            Keys::Memory { keys: held, .. } => out.extend(
+                (keys.iter()).map(|key| held.binary_search_by(|k| k.as_slice().cmp(key)).is_ok()),
+            ),
+            // One pass over the files, both ascending.
+            Keys::Files { files, runs } => {
+                let mut merge = self.merge(files, runs)?;
+                let mut head = self.next(&mut merge)?;
+                for key in keys {
+                    while head.as_deref().is_some_and(|h| h < *key) {
+                        head = self.next(&mut merge)?;
+                    }
+                    out.push(head.as_deref() == Some(*key));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

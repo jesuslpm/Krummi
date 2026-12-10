@@ -241,6 +241,7 @@ impl CompiledPlan {
                         offset: None,
                         project: Arc::clone(&template.layout),
                         nearest: None,
+                        through: None,
                     },
                     params: bound.params.clone(),
                     result: Arc::clone(&bound.result),

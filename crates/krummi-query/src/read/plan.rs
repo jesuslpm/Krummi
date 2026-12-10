@@ -928,6 +928,10 @@ impl Reader<'_> {
                 let col = self.operand(&o, refs, None);
                 let k = o.get("k").and_then(|k| self.param_ref(k, &o.at("k"), refs));
                 let index = o.get("index").map(|n| self.name_ref(n, &o.at("index")));
+                // The vector index it searches is one of the indexes that `refs` pins (VQ8).
+                if let Some(Some(index)) = &index {
+                    refs.indexes.push(index.clone());
+                }
                 let input = input(self, refs);
                 let col = col?;
                 col.distance.as_ref()?;

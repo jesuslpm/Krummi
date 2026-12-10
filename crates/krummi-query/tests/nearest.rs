@@ -453,12 +453,13 @@ fn ac_vq9_the_errors_of_a_nearest_of_a_plan() {
             "{e}"
         );
     }
-    // An `index`: in this release, none is a vector index of the table over `v` with that metric (VQ8).
+    // An `index` that `refs` pins and that is a secondary index, not a vector index of the table over `v` with that
+    // metric (VQ8).
     let root = format!(
         r#"{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"index":"by_g","input":{}}}"#,
         table_scan(r#"["id","v"]"#)
     );
-    let doc = plan(&store, &["id", "v"], &[], PARAMS, &root);
+    let doc = plan(&store, &["id", "v"], &["by_g"], PARAMS, &root);
     assert_invalid(
         &prepare(&doc),
         C::TypeMismatch,

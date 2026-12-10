@@ -6,10 +6,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::table::key::Span;
+use crate::table::nearest::PassingKeys;
 use crate::table::value::Value;
 use crate::table::{
-    Condition, EntryCondition, Estimate, IndexEntry, Look, ReadTable, RefillRows, TableRow,
-    TableSchema, WriteTable,
+    Condition, EntryCondition, Estimate, IndexEntry, Look, Nearest, Neighbours, ReadTable,
+    RefillRows, TableRow, TableSchema, WriteTable,
 };
 use crate::{ReadTransaction, Result, WriteTransaction};
 
@@ -117,6 +118,19 @@ pub trait TableAccess<'t> {
         reverse: bool,
         look: &mut Look,
     ) -> Result<()>;
+    /// The threshold of rows that pass of VI6: at most so many, a search through a vector index is exact.
+    fn vector_threshold(&self) -> u64;
+    /// Whether the vector index `index` has a generation ready (VI5).
+    fn vector_generation(&self, index: &str) -> Result<bool>;
+    /// The search through the vector index `index` among the rows whose encoded primary keys `keys` holds (VQ6, VQ7 of
+    /// the vectors in queries PRD); `on_row` is told before each row it reads.
+    fn nearest_among(
+        &self,
+        index: &str,
+        query: &Nearest<'_>,
+        keys: &dyn PassingKeys,
+        on_row: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Neighbours>;
 }
 
 fn rows<'t, I: RefillRows<'t> + 't>(scan: I, reverse: bool) -> Rows<'t> {
@@ -199,6 +213,21 @@ impl<'t> TableAccess<'t> for ReadAccess<'t, '_> {
         look: &mut Look,
     ) -> Result<()> {
         (self.tx).look_at_index_in(&self.table, index, prefix, span, reverse, look)
+    }
+    fn vector_threshold(&self) -> u64 {
+        self.tx.vector_threshold()
+    }
+    fn vector_generation(&self, index: &str) -> Result<bool> {
+        self.tx.vector_generation(&self.table, index)
+    }
+    fn nearest_among(
+        &self,
+        index: &str,
+        query: &Nearest<'_>,
+        keys: &dyn PassingKeys,
+        on_row: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Neighbours> {
+        (self.tx).nearest_among(&self.table, index, query, keys, on_row)
     }
 }
 
@@ -308,6 +337,21 @@ impl<'t> TableAccess<'t> for WriteAccess<'t, '_> {
         look: &mut Look,
     ) -> Result<()> {
         (self.tx).look_at_index_in(&self.table, index, prefix, span, reverse, look)
+    }
+    fn vector_threshold(&self) -> u64 {
+        self.tx.vector_threshold()
+    }
+    fn vector_generation(&self, index: &str) -> Result<bool> {
+        self.tx.vector_generation(&self.table, index)
+    }
+    fn nearest_among(
+        &self,
+        index: &str,
+        query: &Nearest<'_>,
+        keys: &dyn PassingKeys,
+        on_row: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Neighbours> {
+        (self.tx).nearest_among(&self.table, index, query, keys, on_row)
     }
 }
 

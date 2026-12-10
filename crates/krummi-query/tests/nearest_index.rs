@@ -1,0 +1,652 @@
+//! The `nearest` through a vector index, T3 of the 17.4 run (VQ6, VQ7, VQ8, VQ9 and VQ17 of the vectors in queries
+//! PRD): the planner gives a query's `nearest` with `"approximate": true` the vector index of its column with its metric,
+//! and the search goes through it past the threshold of VI6 (AC-VQ4) whatever the filter (AC-VQ5) and the index's state
+//! (AC-VQ6); a threshold never uses it (AC-VQ2); a plan's `nearest` names it in `index` (AC-VQ11); and the keys of the
+//! rows that pass are charged to the memory budget and spill (VQ17).
+//!
+//! The path an execution took is read with the cursor's hidden accessor; its explanation is T4's.
+
+mod support;
+
+use krummi::query::{ExecutionLimits, Explain, NearestPath};
+use krummi::table::json::Json;
+use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
+use krummi::{
+    Column, Detail, DocumentCode as C, ErrorKind, IndexDefinition, IndexKey, IndexMode, Schema,
+    Store, StoreOptions, TableMode, VectorIndexDefinition, VectorIndexState, VectorMetric,
+};
+use krummi_query::{ExecuteOptions, Statement};
+use support::documents::plan_refs_of;
+use support::s;
+
+const DIM: usize = 4;
+
+/// The query vector of the tests.
+const QUERY: [f32; DIM] = [50.0, 50.0, 50.0, 50.0];
+
+/// The distance member, `l2` to the parameter 0.
+const DISTANCE: &str = r#""distance":{"metric":"l2","to":{"param":0}}"#;
+
+/// The declarations of the query vector and of `k`.
+const PARAMS: &str = r#"{"type":"vector","element":"f32","dim":4},{"type":"u64"}"#;
+
+/// A number from 0 to 99.99 that `id` and `salt` decide, spread over the range.
+fn spread(id: i64, salt: u64) -> f32 {
+    let mut x = (id as u64).wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x % 10_000) as f32 / 100.0
+}
+
+/// The vector of row `id`: null when `id % 50` is 7.
+fn vector_of(id: i64) -> Option<[f32; DIM]> {
+    (id % 50 != 7).then(|| std::array::from_fn(|d| spread(id, d as u64)))
+}
+
+fn f32s(v: &[f32]) -> Value<'static> {
+    Value::Vector(
+        v.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+/// The Euclidean distance from `v` to [`QUERY`], its squares summed in `f64`.
+fn distance_of(v: [f32; DIM]) -> f64 {
+    (0..DIM)
+        .map(|i| {
+            let d = f64::from(v[i]) - f64::from(QUERY[i]);
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// The vector column `v`'s type.
+fn vector_type() -> VectorType {
+    VectorType {
+        element: VectorElement::F32,
+        dimension: DIM as u16,
+        cosine: false,
+    }
+}
+
+/// A temporary store with `p (id i64 key, v vector f32 4, w vector f32 4, g i32, name string, doc json)` holding
+/// `rows` rows and the vector index `near` over `v` with `l2`, ready, unless `index` is false. `g` is `id % 100`, `w` is
+/// `v`, `name` is `"name {id}"`, and `doc` is `{"n": id % 10, "tags": ["t{id % 4}", "all"]}`; it has the index `by_g`
+/// over `g`. The threshold of VI6 is `threshold`, and a training counts at least the rows it needs.
+fn store(rows: i64, threshold: u64, index: bool) -> Store {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    fill(&store, rows, threshold, index);
+    store
+}
+
+/// The table of [`store`] in `store`.
+fn fill(store: &Store, rows: i64, threshold: u64, index: bool) {
+    store.set_vector_search_threshold(Some(threshold));
+    if rows < 10_000 {
+        store.set_vector_training_rows(Some(10_000));
+    }
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::Vector(vector_type())),
+            Column::new("w", ColumnType::Vector(vector_type())),
+            Column::new("g", ColumnType::I32),
+            Column::new("name", ColumnType::String),
+            Column::new("doc", ColumnType::Json),
+        ],
+        &["id"],
+    );
+    let p = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..rows {
+        insert(&mut write, &p, id, vector_of(id));
+    }
+    let by_g = IndexDefinition::new("by_g", vec![IndexKey::new("g")]);
+    write.create_index(&p, &by_g, IndexMode::CreateNew).unwrap();
+    write.commit().unwrap();
+    if index {
+        create_index(store, "near", "v", VectorMetric::L2);
+        wait_state(store, VectorIndexState::Ready);
+    }
+}
+
+fn insert(
+    write: &mut krummi::WriteTransaction<'_>,
+    p: &krummi::WriteTable<'_>,
+    id: i64,
+    vector: Option<[f32; DIM]>,
+) {
+    let vector = vector.map_or(Value::Null, |v| f32s(&v));
+    let doc = format!(r#"{{"n":{},"tags":["t{}","all"]}}"#, id % 10, id % 4);
+    let row = [
+        ("id", Value::I64(id)),
+        ("v", vector.clone()),
+        ("w", vector),
+        ("g", Value::I32((id % 100) as i32)),
+        ("name", s(&format!("name {id}"))),
+        ("doc", Value::Json(Json::new(&doc))),
+    ];
+    write.insert_row(p, &row).unwrap();
+}
+
+fn create_index(store: &Store, name: &str, column: &str, metric: VectorMetric) {
+    let mut write = store.write().unwrap();
+    let p = write.open_table("p").unwrap();
+    let definition = VectorIndexDefinition::new(name, column, metric);
+    write
+        .create_vector_index(&p, &definition, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+}
+
+fn drop_index(store: &Store, name: &str) {
+    let mut write = store.write().unwrap();
+    let p = write.open_table("p").unwrap();
+    write.drop_index(&p, name).unwrap();
+    write.commit().unwrap();
+}
+
+fn info(store: &Store) -> krummi::VectorIndexInfo {
+    let read = store.read().unwrap();
+    let p = read.open_table("p").unwrap();
+    read.vector_index_info(&p, "near").unwrap()
+}
+
+/// Waits until the worker is idle with the index `near` in `state` and, for a ready index, without pending rows.
+fn wait_state(store: &Store, state: VectorIndexState) {
+    let start = std::time::Instant::now();
+    loop {
+        store.wait_vector_idle();
+        let info = info(store);
+        if info.state == state && (state != VectorIndexState::Ready || info.pending == 0) {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 300, "{info:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A `query/1.2` of `p` giving `id`, `g` and the distance `d` of the `k` (parameter 1) rows nearest to the query vector
+/// (parameter 0) among those that meet `predicate` (all without one), with `"approximate": approximate`; `params` are
+/// the declarations past the first two.
+fn query(predicate: Option<&str>, params: &str, approximate: bool) -> String {
+    let input = match predicate {
+        Some(p) => format!(r#"{{"op":"filter","predicate":{p},"input":{{"op":"scan"}}}}"#),
+        None => r#"{"op":"scan"}"#.to_owned(),
+    };
+    format!(
+        r#"{{"krummi":"query/1.2","table":"p","params":[{PARAMS}{params}],"root":{{"op":"project","columns":["id","g",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"approximate":{approximate},"input":{input}}}}}}}"#
+    )
+}
+
+fn prepare(store: &Store, doc: &str) -> Statement {
+    let read = store.read().unwrap();
+    krummi_query::prepare(&read, doc).unwrap_or_else(|e| panic!("{e}: {doc}"))
+}
+
+/// The rows of `statement` with the query vector, `k` and `more` values, and the path of each `nearest`, in a new read.
+fn execute(
+    store: &Store,
+    statement: &Statement,
+    k: u64,
+    more: &[Value<'static>],
+) -> (Vec<Vec<Value<'static>>>, Vec<NearestPath>) {
+    execute_with(store, statement, k, more, &ExecuteOptions::default()).unwrap()
+}
+
+fn execute_with(
+    store: &Store,
+    statement: &Statement,
+    k: u64,
+    more: &[Value<'static>],
+    options: &ExecuteOptions,
+) -> krummi::Result<(Vec<Vec<Value<'static>>>, Vec<NearestPath>)> {
+    let read = store.read().unwrap();
+    let mut args = statement.args();
+    let values = [f32s(&QUERY), Value::U64(k)]
+        .into_iter()
+        .chain(more.iter().cloned());
+    for (at, v) in values.enumerate() {
+        args.set(at, v).unwrap();
+    }
+    let mut cursor = statement.execute(&read, &args, options)?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next()? {
+        rows.push(row.values().into_iter().map(Value::into_owned).collect());
+    }
+    let paths = cursor.nearest_paths().iter().map(|(_, p)| *p).collect();
+    Ok((rows, paths))
+}
+
+fn id_of(row: &[Value<'_>]) -> i64 {
+    match row[0] {
+        Value::I64(id) => id,
+        ref other => panic!("an id: {other:?}"),
+    }
+}
+
+fn distance(row: &[Value<'_>]) -> f64 {
+    match row[2] {
+        Value::F64(d) => d,
+        ref other => panic!("a distance: {other:?}"),
+    }
+}
+
+/// The ids of the rows of `0..rows` that `passes`, nearest first, ties by the id, the first `k`.
+fn nearest_ids(rows: i64, passes: impl Fn(i64) -> bool, k: usize) -> Vec<i64> {
+    let mut found: Vec<(f64, i64)> = (0..rows)
+        .filter(|&id| passes(id))
+        .filter_map(|id| Some((distance_of(vector_of(id)?), id)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    found.into_iter().take(k).map(|(_, id)| id).collect()
+}
+
+/// The result of VQ6 with the permission: `min(k, passing)` rows, each of them passing, once, with its exact distance,
+/// nearest first (ties by the primary key); `vector` gives each row's vector.
+fn assert_vq6(
+    rows: &[Vec<Value<'static>>],
+    k: usize,
+    passing: usize,
+    passes: impl Fn(i64) -> bool,
+    vector: impl Fn(i64) -> [f32; DIM],
+) {
+    assert_eq!(rows.len(), k.min(passing), "{rows:?}");
+    let mut ids: Vec<i64> = rows.iter().map(|r| id_of(r)).collect();
+    for row in rows {
+        let id = id_of(row);
+        assert!(passes(id), "row {id} does not pass");
+        let want = distance_of(vector(id));
+        let got = distance(row);
+        assert!(
+            (got - want).abs() <= 1e-9 * want.max(1.0),
+            "row {id}: {got} != {want}"
+        );
+    }
+    for pair in rows.windows(2) {
+        let (a, b) = (distance(&pair[0]), distance(&pair[1]));
+        assert!(
+            a < b || (a == b && id_of(&pair[0]) < id_of(&pair[1])),
+            "{pair:?}"
+        );
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), rows.len(), "a row appears twice");
+}
+
+fn explained(store: &Store, statement: &Statement) -> String {
+    let read = store.read().unwrap();
+    krummi_query::explain(&read, statement, Explain::WithoutValues).unwrap()
+}
+
+/// AC-VQ4: over 50,000 rows with a ready index, a `nearest` without the permission has no `index` and is exact; with it,
+/// its plan has `index`; with the threshold of VI6 at 1,000, a filter that 10,000 rows pass takes the approximate path
+/// with the result of VQ6, and one that 500 pass the exact path with the exact result.
+#[test]
+fn ac_vq4_the_permission_and_the_threshold_decide_the_path() {
+    const ROWS: i64 = 50_000;
+    let store = store(ROWS, 1_000, true);
+    let params = r#",{"type":"i32"}"#;
+    let predicate = r#"{"op":"lt","col":"g","value":{"param":2}}"#;
+    let exact = prepare(&store, &query(Some(predicate), params, false));
+    let permitted = prepare(&store, &query(Some(predicate), params, true));
+    assert!(!explained(&store, &exact).contains(r#""index""#));
+    assert!(explained(&store, &permitted).contains(r#""index":"near""#));
+    for (g, passing, path) in [
+        (20, 10_000, NearestPath::Approximate),
+        (1, 500, NearestPath::Exact),
+    ] {
+        let passes = |id: i64| id % 100 < g && vector_of(id).is_some();
+        assert_eq!((0..ROWS).filter(|&id| id % 100 < g).count(), passing);
+        let (rows, paths) = execute(&store, &permitted, 10, &[Value::I32(g as i32)]);
+        assert_eq!(paths, [path], "g < {g}");
+        let passing = (0..ROWS).filter(|&id| passes(id)).count();
+        assert_vq6(&rows, 10, passing, passes, |id| vector_of(id).unwrap());
+        let (exact_rows, exact_paths) = execute(&store, &exact, 10, &[Value::I32(g as i32)]);
+        assert_eq!(exact_paths, [NearestPath::Exact]);
+        let ids: Vec<i64> = exact_rows.iter().map(|r| id_of(r)).collect();
+        assert_eq!(ids, nearest_ids(ROWS, |id| id % 100 < g, 10));
+        if path == NearestPath::Exact {
+            assert_eq!(rows, exact_rows, "the exact path gives the exact result");
+        }
+    }
+}
+
+/// AC-VQ5: a filter with `or`, `like`, a JSON path, an `any` and a distance threshold, which only rows far from the
+/// query vector pass, with `k` 10 and the threshold of VI6 lowered: the approximate path gives 10 rows, all of them
+/// meeting the filter.
+#[test]
+fn ac_vq5_the_whole_filter_applies_before_the_search() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 10, true);
+    // (name like "name 1%" or doc.n == 3) and any(doc.tags, elem == "t1") and distance > 60.
+    let predicate = r#"{"op":"and","args":[{"op":"or","args":[{"op":"like","col":"name","value":{"param":2}},{"op":"eq","col":"doc","path":["n"],"read":{"type":"i64"},"value":{"param":3}}]},{"op":"any","col":"doc","path":["tags"],"where":{"op":"eq","elem":[],"read":{"type":"string"},"value":{"param":4}}},{"op":"gt","col":"v",DIST,"value":{"param":5}}]}"#
+        .replace("DIST", DISTANCE);
+    let params = r#",{"type":"string"},{"type":"i64"},{"type":"string"},{"type":"f64"}"#;
+    let statement = prepare(&store, &query(Some(&predicate), params, true));
+    let more = [s("name 1%"), Value::I64(3), s("t1"), Value::F64(60.0)];
+    let (rows, paths) = execute(&store, &statement, 10, &more);
+    assert_eq!(paths, [NearestPath::Approximate]);
+    let meets = |id: i64| {
+        (format!("name {id}").starts_with("name 1") || id % 10 == 3)
+            && id % 4 == 1
+            && vector_of(id).is_some_and(|v| distance_of(v) > 60.0)
+    };
+    let passing = (0..ROWS).filter(|&id| meets(id)).count();
+    assert!(passing > 10, "{passing} rows pass");
+    assert_vq6(&rows, 10, passing, meets, |id| vector_of(id).unwrap());
+}
+
+/// AC-VQ6: the same statement with the permission, with its index stopped training, building and rebuilding, and ready
+/// with pending rows: its plan has `index` and it is not planned again; it is exact while no generation is ready, meets
+/// VQ6 after, and the pending rows come with their exact distances. Creating or dropping a vector index plans it again,
+/// and a plan that uses the dropped index fails with different schema (VQ9).
+#[test]
+fn ac_vq6_every_state_of_the_index_and_the_changes_of_the_catalog() {
+    // A rebuild needs the rows with a vector that a training needs (VI9): 10,000, and one in 50 is null.
+    const ROWS: i64 = 10_300;
+    let store = store(ROWS, 100, false);
+    let queries = || {
+        let read = store.read().unwrap();
+        krummi::query::QueryTx::queries(&read).cached_plans()
+    };
+    let doc = query(None, "", true);
+    let without = prepare(&store, &doc);
+    assert!(!explained(&store, &without).contains(r#""index""#));
+    let all = |_: i64| true;
+    // Training, then building: exact, through the index's plan.
+    let training = store.stop_vector_work_in(VectorIndexState::Training);
+    create_index(&store, "near", "v", VectorMetric::L2);
+    let statement = prepare(&store, &doc);
+    let exact = prepare(&store, &query(None, "", false));
+    let exact_rows = |store: &Store| execute(store, &exact, 10, &[]).0;
+    assert!(explained(&store, &statement).contains(r#""index":"near""#));
+    let plans = queries();
+    wait_state(&store, VectorIndexState::Training);
+    let (rows, paths) = execute(&store, &statement, 10, &[]);
+    assert_eq!(paths, [NearestPath::Exact], "training");
+    assert_eq!(rows, exact_rows(&store));
+    let building = store.stop_vector_work_in(VectorIndexState::Building);
+    drop(training);
+    wait_state(&store, VectorIndexState::Building);
+    let (rows, paths) = execute(&store, &statement, 10, &[]);
+    assert_eq!(paths, [NearestPath::Exact], "building");
+    assert_eq!(rows, exact_rows(&store));
+    drop(building);
+    wait_state(&store, VectorIndexState::Ready);
+    let (rows, paths) = execute(&store, &statement, 10, &[]);
+    assert_eq!(paths, [NearestPath::Approximate], "ready");
+    let passing = ROWS as usize - ROWS as usize / 50;
+    assert_vq6(&rows, 10, passing, all, |id| vector_of(id).unwrap());
+    // Rebuilding: the published generation serves the search.
+    let rebuilding = store.stop_vector_work_in(VectorIndexState::ReadyRebuilding);
+    {
+        let mut write = store.write().unwrap();
+        let p = write.open_table("p").unwrap();
+        write.rebuild_vector_index(&p, "near").unwrap();
+        write.commit().unwrap();
+    }
+    wait_state(&store, VectorIndexState::ReadyRebuilding);
+    let (rows, paths) = execute(&store, &statement, 10, &[]);
+    assert_eq!(paths, [NearestPath::Approximate], "rebuilding");
+    assert_vq6(&rows, 10, passing, all, |id| vector_of(id).unwrap());
+    drop(rebuilding);
+    wait_state(&store, VectorIndexState::Ready);
+    // Ready with pending rows: rows near the query vector that the index does not reflect yet.
+    store.pause_vector_work(true);
+    {
+        let mut write = store.write().unwrap();
+        let p = write.open_table("p").unwrap();
+        for id in ROWS..ROWS + 3 {
+            insert(&mut write, &p, id, Some(near_query(id - ROWS)));
+        }
+        write.commit().unwrap();
+    }
+    assert_eq!(info(&store).pending, 3);
+    let (rows, paths) = execute(&store, &statement, 10, &[]);
+    assert_eq!(paths, [NearestPath::Approximate], "pending");
+    let first: Vec<i64> = rows.iter().take(3).map(|r| id_of(r)).collect();
+    assert_eq!(first, [ROWS, ROWS + 1, ROWS + 2]);
+    let pending = |id: i64| match id >= ROWS {
+        true => near_query(id - ROWS),
+        false => vector_of(id).unwrap(),
+    };
+    assert_vq6(&rows, 10, passing + 3, all, pending);
+    store.pause_vector_work(false);
+    // None of those states planned it again.
+    assert_eq!(queries(), plans);
+    // The plan of the statement, which pins `near`; creating another vector index plans the query again, with `index`.
+    let plan = explained(&store, &statement);
+    let plan = &plan[plan.find(r#""plan":"#).unwrap() + 7..];
+    let plan = prepare_plan(&store, plan);
+    let plans = queries();
+    create_index(&store, "far", "w", VectorMetric::L2);
+    let (_, paths) = execute(&store, &statement, 10, &[]);
+    assert_eq!(queries(), plans + 1);
+    assert!(explained(&store, &statement).contains(r#""index":"near""#));
+    assert_eq!(paths.len(), 1);
+    // Dropping `near`: the query is planned again without `index` and is exact; the plan fails with different schema.
+    drop_index(&store, "near");
+    let (rows, paths) = execute(&store, &statement, 10, &[]);
+    assert_eq!(queries(), plans + 2);
+    assert!(!explained(&store, &statement).contains(r#""index""#));
+    assert_eq!(paths, [NearestPath::Exact]);
+    assert_eq!(rows, exact_rows(&store));
+    let e = execute_with(&store, &plan, 10, &[], &ExecuteOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::DifferentSchema, "{e}");
+}
+
+/// The vector of the `n`th row added near the query vector, at a distance of `n / 2`.
+fn near_query(n: i64) -> [f32; DIM] {
+    QUERY.map(|x| x + n as f32 / 4.0)
+}
+
+/// The `plan/1.2` that starts at `plan`, a plan member of an explanation, prepared: the member ends where its braces do.
+fn prepare_plan(store: &Store, plan: &str) -> Statement {
+    let mut depth = 0;
+    let mut end = 0;
+    for (at, c) in plan.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = at + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    prepare(store, &plan[..end])
+}
+
+/// AC-VQ2, its last part: with a ready vector index, a distance threshold gives the same rows with the plan the planner
+/// chooses, which never searches through the index.
+#[test]
+fn ac_vq2_a_threshold_never_uses_the_vector_index() {
+    const ROWS: i64 = 3_000;
+    let store = store(ROWS, 100, true);
+    let doc = format!(
+        r#"{{"krummi":"query/1.2","table":"p","params":[{{"type":"vector","element":"f32","dim":4}},{{"type":"f64"}}],"root":{{"op":"project","columns":["id"],"input":{{"op":"filter","predicate":{{"op":"lt","col":"v",{DISTANCE},"value":{{"param":1}}}},"input":{{"op":"scan"}}}}}}}}"#
+    );
+    let statement = prepare(&store, &doc);
+    assert!(!explained(&store, &statement).contains("near"));
+    let read = store.read().unwrap();
+    let mut args = statement.args();
+    args.set(0, f32s(&QUERY)).unwrap();
+    args.set(1, Value::F64(30.0)).unwrap();
+    let mut cursor = statement
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    let mut ids: Vec<i64> = support::rows(&mut cursor)
+        .iter()
+        .map(|r| id_of(r))
+        .collect();
+    ids.sort_unstable();
+    let want: Vec<i64> = (0..ROWS)
+        .filter(|&id| vector_of(id).is_some_and(|v| distance_of(v) < 30.0))
+        .collect();
+    assert!(!want.is_empty());
+    assert_eq!(ids, want);
+}
+
+/// AC-VQ11 with `index`: plans with a `nearest` through `near` over a `table_scan`, an `index_scan` with `key_lookup`, a
+/// `filter` and an `index_scan` of `by_g` give 5 distinct rows, the same as the equivalent query; an `index` over
+/// another column, or with another metric, fails with `type_mismatch` at `index`.
+#[test]
+fn ac_vq11_a_plan_nearest_through_an_index() {
+    const ROWS: i64 = 1_000;
+    let store = store(ROWS, 100, true);
+    create_index(&store, "far", "w", VectorMetric::L2);
+    create_index(&store, "near_dot", "v", VectorMetric::Dot);
+    store.wait_vector_idle();
+    let table_scan = |cols: &str| {
+        format!(
+            r#"{{"op":"table_scan","table":"p","ranges":[{{}}],"dir":"forward","cols":{cols}}}"#
+        )
+    };
+    let by_g = r#"{"op":"index_scan","index":"by_g","ranges":[{}],"dir":"forward","cols":["id"]}"#;
+    let lookup = format!(r#"{{"op":"key_lookup","table":"p","cols":["id","v"],"input":{by_g}}}"#);
+    let filter = format!(
+        r#"{{"op":"filter","predicate":{{"op":"lt","col":"g","value":{{"param":2}}}},"input":{}}}"#,
+        table_scan(r#"["id","v","g"]"#)
+    );
+    let nearest = |index: &str, input: &str| {
+        format!(
+            r#"{{"op":"project","columns":["id","g",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{{"op":"key_lookup","table":"p","cols":["id","g","v"],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"index":"{index}","input":{input}}}}}}}"#
+        )
+    };
+    let plan = |columns: &[&str], indexes: &[&str], params: &str, root: &str| {
+        format!(
+            r#"{{"krummi":"plan/1.2","refs":{},"params":[{PARAMS}{params}],"root":{root}}}"#,
+            plan_refs_of(&store, "p", columns, indexes)
+        )
+    };
+    let inputs: [(String, &[&str], &[&str], bool); 3] = [
+        (
+            table_scan(r#"["v","id"]"#),
+            &["g", "id", "v"],
+            &["near"],
+            false,
+        ),
+        (lookup, &["g", "id", "v"], &["by_g", "near"], false),
+        (filter, &["g", "id", "v"], &["near"], true),
+    ];
+    for (input, columns, indexes, filtered) in inputs {
+        let params = if filtered { r#",{"type":"i32"}"# } else { "" };
+        let doc = plan(columns, indexes, params, &nearest("near", &input));
+        let statement = prepare(&store, &doc);
+        let more: Vec<Value<'static>> = match filtered {
+            true => vec![Value::I32(40)],
+            false => Vec::new(),
+        };
+        let (rows, paths) = execute(&store, &statement, 5, &more);
+        assert_eq!(paths.len(), 1, "{doc}");
+        let g = if filtered { 40 } else { 100 };
+        let (want, _) = execute(
+            &store,
+            &prepare(
+                &store,
+                &query(
+                    Some(r#"{"op":"lt","col":"g","value":{"param":2}}"#),
+                    r#",{"type":"i32"}"#,
+                    true,
+                ),
+            ),
+            5,
+            &[Value::I32(g)],
+        );
+        assert_eq!(rows, want, "{doc}");
+        assert_vq6(
+            &rows,
+            5,
+            ROWS as usize,
+            |id| id % 100 < i64::from(g),
+            |id| vector_of(id).unwrap(),
+        );
+    }
+    // An index over another column, or with another metric.
+    for (index, found) in [("far", "w con l2"), ("near_dot", "v con dot")] {
+        let doc = plan(
+            &["id", "v"],
+            &[index],
+            "",
+            &format!(
+                r#"{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"index":"{index}","input":{}}}"#,
+                table_scan(r#"["id","v"]"#)
+            ),
+        );
+        let read = store.read().unwrap();
+        let e = krummi_query::prepare(&read, &doc).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::InvalidDocument, "{e}");
+        let q = e.query().unwrap();
+        assert_eq!(q.code, Some(C::TypeMismatch), "{e}");
+        assert_eq!(q.path.as_deref(), Some("/root/index"), "{e}");
+        assert_eq!(
+            q.expected,
+            Some(Detail::text(
+                "un índice vectorial sobre la columna con la métrica"
+            ))
+        );
+        assert_eq!(q.found, Some(Detail::text(found)), "{e}");
+    }
+    // An `index_scan` of a vector index fails as an index the table does not have (PE7): different schema at its
+    // identity in `refs`, with nothing found, even though a `nearest` could pin it.
+    let doc = format!(
+        r#"{{"krummi":"plan/1.2","refs":{},"params":[],"root":{{"op":"index_scan","index":"near","ranges":[{{}}],"dir":"forward","cols":["id"]}}}}"#,
+        plan_refs_of(&store, "p", &["id"], &["near"])
+    );
+    let read = store.read().unwrap();
+    let e = krummi_query::prepare(&read, &doc).err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::DifferentSchema, "{e}");
+    let q = e.query().unwrap();
+    assert_eq!(q.path.as_deref(), Some("/refs/0/indexes/near"), "{e}");
+    assert_eq!(q.found, Some(Detail::Null), "{e}");
+}
+
+/// VQ17: the keys of the rows that pass are charged to the memory budget: past it, a temporary store fails with limit
+/// exceeded at the `nearest`'s path, and a store on disk spills them and gives the same rows.
+#[test]
+fn vq17_the_keys_of_the_rows_that_pass_spill() {
+    const ROWS: i64 = 3_000;
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(64 << 10),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let doc = query(None, "", true);
+    let temporary = store(ROWS, 100, true);
+    let statement = prepare(&temporary, &doc);
+    let e = execute_with(&temporary, &statement, 10, &[], &options)
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+    assert_eq!(
+        e.query().unwrap().path.as_deref(),
+        Some("/root/input"),
+        "{e}"
+    );
+    drop(temporary);
+    let folder = tempfile::tempdir().unwrap();
+    let on_disk = Store::open(folder.path(), &StoreOptions::default()).unwrap();
+    fill(&on_disk, ROWS, 100, true);
+    let statement = prepare(&on_disk, &doc);
+    let (want, _) = execute(&on_disk, &statement, 10, &[]);
+    let (rows, paths) = execute_with(&on_disk, &statement, 10, &[], &options).unwrap();
+    assert_eq!(paths, [NearestPath::Approximate]);
+    assert_eq!(rows, want);
+    let passing = ROWS as usize - ROWS as usize / 50;
+    assert_vq6(&rows, 10, passing, |_| true, |id| vector_of(id).unwrap());
+}

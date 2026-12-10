@@ -91,7 +91,7 @@ pub use vector_index::{
 };
 pub(crate) use vector_worker::VectorWork;
 #[doc(hidden)]
-pub use vector_worker::{RebuildThresholds, VectorPoint};
+pub use vector_worker::{RebuildThresholds, VectorPoint, VectorWorkStop};
 #[doc(hidden)]
 pub use worker::StatisticsPoint;
 pub(crate) use worker::Work;

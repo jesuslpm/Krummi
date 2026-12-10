@@ -130,6 +130,8 @@ struct Hooks {
     training_rows: Option<u64>,
     thresholds: Option<RebuildThresholds>,
     search: SearchHooks,
+    /// The state in which the worker does nothing with an index (AC-VQ6 of the vectors in queries PRD).
+    stop_in: Option<crate::VectorIndexState>,
 }
 
 /// The test hooks of the searches: the threshold of rows that pass instead of the default, and a rerank of every
@@ -410,6 +412,9 @@ fn step(shared: &Shared, target: &Target) -> Result<bool> {
         (read_state(&read.inner, &roots)?, fresh)
     };
     let target = &target;
+    if lock(&shared.vectors.hooks).stop_in == Some(state.public()) {
+        return Ok(false);
+    }
     // Pending rows first while a generation serves the searches, so that a long training lets them wait less.
     if state.active != 0 && target.roots.pending_count > 0 && state.building == 0 {
         return batch(shared, target, &state);
@@ -1663,6 +1668,15 @@ impl crate::Store {
         work.released.notify_all();
     }
 
+    /// A test hook, not part of the interface: the worker does nothing with an index in `state` (training, building or
+    /// rebuilding, say) until the guard it returns is dropped, also when a test fails (AC-VQ6 of the vectors in queries
+    /// PRD). A later guard replaces it: the worker goes on to the later guard's state.
+    #[doc(hidden)]
+    pub fn stop_vector_work_in(&self, state: crate::VectorIndexState) -> VectorWorkStop<'_> {
+        lock(&self.shared().vectors.hooks).stop_in = Some(state);
+        VectorWorkStop { store: self, state }
+    }
+
     /// A test hook, not part of the interface: the threshold of rows that pass of the searches through an index, instead
     /// of the measured one (AC-VI6).
     #[doc(hidden)]
@@ -1920,5 +1934,26 @@ impl WriteTransaction<'_> {
             .expect("a live handle");
         state.vector_changed = true;
         Ok(())
+    }
+}
+
+/// The guard of [`Store::stop_vector_work_in`](crate::Store::stop_vector_work_in): dropping it lets the worker go on.
+#[doc(hidden)]
+#[must_use = "the worker goes on when the guard is dropped"]
+pub struct VectorWorkStop<'s> {
+    store: &'s crate::Store,
+    state: crate::VectorIndexState,
+}
+
+impl Drop for VectorWorkStop<'_> {
+    fn drop(&mut self) {
+        let shared = self.store.shared();
+        // A later guard that stops the worker in another state keeps it.
+        let mut hooks = lock(&shared.vectors.hooks);
+        if hooks.stop_in == Some(self.state) {
+            hooks.stop_in = None;
+        }
+        drop(hooks);
+        shared.vectors.kick(shared);
     }
 }

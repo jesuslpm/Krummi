@@ -436,9 +436,25 @@ from 0 to 10,000, and a `k` of 0 gives no row: a null `k` or one above 10,000 fa
 is explained with values) with invalid value at the `nearest`, `expected` `de 0 a 10000` and the value or `null` in
 `found`, checked with `count`, `offset`, the `like` patterns and the `cosine` query vectors in the order of the
 document. To page through the neighbours, ask for a larger `k`. `approximate` reads as `false` when it is missing and
-Krummi always writes it; `true` permits the approximate path of a vector index, which this release does not take yet:
-the result is the exact one. A `nearest` keeps its candidates in the execution's memory and spills past it as a sort,
+Krummi always writes it. A `nearest` keeps its candidates in the execution's memory and spills past it as a sort,
 with its own path for its memory and spill failures.
+
+`"approximate": true` **permits** the approximate path; it does not name an index. Without it the planner never reads
+a vector index. With it, when the table has a vector index on the same column with the same metric, the plan always
+uses it, whatever the index's state, and its plan's `nearest` names it in `index`; how the plan finds the rows that
+pass is still decided by cost. Each execution then keeps the primary keys of the rows that pass (charged to its memory
+and spilled past it, at the `nearest`'s path) and searches as the vector index's own search does: when at most the
+search threshold of rows pass, or the index has no generation ready in the execution's snapshot, it computes the exact
+distance of every row that passes and the result is exact; when more pass, it probes the index considering only the
+rows that pass, widening the probe until it has `min(k, rows that pass)`, reranks them with their exact distances and
+evaluates the rows the index does not reflect yet exactly, and the result is approximate. Either way every row it gives
+passes the whole filter, comes once, has its exact distance and comes in the order above; an approximate result may
+miss a nearer row only through the lists it did not probe and the 8-bit codes. Without such an index the permission
+does nothing: the result is exact, and it is not an error. A distance threshold, a `sort` by a distance and a `top_k`
+never use a vector index. Creating or dropping a vector index changes the table's index state, so a prepared query is
+planned again (with or without `index`) and a prepared plan that uses the index fails with different schema;
+training, building, updating, rebuilding and publishing a generation do not, and each execution searches with the
+generation its snapshot sees.
 
 In the fluent API, `nearest(col, k)` takes a distance operand from `Col::distance` and `approximate_nearest(col, k)`
 also permits the approximate path; the query vector and `k` are constants numbered in the order of the calls, the
@@ -620,9 +636,13 @@ intervals once, in the order of the entries in its `dir`, even when the interval
 `key_intersect` give each primary key once, in ascending order, so a `key_union` of one input removes the keys its
 input repeats. `nearest` gives the rows of a query's `nearest` among those of its input, each primary key once even when
 its input repeats it (an `index_scan` of a multi-entry index), with its vector column as a copy, not borrowed from the
-pages; the other columns are read above it with `key_lookup`. Its `k` is checked as a query's, at the `nearest`. In
-this release an `index` fails with `type_mismatch` at `index` (`expected` `un índice vectorial sobre la columna con
-la métrica`, `found` `índice secundario`): the plans do not search vector indexes yet. Sorts, `top_k`, `nearest`,
+pages; the other columns are read above it with `key_lookup`. Its `k` is checked as a query's, at the `nearest`. Its
+optional `index` names a vector index of the table over its `col` with its metric, which `refs` pins in `indexes` as
+any index the plan uses, with the same invalidation; its search then goes through that index as a query's with the
+permission does. An `index` that is not such an index fails with `type_mismatch` at `index`, `expected` `un índice
+vectorial sobre la columna con la métrica` and, in `found`, the column and the metric of the vector index (`w con l2`)
+or `índice secundario`. An `index_scan` of a vector index fails as one of an index the table does not have. Sorts,
+`top_k`, `nearest`,
 `key_union` and `key_intersect` spill
 past their memory as a query's sort does. An `aggregate` of `count` alone over a `table_scan` of the whole table counts
 its rows without reading them. A `key_lookup` that does not find the row of a key its input gave fails with damaged:

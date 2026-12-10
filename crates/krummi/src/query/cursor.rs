@@ -17,9 +17,10 @@ use super::access::TableAccess;
 use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
 use super::compare::ColumnKind;
 use super::exec::{Accumulator, Arg, Columns, Control, Patterns, Predicate, RawRow};
+use super::nearest::{NearestSearch, Sorting, Start, query_vector};
 use super::plan::{LookupKeys, Source};
 use super::record::{Ended, Outcome, Recorder};
-use super::sort::{Sorter, SpillPlace, push_nearest};
+use super::sort::{Sorter, SpillPlace};
 
 /// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
 pub(crate) type SortedRows<'t> = Box<dyn Iterator<Item = Result<RawRow<'t>>> + 't>;
@@ -43,11 +44,10 @@ enum Stage<'t> {
     /// The source, to be sorted at the first read.
     ToSort {
         source: Box<dyn Source<'t> + 't>,
-        sorter: Box<Sorter<'t>>,
+        /// The sort, or a `nearest`'s search, which computes its distance once for each row (VQ5).
+        sorter: Box<Sorting<'t>>,
         skip: u64,
         remaining: u64,
-        /// For a `nearest`, the position of its distance: the search computes it once for each row (VQ5).
-        nearest: Option<usize>,
     },
     /// Rows out of the sort.
     Sorted {
@@ -197,6 +197,7 @@ impl<'t> Cursor<'t> {
                 offset,
                 project,
                 nearest,
+                through,
             } => {
                 let value = |param: &Option<usize>| match param.map(|p| &exec.args[p]) {
                     Some(Arg::Scalar(Value::U64(v))) => Some(*v),
@@ -228,21 +229,42 @@ impl<'t> Cursor<'t> {
                         Some(_) => &bound.paths.nearest,
                         None => &bound.paths.sort,
                     };
+                    let path: Arc<str> = path.as_deref().unwrap_or_default().into();
                     let sorter = Sorter::new(
                         sort_keys(sort, &bound),
                         Arc::clone(project),
                         skip.saturating_add(remaining),
                         exec.control.budgets,
-                        exec.spill,
-                        path.clone().unwrap_or_default().into(),
+                        exec.spill.clone(),
+                        path.as_ref().into(),
                     );
+                    let sorter = match nearest {
+                        None => Sorting::Rows(sorter),
+                        Some(distance) => {
+                            // A `nearest` with a vector index searches through it among the rows that pass (VQ6).
+                            let start = through.as_ref().map(|through| Start {
+                                table: Rc::clone(&table),
+                                through: through.clone(),
+                                vector: (query_vector(
+                                    &bound.extractions,
+                                    bound.columns.len(),
+                                    *distance,
+                                    &exec.args,
+                                ))
+                                .clone(),
+                                k: remaining,
+                                budgets: exec.control.budgets,
+                                spill: exec.spill,
+                            });
+                            Sorting::Nearest(NearestSearch::new(sorter, *distance, path, start))
+                        }
+                    };
                     (
                         Stage::ToSort {
                             source: exec.rows.source(),
                             sorter: Box::new(sorter),
                             skip,
                             remaining,
-                            nearest: *nearest,
                         },
                         Arc::clone(project),
                     )
@@ -287,6 +309,13 @@ impl<'t> Cursor<'t> {
             };
             recorder.finish(outcome, ended);
         }
+    }
+
+    /// Not part of the interface: the path each `nearest` of the execution took (VQ6 of the vectors in queries PRD), by
+    /// the `nearest`'s path, as each finished its search; the explain reads it.
+    #[doc(hidden)]
+    pub fn nearest_paths(&self) -> &[(Arc<str>, super::NearestPath)] {
+        &self.control.nearest_paths
     }
 
     /// Not part of the interface: ends a bounded execution that stopped at its maximum of rows (PE15), whose record
@@ -528,7 +557,6 @@ impl<'t> Cursor<'t> {
                         mut sorter,
                         skip,
                         remaining,
-                        nearest,
                     } = std::mem::replace(&mut self.stage, Stage::Failed)
                     else {
                         unreachable!("the stage just matched")
@@ -536,16 +564,7 @@ impl<'t> Cursor<'t> {
                     while let Some(row) = source.next(&mut self.control)? {
                         if passes(&self.columns, &row) {
                             self.tally.passed += 1;
-                            match nearest {
-                                Some(d) => push_nearest(
-                                    &mut sorter,
-                                    &self.columns,
-                                    row,
-                                    d,
-                                    &mut self.control,
-                                )?,
-                                None => sorter.push(&self.columns, row, &mut self.control)?,
-                            }
+                            sorter.push(&self.columns, row, &mut self.control)?;
                         }
                     }
                     self.tally.ended = true;

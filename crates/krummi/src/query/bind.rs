@@ -16,6 +16,7 @@ use super::model::{
     AggregateFn, Chain, CmpOp, ColumnRef, Distance, Expr, NodePaths, Operand, Output, Param,
     ParamRef, ParamType, Place, Quantifier, Query, ScalarType, TextOp,
 };
+use super::nearest::ThroughIndex;
 use super::normalize::normalize;
 use super::text::valid_pattern;
 use crate::table::VectorMetric;
@@ -121,6 +122,9 @@ pub(crate) enum BoundOutput {
         /// For a `nearest` (VQ5), the position of the distance its search computes, its first sort key: a row whose
         /// distance is null never passes.
         nearest: Option<usize>,
+        /// For a `nearest` that permits the approximate path, the vector index of its column with its metric that its
+        /// search goes through (VQ6).
+        through: Option<ThroughIndex>,
     },
     Aggregate(Vec<BoundAggregate>),
 }
@@ -502,7 +506,16 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
     let key: Vec<usize> = (schema.primary_key().into_iter())
         .filter_map(|name| columns.iter().position(|c| c.name == name))
         .collect();
-    let (output, result) = bind_output(query, &columns, &key, &mut place, prefix);
+    let (mut output, result) = bind_output(query, &columns, &key, &mut place, prefix);
+    if let (
+        BoundOutput::Rows { through, .. },
+        Output::Rows {
+            nearest: Some(n), ..
+        },
+    ) = (&mut output, &query.chain.output)
+    {
+        *through = through_index(schema, &columns, n);
+    }
     let kinds = (columns.iter().map(|c| c.kind))
         .chain(extractions.iter().map(Extraction::kind))
         .collect();
@@ -522,6 +535,36 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
         used,
         scan_path: paths.scan.as_str().into(),
         paths,
+    })
+}
+
+/// The vector index that the query's `nearest` `n` goes through (VQ6): with `"approximate": true`, the vector index of
+/// its column with its metric (VI1 admits one); none without the permission, or when the table has no such index, and
+/// the search is exact.
+pub(crate) fn nearest_index<'s>(
+    schema: &'s TableSchema,
+    n: &crate::query::model::Nearest,
+) -> Option<&'s crate::table::SchemaVectorIndex> {
+    let metric = n.col.distance.as_ref().filter(|_| n.approximate)?.metric;
+    let column = schema.column(&n.col.col.name)?.id;
+    (schema.vector_indexes().iter()).find(|v| v.column.id == column && v.metric == metric)
+}
+
+/// What the search of the query's `nearest` `n` reads to go through [its vector index](nearest_index).
+fn through_index(
+    schema: &TableSchema,
+    columns: &[BoundColumn],
+    n: &crate::query::model::Nearest,
+) -> Option<ThroughIndex> {
+    let index = nearest_index(schema, n)?;
+    let column = columns.iter().position(|c| c.id == index.column.id)?;
+    Some(ThroughIndex {
+        index: index.name.as_str().into(),
+        column,
+        primary: (super::plan::key_columns(columns, schema, None).into_iter())
+            .map(|(at, key)| (at, at, key))
+            .collect(),
+        width: columns.len(),
     })
 }
 
@@ -1466,6 +1509,7 @@ fn bind_output(
                     offset,
                     project,
                     nearest,
+                    through: None,
                 },
                 result,
             )

@@ -60,6 +60,9 @@ pub(crate) struct Control {
     /// from which a comparison counts its pages as its explanation does (PE16): the execution's reads, without its
     /// planning's.
     pub(crate) pages_from: u64,
+    /// The path each of its `nearest`s took, by the `nearest`'s path, as each finished its search (VQ6 of the vectors in
+    /// queries PRD).
+    pub(crate) nearest_paths: Vec<(Arc<str>, super::nearest::NearestPath)>,
     /// The rows its sort moved, for the test hooks.
     #[cfg(feature = "test-hooks")]
     sorted: u64,
@@ -85,6 +88,7 @@ impl Control {
             memory: Memory::default(),
             meter: None,
             pages_from: krummi_tx::thread_pages_read(),
+            nearest_paths: Vec::new(),
             #[cfg(feature = "test-hooks")]
             sorted: testing::started(),
         }

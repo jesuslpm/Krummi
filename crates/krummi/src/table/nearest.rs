@@ -501,7 +501,73 @@ pub const DEFAULT_PROBE_SHARE: f64 = 0.04;
 const RERANK_PER_NEIGHBOUR: usize = 2;
 const RERANK_AT_LEAST: usize = 20;
 
+/// The threshold of rows that pass of VI6 in the store of `shared`: the measured one, or the one a test set.
+pub(crate) fn exact_threshold(shared: &crate::Shared) -> u64 {
+    (shared.vectors.search_hooks().threshold).unwrap_or(EXACT_THRESHOLD)
+}
+
+/// The encoded primary keys of the rows that pass a search through an index when its caller found them, as a query
+/// does with its whole filter (VQ7 of the vectors in queries PRD): each row once, all with a vector. Not part of the
+/// interface.
+#[doc(hidden)]
+pub trait PassingKeys {
+    /// How many there are.
+    fn count(&self) -> u64;
+    /// Calls `visit` with each of them, in no particular order.
+    fn each(&self, visit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
+    /// Whether each of `keys`, ascending and distinct, is one of them, in `out`, one for each.
+    fn contains(&self, keys: &[&[u8]], out: &mut Vec<bool>) -> Result<()>;
+}
+
+/// The rows that pass a search through an index (VI6): those that meet a filter of VI7, which the search finds; or
+/// those whose primary keys its caller found.
+#[derive(Clone, Copy)]
+pub(crate) enum Passing<'p> {
+    Filter(&'p Filter),
+    Keys(&'p dyn PassingKeys),
+}
+
+impl Passing<'_> {
+    /// Keeps of `rows` those that pass, when that is known by their keys alone: a filter needs their rows, which the
+    /// search reads later.
+    fn keep_known<T>(&self, rows: &mut Vec<(T, &[u8])>) -> Result<()> {
+        let Passing::Keys(keys) = self else {
+            return Ok(());
+        };
+        rows.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        let sorted: Vec<&[u8]> = rows.iter().map(|(_, key)| *key).collect();
+        let mut passes = Vec::with_capacity(sorted.len());
+        keys.contains(&sorted, &mut passes)?;
+        let mut flags = passes.into_iter();
+        rows.retain(|_| flags.next().unwrap_or(false));
+        Ok(())
+    }
+
+    /// Whether `row`, which passed [`keep_known`](Self::keep_known), passes.
+    fn meets(&self, row: &TableRow<'_>, scratch: &mut Vec<u8>) -> bool {
+        match self {
+            Passing::Filter(filter) => {
+                filter.meets(|i| row.value(i).expect("a live column"), scratch)
+            }
+            Passing::Keys(_) => true,
+        }
+    }
+}
+
 impl Searched<'_> {
+    /// The vector index `index`'s place among the vector indexes, its column, the column's type and its metric.
+    fn indexed(&self, index: &str) -> Result<(usize, &SchemaColumn, VectorType, VectorMetric)> {
+        let at = (self.schema.vector_index_position(index))
+            .ok_or_else(|| self.folder.missing_vector_index(self.name, index))?;
+        let definition = &self.schema.vector_indexes()[at];
+        let (_, vector) = super::vector_index::vector_of(self.schema, at);
+        let column = self
+            .schema
+            .column_by_id(definition.column.id)
+            .expect("a live column of the index");
+        Ok((at, column, vector, definition.metric))
+    }
+
     /// The search of VI5 and VI6 through the vector index `index` (filter first, then distance).
     pub(crate) fn approximate<S: PageSource + ?Sized>(
         &self,
@@ -510,40 +576,120 @@ impl Searched<'_> {
         index: &str,
         query: &Nearest<'_>,
     ) -> Result<Neighbours> {
-        let at = (self.schema.vector_index_position(index))
-            .ok_or_else(|| self.folder.missing_vector_index(self.name, index))?;
-        let definition = &self.schema.vector_indexes()[at];
-        let (id, vector) = super::vector_index::vector_of(self.schema, at);
-        let column = self
-            .schema
-            .column_by_id(definition.column.id)
-            .expect("a live column of the index");
-        let metric = definition.metric;
+        let (at, column, vector, _) = self.indexed(index)?;
         let bytes = self.check_query(column, vector, query)?;
         let filter = Filter::check(self.folder, self.name, self.schema, &query.filter)?;
+        self.search(
+            shared,
+            tx,
+            at,
+            &bytes,
+            query,
+            Passing::Filter(&filter),
+            &mut || Ok(()),
+        )
+    }
+
+    /// The search of [`approximate`](Self::approximate) among the rows whose primary keys `keys` holds, in place of
+    /// those that meet `query`'s filter, which it does not read (VQ6, VQ7 of the vectors in queries PRD); `on_row` is
+    /// told before each row it reads by its primary key, and may stop it with its error.
+    pub(crate) fn approximate_among<S: PageSource + ?Sized>(
+        &self,
+        shared: &crate::Shared,
+        tx: &S,
+        index: &str,
+        query: &Nearest<'_>,
+        keys: &dyn PassingKeys,
+        on_row: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Neighbours> {
+        let (at, column, vector, _) = self.indexed(index)?;
+        let bytes = self.check_query(column, vector, query)?;
+        self.search(shared, tx, at, &bytes, query, Passing::Keys(keys), on_row)
+    }
+
+    /// Whether the vector index `index` has a generation ready (VI5).
+    pub(crate) fn has_generation<S: PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        index: &str,
+    ) -> Result<bool> {
+        let (at, ..) = self.indexed(index)?;
+        let state = super::vector_index::read_state(tx, &self.vector_roots[at])?;
+        Ok(state.active != 0)
+    }
+
+    /// The row of the primary key `primary`, read by it after `on_row` is told; none when the table does not have it.
+    fn read_by_key<'t, S: PageSource + ?Sized>(
+        &'t self,
+        tx: &'t S,
+        primary: Cow<'t, [u8]>,
+        versions: &mut Versions<'t>,
+        on_row: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<TableRow<'t>>> {
+        on_row()?;
+        let Some(stored) = krummi_tree::get(tx, self.rows_root, &primary)? else {
+            return Ok(None);
+        };
+        (self.reader)
+            .decode(tx, self.at(), versions, primary, stored, false)
+            .map(Some)
+    }
+
+    /// The search through the vector index at `at` of the query vector `bytes`, normalized, among the rows that pass
+    /// (VI5, VI6).
+    #[allow(clippy::too_many_arguments)]
+    fn search<S: PageSource + ?Sized>(
+        &self,
+        shared: &crate::Shared,
+        tx: &S,
+        at: usize,
+        bytes: &[u8],
+        query: &Nearest<'_>,
+        passing: Passing<'_>,
+        on_row: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Neighbours> {
+        let definition = &self.schema.vector_indexes()[at];
+        let (id, vector) = super::vector_index::vector_of(self.schema, at);
+        let metric = definition.metric;
         let place = self
             .schema
-            .column_position(column.id)
+            .column_position(definition.column.id)
             .expect("a live column");
         let roots = self.vector_roots[at];
         let state = super::vector_index::read_state(tx, &roots)?;
-        let exact = Exact::new(vector, metric, &bytes);
+        let exact = Exact::new(vector, metric, bytes);
         let hooks = shared.vectors.search_hooks();
-        let threshold = hooks.threshold.unwrap_or(EXACT_THRESHOLD);
-        // No generation ready: the exact distance of every row that passes (VI5).
-        let exact_all = |top: &mut TopK| {
-            self.passing(tx, place, &filter, |primary, row, value| {
+        let threshold = exact_threshold(shared);
+        // The exact distance of every row that passes (VI5, VI6).
+        let exact_all = |top: &mut TopK, on_row: &mut dyn FnMut() -> Result<()>| match passing {
+            Passing::Filter(filter) => self.passing(tx, place, filter, |primary, row, value| {
                 top.push(exact.key(value), primary, || self.key_values(row));
                 Ok(true)
-            })
+            }),
+            Passing::Keys(keys) => {
+                let mut versions = Versions::default();
+                keys.each(&mut |primary| {
+                    // A key of the caller's, which lives only for this call: the row holds a copy.
+                    let row =
+                        self.read_by_key(tx, Cow::Owned(primary.to_vec()), &mut versions, on_row)?;
+                    if let Some(row) = row
+                        && let Some(Value::Vector(value)) = row.value(place)
+                    {
+                        top.push(exact.key(&value), primary, || self.key_values(&row));
+                    }
+                    Ok(())
+                })
+            }
         };
+        let exact_result = |top: TopK| Neighbours {
+            exact: true,
+            rows: top.into_neighbours(metric),
+        };
+        // No generation ready (VI5).
         if state.active == 0 {
             let mut top = TopK::new(query.k);
-            exact_all(&mut top)?;
-            return Ok(Neighbours {
-                exact: true,
-                rows: top.into_neighbours(metric),
-            });
+            exact_all(&mut top, on_row)?;
+            return Ok(exact_result(top));
         }
         // The rows the index does not reflect yet (VI5): evaluated exactly, those that pass with their distances.
         let mut pending: HashSet<Vec<u8>> = HashSet::new();
@@ -557,47 +703,53 @@ impl Searched<'_> {
         }
         // The pending rows that pass, read once, with their exact distances.
         let (mut top, pending_passed) =
-            self.pending_top(tx, place, query.k, &exact, &pending, &filter)?;
-        if filter.has_conditions() {
-            // Filter first (VI6): the rows that pass, with their exact distances, as long as they stay under the
-            // threshold; past it, the count is all that decides, so the scan stops.
-            let mut top = TopK::new(query.k);
-            let mut count = 0u64;
-            self.passing(tx, place, &filter, |primary, row, value| {
-                count += 1;
-                top.push(exact.key(value), primary, || self.key_values(row));
-                Ok(count <= threshold)
-            })?;
-            if count <= threshold {
-                return Ok(Neighbours {
-                    exact: true,
-                    rows: top.into_neighbours(metric),
-                });
-            }
-        } else {
-            // Without a filter every row with a vector passes: those the generation holds outside the pending rows,
-            // and the pending rows that have one.
-            let (entries, _) = super::vector_worker::read_counters(tx, roots.data, state.active)?;
-            let mut held = 0u64;
-            for key in &pending {
-                if let Some(reference) = super::vector_worker::row_ref(tx, roots.data, key)? {
-                    let locator = reference.locator(state.active);
-                    held += u64::from(krummi_tree::get(tx, roots.data, &locator)?.is_some());
+            self.pending_top(tx, place, query.k, &exact, &pending, passing, on_row)?;
+        match passing {
+            Passing::Filter(filter) if filter.has_conditions() => {
+                // Filter first (VI6): the rows that pass, with their exact distances, as long as they stay under the
+                // threshold; past it, the count is all that decides, so the scan stops.
+                let mut top = TopK::new(query.k);
+                let mut count = 0u64;
+                self.passing(tx, place, filter, |primary, row, value| {
+                    count += 1;
+                    top.push(exact.key(value), primary, || self.key_values(row));
+                    Ok(count <= threshold)
+                })?;
+                if count <= threshold {
+                    return Ok(exact_result(top));
                 }
             }
-            if entries - held.min(entries) + pending_passed as u64 <= threshold {
-                let mut top = TopK::new(query.k);
-                exact_all(&mut top)?;
-                return Ok(Neighbours {
-                    exact: true,
-                    rows: top.into_neighbours(metric),
-                });
+            Passing::Filter(_) => {
+                // Without a filter every row with a vector passes: those the generation holds outside the pending
+                // rows, and the pending rows that have one.
+                let (entries, _) =
+                    super::vector_worker::read_counters(tx, roots.data, state.active)?;
+                let mut held = 0u64;
+                for key in &pending {
+                    if let Some(reference) = super::vector_worker::row_ref(tx, roots.data, key)? {
+                        let locator = reference.locator(state.active);
+                        held += u64::from(krummi_tree::get(tx, roots.data, &locator)?.is_some());
+                    }
+                }
+                if entries - held.min(entries) + pending_passed as u64 <= threshold {
+                    let mut top = TopK::new(query.k);
+                    exact_all(&mut top, on_row)?;
+                    return Ok(exact_result(top));
+                }
+            }
+            // The caller counted the rows that pass.
+            Passing::Keys(keys) => {
+                if keys.count() <= threshold {
+                    let mut top = TopK::new(query.k);
+                    exact_all(&mut top, on_row)?;
+                    return Ok(exact_result(top));
+                }
             }
         }
         let generation =
             super::vector_worker::load_generation(shared, tx, id, &roots, &vector, state.active)?;
         let mut work = Vec::new();
-        super::distance::work_vector(&vector, &bytes, &mut work);
+        super::distance::work_vector(&vector, bytes, &mut work);
         let space = match metric {
             VectorMetric::L2 => super::ivf::Space::L2,
             _ => super::ivf::Space::Dot,
@@ -612,10 +764,11 @@ impl Searched<'_> {
         } else {
             (query.k * RERANK_PER_NEIGHBOUR).max(RERANK_AT_LEAST)
         };
-        // The postings of the probed lists by their SQ8 distance; in that order, each is checked against the filter and,
-        // when it passes, gets its exact distance, until `wanted` passed. That is the best `wanted` of the rows that
-        // pass in those lists, as if the rows that pass were found first and only those considered (VI6). While fewer
-        // than k pass in the probed lists, the next lists in order join them.
+        // The postings of the probed lists by their SQ8 distance; in that order, each is checked against the rows that
+        // pass and, when it passes, gets its exact distance, until `wanted` passed. That is the best `wanted` of the
+        // rows that pass in those lists, as if the rows that pass were found first and only those considered (VI6).
+        // While fewer than k pass in the probed lists, the next lists in order join them. Rows known to pass by their
+        // keys alone join the postings only when they pass; those of a filter are checked on their rows.
         let mut pool: Vec<(f32, &[u8])> = Vec::new();
         let mut checked: HashMap<&[u8], bool> = HashMap::new();
         let mut versions = Versions::default();
@@ -625,6 +778,7 @@ impl Searched<'_> {
         let mut probed = 0;
         loop {
             let reach = if probed == 0 { probes } else { probed + 1 };
+            let mut round: Vec<(f32, &[u8])> = Vec::new();
             for list in &order[probed.min(order.len())..reach.min(order.len())] {
                 // The postings that hold the primary key, then those of the long primary keys, which hold its number.
                 for posting in [
@@ -644,11 +798,13 @@ impl Searched<'_> {
                             primary = super::vector_worker::long_primary(tx, roots.data, primary)?;
                         }
                         if pending.is_empty() || !pending.contains(primary) {
-                            pool.push((prepared.distance(code), primary));
+                            round.push((prepared.distance(code), primary));
                         }
                     }
                 }
             }
+            passing.keep_known(&mut round)?;
+            pool.append(&mut round);
             probed = reach.min(order.len());
             // In order of distance, a window at a time: only the postings the scan reaches are sorted.
             let mut kept = TopK::new(query.k);
@@ -667,23 +823,16 @@ impl Searched<'_> {
                     if checked.get(primary) == Some(&false) {
                         continue;
                     }
-                    let Some(stored) = krummi_tree::get(tx, self.rows_root, primary)? else {
+                    let read =
+                        self.read_by_key(tx, Cow::Borrowed(primary), &mut versions, on_row)?;
+                    let Some(row) = read else {
                         // A posting of a row that is not pending names a row of the snapshot (I-ready).
                         return Err(match krummi_tree::leaf_of(tx, roots.data, primary) {
                             Ok(page) => tx.damaged(page),
                             Err(error) => error,
                         });
                     };
-                    let row = self.reader.decode(
-                        tx,
-                        self.at(),
-                        &mut versions,
-                        Cow::Borrowed(primary),
-                        stored,
-                        false,
-                    )?;
-                    let meets =
-                        filter.meets(|i| row.value(i).expect("a live column"), &mut scratch);
+                    let meets = passing.meets(&row, &mut scratch);
                     checked.insert(primary, meets);
                     if !meets {
                         continue;
@@ -707,8 +856,9 @@ impl Searched<'_> {
         })
     }
 
-    /// The best `k` of the `pending` rows that exist with a vector and meet `filter`, by their exact distances, and how
-    /// many of them there are.
+    /// The best `k` of the `pending` rows that exist with a vector and pass, by their exact distances, and how many of
+    /// them there are.
+    #[allow(clippy::too_many_arguments)]
     fn pending_top<S: PageSource + ?Sized>(
         &self,
         tx: &S,
@@ -716,25 +866,20 @@ impl Searched<'_> {
         k: usize,
         exact: &Exact<'_>,
         pending: &HashSet<Vec<u8>>,
-        filter: &Filter,
+        passing: Passing<'_>,
+        on_row: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(TopK, usize)> {
         let mut top = TopK::new(k);
         let mut count = 0;
         let mut versions = Versions::default();
         let mut scratch = Vec::new();
-        for key in pending {
-            let Some(stored) = krummi_tree::get(tx, self.rows_root, key)? else {
+        let mut keys: Vec<((), &[u8])> = pending.iter().map(|key| ((), key.as_slice())).collect();
+        passing.keep_known(&mut keys)?;
+        for (_, key) in keys {
+            let Some(row) = self.read_by_key(tx, Cow::Borrowed(key), &mut versions, on_row)? else {
                 continue;
             };
-            let row = self.reader.decode(
-                tx,
-                self.at(),
-                &mut versions,
-                Cow::Borrowed(key),
-                stored,
-                false,
-            )?;
-            if !filter.meets(|i| row.value(i).expect("a live column"), &mut scratch) {
+            if !passing.meets(&row, &mut scratch) {
                 continue;
             }
             if let Some(Value::Vector(value)) = row.value(place) {
@@ -787,5 +932,224 @@ impl WriteTransaction<'_> {
         owned
             .searched(self.folder)
             .approximate(self.store, &self.inner, index, query)
+    }
+
+    /// [`ReadTransaction::nearest_among`] over the rows this write sees.
+    pub(crate) fn nearest_among(
+        &self,
+        table: &WriteTable<'_>,
+        index: &str,
+        query: &Nearest<'_>,
+        keys: &dyn PassingKeys,
+        on_row: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Neighbours> {
+        let counters = Arc::clone(&self.live_table(table)?.counters);
+        let owned = self.owned_searched(table)?;
+        let mut counted = counted(&counters, on_row);
+        owned.searched(self.folder).approximate_among(
+            self.store,
+            &self.inner,
+            index,
+            query,
+            keys,
+            &mut counted,
+        )
+    }
+
+    /// The threshold of rows that pass of VI6 in this write's store.
+    pub(crate) fn vector_threshold(&self) -> u64 {
+        exact_threshold(self.store)
+    }
+
+    /// [`ReadTransaction::vector_generation`] in the snapshot of this write.
+    pub(crate) fn vector_generation(&self, table: &WriteTable<'_>, index: &str) -> Result<bool> {
+        let owned = self.owned_searched(table)?;
+        owned
+            .searched(self.folder)
+            .has_generation(&self.inner, index)
+    }
+}
+
+impl ReadTransaction<'_> {
+    /// The search of [`nearest`](Self::nearest) among the rows of `table` whose encoded primary keys `keys` holds, in
+    /// place of those that meet `query`'s filter, which it does not read: a query's `nearest` through a vector index
+    /// (VQ6, VQ7 of the vectors in queries PRD). `on_row` is told before each row it reads by its primary key, which the
+    /// usage counters count as a read of the primary key (PE18 of the plans and explain PRD); its error stops the search.
+    pub(crate) fn nearest_among(
+        &self,
+        table: &ReadTable<'_>,
+        index: &str,
+        query: &Nearest<'_>,
+        keys: &dyn PassingKeys,
+        on_row: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Neighbours> {
+        self.check_table(table)?;
+        let mut counted = counted(&table.counters, on_row);
+        table.searched(self.folder).approximate_among(
+            self.store,
+            &self.inner,
+            index,
+            query,
+            keys,
+            &mut counted,
+        )
+    }
+
+    /// The threshold of rows that pass of VI6 in this transaction's store: at most so many, a search through a vector
+    /// index computes every exact distance.
+    pub(crate) fn vector_threshold(&self) -> u64 {
+        exact_threshold(self.store)
+    }
+
+    /// Whether the vector index `index` of `table` has a generation ready in this snapshot (VI5).
+    pub(crate) fn vector_generation(&self, table: &ReadTable<'_>, index: &str) -> Result<bool> {
+        self.check_table(table)?;
+        table
+            .searched(self.folder)
+            .has_generation(&self.inner, index)
+    }
+}
+
+/// `on_row`, with each row read by its primary key counted in `counters`.
+fn counted<'c>(
+    counters: &'c super::usage::TableCounters,
+    on_row: &'c mut dyn FnMut() -> Result<()>,
+) -> impl FnMut() -> Result<()> + 'c {
+    move || {
+        counters.primary.add(super::usage::Tree::Seeks, 1);
+        counters.primary.add(super::usage::Tree::Read, 1);
+        on_row()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Bound;
+
+    use super::{Nearest, PassingKeys};
+    use crate::table::key::KeyColumn;
+    use crate::table::value::{ColumnType, Value, VectorElement, VectorType};
+    use crate::{
+        Column, FilterCondition, IndexMode, Result, Schema, Store, StoreOptions, TableMode,
+        VectorIndexDefinition, VectorIndexState, VectorMetric,
+    };
+
+    /// Encoded primary keys in memory, ascending: what a query gives a search through an index.
+    struct Keys(Vec<Vec<u8>>);
+
+    impl PassingKeys for Keys {
+        fn count(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn each(&self, visit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            self.0.iter().try_for_each(|key| visit(key))
+        }
+
+        fn contains(&self, keys: &[&[u8]], out: &mut Vec<bool>) -> Result<()> {
+            out.clear();
+            out.extend(
+                keys.iter()
+                    .map(|k| self.0.binary_search_by(|x| x.as_slice().cmp(k)).is_ok()),
+            );
+            Ok(())
+        }
+    }
+
+    fn vector(id: i64) -> Value<'static> {
+        let values: Vec<u8> = (0..4)
+            .flat_map(|d| (((id * 37 + d * 101) % 997) as f32 / 10.0).to_le_bytes())
+            .collect();
+        Value::Vector(values.into())
+    }
+
+    /// A search among the keys of the rows that pass is the search with the filter that they pass, whether it computes
+    /// every exact distance (at most the threshold pass, or no generation is ready) or goes through the index; the
+    /// query's encoding of the primary key (`KeyColumn::primary`) is the table's.
+    #[test]
+    fn a_search_among_keys_is_the_search_with_their_filter() {
+        let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+        store.set_vector_training_rows(Some(10_000));
+        let ty = VectorType {
+            element: VectorElement::F32,
+            dimension: 4,
+            cosine: false,
+        };
+        let schema = Schema::new(
+            vec![
+                Column::new("id", ColumnType::I64).not_null(),
+                Column::new("v", ColumnType::Vector(ty)),
+                Column::new("g", ColumnType::I32),
+            ],
+            &["id"],
+        );
+        let mut write = store.write().unwrap();
+        let table = write
+            .open_table_with("t", TableMode::CreateNew(&schema))
+            .unwrap();
+        for id in 0..2_000 {
+            let v = if id % 25 == 3 {
+                Value::Null
+            } else {
+                vector(id)
+            };
+            let row = [
+                ("id", Value::I64(id)),
+                ("v", v),
+                ("g", Value::I32((id % 100) as i32)),
+            ];
+            write.insert_row(&table, &row).unwrap();
+        }
+        let definition = VectorIndexDefinition::new("near", "v", VectorMetric::L2);
+        write
+            .create_vector_index(&table, &definition, IndexMode::CreateNew)
+            .unwrap();
+        write.commit().unwrap();
+        let search = |threshold: u64| {
+            store.set_vector_search_threshold(Some(threshold));
+            let read = store.read().unwrap();
+            let table = read.open_table("t").unwrap();
+            let filter = vec![FilterCondition::Range {
+                column: "g",
+                lower: Bound::Included(Value::I32(0)),
+                upper: Bound::Excluded(Value::I32(30)),
+            }];
+            let query = Nearest::new(vector(5), 10);
+            let with_filter = read
+                .nearest(&table, "near", &query.clone().with_filter(filter))
+                .unwrap();
+            // Every row that passes the filter, the null vectors too, which the search leaves out.
+            let mut keys = Vec::new();
+            for id in (0..2_000).filter(|id| id % 100 < 30) {
+                let mut key = Vec::new();
+                KeyColumn::primary(ColumnType::I64)
+                    .encode(&Value::I64(id), &mut key)
+                    .unwrap();
+                keys.push(key);
+            }
+            keys.sort();
+            let mut read_rows = 0;
+            let among = read
+                .nearest_among(&table, "near", &query, &Keys(keys), &mut || {
+                    read_rows += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(among, with_filter, "threshold {threshold}");
+            assert!(read_rows > 0);
+            among.exact
+        };
+        // No generation ready yet, then ready: exact under the threshold, approximate past it.
+        assert!(search(10));
+        store.wait_vector_idle();
+        let read = store.read().unwrap();
+        let t = read.open_table("t").unwrap();
+        assert_eq!(
+            read.vector_index_info(&t, "near").unwrap().state,
+            VectorIndexState::Ready
+        );
+        drop(read);
+        assert!(search(10_000));
+        assert!(!search(10));
     }
 }

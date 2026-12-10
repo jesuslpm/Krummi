@@ -178,7 +178,9 @@ pub(crate) fn plan_and_paths(
     columns.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     let mut indexes: Vec<Pinned> = (writer.indexes.iter())
         .map(|name| Pinned {
-            id: schema.index(name).expect("an index of the table").id,
+            id: (schema.index(name).map(|i| i.id))
+                .or_else(|| schema.vector_index(name).map(|v| v.id))
+                .expect("an index of the table"),
             name: name.clone(),
             at: Place::default(),
         })
@@ -456,11 +458,19 @@ impl<'a> Writer<'a> {
                     .map(|c| (*c).to_owned())
                     .collect();
                 let input = self.op(rest, access, &read, format!("{below}/input"));
+                // The vector index its search goes through, which `refs` pins (VQ6, VQ8).
+                let index = super::bind::nearest_index(self.schema, n).map(|v| {
+                    self.indexes.insert(v.name.clone());
+                    NameRef {
+                        name: v.name.clone(),
+                        at: self.place(format!("{below}/index")),
+                    }
+                });
                 let nearest = Operator {
                     op: Op::Nearest {
                         col,
                         k,
-                        index: None,
+                        index,
                         input: Box::new(input),
                     },
                     at: nearest_at,
