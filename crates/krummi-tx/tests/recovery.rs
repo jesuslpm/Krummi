@@ -601,6 +601,9 @@ fn ac_j9_a_failed_transfer_refuses_writes_and_recovery_brings_everything_back() 
     let taken = Arc::new(Barrier::new(2));
     let (r, t) = (Arc::clone(&released), Arc::clone(&taken));
     let once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    // The hook runs in every pass: a periodic one before the commit would take the failure and refuse the committer's
+    // writes. Passes start again once the commit ends, so the first one to reach the hook transfers "b".
+    engine.set_transfer_paused(true);
     engine.set_transfer_hook(Some(Arc::new(move || {
         if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
             r.wait(); // the committer released the turn
@@ -616,7 +619,10 @@ fn ac_j9_a_failed_transfer_refuses_writes_and_recovery_brings_everything_back() 
         }
     })));
     std::thread::scope(|s| {
-        let committer = s.spawn(|| commit_all(&engine, &pages, "b", true));
+        let committer = s.spawn(|| {
+            commit_all(&engine, &pages, "b", true);
+            engine.set_transfer_paused(false);
+        });
         released.wait();
         let empty = engine.write(None).unwrap();
         taken.wait();
