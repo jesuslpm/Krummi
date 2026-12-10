@@ -35,3 +35,12 @@ run, from the worktree copy `krummi-queries-vectors`, which shares refs with thi
 reflog shows the commit. Codex made no change besides its report, and nothing was reverted. `threadId`
 `01a25f9d-2bd6-7f92-90ee-fd5e907087c4`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer `krummi-review`
 `gpt-6.1-sol` / `high`.
+
+## 2026-12-10 (verification, repeated)
+
+The follow-up was repeated over the same range, `5502813f..2594d1ad`, after the fix was merged into `main`
+(`679c3f91`). No other session committed during the run. [2026-12-10-code-03.md](2026-12-10-code-03.md): wrapper
+status `approved`, verdict "Approved for the requested follow-up scope; no findings remain open." For the comment
+it says "**Verified resolved as a wording correction.**", and for the empty-commit ordering "**Disposition
+confirmed.**". `threadId` `01a25fc6-f4a0-73b3-b14f-8f630bb8c61b`; telemetry: coordinator `gpt-6.1-sol` / `high`,
+reviewer `krummi-review` `gpt-6.1-sol` / `high`.

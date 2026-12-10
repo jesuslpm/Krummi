@@ -44,7 +44,9 @@ Rama `fix/j9-flaky-test` desde `main` en `94e2ad9c`, sin fusionar ni publicar. �
   - RDD aprobó las tres revisiones (ver abajo).
   - Codex aprobó la primera ronda sin hallazgos: [informe](../reviews/j9-flaky-test/2026-12-10-code.md).
   - El [seguimiento](../reviews/j9-flaky-test/2026-12-10-code-02.md) aprueba el cambio del comentario, pero el
-    wrapper dio `violation` (`refs`). Otra sesión commiteó en `feat/queries-vectors` durante la corrida. Ver las
+    wrapper dio `violation` (`refs`). Otra sesión commiteó en `feat/queries-vectors` durante la corrida. Después
+    del merge se repitió sobre el mismo rango y el wrapper aprobó:
+    [informe](../reviews/j9-flaky-test/2026-12-10-code-03.md). Ver las
     [resoluciones](../reviews/j9-flaky-test/2026-12-10-code-resolutions.md).
 
 ## Revisiones RDD
@@ -159,9 +161,6 @@ los casos.
 
 ## Pendiente (no bloquea)
 
-- **Seguimiento de Codex sin aprobación del wrapper:** su informe aprueba, pero el estado es `violation` por el
-  commit de otra sesión. Para tener una aprobación del wrapper hay que repetirlo cuando ninguna sesión esté
-  commiteando en este repositorio (las copias worktree comparten los refs).
 - **El guard no cubre todos los casos:** si "a" ya se transfirió y el commit entra en pánico antes de publicar
   "b", el test todavía puede colgarse. Solo afecta a una corrida que ya está fallando.
 - **`empty.commit()` no queda ordenado después del fallo de la transferencia:** el test ya tenía esta limitación
@@ -171,5 +170,5 @@ los casos.
 
 ## Limpieza manual
 
-- Ramas de experimento `exp/j9-probe` (`3a3e99c5`) y `exp/j9-probe-fix` (`6cbe2df9`), con las sondas: no están
-  publicadas y se pueden borrar.
+- Ramas de experimento `exp/j9-probe` (`3a3e99c5`) y `exp/j9-probe-fix` (`6cbe2df9`), con las sondas: borradas
+  después del merge, igual que `fix/j9-flaky-test`.
