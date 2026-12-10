@@ -102,8 +102,9 @@ CU19, PE7 and TJ18 apply unchanged.
 | T4 | S7, S8, S11 (explain/1.2, result/1.1 `exact`) | delegated (writer, context backstop) | done | `6c1d6b50`; see L18–L19 |
 | T4b | S7, S8, S11 (T4 review findings) | delegated (T5's writer, context backstop) | done | `421d5c2b`; see L20 |
 | T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | done | `2a3d74c3`; see L21–L22 |
-| T6 | S14 (generators, counters, zero copy), S12 (T5 review findings) | delegated (writer, parallel units with T7) | in progress | |
-| T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | in progress | |
+| T6 | S14 (generators, counters, zero copy), S12 (T5 review findings) | delegated (writer, parallel units with T7) | done | `a44f6073`, `ee54c0a3`; see L23 |
+| T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | code done, measurements pending (after T10) | `a3dcce87`, `718e11fd`; see L24 |
+| T10 | S4, S5, S13 (W38 and W39 statement overhead, L25) | delegated (writer, context backstop) | pending | |
 | T8 | S15 | inline | pending | |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
@@ -464,3 +465,45 @@ CU19, PE7 and TJ18 apply unchanged.
   independent units with disjoint surfaces, each with several minutes of work, so two writers run in parallel in this
   tree (writer trigger, parallelism): each commits only its own paths and leaves this document to the parent; one seam
   check (the full suite) runs after both.
+- **L23 (2026-12-10, T6 writer, as reported):** Generators, counters, zero copy (S14) and the T5 review findings.
+  Zero copy (AC-CS10): `bind.rs` maps a query `nearest`'s own vector column to a copy extraction (`number_copy`, as
+  plans already did), also without `project`; other columns and a vector column of a query without `nearest` stay
+  borrowed. Tests `nearest.rs::ac_cs10_the_vector_column_of_a_query_nearest_is_a_copy` and
+  `nearest_index.rs::ac_cs10_the_vector_column_of_a_nearest_through_an_index_is_a_copy` (RED: 20 of 20 rows borrowed;
+  GREEN: 0). AC-CS1 (`random_plans.rs`): `Constructs::Vectors`, its own seed-17 stream (Base and TextJson streams
+  unchanged); 12 tables with `f32`, `f32` cosine, `f16`, `i8`, `bit` columns, repeated vectors (ties), nulls, some with
+  a 7.2 index and some with a ready vector index (VI6 threshold 5); thresholds, distance sort keys, projections,
+  aggregates (count/min/max: sums depend on row order), `nearest` with and without permission, judged against an
+  independent reference (VQ15 walk with permission); tests `ac_vq16_every_alternative_of_generated_queries_with_vectors_is_admissible`,
+  `..._in_a_write`, `ac_vq16_the_plans_of_explanations_with_vectors_...` (8,026 `nearest` plans, 480 with `index`);
+  coverage counted by `Reached::assert_vectors` (each metric, element, construct; 458 approximate paths, 52,530 ties);
+  RR1 by `vq6_the_judgment_of_a_nearest_finds_the_results_that_are_not_admissible`. AC-CS3 (`fuzz.rs`): 100,000
+  mutations of vector queries and plans, no panic, both error classes above 1 %. New: AC-CS8
+  (`ac_cs8_null_distances_follow_the_logic_of_three_values`), AC-CS6 (`ac_cs6_a_query_nearest_at_its_memory_works_and_one_byte_less_fails`,
+  an `allocations.rs` case), usage counters (`vq17_the_usage_counters_of_a_nearest_count_the_primary_key_and_not_the_vector_index`);
+  AC-CS4, AC-CS2, AC-CS7, AC-CS12, AC-CS14 already covered by T1–T5 tests (named in the report). T5 findings:
+  `R3-001` dismissed (an out-of-range `k` fails Q's execution before the window; pinned by
+  `vq15_a_reference_nearest_with_a_k_out_of_range_fails_the_comparison`); `R3-002` fixed (the altered candidate's
+  copies counted twice in the budget; `the_rows_of_an_altered_candidate_count_once_in_the_budget`, RED 10190 vs 5910);
+  `R2-pairing-field-and-method-share-name` fixed (`by_visible_values`). Times: `random_plans` 59.8 s (17.3: 40.9 s),
+  `fuzz` 44.4 s (29.4 s). Full suite, fmt and clippy clean on the whole workspace with T7's commits.
+- **L24 (2026-12-10, T7 writer, as reported):** T7 code `a3dcce87`, `718e11fd`. `vector_data.rs`: seeded uniform
+  `f32` vectors (128), `cat = k mod 10`, radius 7.8 (about 85 of 100,000 rows per query). `worker/vectors.rs`: table
+  `vectors` with `ix_cat` and `ix_v` (`l2`, waited ready); W38 exact `nearest` with `cat = i mod 10`, W39 approximate
+  without filter; direct 7.6 `nearest_exact` and `nearest`; checksum of rows, keys, distance bits and path; 1,000
+  searches on 100,000 rows (100 on 10,000 reduced); one process (W38's) measures both; report section *Consultas de
+  vecinos más cercanos*; `Load::ALL` 39 loads. Example `vector_queries` plus `pgvector_compare.sh … --consultas` for
+  W38, W39 and a threshold (`l2 < 7.8`); pgvector IVFFlat with Krummi's lists and probes. `ab_loads.py` covers
+  W36–W39 (W37 and W39 run in their process's load). Smoke at full scale, concurrent with tests: W38 0.16–0.44 and W39
+  about 0.003 of their direct operations; reduced: W38 102 ms against 32 ms, W39 870 ms against 151 ms. Not run:
+  `pgvector_compare.py --consultas` (Docker is the parent's).
+- **L25 (2026-12-10):** Diagnosis of the W38 and W39 overhead (explorer, opus/medium, code only, no measurement).
+  W39: the statement reads all 100,000 rows and pushes every passing primary key into a distinct `Sorter` with no cut
+  (`query/nearest.rs:185-201`, `sort.rs:174-211`), sorts them (`finish_keys`, `sort.rs:439-452`), and keeps the exact
+  top-k for the first 20,001 rows; the direct search counts passing rows from the index counters without reading the
+  table (`table/nearest.rs:765-782`). W38: the planner likely prices a full scan (100k × `ROW`) below 10,000 `ix_cat`
+  fetches (`plan.rs:1821-1824`) with rows of about 530 bytes; the exact `nearest` pushes every row into a `Sorter`
+  (tick, reserve, measure, encoded key, whole `TableRow`, cut every k) where the direct path uses a bounded heap
+  (`TopK::admits`), and the projected distance is computed a second time in `measure` (sort key `key=true`,
+  projection `key=false`). Decision: T10 before the measurements (S13 needs ≥ 0.80 or a recorded miss, and 0.003 is a
+  design defect, not a calibration).
