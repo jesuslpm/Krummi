@@ -9,14 +9,17 @@ Usage:
     python -I scripts/harness/build_case.py --base <rev> --head <rev> --harness <rev> --out <new folder>
         [--repo <path>] [--candidate <patch>] [--paths <pathspec>[,<pathspec>...]] [--forbid <regex>]...
 
-Prints a JSON summary. Exit 0 when the case is built and checked, 1 when the diff differs from the historical one
-or a --forbid term is readable in either commit, 2 on a usage error such as an output folder that is not empty.
+Prints a JSON summary. Exit 0 when the case is built and checked; 1 when the rebuilt diff differs from the
+historical one or a --forbid term is readable in either commit's files or in the head commit's message; 2 on a
+usage or build error (an output folder that is not empty, an unknown revision, a candidate that does not apply),
+which leaves no output folder behind.
 """
 
 import argparse
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,12 +60,21 @@ IDENTITY = {
 }
 
 
-def git(repo: Path, *args: str, ok=(0,), raw=False):
+class BuildError(Exception):
+    """A usage or build error: exit 2."""
+
+
+def git_bytes(repo: Path, *args: str, ok=(0,)) -> bytes:
     run = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
                          env={**os.environ, **IDENTITY})
     if run.returncode not in ok:
-        sys.exit(f"git {' '.join(args)} failed: {run.stderr.decode(errors='replace').strip()}")
-    return run if raw else run.stdout.decode()
+        raise BuildError(f"git {' '.join(args)} failed: {run.stderr.decode(errors='replace').strip()}")
+    return run.stdout
+
+
+def git(repo: Path, *args: str, ok=(0,)) -> str:
+    # Product files and commit messages need not be UTF-8 (cp1252 text exists in this repository's history).
+    return git_bytes(repo, *args, ok=ok).decode("utf-8", errors="replace")
 
 
 def remove(path: Path) -> None:
@@ -73,7 +85,7 @@ def remove(path: Path) -> None:
 
 
 def extract(repo: Path, rev: str, out: Path, *paths: str) -> None:
-    data = git(repo, "archive", "--format=tar", rev, *(["--", *paths] if paths else []), raw=True).stdout
+    data = git_bytes(repo, "archive", "--format=tar", rev, *(["--", *paths] if paths else []))
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         tar.extractall(out, filter="data")
 
@@ -98,6 +110,42 @@ def pathspec(paths) -> list:
     return [*(paths or ["."]), *(f":(exclude){rel}" for rel in EXCLUDED + HARNESS)]
 
 
+def build(args, repo: Path, out: Path) -> int:
+    candidate = args.candidate.resolve() if args.candidate else None
+    base, head, harness = (git(repo, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}").strip()
+                           for rev in (args.base, args.head, args.harness))
+
+    out.mkdir(parents=True, exist_ok=True)
+    git(out, "init", "-q", "-b", "main")
+    message = git(repo, "log", "--reverse", "--format=%B", f"{base}..{head}").strip() or "head"
+    case_base = snapshot(repo, base, harness, candidate, out, "base")
+    case_head = snapshot(repo, head, harness, candidate, out, message)
+
+    spec = pathspec(args.paths)
+    diff = ("diff", "--no-ext-diff", "--binary", "--full-index")
+    diff_matches = (git_bytes(repo, *diff, base, head, "--", *spec)
+                    == git_bytes(out, *diff, case_base, case_head, "--", *spec))
+
+    leaks = []
+    for term in args.forbid:
+        leaks += git(out, "grep", "-n", "-i", "-E", term, case_base, case_head, ok=(0, 1)).splitlines()
+        if re.search(term, message, re.IGNORECASE):
+            leaks.append(f"head commit message: /{term}/")
+
+    print(json.dumps({
+        "source_base": base, "source_head": head, "harness": harness,
+        "candidate": str(candidate) if candidate else None, "paths": args.paths,
+        "base": case_base, "head": case_head, "diff_matches": diff_matches,
+        "changed": [p for p in git(out, "diff", "-z", "--name-only", case_base, case_head).split("\0") if p],
+        "forbidden_hits": len(leaks),
+    }, indent=2))
+    if not diff_matches:
+        print("The rebuilt diff differs from the historical one.", file=sys.stderr)
+    for line in leaks:
+        print(f"Forbidden term readable: {line}", file=sys.stderr)
+    return 0 if diff_matches and not leaks else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", type=Path, default=Path("."))
@@ -114,38 +162,17 @@ def main() -> int:
     if out.exists() and any(out.iterdir()):
         print(f"The output folder is not empty: {out}", file=sys.stderr)
         return 2
-    candidate = args.candidate.resolve() if args.candidate else None
-    base, head, harness = (git(repo, "rev-parse", "--verify", f"{rev}^{{commit}}").strip()
-                           for rev in (args.base, args.head, args.harness))
-
-    out.mkdir(parents=True, exist_ok=True)
-    git(out, "init", "-q", "-b", "main")
-    message = git(repo, "log", "--reverse", "--format=%B", f"{base}..{head}").strip()
-    case_base = snapshot(repo, base, harness, candidate, out, "base")
-    case_head = snapshot(repo, head, harness, candidate, out, message or "head")
-
-    spec = pathspec(args.paths)
-    historical = git(repo, "diff", "--no-ext-diff", "--binary", "--full-index", base, head, "--", *spec)
-    rebuilt = git(out, "diff", "--no-ext-diff", "--binary", "--full-index", case_base, case_head, "--", *spec)
-    diff_matches = historical == rebuilt
-
-    leaks = []
-    for term in args.forbid:
-        hits = git(out, "grep", "-n", "-i", "-E", term, case_base, case_head, ok=(0, 1))
-        leaks += hits.splitlines()
-
-    print(json.dumps({
-        "source_base": base, "source_head": head, "harness": harness,
-        "candidate": str(candidate) if candidate else None, "paths": args.paths,
-        "base": case_base, "head": case_head, "diff_matches": diff_matches,
-        "changed": git(out, "diff", "--name-only", case_base, case_head).split(),
-        "forbidden_hits": len(leaks),
-    }, indent=2))
-    if not diff_matches:
-        print("The rebuilt diff differs from the historical one.", file=sys.stderr)
-    for line in leaks:
-        print(f"Forbidden term readable: {line}", file=sys.stderr)
-    return 0 if diff_matches and not leaks else 1
+    created = not out.exists()
+    try:
+        return build(args, repo, out)
+    except BuildError as error:
+        if created:
+            remove(out)
+        else:
+            for entry in out.iterdir():
+                remove(entry)
+        print(error, file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

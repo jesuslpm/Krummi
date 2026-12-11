@@ -105,6 +105,76 @@ class BuildCaseTests(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         self.assertIn("src/lib.rs", run.stderr)
 
+    def test_fails_when_a_forbidden_term_is_in_the_head_commit_message(self) -> None:
+        run = self.run_script("--forbid", "body of the change")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("commit message", run.stderr)
+
+    def range_with_a_file_the_archive_drops(self) -> tuple:
+        write(self.src, ".gitattributes", "lost.txt export-ignore\n")
+        write(self.src, "lost.txt", "one\n")
+        base = commit(self.src, "chore: lost file")
+        write(self.src, "lost.txt", "two\n")
+        return base, commit(self.src, "chore: change the lost file")
+
+    def test_fails_when_the_rebuilt_diff_differs_from_the_historical_one(self) -> None:
+        base, head = self.range_with_a_file_the_archive_drops()
+        run = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", base, "--head", head,
+             "--harness", self.harness, "--out", str(self.out)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 1)
+        self.assertFalse(json.loads(run.stdout)["diff_matches"])
+        self.assertIn("differs from the historical one", run.stderr)
+
+    def test_compares_only_the_requested_paths(self) -> None:
+        base, head = self.range_with_a_file_the_archive_drops()
+        run = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", base, "--head", head,
+             "--harness", self.harness, "--out", str(self.out), "--paths", "src"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads(run.stdout)
+        self.assertTrue(report["diff_matches"])
+        self.assertEqual(report["paths"], ["src"])
+
+    def test_keeps_text_that_is_not_utf8(self) -> None:
+        (self.src / "src" / "latin.txt").write_bytes("Patr\xf3n\n".encode("cp1252"))
+        base = commit(self.src, "feat: cp1252 text")
+        (self.src / "src" / "latin.txt").write_bytes("Patr\xf3n\nCanci\xf3n\n".encode("cp1252"))
+        head = commit(self.src, "feat: more cp1252 text")
+        run = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", base, "--head", head,
+             "--harness", self.harness, "--out", str(self.out), "--forbid", "Canci"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 1, run.stderr)
+        report = json.loads(run.stdout)
+        self.assertTrue(report["diff_matches"])
+        self.assertEqual(report["forbidden_hits"], 1)
+
+    def test_a_bad_revision_is_a_usage_error(self) -> None:
+        run = self.run_script("--candidate", str(self.patch))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        run = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", "no-such-rev",
+             "--head", self.head, "--harness", self.harness, "--out", str(self.out.with_name("other"))],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("no-such-rev", run.stderr)
+        self.assertFalse(self.out.with_name("other").exists())
+
+    def test_a_candidate_that_does_not_apply_is_a_usage_error_and_leaves_nothing(self) -> None:
+        self.patch.write_text(self.patch.read_text(encoding="utf-8").replace(" - Specs.", " - Other."),
+                              encoding="utf-8")
+        run = self.run_script("--candidate", str(self.patch))
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("git apply", run.stderr)
+        self.assertFalse(self.out.exists())
+
     def test_refuses_an_existing_output_folder(self) -> None:
         self.out.mkdir()
         (self.out / "x").write_text("x", encoding="utf-8")

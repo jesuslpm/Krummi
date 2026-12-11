@@ -40,6 +40,19 @@ taken on its six results.
 3. The six reviews ran one at a time in a random order through the unchanged wrapper, started at
    2026-12-11T09:40:54Z.
 
+**RDD review of the inputs.** `47d9ca5a..8364fb60` (lenses readability and reliability, lineage
+`review-e4e6a7d7e508238d`): approved, acknowledged. Eight non-blocking findings on `build_case.py`, all fixed in
+the next commit with tests:
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| R2-002, R3-forbid-skips-commit-message | warning | `--forbid` searched the two trees but not the head commit message, which joins the range's messages and which the reviewer reads | The message is checked too. The six pilot cases were checked after the fact: no message contains a `forbid` term |
+| R3-strict-utf8-decode | warning | Strict UTF-8 decoding would crash on cp1252 product text or messages | Diffs are compared as bytes; text is decoded with replacement |
+| R2-001, R3-exit-code-conflation | warning | A git failure (unknown revision, candidate that does not apply) exited 1, like a failed check, and left a half-built folder | Exit 2, and the output folder is removed |
+| R3-untested-diff-mismatch-and-paths | warning | No test of a rebuilt diff that differs, nor of `--paths` | Tests added: a file `export-ignore` drops from the archive, and `--paths` ignores it |
+| R2-003 | suggestion | `git()` returned text or a process object depending on a flag | Split into `git` (text) and `git_bytes` |
+| R3-changed-split-whitespace | suggestion | `changed` split names on whitespace | `--name-only -z` |
+
 **Results.** Pending: the reviews are running.
 
 **Adjudication.** Pending.
