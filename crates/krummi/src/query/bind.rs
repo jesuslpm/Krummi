@@ -1288,7 +1288,7 @@ fn u64_param(
 /// Notes in `first` a `duplicate_name` at the distance operand `operand` when one of `earlier`, the operands of the
 /// sort keys or the aggregates of the same function before it, is the same distance (VQ4): the same column, metric
 /// and `to`. `what` names them.
-fn repeated_distance<'q>(
+pub(crate) fn repeated_distance<'q>(
     first: &mut First,
     operand: &Operand,
     mut earlier: impl Iterator<Item = &'q Operand>,

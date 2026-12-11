@@ -22,7 +22,7 @@ use super::access::{QueryTx, TableAccess};
 use super::bind::{
     BoundAggregate, BoundColumn, BoundKey, First, Pred, ResultColumn, admits, aggregate_type,
     bound_columns, compile, computed_kind, distance_of, identity, invalid, leaf_mismatch, leaves,
-    operand_kind, result_column, text_types,
+    operand_kind, repeated_distance, result_column, text_types,
 };
 use super::compare::{ColumnKind, matches};
 use super::extract::{Extraction, kind_of, number, number_copy, number_distance};
@@ -662,7 +662,7 @@ impl Binder<'_> {
     /// The sort keys of `sort` or `top_k` at `at`, resolved in `input`; each must have an order (CU8).
     fn keys(&mut self, keys: &[SortKey], input: &Bound, at: &Place) -> Vec<BoundKey> {
         let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
+        for (i, key) in keys.iter().enumerate() {
             let name = &key.col.col.name;
             let col = match resolve(input, name) {
                 Resolved::Known(c) => {
@@ -677,6 +677,16 @@ impl Binder<'_> {
                         self.params,
                         self.prefix,
                     );
+                    if kind.is_some() {
+                        let earlier = keys[..i].iter().map(|k| &k.col);
+                        repeated_distance(
+                            &mut self.types,
+                            &key.col,
+                            earlier,
+                            "sort key",
+                            self.prefix,
+                        );
+                    }
                     if let Some(ty) = kind.map(|k| k.ty).filter(|ty| !ty.is_orderable()) {
                         self.mismatch(
                             &at,
@@ -1235,7 +1245,7 @@ impl Binder<'_> {
                 let mut out = Vec::with_capacity(aggregates.len());
                 let mut output = Vec::with_capacity(aggregates.len());
                 let mut known = Vec::with_capacity(aggregates.len());
-                for a in aggregates {
+                for (i, a) in aggregates.iter().enumerate() {
                     let (col, input_kind, is_known) = match &a.col {
                         None => (None, None, true),
                         Some(operand) => match resolve(&bound, &operand.col.name) {
@@ -1262,6 +1272,17 @@ impl Binder<'_> {
                                     });
                                     continue;
                                 };
+                                let earlier = (aggregates[..i].iter())
+                                    .filter(|b| b.func == a.func)
+                                    .filter_map(|b| b.col.as_ref());
+                                let what = format!("aggregate {}", a.func.name());
+                                repeated_distance(
+                                    &mut self.types,
+                                    operand,
+                                    earlier,
+                                    &what,
+                                    self.prefix,
+                                );
                                 if !admits(a.func, &kind.ty) {
                                     self.mismatch(
                                         &Place::new(o.at.path.clone(), col.at.order),

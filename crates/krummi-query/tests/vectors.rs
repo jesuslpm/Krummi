@@ -645,6 +645,62 @@ fn ac_vq9_a_plan_projecting_a_distance_of_a_column_that_is_not_a_vector_is_a_typ
     );
 }
 
+/// AC-VQ9 (VQ4): a plan whose sort keys, or whose aggregates of the same `fn`, repeat a distance fails with
+/// `duplicate_name` at the second, as a query does (Codex code review R4).
+#[test]
+fn ac_vq9_a_plan_repeating_a_distance_is_a_duplicate_name() {
+    let store = store(false);
+    let d = distance(VectorMetric::L2, 0);
+    let plan = |root: String| {
+        format!(
+            r#"{{"krummi":"plan/1.2","refs":{},"params":[{}],"root":{root}}}"#,
+            support::documents::plan_refs_of(&store, "v", &["id", "f"], &[]),
+            descriptor(&vector_columns()[0].1),
+        )
+    };
+    let scan = r#"{"op":"table_scan","table":"v","ranges":[{}],"dir":"forward","cols":["id","f"]}"#;
+    let read = store.read().unwrap();
+    let sort = plan(format!(
+        r#"{{"op":"sort","keys":[{{"col":"f",{d}}},{{"col":"f",{d},"desc":true}}],"input":{scan}}}"#
+    ));
+    let error = krummi_query::prepare(&read, &sort).err().unwrap();
+    assert_eq!(
+        error.query().unwrap().code,
+        Some(C::DuplicateName),
+        "{error}"
+    );
+    assert_eq!(
+        error.query().unwrap().path.as_deref(),
+        Some("/root/keys/1"),
+        "{error}"
+    );
+    let aggregate = plan(format!(
+        r#"{{"op":"aggregate","aggregates":[{{"fn":"min","col":"f",{d},"as":"a"}},{{"fn":"max","col":"f",{d},"as":"b"}},{{"fn":"min","col":"f",{d},"as":"c"}}],"input":{scan}}}"#
+    ));
+    let error = krummi_query::prepare(&read, &aggregate).err().unwrap();
+    assert_eq!(
+        error.query().unwrap().code,
+        Some(C::DuplicateName),
+        "{error}"
+    );
+    assert_eq!(
+        error.query().unwrap().path.as_deref(),
+        Some("/root/aggregates/2"),
+        "{error}"
+    );
+    // Distinct distances, or the same one under distinct functions, prepare.
+    let e = distance(VectorMetric::Dot, 0);
+    let distinct = [
+        format!(r#"{{"op":"sort","keys":[{{"col":"f",{d}}},{{"col":"f",{e}}}],"input":{scan}}}"#),
+        format!(
+            r#"{{"op":"aggregate","aggregates":[{{"fn":"min","col":"f",{d},"as":"a"}},{{"fn":"max","col":"f",{d},"as":"b"}}],"input":{scan}}}"#
+        ),
+    ];
+    for root in distinct {
+        krummi_query::prepare(&read, plan(root)).unwrap();
+    }
+}
+
 /// AC-VQ2 (VQ4): sort keys order by the distance, the ties in no given order; a projection of a distance is a
 /// nullable `f64` column.
 #[test]
