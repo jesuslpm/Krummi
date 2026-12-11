@@ -115,6 +115,7 @@ class CoverageTest(unittest.TestCase):
             'GAP: ninguna spec cita el criterio AC-X2 del PRD.',
             'GAP: ninguna tarea cita la spec S2.',
             'DRIFT: la spec S1 cita el criterio AC-X9, que el PRD no tiene.',
+            'DRIFT: la spec S2 no cita ningún criterio del PRD.',
             'DRIFT: la tarea T1 cita la spec S7, que no existe.',
         ])
 
@@ -152,7 +153,7 @@ class CitationTest(unittest.TestCase):
 
     def test_a_longer_id_is_not_read_as_a_shorter_one(self):
         # AC-X12 must not cover AC-X1, nor S12 cover S1.
-        specs = ['- **S1** — First (AC-X12).'] + [f'- **S{n}** — More.' for n in range(2, 13)]
+        specs = ['- **S1** — First (AC-X12).'] + [f'- **S{n}** — More (AC-X12).' for n in range(2, 13)]
         tasks = [('T1', 'S12')] + [(f'T{n}', f'S{n}') for n in range(2, 12)]
         code, _, err = files(self, prd_text(['AC-X1', 'AC-X12']), doc_text(specs, tasks)).run()
         self.assertEqual(code, 1)
@@ -163,6 +164,14 @@ class CitationTest(unittest.TestCase):
         code, out, _ = files(self, prd_text(['AC1', 'AC2']),
                              doc_text(['- **S1** — Both (AC1, AC2).'], [('T1', 'S1')])).run()
         self.assertEqual((code, out), (0, 'Cobertura completa (criterios: 2, specs: 1, tareas: 1).\n'))
+
+    def test_spec_citing_no_criterion_is_drift(self):
+        # Its task would otherwise pass with nothing in the PRD to justify it (Codex R1).
+        specs = COMPLETE_SPECS + ['- **S3** — Add an unrelated cache.']
+        code, _, err = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']),
+                             doc_text(specs, COMPLETE_TASKS + [('T4', 'S3')])).run()
+        self.assertEqual(code, 1)
+        self.assertEqual(err, 'DRIFT: la spec S3 no cita ningún criterio del PRD.\n')
 
     def test_a_bad_task_range_is_drift_beside_a_valid_citation(self):
         # Codex R2: the valid S1 must not hide the backwards range.

@@ -13,10 +13,10 @@ lists the specs a task covers. Citations may be ranges: ``AC-Y1–AC-Y7`` (en da
 Findings, each on its own line in stderr, exit with 1:
 
 - GAP: a criterion of the PRD that no spec cites, or a spec that no task cites.
-- DRIFT: a spec citing a criterion the PRD does not mention (an inherited criterion the PRD mentions is fine), a
-  task citing a spec that does not exist, a task citing no spec (a process task, such as the close, writes ``—`` in
-  its specs cell), a range whose ends do not match, or an exclusion of a criterion the PRD does not define or a
-  spec cites.
+- DRIFT: a spec citing no criterion (process work, such as checks, reviews or the close, goes in a task whose specs
+  cell is ``—``, not in a spec) or one the PRD does not mention (an inherited criterion the PRD mentions is fine), a
+  task citing a spec that does not exist, a task citing no spec, a range whose ends do not match, or an exclusion of a
+  criterion the PRD does not define or a spec cites.
 
 A criterion left out on purpose is excluded with a line ``Not covered: <criteria> — <reason>`` anywhere in the
 document; the reason is required. With no finding the script prints the counts and the exclusions, for the closing
@@ -184,6 +184,8 @@ def check(doc, prd=None):
     for spec, text in spec_texts.items():
         bad_ranges = [bad for _, bad in citations(text, CRITERION) if bad]
         findings += [f'DRIFT: la spec {spec} cita el rango no válido {bad}.' for bad in bad_ranges]
+        if not by_spec[spec] and not bad_ranges:
+            findings.append(f'DRIFT: la spec {spec} no cita ningún criterio del PRD.')
         findings += [f'DRIFT: la spec {spec} cita el criterio {c}, que el PRD no tiene.'
                      for c in by_spec[spec] if c not in mentioned]
     for task, ids in task_specs.items():

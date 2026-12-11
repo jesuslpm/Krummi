@@ -46,6 +46,10 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   criterion the PRD does not define, or one a spec also cites, is DRIFT.
 - D6 — Exit codes: 0 with no finding, 1 with findings or an unreadable document (each finding on its own line in
   stderr), 2 for bad usage (argparse).
+- D7 — A spec that cites no criterion is DRIFT (Codex R1, from S1's "una tarea sin ningún criterio que la justifique"
+  and S2's "una spec sin tarea, es un GAP": with both, a spec without criteria cannot be exempt). Process work
+  (checks, reviews, docs, close) goes in a task whose specs cell is `—`, not in a spec. Archived documents written
+  before the gate are not expected to pass (4 of the 36 that name a PRD do).
 
 ## Tasks
 
