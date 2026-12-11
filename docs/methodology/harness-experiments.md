@@ -108,6 +108,11 @@ Revisión RDD del diseño reescrito y de este registro, `717cc47a..7bbacc45` (re
 | R2-003 | suggestion | El test decide si una exclusión es archivo o carpeta por su sufijo, sin explicarlo | Comentario en el test |
 | R3-002 | suggestion | Quitar de las exclusiones la traducción eliminada la dejaría visible en los árboles históricos que aún la contienen | Vuelve a la lista, con un comentario, y el test la exige |
 
+Revisión RDD de esas correcciones, `7bbacc45..9f4e04ad` (readability y reliability, linaje
+`review-5e569464bf71b1e8`): aprobada y acusada, una sugerencia (R2-001: el ejemplo de las huellas SHA-256 podía haber
+quedado obsoleto al regenerar los informes). Descartada con evidencia: `R4.md`, línea 76, conserva la huella SHA-256 de
+los diffs vacíos.
+
 **Resultados.** Tiempos medidos por el script de ejecución (UTC). El modelo del revisor lo eligió el coordinador de
 Codex según la política de `AGENTS.md`, el mismo para las dos variantes de cada caso. Los tokens son solo los del
 coordinador: los eventos de Codex no incluyen los del subagente revisor.
