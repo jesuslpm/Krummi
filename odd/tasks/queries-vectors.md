@@ -103,9 +103,9 @@ CU19, PE7 and TJ18 apply unchanged.
 | T4b | S7, S8, S11 (T4 review findings) | delegated (T5's writer, context backstop) | done | `421d5c2b`; see L20 |
 | T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | done | `2a3d74c3`; see L21–L22 |
 | T6 | S14 (generators, counters, zero copy), S12 (T5 review findings) | delegated (writer, parallel units with T7) | done | `a44f6073`, `ee54c0a3`; see L23 |
-| T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | code done, measurements pending (after T10) | `a3dcce87`, `718e11fd`; see L24 |
-| T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | in progress | |
-| T8 | S15 | inline | pending | |
+| T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | done (N11 within 3 % except W35 0.985 on Linux, recorded; VQ16 run) | `a3dcce87`, `718e11fd`, `4e412506`; see L24, L29–L32 |
+| T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | done (W39 met, W38 0.73 recorded miss, L27) | 8d1a0282, b6c13437, dadee1c0, 487dc58c |
+| T8 | S15 | delegated (writer, context backstop) | done | bbae3011, 653c568c |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
 ## Log
@@ -561,3 +561,64 @@ CU19, PE7 and TJ18 apply unchanged.
   measured as significant); the planner left unchanged. Checks on `dadee1c0`: `cargo fmt --all --check` clean, `cargo
   clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace --no-fail-fast` 112 suites, 1,946
   passed, 0 failed. Stores under `work/t10/` deleted.
+- **L28 (2026-12-10):** RDD of T10, `10282fbc..487dc58c` (about 1,120 lines), lenses resilience, readability and
+  reliability, lineage `review-d6774d87583d9e8e`: **approved**, acknowledged. Advisory findings, informational:
+  WARNING `R2-copy-bytes-duplicates-admitted` (`comparison.rs:866-877`, the test hook's copy count restates
+  `Keys::admitted`; kept, test-only); WARNING `R3-past-bound-encode-panics` (`sort.rs:210-213`, dismissed: the same
+  value reaches the same `expect` at `sort.rs:254` when the row is pushed, so the early exit adds no panic path);
+  WARNING `R3-vector-rows-rereads-pending` and `R4-002` (`table/nearest.rs:949-978`, the unfiltered count reads each
+  pending row by key; kept, as the direct 7.6 search counts them; a follow-up if pending rows grow large);
+  SUGGESTION `R2-query-filtered-by-arg-count`, `R2-rows-unreachable-message-inverted`,
+  `R3-wait-ready-dead-worker-untested`, `R4-001` (informational). T8 (annotations and guides) delegated to a writer
+  (opus/high; context backstop). T7 measurements start: complete Linux benchmark of `487dc58c` on the runner.
+- **L29 (2026-12-10):** T8 `bbae3011`, `653c568c` (delegated writer, opus/high): the annotations of *Anotaciones a
+  otros PRD* dated 2026-12-10 in `queries`, `queries-single-table`, `queries-plans-explain`, `queries-text-json`,
+  `tables-vector-indexes` and `krummi` PRDs (Spanish and English), VQ18 notes in design documents 4, 5, 8, 12 and the
+  design README; guides: the owned vector column of a query `nearest` (`queries.md`), a pointer from
+  `vector-indexes.md` to queries, and a *Queries* entry in the root README. Doc tests: `krummi-query` 18 and `krummi`
+  128 + 22 passed. T7 measurements, complete Krummi and Voron benchmarks (`--solo-krummi-voron`):
+  - Linux, `487dc58c` (`work/runner/20261210T205258.964Z-487dc58ca115-run`, 20:52–21:19 UTC; stores in
+    `~/krummi-runner/bench-stores`, because the first run, `work/runner/20261210T204707.124Z-487dc58ca115-bench`, ran
+    out of the 16 GB `/tmp` tmpfs at W36): 36 of 39 thresholds; misses `consulta-lecturas` 0.70 and
+    `consulta-intervalos` 0.55 (the known gaps, L45 of 17.3) and **W38 0.68** (180 against 262 searches/s); W39 0.95
+    (4,736 against 4,960); W36 0.95, W37 0.96.
+  - Windows, `653c568c` (code of `487dc58c`; 20:51–21:11 UTC, report `work/vq16/banco-windows.md`, RavenDB cloned
+    into `work/ravendb-7.2.7`, stores in `work/bench`): 34 of 39; misses the two known gaps (0.62, 0.51), **W38 0.74**
+    (187 against 251), and W36 0.77 and W37 0.19, whose rows/s (statement 332,747 and 326,006, floor 413,603) are
+    about five times below 17.3's Windows run (W36 1,789,523, floor 2,496,856, L46 of 17.3) while their Linux ratios
+    hold; W39 0.90 (4,714 against 5,193). N11 A/B on Windows (base `94e2ad9c`) started to tell an environmental cause
+    from a regression.
+- **L30 (2026-12-10):** N11, one round of every load, base `94e2ad9c` against the branch (`ab_loads.py`). The
+  script failed twice on Windows before measuring: the base's refusal of W38 came decoded with the ANSI code page
+  (`vÃ¡lida`) and did not match, fixed in `4e412506` (UTF-8 decoding; RED: the traceback
+  `RuntimeError: ... carga no válida: W38`, GREEN: the next round reports `no tiene la carga W38`); then a relative
+  branch binary path that `subprocess` on Windows did not find (an absolute path, no code change). On the runner the
+  base binary is copied from the target folder `cargo metadata` reports.
+  - Linux (`work/runner/20261210T212148.394Z-4e412506110b-run`, base built in
+    `work/runner/20261210T212136.737Z-94e2ad9cf2e2-run`): more than 3 % apart W4 0.955, W21 0.783, W23 0.813,
+    W24 0.913, W28 0.880, W29 0.853, W30 0.948, W31 1.033; W33–W37 0.972–0.990; W38 and W39 only in the branch.
+    10 rounds of W4, W21, W23, W24, W28–W31 and W33–W37 started.
+  - Windows (21:29–21:46 UTC, `work/ab/n11-windows-1.md`, branch binary of `653c568c`): **W36 0.195** (541.6 against
+    2,775.3 ns/op); more than 3 % apart, slower: W2, W3, W5, W6, W7, W10, W22, W23, W25, W33, W37; faster: W8, W11,
+    W28, W29, W34. 10 rounds of W36 (its process measures W37) started.
+- **L31 (2026-12-11):** A Windows update restarted the machine at about 22:29 UTC on 2026-12-10 (the Windows 10-round
+  A/B died in its first branch round; logged as a wait until the user resumed the session at 06:15 UTC).
+  - N11 Linux, 10 rounds (`work/runner/20261210T214446.902Z-4e412506110b-run`, 21:44–00:19 UTC, finished on the runner
+    during the restart): W4 0.987, W21 1.077, W23 1.007, W24 1.026, W28 0.984, W29 1.014, W30 1.003, W31 1.002, W33
+    0.979, W34 0.984, **W35 0.985 (10 of 10 branch rounds slower than the slowest base round)**, W36 0.996, W37 0.990.
+    The loads of round 1 more than 3 % apart are noise. W35 (a query with a sort and a limit) is a steady 1.5 %
+    slower: the likely cause is the T10 early exit of the shared `Sorter` (`past_bound` encodes the first key of every
+    pushed row into its scratch, and an admitted row encodes it again); under 3 %, recorded, not changed.
+  - N11 Windows, W36 10 rounds (`work/ab/n11-windows-w36.md`, 21:46–22:25 UTC): W36 1.032, W37 0.958 (0 of 10 branch
+    rounds slower than the slowest base round); round 1's W36 0.195 was noise: the base median moved from 541.6 to
+    1,998.7 ns/op between runs, so W36 on Windows is bimodal.
+  - pgvector, VQ16, on Linux (`work/runner/20261211T061650.501Z-4e412506110b-run`; the Krummi side by the example
+    `vector_queries`, PostgreSQL 17.12 and pgvector 0.8.7 in Docker on the runner, one thread, 100 lists, 4 probes,
+    100 measures; the Linux machine was idle, Windows was measuring N11): p50/p95 ms Krummi against pgvector: W38
+    exact with `cat = v` 5.84/6.04 against 4.57/5.24; W39 approximate 0.21/0.24 (recall@10 0.152) against 0.96/1.62
+    (0.143); `l2 < 7.8` threshold (135.8 rows per query) 15.01/15.66 against 13.64/14.79. Same rows per query on both.
+- **L32 (2026-12-11):** N11 Windows, 10 rounds of the loads more than 3 % apart in round 1 (`work/ab/n11-windows-10.md`,
+  06:16–07:30 UTC, base `94e2ad9c`, branch binary of `653c568c`): W2 1.007, W3 1.006, W5 1.016, W6 0.977, W7 0.995,
+  W8 0.999, W10 0.994, W11 1.016, W22 0.979 (4 of 10 branch rounds slower than the slowest base round), W23 0.984,
+  W25 0.986, W28 1.005, W29 1.006, W33 0.990, W34 1.030, W35 1.016. Every load is within 3 %; round 1's gaps were
+  noise. W35 is not slower on Windows, so its Linux 1.5 % stays a recorded observation. T7 done.
