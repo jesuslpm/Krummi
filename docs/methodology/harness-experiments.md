@@ -11,7 +11,8 @@ decisión de adopción.
 
 **Entradas.**
 
-- Harness A: `main` en `47d9ca5afe10a3d4f6f0dd0bb9b7ec5a1c4c4bce`.
+- Harness A: `main` en `47d9ca5afe10ce7a232fedcd9b16326f6cc14fd6`. (Corrección del 2026-12-11: la primera versión de
+  este registro daba un hash completo equivocado; el bueno es el que reportan las seis construcciones.)
 - Harness B: A más [`harness-candidates/2026-12-11-portability.patch`](harness-candidates/2026-12-11-portability.patch),
   un punto en *What to check* de `.agents/skills/review-code/SKILL.md`.
 - Hipótesis: la única indicación sobre plataformas que recibe Codex está dentro de RR3, una regla sobre tests ("Assume
@@ -42,12 +43,20 @@ decisión de adopción.
    2026-12-11T09:40:54Z.
 4. **Incidente de espacio.** Los casos estaban en `/tmp`, que en esta máquina es un tmpfs de 16 GB en RAM. Las carpetas
    `target/` que Codex compila dentro de cada caso lo llenaron durante la sexta revisión, que se detuvo y se descartó.
-   Las cinco anteriores se comprobaron: salida 0, sin cambios inesperados y sin errores "No space left" en sus eventos.
    Se borraron los `target/`, todo el piloto pasó a `~/.cache/krummi-harness-pilot/`, en disco, y la sexta revisión se
    repitió desde un caso recién construido con el mismo script (`diff_matches: true`, ningún término prohibido).
+   La comprobación de las cinco anteriores solo buscó "No space left" en sus eventos y no encontró nada, pero se quedó
+   corta: la revisión RDD del registro (linaje `review-b534b45065d75169`) señaló que el informe de la quinta, la
+   carpeta `c78004` (P3), describía fallos `DiskFull` y `ENOSPC` en sus comprobaciones. Una búsqueda más amplia
+   (`DiskFull`, `ENOSPC`, `No space left`, `StorageFull`, `os error 28`) lo confirmó en sus eventos, y en ninguno de los
+   otros cinco. Esa revisión se apartó y se repitió en disco, desde un caso reconstruido con el mismo commit de cabeza
+   (`diff_matches: true`, ningún término prohibido). En los eventos de las otras cuatro revisiones que corrieron en
+   `/tmp` no aparece ninguno de esos errores.
 5. Los informes se anonimizaron como `R1` a `R6` en
-   [`harness-experiments/E1/`](harness-experiments/E1/), con los hashes y las rutas sustituidos; la clave está fuera del
-   repositorio hasta que termine la adjudicación.
+   [`harness-experiments/E1/`](harness-experiments/E1/): los hashes del caso y todas las rutas locales se sustituyen,
+   y el número de cada informe dentro de su caso es aleatorio. Los informes conservan otros detalles de ejecución que
+   forman parte de las comprobaciones del revisor, como huellas SHA-256. La clave está fuera del repositorio hasta que
+   termine la adjudicación.
 
 **Revisión RDD de las entradas.** `47d9ca5a..8364fb60` (lentes readability y reliability, linaje
 `review-e4e6a7d7e508238d`): aprobada y acusada. Ocho hallazgos no bloqueantes sobre `build_case.py`, todos corregidos
@@ -89,6 +98,16 @@ exclusiones contuviera los documentos del experimento). Se corrigió con un test
 excluida y comprueba que ninguno llega al caso construido. Después, el diseño pasó a estar solo en español y la
 traducción se eliminó.
 
+Revisión RDD del diseño reescrito y de este registro, `717cc47a..7bbacc45` (readability y reliability, linaje
+`review-b534b45065d75169`): aprobada y acusada, cinco hallazgos no bloqueantes, corregidos en los commits siguientes:
+
+| ID | Severidad | Hallazgo | Resolución |
+|---|---|---|---|
+| R2-001, R3-001 | warning | El registro decía que las cinco revisiones anteriores al incidente no tenían errores de espacio, pero un informe describía fallos `DiskFull` y `ENOSPC` | Confirmado en los eventos de `c78004`; esa revisión se repitió en disco (paso 4 de *Cómo se ejecutó*) |
+| R2-002 | warning | Los informes conservaban rutas de `/tmp` y detalles del tmpfs que distinguían una ejecución, y el diseño prometía quitar todo lo que delatara la variante | El anonimizador sustituye toda ruta local; el diseño dice qué se quita y que un fallo del entorno se resuelve repitiendo la ejecución |
+| R2-003 | suggestion | El test decide si una exclusión es archivo o carpeta por su sufijo, sin explicarlo | Comentario en el test |
+| R3-002 | suggestion | Quitar de las exclusiones la traducción eliminada la dejaría visible en los árboles históricos que aún la contienen | Vuelve a la lista, con un comentario, y el test la exige |
+
 **Resultados.** Tiempos medidos por el script de ejecución (UTC). El modelo del revisor lo eligió el coordinador de
 Codex según la política de `AGENTS.md`, el mismo para las dos variantes de cada caso. Los tokens son solo los del
 coordinador: los eventos de Codex no incluyen los del subagente revisor.
@@ -99,10 +118,12 @@ coordinador: los eventos de Codex no incluyen los del subagente revisor.
 | `43bb8d` | P1 | `gpt-6.1-sol` / `high` | 10:06:42 | 10:10:08 | 3 min 26 s | 1.090.947 (1.023.232) | 5.196 |
 | `841daa` | P2 | `gpt-6-astra` / `xhigh` | 09:45:15 | 09:51:55 | 6 min 40 s | 2.855.345 (2.760.448) | 9.969 |
 | `8850f9` | P2 | `gpt-6-astra` / `xhigh` | 09:51:55 | 09:57:49 | 5 min 54 s | 3.093.769 (2.988.032) | 8.743 |
-| `c78004` | P3 | `gpt-6-astra` / `xhigh` | 09:57:49 | 10:06:42 | 8 min 53 s | 2.185.125 (2.099.584) | 8.302 |
+| `c78004` | P3 | `gpt-6-astra` / `xhigh` | 10:33:57 | 10:40:50 | 6 min 53 s | 3.701.238 (3.590.400) | 10.653 |
 | `5f0f31` | P3 | `gpt-6-astra` / `xhigh` | 10:18:38 | 10:28:30 | 9 min 52 s | 3.968.117 (3.875.200) | 14.362 |
 
-Las seis revisiones terminaron con salida 0, estado `findings` y sin cambios inesperados en el caso.
+Las seis revisiones terminaron con salida 0, estado `findings` y sin cambios inesperados en el caso, y en sus eventos no
+aparece ningún error de espacio. Las dos de P3 son las repetidas en disco; la revisión de `c78004` que se apartó
+(09:57:49 a 10:06:42) se conserva fuera del repositorio junto a la clave.
 
 **Observación para un experimento futuro.** Todas las ejecuciones, y también una revisión de producción del mismo día,
 avisan: "Combined user instructions use 114080 bytes, above the 32768-byte `project_doc_max_bytes` setting." El

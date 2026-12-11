@@ -274,8 +274,9 @@ realmente. Las carpetas de los casos tienen nombres aleatorios, así que ni el r
 
 ### Adjudicación
 
-Los informes se renombran con identificadores aleatorios y se les quitan los hashes, las rutas y cualquier otra cosa que
-delate la variante. La clave que relaciona cada informe con su variante se guarda fuera del repositorio hasta que
+Los informes se renombran con identificadores aleatorios y se les quitan los hashes del caso y las rutas locales. Lo que
+quede en un informe que pueda delatar la variante, como un fallo del entorno que solo sufrió una ejecución, es motivo
+para repetir esa ejecución, no para editar el informe. La clave que relaciona cada informe con su variante se guarda fuera del repositorio hasta que
 termina la adjudicación. Para cada informe se registra:
 
 - el hallazgo esperado: **detectado**, **parcial** o **no detectado**;
