@@ -107,3 +107,6 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   WARNING: the guards that keep a lone bad range from also reporting "no cita ninguna spec/ningún criterio" were
   untested → `test_a_bad_range_alone_is_reported_once`; removing either guard fails it. R3-003 SUGGESTION: the help
   test depended on `COLUMNS` → fixed at 200. Suite: 87 tests OK.
+- **L10** (2026-12-11) — Codex follow-up, round 2, of `034ab10f..7e309219`
+  ([report](../../docs/reviews/coverage-gate/2026-12-11-code-02.md)): `approved`, R1–R3 verified resolved, no
+  regression over 1,152 fixture combinations. The Codex loop ends.

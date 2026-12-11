@@ -50,3 +50,19 @@ Reviewed range `caa7652e..034ab10f`. Fix commits: `376c0034` (R3), `f93b6be5` (R
 Review record: `docs/reviews/coverage-gate/2026-12-11-code.md`, wrapper status `findings` ("Changes required."),
 `threadId` `01a2641f-ae28-7040-8bc7-2ab19eb69727`; telemetry: coordinator gpt-6.1-sol / high, reviewer
 `krummi-review` gpt-6.1-sol / high.
+
+## 2026-12-11 (verification)
+
+Follow-up [2026-12-11-code-02.md](2026-12-11-code-02.md) of the fixes in `034ab10f..7e309219`, including the
+citation-parser refactor `e0424bd0` that followed the RDD review. Verdict: "Approved for the requested follow-up
+scope. R1, R2 and R3 are verified resolved; no findings or product questions remain open in scope."
+
+- R1: "verified resolved".
+- R2: "verified resolved".
+- R3: "verified resolved".
+- Regressions: "Findings, successful reports and `Problem` errors were identical" over 1,152 fixture combinations
+  between `3807077f` and the reviewed head.
+
+Review record: `docs/reviews/coverage-gate/2026-12-11-code-02.md`, wrapper status `approved`, `threadId`
+`01a2642a-fac6-7a31-a7f5-c61d38a72d7d`; telemetry: coordinator gpt-6.1-sol / high, reviewer `krummi-review`
+gpt-6.1-sol / high.
