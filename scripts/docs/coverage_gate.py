@@ -207,9 +207,9 @@ def check(doc, prd=None):
 
 def main(argv):
     use_utf8_output()
-    parser = argparse.ArgumentParser(description='Coverage of a PRD by an ODD execution document.')
-    parser.add_argument('document', type=Path, help='the execution document, odd/tasks/<feature>.md')
-    parser.add_argument('--prd', type=Path, help='the PRD, when the document does not link it in its header')
+    parser = argparse.ArgumentParser(description='Cobertura de un PRD por un documento de ejecución de ODD.')
+    parser.add_argument('document', type=Path, help='el documento de ejecución, odd/tasks/<feature>.md')
+    parser.add_argument('--prd', type=Path, help='el PRD, cuando la cabecera del documento no lo nombra')
     args = parser.parse_args(argv)
     try:
         findings, report = check(args.document, args.prd)

@@ -315,6 +315,17 @@ class InputTest(unittest.TestCase):
 class ScriptTest(unittest.TestCase):
     """The script as the methodology runs it, in a separate process."""
 
+    def test_help_is_in_spanish(self):
+        # Codex R3: what the script itself writes in its help is Spanish, as every CLI message.
+        done = subprocess.run([sys.executable, '-I', str(Path(coverage_gate.__file__)), '--help'],
+                              capture_output=True, timeout=60)
+        out = done.stdout.decode('utf-8')
+        self.assertEqual(done.returncode, 0)
+        for text in ('Cobertura de un PRD por un documento de ejecución de ODD.',
+                     'el documento de ejecución, odd/tasks/<feature>.md',
+                     'el PRD, cuando la cabecera del documento no lo nombra'):
+            self.assertIn(text, ' '.join(out.split()))
+
     def run_script(self, f, *python, env=None):
         done = subprocess.run([sys.executable, *python, str(Path(coverage_gate.__file__)), str(f.doc)],
                               capture_output=True, env=env, timeout=60)
