@@ -645,3 +645,11 @@ CU19, PE7 and TJ18 apply unchanged.
   fails with limit exceeded, since its working memory cannot spill, a default documented at `through_index`; each
   row is examined just before its reread, through a `SortedSource` trait whose `next_row` takes `Control`). Checks at
   `aae65f25`: fmt and clippy clean, `cargo test --workspace` 1,952 passed, 0 failed, 38 ignored.
+- **L36 (2026-12-11):** RDD of the Codex round 1 fixes `af604f32..52b95a55`: approved, lineage
+  `review-03edbc5c4dcc20af`, lenses resilience, reliability and readability, acknowledged. Advisory findings, all
+  informational and without descriptions from the provider: WARNING R2-001 (`vector_worker.rs:1585`, the new hidden
+  hook's doc), R3-001 and R4-001 (`query/nearest.rs:459-474`, the search's reservation and its release on the error
+  path), R3-002 (`table/nearest.rs:946`, the footprint of the filtered top); SUGGESTION R2-002, R2-003, R3-003. Read at
+  those lines: the error path releases what the search reserved before it returns, and `Held` gives back its bytes
+  when dropped; kept as they are. No blocking findings.
+
