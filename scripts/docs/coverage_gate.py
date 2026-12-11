@@ -70,8 +70,10 @@ def citations(text, id_pattern):
 
 
 def cited(text, id_pattern):
-    """The IDs ``text`` cites, ranges expanded, in order and without repeats; invalid ranges are left out."""
-    return list(dict.fromkeys(i for ids, _ in citations(text, id_pattern) for i in ids))
+    """``(ids, bad_ranges)``: the IDs ``text`` cites, ranges expanded, in order and without repeats, and the ranges
+    that are not valid. One parse gives both, so no caller can drop the diagnostics."""
+    found = list(citations(text, id_pattern))
+    return list(dict.fromkeys(i for ids, _ in found for i in ids)), [bad for _, bad in found if bad]
 
 
 def section(lines, path, heading):
@@ -118,7 +120,7 @@ def criteria(prd):
     if not items:
         raise Problem(f'{prd}: su sección de criterios no define ninguno.')
     defined = list(unique(items, prd, 'el criterio {} está definido'))
-    return defined, set(cited('\n'.join(lines), CRITERION))
+    return defined, set(cited('\n'.join(lines), CRITERION)[0])
 
 
 def specs(doc, lines):
@@ -152,11 +154,10 @@ def exclusions(doc, lines):
         named, separator, reason = match[1].partition('—')
         if not separator or not reason.strip():
             raise Problem(f'{doc}: «{line.strip()}»: falta el motivo tras «—».')
-        found = list(citations(named, CRITERION))
-        if not found:
+        ids, bad_ranges = cited(named, CRITERION)
+        if not ids and not bad_ranges:
             raise Problem(f'{doc}: «{line.strip()}»: no nombra ningún criterio.')
-        ids = list(dict.fromkeys(i for group, _ in found for i in group))
-        result.append((ids, reason.strip(), [bad for _, bad in found if bad]))
+        result.append((ids, reason.strip(), bad_ranges))
     return result
 
 
@@ -169,27 +170,26 @@ def check(doc, prd=None):
     task_cells = tasks(doc, lines)
     excluded = exclusions(doc, lines)
 
-    by_spec = {spec: cited(text, CRITERION) for spec, text in spec_texts.items()}
+    spec_citations = {spec: cited(text, CRITERION) for spec, text in spec_texts.items()}
+    by_spec = {spec: ids for spec, (ids, _) in spec_citations.items()}
     citing = {}
     for spec, ids in by_spec.items():
         for criterion in ids:
             citing.setdefault(criterion, spec)
     excluded_ids = {i for ids, _, _ in excluded for i in ids}
-    task_specs = {task: cited(cell, SPEC) for task, cell in task_cells.items()}
-    covered_specs = {spec for ids in task_specs.values() for spec in ids}
+    task_citations = {task: cited(cell, SPEC) for task, cell in task_cells.items()}
+    covered_specs = {spec for ids, _ in task_citations.values() for spec in ids}
 
     findings = [f'GAP: ninguna spec cita el criterio {c} del PRD.' for c in defined
                 if c not in citing and c not in excluded_ids]
     findings += [f'GAP: ninguna tarea cita la spec {s}.' for s in spec_texts if s not in covered_specs]
-    for spec, text in spec_texts.items():
-        bad_ranges = [bad for _, bad in citations(text, CRITERION) if bad]
+    for spec, (ids, bad_ranges) in spec_citations.items():
         findings += [f'DRIFT: la spec {spec} cita el rango no válido {bad}.' for bad in bad_ranges]
-        if not by_spec[spec] and not bad_ranges:
+        if not ids and not bad_ranges:
             findings.append(f'DRIFT: la spec {spec} no cita ningún criterio del PRD.')
         findings += [f'DRIFT: la spec {spec} cita el criterio {c}, que el PRD no tiene.'
-                     for c in by_spec[spec] if c not in mentioned]
-    for task, ids in task_specs.items():
-        bad_ranges = [bad for _, bad in citations(task_cells[task], SPEC) if bad]
+                     for c in ids if c not in mentioned]
+    for task, (ids, bad_ranges) in task_citations.items():
         findings += [f'DRIFT: la tarea {task} cita el rango no válido {bad}.' for bad in bad_ranges]
         if not ids and not bad_ranges and task_cells[task] != PROCESS_TASK:
             findings.append(f'DRIFT: la tarea {task} no cita ninguna spec.')

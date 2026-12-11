@@ -180,6 +180,15 @@ class CitationTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(err, 'DRIFT: la tarea T4 cita el rango no válido S9–S2.\n')
 
+    def test_a_bad_range_alone_is_reported_once(self):
+        # The range is the finding; "cites nothing" on top of it would repeat it (RDD R3-001, R3-002).
+        specs = COMPLETE_SPECS + ['- **S3** — Third (AC-X3–AC-X1).']
+        code, _, err = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']),
+                             doc_text(specs, COMPLETE_TASKS + [('T4', 'S3'), ('T5', 'S9–S2')])).run()
+        self.assertEqual(code, 1)
+        self.assertEqual(err.splitlines(), ['DRIFT: la spec S3 cita el rango no válido AC-X3–AC-X1.',
+                                            'DRIFT: la tarea T5 cita el rango no válido S9–S2.'])
+
     def test_backwards_or_mixed_ranges_are_drift(self):
         specs = ['- **S1** — AC-Y3–AC-Y1 and AC-Y1–AC-Z2 (AC-Y1, AC-Y2, AC-Y3).']
         code, _, err = files(self, prd_text(['AC-Y1', 'AC-Y2', 'AC-Y3'], 'Y AC-Z2.'),
@@ -336,8 +345,10 @@ class ScriptTest(unittest.TestCase):
 
     def test_help_is_in_spanish(self):
         # Codex R3: what the script itself writes in its help is Spanish, as every CLI message.
+        # A fixed width, so argparse never splits a long word across lines (RDD R3-003).
+        env = {**os.environ, 'COLUMNS': '200'}
         done = subprocess.run([sys.executable, '-I', str(Path(coverage_gate.__file__)), '--help'],
-                              capture_output=True, timeout=60)
+                              capture_output=True, env=env, timeout=60)
         out = done.stdout.decode('utf-8')
         self.assertEqual(done.returncode, 0)
         for text in ('Cobertura de un PRD por un documento de ejecución de ODD.',
