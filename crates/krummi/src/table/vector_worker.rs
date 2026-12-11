@@ -1582,10 +1582,10 @@ impl crate::Store {
         !lock(&self.shared().vectors.state).kicked
     }
 
-    /// As [`Store::wait_vector_idle`], for at most `limit`: whether the worker became idle. A worker that retries a
-    /// failure, as with a damaged catalog, never does.
-    #[cfg(test)]
-    pub(crate) fn wait_vector_idle_for(&self, limit: Duration) -> bool {
+    /// A test hook, not part of the interface: as [`Store::wait_vector_idle`], for at most `limit`, and whether the
+    /// worker became idle. A worker that retries a failure, as with a damaged catalog or a full disk, never does.
+    #[doc(hidden)]
+    pub fn wait_vector_idle_for(&self, limit: Duration) -> bool {
         self.wait_vector_idle_until(Some(Instant::now() + limit))
     }
 

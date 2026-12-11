@@ -317,6 +317,12 @@ fn schema() -> Schema {
 /// 1,000 rows; then creates the vector index [`IX_V`] and waits until it is ready ([`wait_ready`]). Returns the lists of
 /// the index's generation.
 pub fn load(store: &krummi::Store, rows: u64) -> Result<u64> {
+    create(store, rows)?;
+    wait_ready(store)
+}
+
+/// What [`load`] does before it waits: the rows, the index on `cat` and the vector index [`IX_V`].
+fn create(store: &krummi::Store, rows: u64) -> Result<()> {
     let mut tx = store.write().map_err(cause)?;
     let table = tx
         .open_table_with(TABLE, TableMode::CreateNew(&schema()))
@@ -349,17 +355,22 @@ pub fn load(store: &krummi::Store, rows: u64) -> Result<u64> {
     let definition = VectorIndexDefinition::new(IX_V, "v", VectorMetric::L2);
     tx.create_vector_index(&table, &definition, IndexMode::CreateNew)
         .map_err(cause)?;
-    tx.commit().map_err(cause)?;
-    wait_ready(store)
+    tx.commit().map_err(cause)
 }
 
 /// Waits until [`IX_V`] is ready with no row pending, so every search sees the same generation (as the 7.6 tests and
 /// `krummi-ann-lab` wait); fails after [`READY_LIMIT`], or at once when the index's worker has ended without leaving it
 /// ready (as when the store refuses writes), since nothing would build it then. Returns the lists of its generation.
 pub fn wait_ready(store: &krummi::Store) -> Result<u64> {
+    wait_ready_within(store, READY_LIMIT)
+}
+
+/// As [`wait_ready`], failing after `limit`: it waits for the index's worker only until then, since one that retries a
+/// failure (a full disk, say) stays busy without end.
+fn wait_ready_within(store: &krummi::Store, limit: Duration) -> Result<u64> {
     let started = Instant::now();
     loop {
-        store.wait_vector_idle();
+        store.wait_vector_idle_for(limit.saturating_sub(started.elapsed()));
         let tx = store.read().map_err(cause)?;
         let table = tx.open_table(TABLE).map_err(cause)?;
         let info = tx.vector_index_info(&table, IX_V).map_err(cause)?;
@@ -374,10 +385,10 @@ pub fn wait_ready(store: &krummi::Store) -> Result<u64> {
                 info.state, info.pending
             ));
         }
-        if started.elapsed() > READY_LIMIT {
+        if started.elapsed() > limit {
             return Err(format!(
                 "el índice vectorial no quedó listo en {} s: {:?} con {} filas pendientes",
-                READY_LIMIT.as_secs(),
+                limit.as_secs(),
                 info.state,
                 info.pending
             ));
@@ -468,4 +479,33 @@ pub(super) fn run(cx: &Context) -> Result<()> {
             Ok(measured)
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, mpsc};
+
+    use krummi::{StoreOptions, VectorPoint};
+
+    use super::*;
+
+    /// Codex code review R5: the wait for the vector index fails at its limit also while the index's worker stays
+    /// busy, as one that retries a full disk does, instead of waiting for it without end.
+    #[test]
+    fn wait_ready_fails_at_its_limit_while_the_worker_stays_busy() {
+        let store = Arc::new(krummi::Store::open_temporary(&StoreOptions::default()).unwrap());
+        store.set_vector_training_rows(Some(10_000));
+        store.hold_vector_work(VectorPoint::Sampled, true);
+        create(&store, 2_000).unwrap();
+        assert!(store.wait_vector_held(VectorPoint::Sampled));
+        let (send, receive) = mpsc::channel();
+        let waiting = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let _ = send.send(wait_ready_within(&waiting, Duration::from_millis(500)));
+        });
+        let waited = receive.recv_timeout(Duration::from_secs(60));
+        store.hold_vector_work(VectorPoint::Sampled, false);
+        let error = waited.expect("the wait ends at its limit").unwrap_err();
+        assert!(error.contains("no quedó listo"), "{error}");
+    }
 }
