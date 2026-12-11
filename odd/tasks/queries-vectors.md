@@ -106,7 +106,7 @@ CU19, PE7 and TJ18 apply unchanged.
 | T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | done (N11 within 3 % on both systems; W35 a steady 0.985 on Linux, recorded; VQ16 run) | `a3dcce87`, `718e11fd`, `4e412506`; see L24, L29–L32 |
 | T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | done (W39 met, W38 0.73 recorded miss, L27) | `8d1a0282`, `b6c13437`, `dadee1c0`, `487dc58c`; see L25–L28 |
 | T8 | S15 | delegated (writer, context backstop) | done | `bbae3011`, `653c568c`; see L29 |
-| T11 | S14 (R1, R3 of the Codex code review: approximate `nearest` memory and examined rows) | delegated (writer, context backstop; parallel with T12; surface extended with `cursor.rs`, `tree.rs`, `keyset.rs` for R3) | done | `aae65f25`, `41272866`, `2947eb8d`; see L35, L37–L40 |
+| T11 | S14 (R1, R3 of the Codex code review: approximate `nearest` memory and examined rows) | delegated (writer, context backstop; parallel with T12; surface extended with `cursor.rs`, `tree.rs`, `keyset.rs` for R3) | done | `aae65f25`, `41272866`, `2947eb8d`, `f5c65f77`; see L35, L37–L42 |
 | T12 | S3, S6, S13 (R2, R4, R5 of the Codex code review) | inline | done | `37a42b33` (R5), `1b09319f` (R4), `1134dfae` (R2); see L35 |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
@@ -674,4 +674,10 @@ CU19, PE7 and TJ18 apply unchanged.
 - **L40 (2026-12-11):** Round 3 fix `2947eb8d` (writer): a plan's in-memory key set keeps only its keys' bytes; the
   `nearest`'s sorts share one spill counter; either sort spills to make room for the other (a second form of R1 found
   while probing). Checks: fmt and clippy clean, 1,958 passed, 0 failed, 38 ignored.
+- **L41 (2026-12-11):** RDD of the round 3 fixes `470d0ea0..1199c494`: approved, lineage `review-9b4c40f79f2019fe`,
+  lenses resilience and reliability, acknowledged; three informational SUGGESTIONs, no blocking findings. Codex round
+  4 (`2026-12-11-code-04.md`): R6 verified; R1 still open for rows that take most of a small budget (the key set does
+  not spill below its run floor, and the finalized key set cannot spill during the fallback). To T11's writer.
+- **L42 (2026-12-11):** Round 4 fix `f5c65f77` (writer): a sort of the `nearest` that cannot fit a row makes the other
+  spill, below the run floor too; a fallback writes the in-memory key set to a file first. Checks: fmt and clippy clean, 1960 passed, 0 failed, 38 ignored.
 

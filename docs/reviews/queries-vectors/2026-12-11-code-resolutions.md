@@ -158,3 +158,36 @@ Status: claimed, unverified until a follow-up review.
 Checks at `2947eb8d`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
 `cargo test --workspace --no-fail-fast` 1,958 passed, 0 failed, 38 ignored.
 
+## 2026-12-11 (verification, round 4)
+
+Review record: [2026-12-11-code-04.md](2026-12-11-code-04.md), fix range `470d0ea0..1199c494`, wrapper status
+`findings`, thread `01a264bd-4065-7ec0-9084-6fe58f94ff90`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer
+`krummi-review-critical` `gpt-6-astra` / `xhigh`.
+
+Verdict, quoted: "Changes requested: R1 remains open; R6 verified resolved. R2–R5 remain verified resolved by the
+previous review."
+
+- R1: "partially corrected, still open" — with rows that take most of a small budget, the key set does not spill below
+  its run floor before the fallback, and the finalized in-memory key set cannot spill during it.
+- R6: verified resolved.
+
+## 2026-12-11 (round 4 fixes)
+
+Artifact versions: fix `f5c65f77`, after the reviewed head `1199c494`.
+
+### R1 — blocker: a plan can still exhaust memory beside its keys instead of spilling
+
+Disposition: fixed. RED, Codex's wide fixture (disk store, 32 rows of `vector(f32, 4096)`, ready L2 index, zero query
+vector, k 1): `nearest_index::vq17_a_wide_candidate_makes_the_keys_of_a_plan_spill` (16,768 bytes, normal threshold)
+and `nearest_index::vq17_a_fall_back_makes_the_keys_of_a_plan_spill` (17,408 bytes, threshold 1) failed with
+`LimitExceeded`, `memory_bytes`, at `/root/input`, while the plan without `index` returned `[[0]]`. Fix: a sort of the
+`nearest` that cannot fit a row makes the other sort of the same operator spill its rows, below the run floor too
+(`Beside`; other operators pass none and keep their behaviour); and when a fallback starts on a store that can spill,
+the key set held in memory is written to one sorted file, against the shared spill budget, and gives its memory back.
+GREEN: both indexed plans return `[[I64(0)]]`.
+
+Checks at `f5c65f77`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace --no-fail-fast` all passed (counts in the execution log).
+
+Status: claimed, unverified until a follow-up review.
+
