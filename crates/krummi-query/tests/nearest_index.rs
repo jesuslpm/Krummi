@@ -839,6 +839,12 @@ fn folded_keys() -> Vec<KeyShape> {
 /// threshold of VI6 is 10.
 fn keyed(shape: &KeyShape, rows: i64) -> Store {
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    fill_keyed(&store, shape, rows);
+    store
+}
+
+/// The table of [`keyed`] in `store`.
+fn fill_keyed(store: &Store, shape: &KeyShape, rows: i64) {
     store.set_vector_search_threshold(Some(10));
     store.set_vector_training_rows(Some(10_000));
     let mut columns = shape.columns.clone();
@@ -862,9 +868,8 @@ fn keyed(shape: &KeyShape, rows: i64) -> Store {
         write.insert_row(&p, &row).unwrap();
     }
     write.commit().unwrap();
-    create_index(&store, "near", "v", VectorMetric::L2);
-    wait_state(&store, VectorIndexState::Ready);
-    store
+    create_index(store, "near", "v", VectorMetric::L2);
+    wait_state(store, VectorIndexState::Ready);
 }
 
 /// VQ6 with a primary key whose text its collation folds: the keys of the rows that pass are encoded as the table
@@ -901,6 +906,56 @@ fn vq6_the_keys_of_the_rows_that_pass_are_folded_as_the_table_folds_them() {
         let (plan_rows, paths) = execute(&store, &plan, 40, &[Value::I32(3)]);
         assert_eq!(paths, [NearestPath::Approximate], "{}: {doc}", shape.name);
         assert_eq!(plan_rows, rows, "{}", shape.name);
+    }
+}
+
+/// R1 of the code review of 2026-12-11, its follow-up (VQ17): a plan's search through an index that uses up the memory
+/// budget falls back to the exact search among the keys of the rows that pass, read again by those keys, which the table
+/// encodes folded under their collation. In a store on disk, with keys whose text differs from its folded form, it gives
+/// the rows of the exact query with ample memory, with their keys' original text, by the exact path.
+#[test]
+fn vq17_a_plan_past_the_memory_reads_the_rows_of_folded_keys_again() {
+    const ROWS: i64 = 3_000;
+    const K: u64 = 1_000;
+    for shape in folded_keys() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path(), &StoreOptions::default()).unwrap();
+        fill_keyed(&store, &shape, ROWS);
+        let key = (shape.key.iter())
+            .map(|c| format!(r#","{c}""#))
+            .collect::<String>();
+        let project = format!(r#"["id"{key},{{"col":"v",{DISTANCE},"as":"d"}}]"#);
+        let exact = format!(
+            r#"{{"krummi":"query/1.2","table":"p","params":[{PARAMS}],"root":{{"op":"project","columns":{project},"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"approximate":false,"input":{{"op":"scan"}}}}}}}}"#
+        );
+        let (want, paths) = execute(&store, &prepare(&store, &exact), K, &[]);
+        assert_eq!(paths, [NearestPath::Exact], "{}", shape.name);
+        assert_eq!(want.len() as u64, K, "{}", shape.name);
+        let root = format!(
+            r#"{{"op":"project","columns":{project},"input":{{"op":"key_lookup","table":"p","cols":["id","v"{key}],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}},"index":"near","input":{{"op":"table_scan","table":"p","ranges":[{{}}],"dir":"forward","cols":["v"{key}]}}}}}}}}"#
+        );
+        let mut columns = vec!["id", "v"];
+        columns.extend(shape.key);
+        let doc = format!(
+            r#"{{"krummi":"plan/1.2","refs":{},"params":[{PARAMS}],"root":{root}}}"#,
+            plan_refs_of(&store, "p", &columns, &["near"])
+        );
+        let plan = prepare(&store, &doc);
+        let (rows, paths) = execute_with(&store, &plan, K, &[], &with_memory(64 << 10))
+            .unwrap_or_else(|e| panic!("{}: {e}", shape.name));
+        assert_eq!(paths, [NearestPath::Exact], "{}", shape.name);
+        assert_eq!(rows, want, "{}", shape.name);
+        // The keys' text is the rows', not its folded form.
+        let id = id_of(&rows[0]);
+        let original = (shape.values)(id);
+        assert_eq!(rows[0][1], original[0].1, "{}", shape.name);
+        let (_, paths) = execute(&store, &plan, K, &[]);
+        assert_eq!(
+            paths,
+            [NearestPath::Approximate],
+            "{}: with room",
+            shape.name
+        );
     }
 }
 
@@ -986,9 +1041,10 @@ fn with_memory(bytes: u64) -> ExecuteOptions {
 }
 
 /// R1 of the code review of 2026-12-11 (VQ17): a search through an index keeps its candidates, and the rows it found
-/// until they are given, in the execution's memory. Past the budget it fails with limit exceeded at the `nearest`'s
-/// path, as the exact search of the same `k` does in a temporary store, which cannot spill. Within the budget it gives
-/// the same rows. (The unit tests of `query::nearest` show that the memory is given back.)
+/// until they are given, in the execution's memory. Past the budget it falls back to the exact search, which in a
+/// temporary store cannot spill: it fails with limit exceeded at the `nearest`'s path, as the exact query of the same
+/// `k` does. Within the budget it gives the same rows. (The unit tests of `query::nearest` show that the memory is
+/// given back.)
 #[test]
 fn vq17_a_search_through_an_index_keeps_its_rows_in_the_memory_budget() {
     const ROWS: i64 = 3_000;
@@ -1013,6 +1069,49 @@ fn vq17_a_search_through_an_index_keeps_its_rows_in_the_memory_budget() {
     assert_eq!(want.len() as u64, K);
     let (rows, _) = execute_with(&store, &statement, K, &[], &with_memory(16 << 20)).unwrap();
     assert_eq!(rows, want, "the same rows within the budget");
+}
+
+/// The measure `name` of the `nearest` of the explanation with execution `doc`.
+fn nearest_measure(doc: &str, name: &str) -> u64 {
+    let (_, entry) = (operator_entries(doc).into_iter())
+        .find(|(op, _)| op == "nearest")
+        .unwrap_or_else(|| panic!("{doc}"));
+    let json: serde_json::Value = serde_json::from_str(&entry).unwrap();
+    let measure = json[name].as_str().unwrap_or_else(|| panic!("{entry}"));
+    measure.parse().unwrap_or_else(|_| panic!("{entry}"))
+}
+
+/// R1 of the code review of 2026-12-11 and its follow-up (VQ17, AC-CS6): in a store on disk, a search through an index
+/// that uses up the memory budget falls back to the exact search, whose `top_k` spills. A query and a plan give the
+/// exact query's rows, their path is the exact one, and the explanation with execution counts the `nearest`'s spill.
+/// With room, the path stays the approximate one.
+#[test]
+fn vq17_a_search_through_an_index_past_the_memory_spills_as_the_exact_search() {
+    const ROWS: i64 = 3_000;
+    const K: u64 = 1_000;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(folder.path(), &StoreOptions::default()).unwrap();
+    fill(&store, ROWS, 100, true);
+    let tight = with_memory(64 << 10);
+    let exact = prepare(&store, &query(None, "", false));
+    let (want, paths) = execute_with(&store, &exact, K, &[], &tight).unwrap();
+    assert_eq!(paths, [NearestPath::Exact]);
+    assert_eq!(want.len() as u64, K);
+    let approximate = prepare(&store, &query(None, "", true));
+    let plan = prepare(&store, &plan_through_index(&store));
+    for statement in [&approximate, &plan] {
+        let (rows, paths) = execute_with(&store, statement, K, &[], &tight).unwrap();
+        assert_eq!(paths, [NearestPath::Exact]);
+        assert_eq!(rows, want);
+        let read = store.read().unwrap();
+        let args = args_of(statement, K, &[]);
+        let doc =
+            krummi_query::explain(&read, statement, Explain::Executed(&args, &tight)).unwrap();
+        assert_eq!(nearest_path(&doc), "exact", "{doc}");
+        assert!(nearest_measure(&doc, "spill_bytes") > 0, "{doc}");
+        let (_, paths) = execute(&store, statement, K, &[]);
+        assert_eq!(paths, [NearestPath::Approximate], "with room");
+    }
 }
 
 /// R3 of the code review of 2026-12-11 (VQ17): the rows a search through an index gives are examined as each is read

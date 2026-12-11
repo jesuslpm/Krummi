@@ -11,15 +11,16 @@
 //! every row of the table passes, and the search through the index asks the query's predicate of each row it reads.
 //! Each execution records the path it took in its [`Control`].
 
+use std::ops::Bound::Unbounded;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::table::TableRow;
-use crate::table::key::KeyColumn;
+use crate::table::key::{KeyColumn, Span};
 use crate::table::nearest::{Among, PassingRows, Step};
 use crate::table::value::Value;
 use crate::table::{Nearest, Neighbour};
-use crate::{Error, QueryError, Result};
+use crate::{Error, ErrorKind, QueryError, Result};
 
 use super::access::TableAccess;
 use super::cursor::{SortedRows, SortedSource};
@@ -103,6 +104,9 @@ pub(crate) struct Start<'t> {
     pub budgets: ExecutionBudgets,
     pub spill: Option<SpillPlace>,
     pub members: Members,
+    /// An exact search like the `nearest`'s, empty: the one it falls back to when the search through the index uses up
+    /// the execution's memory ([`fall_back`]).
+    pub fallback: Sorter<'t>,
 }
 
 impl<'t> Start<'t> {
@@ -141,12 +145,19 @@ impl<'t> Start<'t> {
             }
             Members::Rows { filtered: true } => Passing::Rows { passed: 0 },
             Members::Rows { filtered: false } => {
-                // The pending rows' keys the count holds, given back once it is done.
+                // The pending rows' keys the count holds, given back once it is done. When they use up the memory, the
+                // exact search decides, which spills (VQ17).
                 let mut held = control.held();
-                let rows = (self.table)
-                    .vector_rows(&self.through.index, &mut step(control, &mut held, path));
+                let mut exhausted = false;
+                let rows = (self.table).vector_rows(
+                    &self.through.index,
+                    &mut step(control, (&mut held, &mut exhausted), path),
+                );
                 held.release_all(control, path);
-                let rows = rows?;
+                let rows = match rows {
+                    Err(_) if exhausted => return Ok(None),
+                    rows => rows?,
+                };
                 match rows {
                     Some(rows) if past_threshold(rows, threshold) => Passing::Rows { passed: rows },
                     _ => return Ok(None),
@@ -160,6 +171,7 @@ impl<'t> Start<'t> {
             vector: self.vector,
             k,
             passing,
+            fallback: self.fallback,
         }))
     }
 }
@@ -186,6 +198,7 @@ struct Through<'t> {
     k: usize,
     passing: Passing<'t>,
     threshold: u64,
+    fallback: Sorter<'t>,
 }
 
 /// Whether `distinct` primary keys of rows that pass are past `threshold`, that of VI6, when the search goes through the
@@ -196,16 +209,23 @@ fn past_threshold(distinct: u64, threshold: u64) -> bool {
 
 /// What a search through an index tells of its work, counted by the execution's `control` (VQ17): each row it reads by
 /// its primary key is examined; each key of the caller's it reads, and each entry of a list, is a unit of work; and the
-/// memory it holds is kept in `held` for the `nearest` at `path`, which fails past the memory budget.
+/// memory it holds is kept in `held` for the `nearest` at `path`, which fails past the memory budget and then sets
+/// `exhausted`.
 fn step<'c>(
     control: &'c mut Control,
-    held: &'c mut Held,
+    (held, exhausted): (&'c mut Held, &'c mut bool),
     path: &'c str,
 ) -> impl FnMut(Step) -> Result<()> + 'c {
     move |step| match step {
         Step::Row => control.examine(),
         Step::Key | Step::Entry => control.tick(),
-        Step::Memory(bytes) => held.reserve(control, bytes, path),
+        Step::Memory(bytes) => {
+            let kept = held.reserve(control, bytes, path);
+            // A reservation fails with limit exceeded only past the memory budget; the cancellation and the deadline,
+            // which it checks first, fail with their own kinds.
+            *exhausted = matches!(&kept, Err(e) if e.kind() == ErrorKind::LimitExceeded);
+            kept
+        }
     }
 }
 
@@ -390,10 +410,25 @@ impl<'t> NearestSearch<'t> {
                         let recorded = control.nearest_paths.len();
                         (control.nearest_paths)
                             .push((Arc::clone(&self.path), NearestPath::Approximate));
-                        let found = (through.table, &through.through, through.vector, through.k);
-                        let (rows, taken) = through_index(found, among, &self.path, control)?;
-                        control.nearest_paths[recorded].1 = taken;
-                        return Ok(rows);
+                        let table = Rc::clone(&through.table);
+                        let found = (table, &through.through, through.vector, through.k);
+                        if let Some((rows, taken)) =
+                            through_index(found, among, &self.path, control)?
+                        {
+                            control.nearest_paths[recorded].1 = taken;
+                            return Ok(rows);
+                        }
+                        // The search used up the execution's memory: the exact search gives the rows.
+                        control.nearest_paths[recorded].1 = NearestPath::Exact;
+                        let again = (&through.table, &through.through, among);
+                        let exact = through.fallback;
+                        return fall_back(
+                            exact,
+                            again,
+                            (columns, self.distance),
+                            &self.path,
+                            control,
+                        );
                     }
                 }
             }
@@ -423,13 +458,7 @@ impl<'t> SortedSource<'t> for Found<'t> {
         Some(match self.table.get(&neighbour.key) {
             Ok(Some(row)) => Ok(RawRow::Table(row)),
             // The search read the row in this snapshot, which the execution's transaction holds: one missing is damage.
-            Ok(None) => {
-                let damaged = Error::Damaged {
-                    folder: None,
-                    page: None,
-                };
-                Err(QueryError::engine(damaged, Some(self.path.as_ref().into())).into())
-            }
+            Ok(None) => Err(damaged(&self.path)),
             Err(error) => Err(error),
         })
     }
@@ -449,29 +478,40 @@ fn through_index<'t>(
     among: Among<'_>,
     path: &Arc<str>,
     control: &mut Control,
-) -> Result<(SortedRows<'t>, NearestPath)> {
+) -> Result<Option<(SortedRows<'t>, NearestPath)>> {
     // VQ17: a `nearest` keeps its candidates in the execution's memory and, past the budget, spills them as `top_k`
     // does. The search through an index keeps its candidates, the postings it reads and the keys it checks in memory
-    // while it searches, where nothing can spill: past the budget it fails with limit exceeded at the `nearest`'s path,
-    // as the exact search does where it cannot spill (a temporary store). That memory is given back when the search
-    // returns; the at most `k` rows it found are kept in the budget until the cursor drops them.
+    // while it searches, where nothing can spill. Past the budget, it gives back what it kept and finds nothing (none),
+    // so that its caller falls back to the exact search, which spills ([`fall_back`]). Otherwise that memory is given
+    // back when the search returns, and the at most `k` rows it found are kept in the budget until the cursor drops
+    // them.
     let query = Nearest::new(vector, k);
     let mut search = control.held();
+    let mut exhausted = false;
     let found = table.nearest_among(
         &through.index,
         &query,
         among,
-        &mut step(control, &mut search, path),
+        &mut step(control, (&mut search, &mut exhausted), path),
     );
     search.release_all(control, path);
-    let found = found?;
+    let found = match found {
+        Err(_) if exhausted => return Ok(None),
+        found => found?,
+    };
     let mut held = control.held();
     let bytes = found.rows.capacity() * std::mem::size_of::<Neighbour>()
         + (found.rows.iter())
             .flat_map(|row| &row.key)
             .map(value_bytes)
             .sum::<usize>();
-    held.reserve(control, bytes as u64, path)?;
+    match held.reserve(control, bytes as u64, path) {
+        Err(error) if error.kind() == ErrorKind::LimitExceeded => {
+            held.release_all(control, path);
+            return Ok(None);
+        }
+        kept => kept?,
+    }
     let taken = match found.exact {
         true => NearestPath::Exact,
         false => NearestPath::Approximate,
@@ -482,7 +522,73 @@ fn through_index<'t>(
         path: Arc::clone(path),
         _held: held,
     };
-    Ok((Box::new(rows), taken))
+    Ok(Some((Box::new(rows), taken)))
+}
+
+/// The rows a `nearest` finds with `exact`, its exact search, when its search through an index used up the execution's
+/// memory (VQ17 of the vectors in queries PRD): the exact search keeps its candidates in the same memory and, past it,
+/// spills them as `top_k` does, or fails with limit exceeded at the `nearest`'s `path` where it cannot spill (a
+/// temporary store). An exact result is admissible wherever an approximate one is (VQ6), and the path recorded is the
+/// exact one. The work and the rows examined of the search that failed stay counted: they were done.
+///
+/// The input already gave its rows, or the search stopped reading it, so the rows that pass are read again from
+/// `table` as `among` tells them: those of the caller's keys by their keys, or every row of the table that the query's
+/// whole filter tells, which are the rows its input gives (VQ7). Each row read is examined. `columns` reads them, as it
+/// reads the rows the search through the index gives, and `distance` is the position of the distance among them.
+fn fall_back<'t>(
+    mut exact: Sorter<'t>,
+    (table, through, among): (&Rc<dyn TableAccess<'t> + 't>, &ThroughIndex, Among<'_>),
+    (columns, distance): (&Columns, usize),
+    path: &Arc<str>,
+    control: &mut Control,
+) -> Result<SortedRows<'t>> {
+    let mut push = |row: TableRow<'t>, control: &mut Control| {
+        push_nearest(
+            &mut exact,
+            columns,
+            &mut RawRow::Table(row),
+            distance,
+            control,
+        )
+    };
+    match among {
+        Among::Keys(keys) => keys.each(&mut |key| {
+            // The keys are encoded as the table encodes them, which decode to the values of the same key.
+            let mut rest = key;
+            let values = (through.primary.iter())
+                .map(|(_, _, column)| column.decode(&mut rest))
+                .collect::<Option<Vec<_>>>()
+                .filter(|_| rest.is_empty())
+                .ok_or_else(|| damaged(path))?;
+            control.examine()?;
+            match table.get(&values)? {
+                Some(row) => push(row, control),
+                // A key of a row its input gave in this snapshot, which the execution's transaction holds.
+                None => Err(damaged(path)),
+            }
+        })?,
+        Among::Rows(passing) => {
+            let every = Span::Bounds(Unbounded, Unbounded);
+            let mut rows = table.range(&[], every, false)?;
+            while let Some(row) = rows.next() {
+                control.examine()?;
+                let (row, meets) = passing.meets(row?);
+                if meets {
+                    push(row, control)?;
+                }
+            }
+        }
+    }
+    exact.finish(columns, control)
+}
+
+/// Damage found by a `nearest` at `path`: a row or a key of this snapshot that is not as the search read it.
+fn damaged(path: &Arc<str>) -> Error {
+    let damaged = Error::Damaged {
+        folder: None,
+        page: None,
+    };
+    QueryError::engine(damaged, Some(path.as_ref().into())).into()
 }
 
 /// What a sort stage or operator does with the rows that pass: sort them, or search the `nearest` among them.
@@ -543,7 +649,7 @@ mod tests {
     use crate::query::access::{Entries, Rows, TableAccess};
     use crate::query::cursor::SortedSource;
     use crate::query::exec::{Control, value_bytes};
-    use crate::query::limits::ExecutionBudgets;
+    use crate::query::limits::{CancelToken, ExecutionBudgets};
     use crate::table::key::Span;
     use crate::table::nearest::{Among, PassingRows, Step};
     use crate::table::value::Value;
@@ -690,6 +796,11 @@ mod tests {
 
     /// The control of an execution whose memory budget is `memory_bytes`.
     fn control(memory_bytes: u64) -> Control {
+        cancellable(memory_bytes, None)
+    }
+
+    /// [`control`] with the cancellation `cancel`.
+    fn cancellable(memory_bytes: u64, cancel: Option<CancelToken>) -> Control {
         let budgets = ExecutionBudgets {
             memory_bytes,
             spill_bytes: 0,
@@ -697,11 +808,12 @@ mod tests {
             deadline_ms: None,
             max_lookup_points: 10,
         };
-        Control::new(None, budgets, None, Arc::from("/root/input/input"))
+        Control::new(None, budgets, cancel, Arc::from("/root/input/input"))
     }
 
-    /// The search of [`Lost`] through an index for 3 rows, whose search holds `memory` bytes, with `control`.
-    fn search(memory: u64, control: &mut Control) -> Result<super::SortedRows<'static>> {
+    /// The search of [`Lost`] through an index for 3 rows, whose search holds `memory` bytes, with `control`: none when
+    /// it used up the memory budget.
+    fn search(memory: u64, control: &mut Control) -> Result<Option<super::SortedRows<'static>>> {
         let through = ThroughIndex {
             index: Arc::from("near"),
             column: 1,
@@ -716,13 +828,14 @@ mod tests {
             Value::Null,
             3,
         );
-        through_index(found, Among::Rows(&All), &path, control).map(|(rows, _)| rows)
+        through_index(found, Among::Rows(&All), &path, control)
+            .map(|found| found.map(|(rows, _)| rows))
     }
 
     /// R1 of the code review of 2026-12-11 (VQ17, RR10): the memory a search through an index holds is charged to the
     /// execution's budget while it searches and given back when it returns; the rows it found are charged until the
-    /// cursor drops them. Past the budget, the search fails with limit exceeded at the `nearest`'s path, and holds
-    /// nothing after.
+    /// cursor drops them. Past the budget, the search finds nothing, so that the `nearest` falls back to its exact search,
+    /// and holds nothing after; other failures stay failures.
     #[test]
     fn a_search_through_an_index_holds_its_memory_in_the_budget() {
         let neighbours = found();
@@ -733,7 +846,7 @@ mod tests {
                 .map(value_bytes)
                 .sum::<usize>()) as u64;
         let mut ample = control(u64::MAX);
-        let rows = search(1 << 20, &mut ample).unwrap();
+        let rows = search(1 << 20, &mut ample).unwrap().expect("rows");
         assert_eq!(
             ample.memory(),
             kept,
@@ -742,14 +855,24 @@ mod tests {
         drop(rows);
         assert_eq!(ample.memory(), 0, "given back with the rows");
         let mut tight = control(1 << 10);
-        let error = match search(1 << 20, &mut tight) {
-            Ok(_) => panic!("within the budget"),
-            Err(error) => error,
-        };
-        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
-        assert!(error.to_string().contains("memory_bytes"), "{error}");
-        let query = error.query().expect("a query error");
-        assert_eq!(query.path.as_deref(), Some("/root/input"));
-        assert_eq!(tight.memory(), 0, "nothing held after the failure");
+        assert!(
+            search(1 << 20, &mut tight).unwrap().is_none(),
+            "past the budget"
+        );
+        assert_eq!(tight.memory(), 0, "nothing held after it");
+        // Room for the search, not for the rows it found.
+        let mut rows_only = control(kept - 1);
+        assert!(
+            search(0, &mut rows_only).unwrap().is_none(),
+            "past the budget"
+        );
+        assert_eq!(rows_only.memory(), 0, "nothing held after it");
+        // A cancellation noticed as the memory passes the budget is a failure, not a fall back.
+        let token = CancelToken::new();
+        token.cancel();
+        let mut cancelled = cancellable(1 << 10, Some(token));
+        let error = search(1 << 20, &mut cancelled).err().expect("a failure");
+        assert_eq!(error.kind(), ErrorKind::Cancelled, "{error}");
+        assert_eq!(cancelled.memory(), 0, "nothing held after it");
     }
 }

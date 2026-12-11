@@ -753,6 +753,15 @@ impl Node {
                             spill: context.spill.clone(),
                             // A plan's input may give a primary key more than once (VQ8).
                             members: Members::Keys,
+                            fallback: Sorter::new(
+                                keys.clone(),
+                                Arc::clone(project),
+                                skip.saturating_add(remaining),
+                                context.budgets,
+                                context.spill.clone(),
+                                path.as_ref().into(),
+                            )
+                            .distinct(),
                         });
                         let sorter = sorter.distinct();
                         Sorting::Nearest(NearestSearch::new(

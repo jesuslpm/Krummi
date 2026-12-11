@@ -270,11 +270,19 @@ impl<'t> Cursor<'t> {
                                 .clone(),
                                 k: remaining,
                                 budgets: exec.control.budgets,
-                                spill: exec.spill,
+                                spill: exec.spill.clone(),
                                 // A query's input gives each row once, and its predicate is its whole filter (VQ7).
                                 members: Members::Rows {
                                     filtered: bound.predicate.is_some(),
                                 },
+                                fallback: Sorter::new(
+                                    sort_keys(sort, &bound),
+                                    Arc::clone(project),
+                                    skip.saturating_add(remaining),
+                                    exec.control.budgets,
+                                    exec.spill,
+                                    path.as_ref().into(),
+                                ),
                             });
                             Sorting::Nearest(NearestSearch::new(sorter, *distance, path, start))
                         }

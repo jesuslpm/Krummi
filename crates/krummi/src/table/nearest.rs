@@ -621,6 +621,11 @@ const POSTING_BYTES: usize = size_of::<((usize, f32), &[u8])>()
     + size_of::<&[u8]>()
     + size_of::<bool>();
 
+/// The vectors of the query's dimension a search through an index holds while it searches: the query vector in work
+/// form, and the two the index's codes need (its shift and its step for L2, its weights and its products for the dot
+/// product).
+const QUERY_VECTORS: usize = 3;
+
 /// What it holds for each candidate it reads by its primary key: its entry in the map of the candidates checked, with
 /// the map's control byte.
 const CHECKED_BYTES: usize = size_of::<(&[u8], bool)>() + 1;
@@ -970,6 +975,9 @@ impl Searched<'_> {
         }
         let generation =
             super::vector_worker::load_generation(shared, tx, id, &roots, &vector, state.active)?;
+        // The query vector in work form and as the index's codes need it, held before they are built.
+        let dimension = usize::from(vector.dimension);
+        footprint.add(QUERY_VECTORS * dimension * size_of::<f32>(), on_step)?;
         let mut work = Vec::new();
         super::distance::work_vector(&vector, bytes, &mut work);
         let space = match metric {
