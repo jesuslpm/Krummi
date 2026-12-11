@@ -680,4 +680,12 @@ CU19, PE7 and TJ18 apply unchanged.
   not spill below its run floor, and the finalized key set cannot spill during the fallback). To T11's writer.
 - **L42 (2026-12-11):** Round 4 fix `f5c65f77` (writer): a sort of the `nearest` that cannot fit a row makes the other
   spill, below the run floor too; a fallback writes the in-memory key set to a file first. Checks: fmt and clippy clean, 1960 passed, 0 failed, 38 ignored.
+- **L43 (2026-12-11):** RDD of the round 4 fix `1199c494..0faba187`: approved, lineage `review-7eabb79135b845cb`,
+  lenses resilience and reliability, acknowledged; informational WARNINGs R3-tiny-run-thrash and R4-beside-tiny-runs
+  (`sort.rs:261-269`: a sort made to spill below the run floor may write small runs, so a wide row beside many small
+  ones can multiply files) and R3-unconditional-fallback-key-spill and R4-fallback-eager-key-spill
+  (`nearest.rs:441-446`: a fallback writes the key set to a file even when it would fit), SUGGESTION
+  R3-tests-do-not-observe-mechanism; recorded as follow-ups (they cost performance only past the memory budget), no
+  blocking findings. Codex round 5 (`2026-12-11-code-05.md`): **approved**, R1 verified; R1–R6 closed after five
+  rounds.
 
