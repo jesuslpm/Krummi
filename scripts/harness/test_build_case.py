@@ -98,6 +98,21 @@ class BuildCaseTests(unittest.TestCase):
         # No object of the source repository beyond the two snapshots is reachable.
         self.assertNotIn(self.harness, git(self.out, "rev-list", "--all"))
 
+    def test_drops_every_excluded_path_including_the_experiment_records(self) -> None:
+        excluded = json.loads(subprocess.run(
+            [sys.executable, "-I", "-c",
+             "import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])['EXCLUDED']))", str(SCRIPT)],
+            check=True, capture_output=True, text=True).stdout)
+        for record in ("docs/methodology/harness-contrast.md", "docs/methodology/harness-experiments"):
+            self.assertIn(record, excluded)
+        for rel in excluded:
+            write(self.src, rel if Path(rel).suffix else f"{rel}/evidence.md", "evidence\n")
+        head = commit(self.src, "docs: experiment records")
+        run = self.run_script(head=head)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        files = git(self.out, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+        self.assertEqual([f for f in files for rel in excluded if f == rel or f.startswith(rel + "/")], [])
+
     def test_applies_the_candidate_to_both_commits(self) -> None:
         run = self.run_script("--candidate", str(self.patch))
         self.assertEqual(run.returncode, 0, run.stderr)
