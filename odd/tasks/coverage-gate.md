@@ -50,8 +50,8 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
 
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
-| T1 | S1, S2, S3, S5 | inline: `scripts/docs/coverage_gate.py` + tests | done | T1 commit; L3 |
-| T2 | S4, S5 | inline: `CLAUDE.md`, `closing-report` skill and template, methodology docs | pending | |
+| T1 | S1, S2, S3, S5 | inline: `scripts/docs/coverage_gate.py` + tests | done | `f9900026`; L3 |
+| T2 | S4, S5 | inline: `CLAUDE.md`, `closing-report` skill and template, methodology docs | done | T2 commit; L4 |
 | T3 | — | close: checks, archived documents as a sample, RDD, Codex review, closing report, archive | pending | |
 
 ## Log
@@ -70,3 +70,8 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   10 pass; the rest use conventions this gate replaces (closing task written `all`, tasks `P1`, specs `C1–C8`, PRD
   paths from before the rename to Krummi) or have real gaps, such as `tables-indexes` S5, an instruction of the user
   no task cites. `transfer-background-thread` is a bug fix whose header mentions a PRD in passing (D2).
+- **L4** (2026-12-11) — T2 done. The step lives in `CLAUDE.md` (*During the run*, *Coverage gate*): what the
+  document cites, when the gate runs, what blocks, the `Not covered` exception, and the second run before the closing
+  report. The `closing-report` skill (1.5) reruns it in step 1 and puts its output and exclusions in *Acceptance
+  criteria coverage*, as its template says; `AGENTS.md` (Methodology) and `desarrollo-asistido-por-ia.md` (8.2) point to
+  the script.

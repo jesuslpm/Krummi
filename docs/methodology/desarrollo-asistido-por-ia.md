@@ -527,6 +527,14 @@ final:
 El PRD sigue mandando: el encabezado lo dice expresamente ("*The PRDs win on any product question*"). Un
 cambio de requisito agrega su entrada textual al log, reescribe solo el `S#` afectado y reabre solo su tarea.
 
+**Compuerta de cobertura.** Antes del primer commit de código,
+[`coverage_gate.py`](../../scripts/docs/coverage_gate.py) cruza el documento con su PRD en los dos sentidos. Un
+criterio de aceptación que ninguna spec cita, o una spec que ninguna tarea cita, es un *GAP*. Una cita de algo que
+no existe (un criterio que el PRD no tiene, una spec inexistente) o una tarea sin spec es un *DRIFT*. Cualquiera de
+los dos detiene la ejecución hasta corregir el documento. Un criterio que se deja fuera a propósito lleva una línea
+`Not covered: AC-X — motivo`, y el informe de cierre la recoge. La compuerta se vuelve a pasar antes del cierre,
+porque durante la ejecución aparecen tareas nuevas. La idea viene de la fase *analyze* de ASDD.
+
 Ejemplos reales:
 
 - [crime-query.md](../../odd/tasks/crime-query.md) y [soporte-linux.md](../../odd/tasks/soporte-linux.md) usan

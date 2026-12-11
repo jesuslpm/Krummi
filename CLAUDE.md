@@ -106,6 +106,13 @@ Claude ODD assignment table into the global `CLAUDE.md`.
 ## During the run
 
 - Work on a feature branch with one local commit per task (Conventional Commits, no AI attribution).
+- **Coverage gate.** In an ODD run from a PRD, the execution document's header names the PRD (a link or a
+  `docs/prd/...` path), each spec cites by ID the PRD criteria it covers, and each task the specs it covers; a
+  process task (checks, reviews, close) writes `—` in its specs cell. Once the document is written and before the
+  first code commit, run `python -I scripts/docs/coverage_gate.py odd/tasks/<feature>.md` (`python3` where there is
+  no `python`). Exit 1 lists each GAP (a criterion no spec cites, a spec no task cites) and DRIFT (a citation of
+  something that does not exist) and blocks the run until the document is fixed. A criterion left out on purpose
+  gets a line `Not covered: AC-X — <reason>`. Run it again before the closing report, which lists the exclusions.
 - Write only measured times in logs: `date`, commit times or script reports, never estimates.
 - If the run must wait for the user, log when the wait starts and ends; waits are not active time.
 - Keep the phase log from the first exploration to the end of the verification (`closing-report` skill, *Phase
