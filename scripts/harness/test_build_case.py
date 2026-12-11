@@ -103,8 +103,11 @@ class BuildCaseTests(unittest.TestCase):
             [sys.executable, "-I", "-c",
              "import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])['EXCLUDED']))", str(SCRIPT)],
             check=True, capture_output=True, text=True).stdout)
-        for record in ("docs/methodology/harness-contrast.md", "docs/methodology/harness-experiments"):
+        # The removed Spanish translation stays listed: historical trees from 717cc47a still hold it.
+        for record in ("docs/methodology/harness-contrast.md", "docs/methodology/harness-contrast.es.md",
+                       "docs/methodology/harness-experiments"):
             self.assertIn(record, excluded)
+        # An entry with a suffix is a file; any other entry (".engram" included) is a folder.
         for rel in excluded:
             write(self.src, rel if Path(rel).suffix else f"{rel}/evidence.md", "evidence\n")
         head = commit(self.src, "docs: experiment records")

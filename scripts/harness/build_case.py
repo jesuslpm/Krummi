@@ -29,7 +29,8 @@ import tempfile
 from pathlib import Path
 
 # Review evidence a reviewer must never read: earlier reviews and their resolutions, closing reports, archived
-# runs, the findings catalog, exported memories, and this experiment's own records.
+# runs, the findings catalog, exported memories, and this experiment's own records, including records removed
+# since, which historical trees still hold.
 EXCLUDED = (
     "docs/reviews",
     "docs/reports",
@@ -40,6 +41,7 @@ EXCLUDED = (
     "docs/methodology/harness-experiments.md",
     "docs/methodology/harness-experiments",
     "docs/methodology/harness-contrast.md",
+    "docs/methodology/harness-contrast.es.md",
     "docs/methodology/harness-candidates",
     "scripts/harness",
 )
