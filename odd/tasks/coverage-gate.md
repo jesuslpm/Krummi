@@ -100,3 +100,10 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   [resolutions](../../docs/reviews/coverage-gate/2026-12-11-code-resolutions.md)): `findings`, "Changes required.".
   R1 major (a spec citing no criterion passed) → fixed in `a97f3cd3`, default D7; R2 major (a bad task range hidden
   by a valid citation) → fixed in `f93b6be5`; R3 minor (English help) → fixed in `376c0034`. Suite: 86 tests OK.
+- **L9** (2026-12-11) — RDD review of `034ab10f..3807077f` (lenses readability and reliability, lineage
+  `review-1d7bf3c84adcf07a`): approved and acknowledged with four advisory findings, all addressed in `e0424bd0`.
+  R2-001 SUGGESTION: task and spec cells were parsed twice, once dropping the range diagnostics → `cited()` now
+  returns IDs and bad ranges from one parse (no output change over the 36 archived documents). R3-001 and R3-002
+  WARNING: the guards that keep a lone bad range from also reporting "no cita ninguna spec/ningún criterio" were
+  untested → `test_a_bad_range_alone_is_reported_once`; removing either guard fails it. R3-003 SUGGESTION: the help
+  test depended on `COLUMNS` → fixed at 200. Suite: 87 tests OK.
