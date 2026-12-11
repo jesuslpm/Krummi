@@ -57,7 +57,7 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
 |---|---|---|---|---|
 | T1 | S1, S2, S3, S5 | inline: `scripts/docs/coverage_gate.py` + tests | done | `f9900026`; L3 |
 | T2 | S4, S5 | inline: `CLAUDE.md`, `closing-report` skill and template, methodology docs | done | `0db13f27`; L4 |
-| T3 | — | close: checks, archived documents as a sample, RDD, Codex review, closing report, archive | pending | |
+| T3 | — | close: checks, archived documents as a sample, RDD, Codex review, closing report, archive | done | `3807077f`, `0be1cc01`; L8–L11; [closing report](coverage-gate-report.md) |
 
 ## Log
 
@@ -110,3 +110,8 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
 - **L10** (2026-12-11) — Codex follow-up, round 2, of `034ab10f..7e309219`
   ([report](../../docs/reviews/coverage-gate/2026-12-11-code-02.md)): `approved`, R1–R3 verified resolved, no
   regression over 1,152 fixture combinations. The Codex loop ends.
+- **L11** (2026-12-11) — RDD review of `3807077f..0be1cc01` (lens reliability, lineage `review-1c845e87b2d3188d`):
+  approved and acknowledged with no findings. Every commit of the run has been through RDD.
+- **L12** (2026-12-11) — Closed: [closing report](coverage-gate-report.md); 14 findings catalogued in
+  `docs/methodology/review-findings.tsv` (every repeated pattern already has a rule). Active time 28 min 48 s
+  against an estimate of 1 h to 2 h.
