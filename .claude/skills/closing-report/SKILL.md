@@ -4,7 +4,7 @@ description: "Trigger: close a feature, closing report, informe de cierre, finis
 license: MIT
 metadata:
   author: inercya
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Activation Contract
@@ -75,7 +75,9 @@ foreground phase runs at a time; a foreground acceptance run is `mark acceptance
 1. Collect the evidence: final test and check results, acceptance results, review outcomes, commits. Build the
    RDD reviews table from the record kept during the run (execution document log, or the running list in
    vibe coding); Gentle AI keeps no findings after a review is acknowledged. Mark a review with no record as
-   "not recorded" instead of reconstructing it.
+   "not recorded" instead of reconstructing it. In an ODD run from a PRD, run the coverage gate again
+   (`python -I scripts/docs/coverage_gate.py odd/tasks/<feature>.md`, *Coverage gate* in `CLAUDE.md`): it must
+   pass, and its output, with each `Excluido` criterion and its reason, goes in *Acceptance criteria coverage*.
 2. Measure time: run `phase_times.py end <log>` when the verification ends, then
    `phase_times.py report <log> --lang es --commits <base>..HEAD`, with the same base as the change table
    (step 3). Paste its output in the Time section: time by phase, total active time, active time since the
@@ -127,6 +129,8 @@ Return the report path, the real-versus-estimated time line and the list of pend
 - Tests of both scripts: `python -m unittest discover -s .claude/skills/closing-report/scripts`.
 - `scripts/docs/review_patterns.py` (repository root) — validates the review findings catalog and lists the
   repeated patterns with their rules (step 4); tests: `python -m unittest discover -s scripts/docs`.
+- `scripts/docs/coverage_gate.py` (repository root) — checks an ODD execution document against its PRD: GAP and
+  DRIFT, and the criteria excluded with `Not covered` (step 1); tests: `python -m unittest discover -s scripts/docs`.
 - `scripts/docs/move_docs.py` (repository root) — archives and reopens executions; tests:
   `python -m unittest discover -s scripts/docs`.
 - Example: `odd/done/trees/range-step-report.md`.
