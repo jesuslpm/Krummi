@@ -135,6 +135,7 @@ class BuildCaseTests(unittest.TestCase):
         inside = self.run_script("--paths", "src", base=base, head=head)
         self.assertEqual(inside.returncode, 1, inside.stderr)
         self.assertFalse(json.loads(inside.stdout)["diff_matches"])
+        # A failed check keeps its output folder, so the second build needs another one.
         outside = self.run_script("--paths", "docs", base=base, head=head, out=self.out.with_name("docs-only"))
         self.assertEqual(outside.returncode, 0, outside.stderr)
         report = json.loads(outside.stdout)
@@ -155,9 +156,12 @@ class BuildCaseTests(unittest.TestCase):
     def test_an_empty_range_message_does_not_match_a_forbidden_term(self) -> None:
         write(self.src, "src/lib.rs", "fn c() {}\n")
         head = commit_without_message(self.src)
+        # The harness commit is the empty-message commit's parent, so the range's message is empty.
+        self.assertEqual(git(self.src, "rev-parse", f"{head}^"), self.harness)
         run = self.run_script("--forbid", "head", base=self.harness, head=head)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout)["forbidden_hits"], 0)
+        self.assertEqual(git(self.out, "log", "-1", "--format=%B"), "head")
 
     def test_a_bad_revision_is_a_usage_error_and_leaves_nothing(self) -> None:
         run = self.run_script(base="no-such-rev")

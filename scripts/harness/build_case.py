@@ -135,6 +135,7 @@ def build(args, repo: Path, out: Path) -> int:
         for term in args.forbid:
             leaks += git(out, "grep", "-n", "-i", "-E", "-e", term, case_base, case_head, ok=(0, 1)).splitlines()
             hits = git(Path(scratch), "grep", "--no-index", "-n", "-i", "-E", "-e", term, "--", "message", ok=(0, 1))
+            # Each hit reads "message:<line>:<text>"; the scratch file's name is replaced with what it holds.
             leaks += [f"head commit message:{line.split(':', 1)[1]}" for line in hits.splitlines()]
 
     print(json.dumps({

@@ -61,8 +61,13 @@ approved, acknowledged, six non-blocking findings, all fixed in the next commit:
 | R2-001, R3-001 | warning | The message check used Python `re` while the files used `git grep -E`: one term, two dialects, and a term valid in one could crash the other | The message is searched with `git grep --no-index` too; an invalid term is a usage error (exit 2) |
 | R3-002 | suggestion | An empty range message became the placeholder `head`, which a term could match | The placeholder is used only for the commit; the check reads the real message |
 | R2-002 | suggestion | The docstring overstated the cleanup and named only the head commit's message | Docstring corrected |
-| R2-003 | suggestion | A test ran an unexplained extra build, and four tests repeated the invocation | One helper with `base`, `head` and `out`; the extra build removed |
+| R2-003 | suggestion | A test ran an unexplained extra build, and four tests repeated the invocation | One helper with `base`, `head` and `out`; the extra build of the bad-revision test removed |
 | R3-003 | suggestion | The `--paths` test proved only that a path outside the spec is ignored | It also shows that a difference inside the spec is still caught |
+
+RDD review of the second fixes, `97428ab7..401940e1` (readability and reliability, lineage
+`review-fafb4d0c58d84a65`): approved, acknowledged, four suggestions, fixed in the next commit: the empty-message
+test now asserts that its range has no message (R3-001), and comments explain the hit format of the message check
+(R2-001), the second output folder of the `--paths` test (R2-002) and the base of the empty-message test (R2-003).
 
 **Results.** Pending: the reviews are running.
 
