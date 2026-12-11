@@ -103,9 +103,9 @@ CU19, PE7 and TJ18 apply unchanged.
 | T4b | S7, S8, S11 (T4 review findings) | delegated (T5's writer, context backstop) | done | `421d5c2b`; see L20 |
 | T5 | S11 (store/1.2, `i8` scale, comparison/1.1), S12 | delegated (writer, context backstop) | done | `2a3d74c3`; see L21–L22 |
 | T6 | S14 (generators, counters, zero copy), S12 (T5 review findings) | delegated (writer, parallel units with T7) | done | `a44f6073`, `ee54c0a3`; see L23 |
-| T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | done (N11 within 3 % except W35 0.985 on Linux, recorded; VQ16 run) | `a3dcce87`, `718e11fd`, `4e412506`; see L24, L29–L32 |
-| T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | done (W39 met, W38 0.73 recorded miss, L27) | 8d1a0282, b6c13437, dadee1c0, 487dc58c |
-| T8 | S15 | delegated (writer, context backstop) | done | bbae3011, 653c568c |
+| T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | done (N11 within 3 % on both systems; W35 a steady 0.985 on Linux, recorded; VQ16 run) | `a3dcce87`, `718e11fd`, `4e412506`; see L24, L29–L32 |
+| T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | done (W39 met, W38 0.73 recorded miss, L27) | `8d1a0282`, `b6c13437`, `dadee1c0`, `487dc58c`; see L25–L28 |
+| T8 | S15 | delegated (writer, context backstop) | done | `bbae3011`, `653c568c`; see L29 |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
 ## Log
@@ -622,3 +622,7 @@ CU19, PE7 and TJ18 apply unchanged.
   W8 0.999, W10 0.994, W11 1.016, W22 0.979 (4 of 10 branch rounds slower than the slowest base round), W23 0.984,
   W25 0.986, W28 1.005, W29 1.006, W33 0.990, W34 1.030, W35 1.016. Every load is within 3 %; round 1's gaps were
   noise. W35 is not slower on Windows, so its Linux 1.5 % stays a recorded observation. T7 done.
+- **L33 (2026-12-11):** RDD of the last slice `487dc58c..7c589867` (T8 docs, the `ab_loads.py` UTF-8 fix and the
+  execution log): approved, lineage `review-dc9e2331df3418f7`, lenses readability and reliability, acknowledged. Two
+  SUGGESTION findings (R2-001, R2-002) on the task table rows of T7, T10 and T8: wording of T7's outcome and missing
+  code formatting and log references in the commit cells; both applied. No blocking findings.
