@@ -106,7 +106,7 @@ CU19, PE7 and TJ18 apply unchanged.
 | T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | done (N11 within 3 % on both systems; W35 a steady 0.985 on Linux, recorded; VQ16 run) | `a3dcce87`, `718e11fd`, `4e412506`; see L24, L29–L32 |
 | T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | done (W39 met, W38 0.73 recorded miss, L27) | `8d1a0282`, `b6c13437`, `dadee1c0`, `487dc58c`; see L25–L28 |
 | T8 | S15 | delegated (writer, context backstop) | done | `bbae3011`, `653c568c`; see L29 |
-| T11 | S14 (R1, R3 of the Codex code review: approximate `nearest` memory and examined rows) | delegated (writer, context backstop; parallel with T12; surface extended with `cursor.rs`, `tree.rs`, `keyset.rs` for R3) | done | `aae65f25`; see L35 |
+| T11 | S14 (R1, R3 of the Codex code review: approximate `nearest` memory and examined rows) | delegated (writer, context backstop; parallel with T12; surface extended with `cursor.rs`, `tree.rs`, `keyset.rs` for R3) | done | `aae65f25`, `41272866`; see L35, L37, L38 |
 | T12 | S3, S6, S13 (R2, R4, R5 of the Codex code review) | inline | done | `37a42b33` (R5), `1b09319f` (R4), `1134dfae` (R2); see L35 |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
@@ -652,4 +652,17 @@ CU19, PE7 and TJ18 apply unchanged.
   path), R3-002 (`table/nearest.rs:946`, the footprint of the filtered top); SUGGESTION R2-002, R2-003, R3-003. Read at
   those lines: the error path releases what the search reserved before it returns, and `Held` gives back its bytes
   when dropped; kept as they are. No blocking findings.
+- **L37 (2026-12-11):** Codex round 2 (`docs/reviews/queries-vectors/2026-12-11-code-02.md`, fix range
+  `af604f32..08236f30`): R2–R5 verified resolved; R1 still open, as a blocker: on a store on disk the approximate
+  search fails past the memory budget where VQ17 asks it to spill as `top_k`. The wrapper reported `violation` with
+  `refs` as the only unexpected change: `refs/remotes/origin/main` moved at 09:14:39 UTC, during the review, which
+  another session's fetch or push did (refs are shared by every copy; Codex's sandbox keeps `.git` read-only and its
+  report lists no change of its own). Nothing reverted; the loop goes on (default, no stop during a run). R1's fix,
+  default taken: past the memory budget the search through an index gives back its memory and the `nearest` falls
+  back to the exact path, which spills on a store on disk (T11, reopened).
+- **L38 (2026-12-11):** R1 round 2 fix `41272866` (writer): past the memory budget the search through an index gives
+  back its memory and the `nearest` reads the passing rows again into the exact `top_k`, which spills on disk; the
+  query vector buffers are counted. RED was Codex's disk reproduction; a test of the plan's fallback over `ci`,
+  `ci_ai` and composite keys passed at once. Gaps recorded in the resolutions. Checks: fmt and clippy clean, 1,954
+  passed, 0 failed, 38 ignored.
 

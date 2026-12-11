@@ -70,3 +70,46 @@ Status: claimed, unverified until a follow-up review.
 
 At `aae65f25`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
 `cargo test --workspace --no-fail-fast` 1,952 passed, 0 failed, 38 ignored. Each fix's RED test above passes.
+
+## 2026-12-11 (verification)
+
+Review record: [2026-12-11-code-02.md](2026-12-11-code-02.md), fix range `af604f32..08236f30`, wrapper status
+`violation` (`unexpectedChanges`: `refs`), thread `01a26450-a11d-7eb2-b041-24d5c5143f41`; telemetry: coordinator
+`gpt-6.1-sol` / `high`, reviewer `krummi-review-critical` `gpt-6-astra` / `xhigh`. The only unexpected change was the
+remote-tracking ref `refs/remotes/origin/main`, moved at 09:14:39 UTC by another session working on the shared
+repository; Codex's report states that HEAD and every nonignored path stayed as they were. Nothing was reverted.
+
+Verdict, quoted: "Changes requested: R1 remains open; R2–R5 verified resolved."
+
+- R1: "partially corrected, still open" — the temporary-store case now fails as the exact query does, but on a store
+  on disk the approximate query fails with `LimitExceeded` where the exact one spills and returns 1,000 rows.
+- R2, R3, R4, R5: "Verified resolved".
+
+## 2026-12-11 (round 2 fixes)
+
+Artifact versions: fix `41272866`, after the reviewed head `08236f30`.
+
+### R1 — blocker: approximate nearest still fails instead of performing the required disk spill
+
+Disposition: fixed. RED: `nearest_index::vq17_a_search_through_an_index_past_the_memory_spills_as_the_exact_search`
+(store on disk, threshold 100, k 1,000, `memory_bytes` 65,536, query and plan with `index`) failed with
+`LimitExceeded` at `/root/input`, "the execution used up its budget memory_bytes of 65536", Codex's reproduction.
+Fix: when the search through an index, or the reservation of the rows it found, uses up the memory budget (only
+`LimitExceeded`; cancellation and the deadline keep their errors), it gives back what it reserved and the `nearest`
+falls back to the exact search: it reads the passing rows again from the table (a query: the rows its whole predicate
+accepts, the same rows as its input by VQ7; a plan: the rows of the primary keys it kept, decoded) into the exact
+`top_k`, which spills on a store on disk and fails, as before, on a temporary one. An exact result is admissible for an
+approximate query (VQ6); the recorded path is `exact`. The work and rows the failed attempt examined stay charged. The
+search also counts its query vector buffers (three per dimension, the L2 shift and step and the dot weights), Codex's
+supporting observation. GREEN: the rows of the exact query, path `exact`, `spill_bytes` above zero, and path
+`approximate` with the default budget. `vq17_a_plan_past_the_memory_reads_the_rows_of_folded_keys_again` covers
+the `ci`, `ci_ai` and composite keys of the plan's fallback.
+
+Gaps, recorded: the fallback scans the whole table even when the query's input was an index range; the fallback when
+the count of pending keys uses up the budget has no test.
+
+Checks at `41272866`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace --no-fail-fast` 1,954 passed, 0 failed, 38 ignored.
+
+Status: claimed, unverified until a follow-up review.
+
