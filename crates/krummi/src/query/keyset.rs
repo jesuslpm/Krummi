@@ -316,7 +316,7 @@ pub(crate) struct KeyRows<'t> {
 impl<'t> Source<'t> for KeyRows<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
         loop {
-            let next = self.rows.next().transpose()?;
+            let next = self.rows.next_row(control).transpose()?;
             if next.is_some() {
                 control.tick()?;
             }

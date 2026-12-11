@@ -1150,7 +1150,8 @@ impl<'t> Source<'t> for Sort<'t> {
             drop(input);
             self.rows = Some(sorter.finish(&self.columns, None, control)?);
         }
-        let Some(row) = self.rows.as_mut().and_then(Iterator::next).transpose()? else {
+        let next = self.rows.as_mut().and_then(|rows| rows.next_row(control));
+        let Some(row) = next.transpose()? else {
             // Consumed: the rows give their memory back.
             self.rows = None;
             return Ok(None);

@@ -43,6 +43,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::mem::size_of;
 use std::ops::Bound::Unbounded;
 use std::sync::Arc;
 
@@ -113,6 +114,19 @@ pub struct Neighbour {
     pub distance: f64,
 }
 
+/// What a value takes in memory, roughly: its size and the bytes of its text, bytes, vector or JSON. The rule by which
+/// a query's execution charges its memory budget (CS8), which a search through an index follows for the rows it keeps
+/// (VQ17 of the vectors in queries PRD).
+pub(crate) fn value_bytes(value: &Value<'_>) -> usize {
+    size_of::<Value<'static>>()
+        + match value {
+            Value::String(s) => s.len(),
+            Value::Bytes(b) | Value::Vector(b) => b.len(),
+            Value::Json(j) => j.as_bytes().len(),
+            _ => 0,
+        }
+}
+
 /// A row kept by [`TopK`]: its compared key, its encoded primary key and the values of its primary key.
 struct Kept {
     key: f64,
@@ -123,6 +137,11 @@ struct Kept {
 impl Kept {
     fn order(&self, other: &Kept) -> Ordering {
         (self.key.total_cmp(&other.key)).then_with(|| self.primary.cmp(&other.primary))
+    }
+
+    /// What it takes in memory past its place in the heap: its encoded primary key and its values.
+    fn bytes(&self) -> usize {
+        self.primary.len() + self.values.iter().map(value_bytes).sum::<usize>()
     }
 }
 
@@ -150,13 +169,42 @@ impl Ord for Kept {
 pub(crate) struct TopK {
     k: usize,
     heap: BinaryHeap<Kept>,
+    /// What it takes in memory: the places its heap reserves and what its rows take past them.
+    bytes: usize,
 }
 
 impl TopK {
     pub(crate) fn new(k: usize) -> TopK {
         TopK {
             k,
-            heap: BinaryHeap::with_capacity(k.min(MAX_K) + 1),
+            heap: BinaryHeap::with_capacity(TopK::places(k)),
+            bytes: TopK::reserved(k),
+        }
+    }
+
+    /// The places the heap of a `TopK` of `k` reserves: one more than `k`, which it pops at once.
+    fn places(k: usize) -> usize {
+        k.min(MAX_K) + 1
+    }
+
+    /// What the heap of a `TopK` of `k` reserves, before it keeps a row.
+    fn reserved(k: usize) -> usize {
+        TopK::places(k) * size_of::<Kept>()
+    }
+
+    /// What it takes in memory now.
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Adds `kept`, then drops the worst while more than k are kept.
+    fn add(&mut self, kept: Kept) {
+        self.bytes += kept.bytes();
+        self.heap.push(kept);
+        if self.heap.len() > self.k
+            && let Some(worst) = self.heap.pop()
+        {
+            self.bytes -= worst.bytes();
         }
     }
 
@@ -183,24 +231,18 @@ impl TopK {
         if !self.admits(key, primary) {
             return;
         }
-        self.heap.push(Kept {
+        self.add(Kept {
             key,
             primary: primary.to_vec(),
             values: values(),
         });
-        if self.heap.len() > self.k {
-            self.heap.pop();
-        }
     }
 
     /// Keeps the best of `other`'s rows too.
     pub(crate) fn merge(&mut self, other: TopK) {
         for kept in other.heap {
             if self.admits(kept.key, &kept.primary) {
-                self.heap.push(kept);
-                if self.heap.len() > self.k {
-                    self.heap.pop();
-                }
+                self.add(kept);
             }
         }
     }
@@ -565,6 +607,106 @@ pub enum Step {
     /// An entry of a list of the index read: a unit of work, neither a row examined nor a read of the primary key, since
     /// the codes of a vector index are not rows (VQ17).
     Entry,
+    /// So many more bytes held by the search until it returns, past the most it held before ([`Footprint`]): the caller
+    /// charges them to its memory budget, which may stop the search with its error, and gives them all back when the
+    /// search returns (VQ17).
+    Memory(u64),
+}
+
+/// What a search through an index holds for each posting it reads from its lists, until it returns (VQ17 of the vectors
+/// in queries PRD): its place in a round of the lists read, in the pool of candidates, and in the check of the rows
+/// known to pass by their keys.
+const POSTING_BYTES: usize = size_of::<((usize, f32), &[u8])>()
+    + size_of::<(f32, &[u8])>()
+    + size_of::<&[u8]>()
+    + size_of::<bool>();
+
+/// What it holds for each candidate it reads by its primary key: its entry in the map of the candidates checked, with
+/// the map's control byte.
+const CHECKED_BYTES: usize = size_of::<(&[u8], bool)>() + 1;
+
+/// What it holds for each pending row past its key's bytes: the key's copy in the set of the pending rows, with the
+/// set's control byte, and its places in the list of those it reads and in the check of their keys.
+const PENDING_BYTES: usize =
+    size_of::<Vec<u8>>() + 1 + size_of::<((), &[u8])>() + size_of::<&[u8]>() + size_of::<bool>();
+
+/// The memory a search through an index holds (VQ17 of the vectors in queries PRD), roughly: the postings it read, the
+/// candidates it checked, the pending rows and the best rows it keeps. It tells its caller ([`Step::Memory`]) each time
+/// what it holds passes the most it held before, so that the caller charges the peak to its memory budget; what the
+/// search drops is held again before the peak grows. The generation of the index is the store's cache, not the search's.
+#[derive(Default)]
+struct Footprint {
+    /// What it holds now.
+    now: usize,
+    /// The most it held, which its caller was told of.
+    told: usize,
+}
+
+impl Footprint {
+    /// `bytes` more held, told to `on_step` when they pass the most held before.
+    fn add(&mut self, bytes: usize, on_step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+        self.now = self.now.saturating_add(bytes);
+        if self.now > self.told {
+            let more = self.now - self.told;
+            self.told = self.now;
+            on_step(Step::Memory(more as u64))?;
+        }
+        Ok(())
+    }
+
+    /// `bytes` no longer held.
+    fn sub(&mut self, bytes: usize) {
+        self.now = self.now.saturating_sub(bytes);
+    }
+
+    /// A [`TopK`] of `k`, its heap held before it is reserved.
+    fn top(&mut self, k: usize, on_step: &mut dyn FnMut(Step) -> Result<()>) -> Result<TopK> {
+        self.add(TopK::reserved(k), on_step)?;
+        Ok(TopK::new(k))
+    }
+
+    /// [`TopK::push`] into `top`, what `top` takes more held: at most one row's key and values, which the row read
+    /// holds already.
+    fn push(
+        &mut self,
+        top: &mut TopK,
+        (key, primary): (f64, &[u8]),
+        values: impl FnOnce() -> Vec<Value<'static>>,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<()> {
+        let before = top.bytes();
+        top.push(key, primary, values);
+        self.change(before, top.bytes(), on_step)
+    }
+
+    /// [`TopK::merge`] of `other` into `top`, as `other`'s rows move into `top`.
+    fn merge(
+        &mut self,
+        top: &mut TopK,
+        other: TopK,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<()> {
+        let before = top.bytes();
+        self.sub(other.bytes());
+        top.merge(other);
+        self.change(before, top.bytes(), on_step)
+    }
+
+    /// A structure that took `before` bytes and takes `after`.
+    fn change(
+        &mut self,
+        before: usize,
+        after: usize,
+        on_step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<()> {
+        match after.checked_sub(before) {
+            Some(more) => self.add(more, on_step),
+            None => {
+                self.sub(before - after);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The rows that pass a search through an index (VI6): those that meet a filter of VI7, which the search finds; those
@@ -744,55 +886,69 @@ impl Searched<'_> {
         let exact = Exact::new(vector, metric, bytes);
         let hooks = shared.vectors.search_hooks();
         let threshold = exact_threshold(shared);
+        // The memory the search holds, told to `on_step` (VQ17).
+        let mut footprint = Footprint::default();
         // The exact distance of every row that passes (VI5, VI6).
-        let exact_all = |top: &mut TopK, on_step: &mut dyn FnMut(Step) -> Result<()>| match passing
-        {
-            Passing::Filter(filter) => self.passing(tx, place, filter, |primary, row, value| {
-                top.push(exact.key(value), primary, || self.key_values(row));
-                Ok(true)
-            }),
-            // The caller searches among its rows only past the threshold, so only without a generation ready, when it
-            // computes every exact distance itself: never here.
-            Passing::Rows(_) => unreachable!("rows told by the caller with a generation ready"),
-            Passing::Keys(keys) => {
-                let mut versions = Versions::default();
-                keys.each(&mut |primary| {
-                    // A key of the caller's, which lives only for this call: the row holds a copy.
-                    let row =
-                        self.read_by_key(tx, Cow::Owned(primary.to_vec()), &mut versions, on_step)?;
-                    if let Some(row) = row
-                        && let Some(Value::Vector(value)) = row.value(place)
-                    {
-                        top.push(exact.key(&value), primary, || self.key_values(&row));
-                    }
-                    Ok(())
-                })
-            }
-        };
+        let exact_all =
+            |top: &mut TopK,
+             footprint: &mut Footprint,
+             on_step: &mut dyn FnMut(Step) -> Result<()>| match passing {
+                Passing::Filter(filter) => {
+                    self.passing(tx, place, filter, |primary, row, value| {
+                        let key = (exact.key(value), primary);
+                        footprint.push(top, key, || self.key_values(row), on_step)?;
+                        Ok(true)
+                    })
+                }
+                // The caller searches among its rows only past the threshold, so only without a generation ready, when it
+                // computes every exact distance itself: never here.
+                Passing::Rows(_) => unreachable!("rows told by the caller with a generation ready"),
+                Passing::Keys(keys) => {
+                    let mut versions = Versions::default();
+                    keys.each(&mut |primary| {
+                        // A key of the caller's, which lives only for this call: the row holds a copy.
+                        let row = self.read_by_key(
+                            tx,
+                            Cow::Owned(primary.to_vec()),
+                            &mut versions,
+                            on_step,
+                        )?;
+                        if let Some(row) = row
+                            && let Some(Value::Vector(value)) = row.value(place)
+                        {
+                            let key = (exact.key(&value), primary);
+                            footprint.push(top, key, || self.key_values(&row), on_step)?;
+                        }
+                        Ok(())
+                    })
+                }
+            };
         let exact_result = |top: TopK| Neighbours {
             exact: true,
             rows: top.into_neighbours(metric),
         };
         // No generation ready (VI5).
         if state.active == 0 {
-            let mut top = TopK::new(query.k);
-            exact_all(&mut top, on_step)?;
+            let mut top = footprint.top(query.k, on_step)?;
+            exact_all(&mut top, &mut footprint, on_step)?;
             return Ok(exact_result(top));
         }
         // The rows the index does not reflect yet (VI5): evaluated exactly, those that pass with their distances.
-        let pending = pending_keys(tx, &roots)?;
+        let pending = pending_keys(tx, &roots, &mut footprint, on_step)?;
         // The pending rows that pass, read once, with their exact distances.
+        let found = (query.k, &exact, &pending, passing);
         let (mut top, pending_passed) =
-            self.pending_top(tx, place, query.k, &exact, &pending, passing, on_step)?;
+            self.pending_top(tx, place, found, &mut footprint, on_step)?;
         match passing {
             Passing::Filter(filter) if filter.has_conditions() => {
                 // Filter first (VI6): the rows that pass, with their exact distances, as long as they stay under the
                 // threshold; past it, the count is all that decides, so the scan stops.
-                let mut top = TopK::new(query.k);
+                let mut top = footprint.top(query.k, on_step)?;
                 let mut count = 0u64;
                 self.passing(tx, place, filter, |primary, row, value| {
                     count += 1;
-                    top.push(exact.key(value), primary, || self.key_values(row));
+                    let key = (exact.key(value), primary);
+                    footprint.push(&mut top, key, || self.key_values(row), on_step)?;
                     Ok(count <= threshold)
                 })?;
                 if count <= threshold {
@@ -804,8 +960,8 @@ impl Searched<'_> {
                 // rows, and the pending rows that have one.
                 let held = held_outside(tx, &roots, state.active, &pending)?;
                 if held + pending_passed as u64 <= threshold {
-                    let mut top = TopK::new(query.k);
-                    exact_all(&mut top, on_step)?;
+                    let mut top = footprint.top(query.k, on_step)?;
+                    exact_all(&mut top, &mut footprint, on_step)?;
                     return Ok(exact_result(top));
                 }
             }
@@ -822,6 +978,11 @@ impl Searched<'_> {
         };
         let prepared = generation.prepare(space, &work);
         let order = generation.probe_order(&work);
+        // The order of the lists, which held each list with its distance while it was sorted.
+        footprint.add(
+            order.len() * (size_of::<(f32, u32)>() + size_of::<u32>()),
+            on_step,
+        )?;
         let probes = query.probes.unwrap_or_else(|| {
             ((f64::from(generation.lists) * DEFAULT_PROBE_SHARE).ceil() as usize).max(1)
         });
@@ -873,7 +1034,9 @@ impl Searched<'_> {
                                     super::vector_worker::long_primary(tx, roots.data, primary)?;
                             }
                             if pending.is_empty() || !pending.contains(primary) {
-                                // As many as the entries of the lists read: a failure to hold them is an error (RR8).
+                                // As many as the entries of the lists read: held before, and a failure to hold them is
+                                // an error (RR8).
+                                footprint.add(POSTING_BYTES, on_step)?;
                                 krummi_tx::try_reserve(&mut round, 1)?;
                                 round.push(((at, prepared.distance(code)), primary));
                             }
@@ -897,7 +1060,7 @@ impl Searched<'_> {
             }
             probed = reach;
             // In order of distance, a window at a time: only the postings the scan reaches are sorted.
-            let mut kept = TopK::new(query.k);
+            let mut kept = footprint.top(query.k, on_step)?;
             let mut passed = 0usize;
             let (mut start, mut window) = (0, wanted.clamp(64, 1 << 20));
             'scan: while start < pool.len() && passed < wanted {
@@ -910,7 +1073,8 @@ impl Searched<'_> {
                     if passed >= wanted {
                         break 'scan;
                     }
-                    if checked.get(primary) == Some(&false) {
+                    let known = checked.get(primary).copied();
+                    if known == Some(false) {
                         continue;
                     }
                     let read =
@@ -923,22 +1087,28 @@ impl Searched<'_> {
                         });
                     };
                     let (row, meets) = passing.meets(row, &mut scratch);
+                    if known.is_none() {
+                        footprint.add(CHECKED_BYTES, on_step)?;
+                    }
                     checked.insert(primary, meets);
                     if !meets {
                         continue;
                     }
                     if let Some(Value::Vector(value)) = row.value(place) {
                         passed += 1;
-                        kept.push(exact.key(&value), primary, || self.key_values(&row));
+                        let key = (exact.key(&value), primary);
+                        footprint.push(&mut kept, key, || self.key_values(&row), on_step)?;
                     }
                 }
                 start = end;
                 window = window.saturating_mul(2);
             }
             if passed + pending_passed >= query.k || probed >= order.len() {
-                top.merge(kept);
+                footprint.merge(&mut top, kept, on_step)?;
                 break;
             }
+            // Dropped: the next pass keeps its rows again.
+            footprint.sub(kept.bytes());
         }
         Ok(Neighbours {
             exact: false,
@@ -963,7 +1133,7 @@ impl Searched<'_> {
             return Ok(None);
         }
         let place = (self.schema.column_position(column.id)).expect("a live column");
-        let pending = pending_keys(tx, &roots)?;
+        let pending = pending_keys(tx, &roots, &mut Footprint::default(), on_step)?;
         let mut count = held_outside(tx, &roots, state.active, &pending)?;
         let mut versions = Versions::default();
         for key in &pending {
@@ -978,19 +1148,16 @@ impl Searched<'_> {
     }
 
     /// The best `k` of the `pending` rows that exist with a vector and pass, by their exact distances, and how many of
-    /// them there are.
-    #[allow(clippy::too_many_arguments)]
+    /// them there are; the memory it holds counted in `footprint`.
     fn pending_top<S: PageSource + ?Sized>(
         &self,
         tx: &S,
         place: usize,
-        k: usize,
-        exact: &Exact<'_>,
-        pending: &HashSet<Vec<u8>>,
-        passing: Passing<'_>,
+        (k, exact, pending, passing): (usize, &Exact<'_>, &HashSet<Vec<u8>>, Passing<'_>),
+        footprint: &mut Footprint,
         on_step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<(TopK, usize)> {
-        let mut top = TopK::new(k);
+        let mut top = footprint.top(k, on_step)?;
         let mut count = 0;
         let mut versions = Versions::default();
         let mut scratch = Vec::new();
@@ -1007,15 +1174,22 @@ impl Searched<'_> {
             }
             if let Some(Value::Vector(value)) = row.value(place) {
                 count += 1;
-                top.push(exact.key(&value), key, || self.key_values(&row));
+                let compared = (exact.key(&value), key);
+                footprint.push(&mut top, compared, || self.key_values(&row), on_step)?;
             }
         }
         Ok((top, count))
     }
 }
 
-/// The primary keys of the rows a vector index with the roots `roots` does not reflect yet: its pending rows (VI5).
-fn pending_keys<S: PageSource + ?Sized>(tx: &S, roots: &VectorRoots) -> Result<HashSet<Vec<u8>>> {
+/// The primary keys of the rows a vector index with the roots `roots` does not reflect yet: its pending rows (VI5),
+/// each held in `footprint` before it is copied.
+fn pending_keys<S: PageSource + ?Sized>(
+    tx: &S,
+    roots: &VectorRoots,
+    footprint: &mut Footprint,
+    on_step: &mut dyn FnMut(Step) -> Result<()>,
+) -> Result<HashSet<Vec<u8>>> {
     let mut pending = HashSet::new();
     let all = Interval {
         prefix: &[],
@@ -1023,7 +1197,9 @@ fn pending_keys<S: PageSource + ?Sized>(tx: &S, roots: &VectorRoots) -> Result<H
         upper: Unbounded,
     };
     for entry in krummi_tree::Range::new(tx, roots.pending, all)? {
-        pending.insert(entry?.0.to_vec());
+        let key = entry?.0;
+        footprint.add(PENDING_BYTES + key.len(), on_step)?;
+        pending.insert(key.to_vec());
     }
     Ok(pending)
 }
@@ -1429,7 +1605,7 @@ mod tests {
             Among::Keys(&keys),
             &mut |step| match step {
                 Step::Key => Err(crate::QueryError::new(ErrorKind::Cancelled, "stopped").into()),
-                Step::Row | Step::Entry => Ok(()),
+                Step::Row | Step::Entry | Step::Memory(_) => Ok(()),
             },
         );
         assert_eq!(stop.err().map(|e| e.kind()), Some(ErrorKind::Cancelled));
@@ -1485,6 +1661,7 @@ mod tests {
                     rows += 1;
                     Ok(())
                 }
+                Step::Memory(_) => Ok(()),
                 _ => Err(crate::QueryError::new(ErrorKind::Cancelled, "stopped").into()),
             },
         );

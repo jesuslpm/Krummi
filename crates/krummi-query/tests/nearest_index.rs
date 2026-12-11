@@ -974,6 +974,90 @@ fn vq17_a_filtered_search_reads_its_input_only_past_the_threshold() {
     }
 }
 
+/// The options of an execution whose memory budget is `bytes`.
+fn with_memory(bytes: u64) -> ExecuteOptions {
+    ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(bytes),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    }
+}
+
+/// R1 of the code review of 2026-12-11 (VQ17): a search through an index keeps its candidates, and the rows it found
+/// until they are given, in the execution's memory. Past the budget it fails with limit exceeded at the `nearest`'s
+/// path, as the exact search of the same `k` does in a temporary store, which cannot spill. Within the budget it gives
+/// the same rows. (The unit tests of `query::nearest` show that the memory is given back.)
+#[test]
+fn vq17_a_search_through_an_index_keeps_its_rows_in_the_memory_budget() {
+    const ROWS: i64 = 3_000;
+    const K: u64 = 1_000;
+    let store = store(ROWS, 100, true);
+    for approximate in [false, true] {
+        let statement = prepare(&store, &query(None, "", approximate));
+        let e = execute_with(&store, &statement, K, &[], &with_memory(64 << 10))
+            .err()
+            .unwrap_or_else(|| panic!("approximate {approximate}: no failure"));
+        assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+        assert!(e.to_string().contains("memory_bytes"), "{e}");
+        assert_eq!(
+            e.query().unwrap().path.as_deref(),
+            Some("/root/input"),
+            "{e}"
+        );
+    }
+    let statement = prepare(&store, &query(None, "", true));
+    let (want, paths) = execute(&store, &statement, K, &[]);
+    assert_eq!(paths, [NearestPath::Approximate]);
+    assert_eq!(want.len() as u64, K);
+    let (rows, _) = execute_with(&store, &statement, K, &[], &with_memory(16 << 20)).unwrap();
+    assert_eq!(rows, want, "the same rows within the budget");
+}
+
+/// R3 of the code review of 2026-12-11 (VQ17): the rows a search through an index gives are examined as each is read
+/// again by its key, when the cursor asks for it: after the first row, the rows examined do not count the others yet,
+/// and a budget of rows examined that holds the search's work and one row gives that row, then fails at the next one.
+#[test]
+fn vq17_the_rows_a_search_gives_are_examined_as_they_are_read() {
+    const ROWS: i64 = 3_000;
+    const K: u64 = 1_000;
+    let store = store(ROWS, 100, true);
+    let statement = prepare(&store, &query(None, "", true));
+    let read = store.read().unwrap();
+    let args = args_of(&statement, K, &[]);
+    let mut cursor = (statement.execute(&read, &args, &ExecuteOptions::default())).unwrap();
+    assert!(cursor.next().unwrap().is_some());
+    let first = cursor.rows_examined();
+    let mut given = 1;
+    while cursor.next().unwrap().is_some() {
+        given += 1;
+    }
+    assert_eq!(given, K);
+    assert_eq!(cursor.exact(), Some(false));
+    assert_eq!(
+        cursor.rows_examined() - first,
+        K - 1,
+        "each row past the first is examined when it is read"
+    );
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            rows_examined: Some(first),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let mut cursor = (statement.execute(&read, &args, &options)).unwrap();
+    assert!(
+        cursor.next().unwrap().is_some(),
+        "the first row within the budget"
+    );
+    assert_eq!(cursor.rows_examined(), first);
+    let e = cursor.next().err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+    assert!(e.to_string().contains("rows_examined"), "{e}");
+}
+
 /// VQ7: a search through the index among the rows of a filter that the source's ranges hold exactly, of the primary key
 /// or of `by_g`, gives only rows that pass the filter: it asks the whole predicate of the rows it reads through the
 /// index, not only what is left of it past the ranges.

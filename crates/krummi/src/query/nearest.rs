@@ -22,8 +22,8 @@ use crate::table::{Nearest, Neighbour};
 use crate::{Error, QueryError, Result};
 
 use super::access::TableAccess;
-use super::cursor::SortedRows;
-use super::exec::{Arg, Columns, Control, OWNED, Predicate, RawRow};
+use super::cursor::{SortedRows, SortedSource};
+use super::exec::{Arg, Columns, Control, Held, OWNED, Predicate, RawRow, value_bytes};
 use super::extract::Extraction;
 use super::limits::ExecutionBudgets;
 use super::sort::{Sorter, SpillPlace, push_nearest};
@@ -141,9 +141,12 @@ impl<'t> Start<'t> {
             }
             Members::Rows { filtered: true } => Passing::Rows { passed: 0 },
             Members::Rows { filtered: false } => {
-                let rows = self
-                    .table
-                    .vector_rows(&self.through.index, &mut step(control))?;
+                // The pending rows' keys the count holds, given back once it is done.
+                let mut held = control.held();
+                let rows = (self.table)
+                    .vector_rows(&self.through.index, &mut step(control, &mut held, path));
+                held.release_all(control, path);
+                let rows = rows?;
                 match rows {
                     Some(rows) if past_threshold(rows, threshold) => Passing::Rows { passed: rows },
                     _ => return Ok(None),
@@ -192,11 +195,17 @@ fn past_threshold(distinct: u64, threshold: u64) -> bool {
 }
 
 /// What a search through an index tells of its work, counted by the execution's `control` (VQ17): each row it reads by
-/// its primary key is examined; each key of the caller's it reads, and each entry of a list, is a unit of work.
-fn step<'c>(control: &'c mut Control) -> impl FnMut(Step) -> Result<()> + 'c {
-    |step| match step {
+/// its primary key is examined; each key of the caller's it reads, and each entry of a list, is a unit of work; and the
+/// memory it holds is kept in `held` for the `nearest` at `path`, which fails past the memory budget.
+fn step<'c>(
+    control: &'c mut Control,
+    held: &'c mut Held,
+    path: &'c str,
+) -> impl FnMut(Step) -> Result<()> + 'c {
+    move |step| match step {
         Step::Row => control.examine(),
         Step::Key | Step::Entry => control.tick(),
+        Step::Memory(bytes) => held.reserve(control, bytes, path),
     }
 }
 
@@ -395,19 +404,22 @@ impl<'t> NearestSearch<'t> {
     }
 }
 
-/// The rows a search through an index found, read by their primary keys as they are given; each was counted as
-/// examined when the search gave it (VQ17).
+/// The rows a search through an index found, read by their primary keys as they are given; each is examined just before
+/// it is read again, so a cursor that stops early is not charged for the rows it never read (VQ17). They are kept in the
+/// execution's memory until they are dropped.
 struct Found<'t> {
     table: Rc<dyn TableAccess<'t> + 't>,
     rows: std::vec::IntoIter<Neighbour>,
     path: Arc<str>,
+    _held: Held,
 }
 
-impl<'t> Iterator for Found<'t> {
-    type Item = Result<RawRow<'t>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl<'t> SortedSource<'t> for Found<'t> {
+    fn next_row(&mut self, control: &mut Control) -> Option<Result<RawRow<'t>>> {
         let neighbour = self.rows.next()?;
+        if let Err(error) = control.examine() {
+            return Some(Err(error));
+        }
         Some(match self.table.get(&neighbour.key) {
             Ok(Some(row)) => Ok(RawRow::Table(row)),
             // The search read the row in this snapshot, which the execution's transaction holds: one missing is damage.
@@ -426,7 +438,7 @@ impl<'t> Iterator for Found<'t> {
 /// The search of `table` through the index `through` among the rows `among` that passed, of the `k` nearest to
 /// `vector` (VI6): its failures, and those of the keys, are the execution's. Each row it reads by its primary key is
 /// examined, each key it reads to know whether a candidate passes and each entry of a list is a unit of work, and each
-/// row it gives, which is read again, is examined when it is given (VQ17).
+/// row it gives is examined when the cursor reads it again ([`Found`]) (VQ17).
 fn through_index<'t>(
     (table, through, vector, k): (
         Rc<dyn TableAccess<'t> + 't>,
@@ -438,11 +450,28 @@ fn through_index<'t>(
     path: &Arc<str>,
     control: &mut Control,
 ) -> Result<(SortedRows<'t>, NearestPath)> {
+    // VQ17: a `nearest` keeps its candidates in the execution's memory and, past the budget, spills them as `top_k`
+    // does. The search through an index keeps its candidates, the postings it reads and the keys it checks in memory
+    // while it searches, where nothing can spill: past the budget it fails with limit exceeded at the `nearest`'s path,
+    // as the exact search does where it cannot spill (a temporary store). That memory is given back when the search
+    // returns; the at most `k` rows it found are kept in the budget until the cursor drops them.
     let query = Nearest::new(vector, k);
-    let found = table.nearest_among(&through.index, &query, among, &mut step(control))?;
-    for _ in &found.rows {
-        control.examine()?;
-    }
+    let mut search = control.held();
+    let found = table.nearest_among(
+        &through.index,
+        &query,
+        among,
+        &mut step(control, &mut search, path),
+    );
+    search.release_all(control, path);
+    let found = found?;
+    let mut held = control.held();
+    let bytes = found.rows.capacity() * std::mem::size_of::<Neighbour>()
+        + (found.rows.iter())
+            .flat_map(|row| &row.key)
+            .map(value_bytes)
+            .sum::<usize>();
+    held.reserve(control, bytes as u64, path)?;
     let taken = match found.exact {
         true => NearestPath::Exact,
         false => NearestPath::Approximate,
@@ -451,6 +480,7 @@ fn through_index<'t>(
         table,
         rows: found.rows.into_iter(),
         path: Arc::clone(path),
+        _held: held,
     };
     Ok((Box::new(rows), taken))
 }
@@ -509,10 +539,13 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use super::Found;
+    use super::{Found, ThroughIndex, through_index};
     use crate::query::access::{Entries, Rows, TableAccess};
+    use crate::query::cursor::SortedSource;
+    use crate::query::exec::{Control, value_bytes};
+    use crate::query::limits::ExecutionBudgets;
     use crate::table::key::Span;
-    use crate::table::nearest::{Among, Step};
+    use crate::table::nearest::{Among, PassingRows, Step};
     use crate::table::value::Value;
     use crate::table::{
         Condition, EntryCondition, Estimate, Look, Nearest, Neighbour, Neighbours, TableRow,
@@ -521,8 +554,21 @@ mod tests {
     use crate::{ErrorKind, Result};
 
     /// A table that has lost every row: what a search through an index would read again if the store were damaged
-    /// between the search and the read, which no store can do in one snapshot.
-    struct Lost;
+    /// between the search and the read, which no store can do in one snapshot. Its search through an index holds
+    /// `memory` bytes, then finds the rows of the keys 1 to 3 ([`found`]).
+    struct Lost {
+        memory: u64,
+    }
+
+    /// The rows the search of [`Lost`] finds.
+    fn found() -> Vec<Neighbour> {
+        (1..=3)
+            .map(|id| Neighbour {
+                key: vec![Value::I64(id)],
+                distance: id as f64,
+            })
+            .collect()
+    }
 
     impl<'t> TableAccess<'t> for Lost {
         fn schema(&self) -> Result<Cow<'_, TableSchema>> {
@@ -588,9 +634,13 @@ mod tests {
             _: &str,
             _: &Nearest<'_>,
             _: Among<'_>,
-            _: &mut dyn FnMut(Step) -> Result<()>,
+            on_step: &mut dyn FnMut(Step) -> Result<()>,
         ) -> Result<Neighbours> {
-            unreachable!("only rows are read")
+            on_step(Step::Memory(self.memory))?;
+            Ok(Neighbours {
+                exact: false,
+                rows: found(),
+            })
         }
         fn vector_rows(
             &self,
@@ -609,12 +659,14 @@ mod tests {
             key: vec![Value::I64(7)],
             distance: 1.0,
         };
+        let mut control = control(u64::MAX);
         let mut found = Found {
-            table: Rc::new(Lost),
+            table: Rc::new(Lost { memory: 0 }),
             rows: vec![neighbour].into_iter(),
             path: Arc::from("/root/input"),
+            _held: control.held(),
         };
-        let error = match found.next() {
+        let error = match found.next_row(&mut control) {
             Some(Err(error)) => error,
             Some(Ok(_)) => panic!("a row"),
             None => panic!("no row and no error"),
@@ -622,6 +674,82 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Damaged, "{error}");
         let query = error.query().expect("a query error");
         assert_eq!(query.path.as_deref(), Some("/root/input"));
-        assert!(found.next().is_none());
+        assert_eq!(control.examined, 1, "examined before it is read");
+        assert!(found.next_row(&mut control).is_none());
+        assert_eq!(control.examined, 1);
+    }
+
+    /// Every row passes.
+    struct All;
+
+    impl PassingRows for All {
+        fn meets<'r>(&self, row: TableRow<'r>) -> (TableRow<'r>, bool) {
+            (row, true)
+        }
+    }
+
+    /// The control of an execution whose memory budget is `memory_bytes`.
+    fn control(memory_bytes: u64) -> Control {
+        let budgets = ExecutionBudgets {
+            memory_bytes,
+            spill_bytes: 0,
+            rows_examined: None,
+            deadline_ms: None,
+            max_lookup_points: 10,
+        };
+        Control::new(None, budgets, None, Arc::from("/root/input/input"))
+    }
+
+    /// The search of [`Lost`] through an index for 3 rows, whose search holds `memory` bytes, with `control`.
+    fn search(memory: u64, control: &mut Control) -> Result<super::SortedRows<'static>> {
+        let through = ThroughIndex {
+            index: Arc::from("near"),
+            column: 1,
+            primary: Vec::new(),
+            width: 2,
+        };
+        let table = Rc::new(Lost { memory });
+        let path = Arc::from("/root/input");
+        let found = (
+            table as Rc<dyn TableAccess<'static>>,
+            &through,
+            Value::Null,
+            3,
+        );
+        through_index(found, Among::Rows(&All), &path, control).map(|(rows, _)| rows)
+    }
+
+    /// R1 of the code review of 2026-12-11 (VQ17, RR10): the memory a search through an index holds is charged to the
+    /// execution's budget while it searches and given back when it returns; the rows it found are charged until the
+    /// cursor drops them. Past the budget, the search fails with limit exceeded at the `nearest`'s path, and holds
+    /// nothing after.
+    #[test]
+    fn a_search_through_an_index_holds_its_memory_in_the_budget() {
+        let neighbours = found();
+        let kept = (neighbours.capacity() * std::mem::size_of::<Neighbour>()
+            + neighbours
+                .iter()
+                .flat_map(|n| &n.key)
+                .map(value_bytes)
+                .sum::<usize>()) as u64;
+        let mut ample = control(u64::MAX);
+        let rows = search(1 << 20, &mut ample).unwrap();
+        assert_eq!(
+            ample.memory(),
+            kept,
+            "only the rows found, once the search returned"
+        );
+        drop(rows);
+        assert_eq!(ample.memory(), 0, "given back with the rows");
+        let mut tight = control(1 << 10);
+        let error = match search(1 << 20, &mut tight) {
+            Ok(_) => panic!("within the budget"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
+        assert!(error.to_string().contains("memory_bytes"), "{error}");
+        let query = error.query().expect("a query error");
+        assert_eq!(query.path.as_deref(), Some("/root/input"));
+        assert_eq!(tight.memory(), 0, "nothing held after the failure");
     }
 }

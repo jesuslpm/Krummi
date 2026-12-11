@@ -308,6 +308,11 @@ impl Held {
         self.bytes -= bytes;
         control.release_at(bytes, path);
     }
+
+    /// Gives back all it holds for the work of the node at `path`.
+    pub(crate) fn release_all(&mut self, control: &mut Control, path: &str) {
+        self.release(control, self.bytes, path);
+    }
 }
 
 impl Drop for Held {
@@ -872,17 +877,9 @@ fn canonical(v: f64) -> f64 {
     if v.is_nan() { f64::NAN } else { v + 0.0 }
 }
 
-/// What a value takes in memory, roughly: its size and the bytes of its text, bytes, vector or JSON (for the memory
-/// budget).
-pub(crate) fn value_bytes(value: &Value<'_>) -> usize {
-    std::mem::size_of::<Value<'static>>()
-        + match value {
-            Value::String(s) => s.len(),
-            Value::Bytes(b) | Value::Vector(b) => b.len(),
-            Value::Json(j) => j.as_bytes().len(),
-            _ => 0,
-        }
-}
+/// What a value takes in memory, roughly (for the memory budget): one rule with the search through a vector index, which
+/// keeps its rows in the same budget (VQ17 of the vectors in queries PRD).
+pub(crate) use crate::table::nearest::value_bytes;
 
 /// A test hook, not part of the interface (AC-CU12): cancels a token when this thread's execution has examined a number
 /// of rows, or its sort has moved them, so that a test sees where the execution notices it; and tells the rows the sort

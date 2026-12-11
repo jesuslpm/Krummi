@@ -22,8 +22,24 @@ use super::plan::{LookupKeys, Source};
 use super::record::{Ended, Outcome, Recorder};
 use super::sort::{Sorter, SpillPlace};
 
-/// Rows out of a sort, in its order: the source's rows, or the projected values of rows read back from its spill.
-pub(crate) type SortedRows<'t> = Box<dyn Iterator<Item = Result<RawRow<'t>>> + 't>;
+/// Rows out of a sort, in its order: the source's rows, the projected values of rows read back from its spill, or the
+/// rows a `nearest`'s search through an index found, each read again by its key as it is given.
+pub(crate) type SortedRows<'t> = Box<dyn SortedSource<'t> + 't>;
+
+/// What gives the rows out of a sort, one at a time, each read with the execution's `control`: a `nearest`'s search
+/// through an index examines each row it gives just before it reads it again (VQ17 of the vectors in queries PRD). The
+/// rows a sort already holds are an iterator, which needs no control.
+pub(crate) trait SortedSource<'t> {
+    /// The next row, or none at the end.
+    fn next_row(&mut self, control: &mut Control) -> Option<Result<RawRow<'t>>>;
+}
+
+impl<'t, I: Iterator<Item = Result<RawRow<'t>>>> SortedSource<'t> for I {
+    #[inline]
+    fn next_row(&mut self, _: &mut Control) -> Option<Result<RawRow<'t>>> {
+        self.next()
+    }
+}
 
 /// What a cursor does at its next read.
 enum Stage<'t> {
@@ -618,7 +634,7 @@ impl<'t> Cursor<'t> {
                         self.stage = Stage::Done;
                         return Ok(false);
                     }
-                    let Some(row) = rows.next().transpose()? else {
+                    let Some(row) = rows.next_row(&mut self.control).transpose()? else {
                         self.settle();
                         self.stage = Stage::Done;
                         return Ok(false);
