@@ -8,9 +8,11 @@
 //! the rows out of it, removes its files. Ordering the rows in memory is a unit of work of [`Control`] for each row it
 //! moves, so that it notices the cancellation and the deadline as it goes (CU16).
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use krummi_pager::{SortFiles, SortReader, SortRun, SortWriter};
@@ -102,7 +104,9 @@ pub(crate) struct Sorter<'t> {
     memory: usize,
     files: Option<SortFiles<'static>>,
     runs: Vec<SortRun>,
-    spilled: u64,
+    /// The bytes written to disk against its spill budget: its own, or those of every sort of its operator when they
+    /// share it ([`sharing_spill`](Self::sharing_spill)).
+    spilled: Rc<Cell<u64>>,
     /// Whether it gives one row of each key, as a `nearest` does with the rows of a primary key that its input gives
     /// more than once (VQ8): their keys end with the primary key, so the rows with the same key are the same row.
     distinct: bool,
@@ -136,7 +140,7 @@ impl<'t> Sorter<'t> {
             memory: 0,
             files: None,
             runs: Vec::new(),
-            spilled: 0,
+            spilled: Rc::default(),
             distinct: false,
             largest_run: 0,
             bound: None,
@@ -236,9 +240,7 @@ impl<'t> Sorter<'t> {
         let total = control.memory().saturating_add(bytes as u64);
         if self.spill.is_some()
             && !self.rows.is_empty()
-            && (own > budget
-                || (total > budget
-                    && self.memory as u64 >= (budget / RUN_FRACTION).min(RUN_FLOOR_CAP)))
+            && (own > budget || (total > budget && self.memory as u64 >= self.run_floor()))
         {
             self.spill_run(columns, control)?;
         }
@@ -335,9 +337,10 @@ impl<'t> Sorter<'t> {
 
     /// Counts `bytes` more written to disk: past the spill budget fails.
     fn count_spilled(&mut self, bytes: u64, control: &mut Control) -> Result<()> {
-        self.spilled += bytes;
+        let spilled = self.spilled.get().saturating_add(bytes);
+        self.spilled.set(spilled);
         control.spilled(bytes, &self.path);
-        if self.spilled > self.budgets.spill_bytes {
+        if spilled > self.budgets.spill_bytes {
             control.check()?;
             return Err(exceeded(
                 names::SPILL_BYTES,
@@ -503,11 +506,16 @@ impl<'t> Sorter<'t> {
         control.check()?;
         if self.runs.is_empty() {
             self.cut(self.rows.len(), control)?;
-            let mut keys = Vec::new();
+            let mut keys: Vec<Vec<u8>> = Vec::new();
             krummi_tx::try_reserve(&mut keys, self.rows.len())?;
             keys.extend(self.rows.drain(..).map(|kept| kept.key));
-            // The keys keep the memory their rows had, which is more than theirs.
-            let held = control.holding(self.memory as u64);
+            // The keys keep only the memory they take, less than their rows had: the rest is given back, so that what
+            // reads them, such as the exact search a `nearest` falls back to, has room to spill (VQ17, CS8).
+            let taken = keys.capacity() * std::mem::size_of::<Vec<u8>>()
+                + keys.iter().map(Vec::capacity).sum::<usize>();
+            let taken = taken.min(self.memory);
+            control.release_at((self.memory - taken) as u64, &self.path);
+            let held = control.holding(taken as u64);
             return Ok(SortedKeys {
                 count: keys.len() as u64,
                 held: Keys::Memory { keys, _held: held },
@@ -538,9 +546,47 @@ impl<'t> Sorter<'t> {
         Ok((self.rows.len() as u64).max(self.largest_run))
     }
 
-    /// Drops the sort, giving back the memory of its rows; dropping it removes its files.
+    /// Drops the sort, giving back the memory of its rows; dropping it removes its files. What it wrote stays counted
+    /// against the spill budget it shares, if it shares one.
     pub(crate) fn discard(self, control: &mut Control) {
         control.release_at(self.memory as u64, &self.path);
+    }
+
+    /// The sort, sharing `other`'s spill budget: the sorts of one operator, such as those of a `nearest` (the keys of
+    /// the rows that pass, its exact search and the one it falls back to), never write more than the spill budget
+    /// together, even while they spill at the same time (VQ17, CS8).
+    pub(crate) fn sharing_spill(mut self, other: &Sorter<'_>) -> Sorter<'t> {
+        self.spilled = Rc::clone(&other.spilled);
+        self
+    }
+
+    /// The rows its memory must hold before the execution's memory, and not its own, makes it spill them: a run worth a
+    /// file.
+    fn run_floor(&self) -> u64 {
+        (self.budgets.memory_bytes / RUN_FRACTION).min(RUN_FLOOR_CAP)
+    }
+
+    /// Spills its rows, read as `columns` reads them, when `other`, another sort of the same operator, could not reach a
+    /// run worth a file in the memory the execution has left, and its own rows make one (CS8): `other` would otherwise
+    /// fail for the memory this sort holds, which only this sort can give back. A `nearest` with an index keeps two such
+    /// sorts at once (VQ17).
+    pub(crate) fn make_room_for(
+        &mut self,
+        other: &Sorter<'_>,
+        columns: &Columns,
+        control: &mut Control,
+    ) -> Result<()> {
+        let floor = self.run_floor();
+        let room = self.budgets.memory_bytes.saturating_sub(control.memory());
+        if self.spill.is_some()
+            && !self.rows.is_empty()
+            && self.memory as u64 >= floor
+            && (other.memory as u64) < other.run_floor()
+            && room < floor
+        {
+            self.spill_run(columns, control)?;
+        }
+        Ok(())
     }
 }
 

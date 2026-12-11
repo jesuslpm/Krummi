@@ -1114,6 +1114,193 @@ fn vq17_a_search_through_an_index_past_the_memory_spills_as_the_exact_search() {
     }
 }
 
+/// R1 of the third round of the code review of 2026-12-11 (VQ17, CS8): a plan whose keys of the rows that pass stay in
+/// memory, under a memory budget around what they take, never fails for memory in a store on disk: the keys keep only
+/// the memory they take, so a search through the index that uses up the rest falls back to the exact search with room
+/// to spill, and gives the rows of the exact query. The smaller budgets fall back, and the larger ones, where the round
+/// found the failure (73,728 to 94,208 bytes), now search through the index.
+#[test]
+fn vq17_a_plan_falls_back_with_room_beside_its_keys() {
+    const ROWS: i64 = 300;
+    const K: u64 = 100;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(folder.path(), &StoreOptions::default()).unwrap();
+    fill(&store, ROWS, 10, true);
+    let exact = prepare(&store, &query(None, "", false));
+    let (want, _) = execute(&store, &exact, K, &[]);
+    assert_eq!(want.len() as u64, K);
+    let plan = prepare(&store, &plan_through_index(&store));
+    let mut fell_back = 0;
+    for budget in (8..=96).step_by(4).map(|kib| kib << 10) {
+        let (rows, paths) = execute_with(&store, &plan, K, &[], &with_memory(budget))
+            .unwrap_or_else(|e| panic!("{budget}: {e}"));
+        assert_eq!(rows.len() as u64, K, "{budget}");
+        if paths == [NearestPath::Exact] {
+            fell_back += 1;
+            assert_eq!(rows, want, "{budget}");
+        }
+    }
+    assert!(fell_back > 0, "no budget fell back");
+}
+
+/// R6 of the third round of the code review of 2026-12-11 (VQ17, CS8): the spill budget is the execution's, so the
+/// exact search a `nearest` falls back to counts what the exact search it dropped had spilled. A filtered query that
+/// spilled before it passed the threshold of VI6, then fell back, finishes within the budget or fails with limit
+/// exceeded on `spill_bytes`, and never finishes having spilled more.
+#[test]
+fn vq17_a_fall_back_spills_within_the_execution_s_spill_budget() {
+    use std::sync::{Arc, Mutex};
+    const ROWS: i64 = 3_000;
+    const K: u64 = 1_000;
+    let spilled: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let sink = {
+        let spilled = Arc::clone(&spilled);
+        krummi_query::ExecutionSink::new(move |record| {
+            spilled.lock().unwrap().push(record.spill_bytes)
+        })
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let options = StoreOptions {
+        execution_sink: Some(sink),
+        ..StoreOptions::default()
+    };
+    let store = Store::open(folder.path(), &options).unwrap();
+    fill(&store, ROWS, 100, true);
+    let statement = prepare(
+        &store,
+        &query(
+            Some(r#"{"op":"ge","col":"id","value":{"param":2}}"#),
+            r#",{"type":"i64"}"#,
+            true,
+        ),
+    );
+    let last = || *spilled.lock().unwrap().last().expect("a record");
+    let with = |spill_bytes| ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(32 << 10),
+            spill_bytes: Some(spill_bytes),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let (rows, paths) =
+        execute_with(&store, &statement, K, &[Value::I64(0)], &with(1 << 30)).unwrap();
+    assert_eq!(paths, [NearestPath::Exact], "it fell back");
+    assert_eq!(rows.len() as u64, K);
+    let all = last();
+    assert!(all > 0);
+    let allowed = all - 1_000;
+    match execute_with(&store, &statement, K, &[Value::I64(0)], &with(allowed)) {
+        Ok(_) => assert!(last() <= allowed, "{} spilled, {allowed} allowed", last()),
+        Err(e) => {
+            assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+            assert_eq!(
+                e.query().unwrap().found,
+                Some(Detail::text("spill_bytes")),
+                "{e}"
+            );
+        }
+    }
+}
+
+/// The spill bytes of the explanation with execution of `statement` with `k` and `options` in `store`, and its failure.
+fn explained_spill(
+    store: &Store,
+    statement: &Statement,
+    k: u64,
+    options: &ExecuteOptions,
+) -> (u64, Option<String>) {
+    let read = store.read().unwrap();
+    let args = args_of(statement, k, &[]);
+    let doc = krummi_query::explain(&read, statement, Explain::Executed(&args, options)).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let execution = &json["diagnostics"]["execution"];
+    let spilled = (execution["spill_bytes"].as_str())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{doc}"));
+    let error = (execution.get("error"))
+        .filter(|e| !e.is_null())
+        .map(|e| e.to_string());
+    (spilled, error)
+}
+
+/// R6 of the third round of the code review of 2026-12-11 (VQ17, CS8): the sorts of one `nearest` are one operator. A
+/// plan's `nearest` with `index` keeps the keys of the rows that pass and its exact search at once, in a store on disk:
+/// under every memory budget here it never fails for memory, as each makes room for the other; and they share one
+/// spill budget, so with one byte less than they spilled together the explanation with execution fails with limit
+/// exceeded on `spill_bytes`, though each spilled less than that.
+#[test]
+fn vq17_the_sorts_of_a_plan_nearest_share_one_spill_budget() {
+    const ROWS: i64 = 3_000;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(folder.path(), &StoreOptions::default()).unwrap();
+    fill(&store, ROWS, 1_000, true);
+    let plan = prepare(&store, &plan_through_index(&store));
+    for kib in [64, 128, 256, 384, 512] {
+        let (_, error) = explained_spill(&store, &plan, 1_000, &with_memory(kib << 10));
+        assert_eq!(error, None, "{kib} KiB");
+    }
+    let (spilled, error) = explained_spill(&store, &plan, 300, &with_memory(128 << 10));
+    assert_eq!(error, None);
+    assert!(spilled > 0);
+    let less = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(128 << 10),
+            spill_bytes: Some(spilled - 1),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let (_, error) = explained_spill(&store, &plan, 300, &less);
+    let error = error.expect("past the spill budget");
+    assert!(error.contains(r#""found":"spill_bytes""#), "{error}");
+}
+
+/// R6 of the third round of the code review of 2026-12-11 (VQ17, CS8), the supplementary case it reported: the
+/// explanation with execution of a filtered query, which runs its physical plan, spilled 418,234 bytes against 300,000.
+/// Now it fails with limit exceeded on `spill_bytes` or finishes within it.
+#[test]
+fn vq17_the_explained_plan_of_a_filtered_query_spills_within_its_budget() {
+    const SPILL: u64 = 300_000;
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(folder.path(), &StoreOptions::default()).unwrap();
+    fill(&store, 3_000, 100, true);
+    let statement = prepare(
+        &store,
+        &query(
+            Some(r#"{"op":"ge","col":"id","value":{"param":2}}"#),
+            r#",{"type":"i64"}"#,
+            true,
+        ),
+    );
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(32 << 10),
+            spill_bytes: Some(SPILL),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let read = store.read().unwrap();
+    let args = args_of(&statement, 1_000, &[Value::I64(0)]);
+    let doc = krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let execution = &json["diagnostics"]["execution"];
+    let spilled: u64 = (execution["spill_bytes"].as_str())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{doc}"));
+    match execution.get("error").filter(|e| !e.is_null()) {
+        Some(error) => assert!(
+            error.to_string().contains(r#""found":"spill_bytes""#),
+            "{doc}"
+        ),
+        None => assert!(
+            spilled <= SPILL,
+            "{spilled} spilled, {SPILL} allowed: {doc}"
+        ),
+    }
+}
+
 /// R3 of the code review of 2026-12-11 (VQ17): the rows a search through an index gives are examined as each is read
 /// again by its key, when the cursor asks for it: after the first row, the rows examined do not count the others yet,
 /// and a budget of rows examined that holds the search's work and one row gives that row, then fails at the next one.

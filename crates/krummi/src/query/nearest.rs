@@ -114,7 +114,12 @@ impl<'t> Start<'t> {
     /// at `path`; none when it would find nothing (`k` 0, a null query vector), when the index has no generation ready
     /// in the execution's snapshot, when the search is exact whatever passes (VI5), and when a query without a filter
     /// has at most the threshold of VI6 rows with a vector, whose exact search decides.
-    fn begin(self, path: &str, control: &mut Control) -> Result<Option<Through<'t>>> {
+    fn begin(
+        self,
+        path: &str,
+        exact: &Sorter<'_>,
+        control: &mut Control,
+    ) -> Result<Option<Through<'t>>> {
         let k = usize::try_from(self.k).unwrap_or(usize::MAX);
         if k == 0
             || self.vector == Value::Null
@@ -138,7 +143,7 @@ impl<'t> Start<'t> {
                     path.into(),
                 );
                 Passing::Keys {
-                    keys: Box::new(keys.distinct()),
+                    keys: Box::new(keys.distinct().sharing_spill(exact)),
                     pushed: 0,
                     count_at: threshold.saturating_add(1),
                 }
@@ -273,11 +278,16 @@ impl<'t> NearestSearch<'t> {
         path: Arc<str>,
         start: Option<Start<'t>>,
     ) -> NearestSearch<'t> {
+        // Its sorts share one spill budget, the operator's (VQ17, CS8).
+        let start = start.map(|start| {
+            let fallback = start.fallback.sharing_spill(&exact);
+            Box::new(Start { fallback, ..start })
+        });
         NearestSearch {
             exact: Some(exact),
             distance,
             path,
-            start: start.map(Box::new),
+            start,
             through: None,
         }
     }
@@ -286,7 +296,11 @@ impl<'t> NearestSearch<'t> {
     /// filter whose rows with a vector are past the threshold of VI6 does not, since the index counted them.
     pub(crate) fn begin(&mut self, control: &mut Control) -> Result<bool> {
         if let Some(start) = self.start.take() {
-            self.through = start.begin(&self.path, control)?;
+            let exact = self
+                .exact
+                .as_ref()
+                .expect("the exact search before the first row");
+            self.through = start.begin(&self.path, exact, control)?;
             if let Some(Through {
                 passing: Passing::Rows { passed },
                 threshold,
@@ -334,6 +348,10 @@ impl<'t> NearestSearch<'t> {
                     for &(at, place, _) in &index.primary {
                         key[place] = columns.value(slot, at).into_owned();
                     }
+                    // Its two sorts make room for each other, where only the other can give memory back (CS8).
+                    if let Some(exact) = &mut self.exact {
+                        exact.make_room_for(keys, columns, control)?;
+                    }
                     keys.push(&OWNED, RawRow::Owned(key), control)?;
                     *pushed += 1;
                     // Past the threshold of pushes, the distinct keys are counted, at least: a repeated key counts once.
@@ -362,6 +380,13 @@ impl<'t> NearestSearch<'t> {
             }
         }
         if let Some(exact) = &mut self.exact {
+            if let Some(Through {
+                passing: Passing::Keys { keys, .. },
+                ..
+            }) = &mut self.through
+            {
+                keys.make_room_for(exact, &OWNED, control)?;
+            }
             push_nearest(exact, columns, slot, self.distance, control)?;
         }
         Ok(self.wants_rows())
