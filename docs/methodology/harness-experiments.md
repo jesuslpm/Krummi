@@ -53,6 +53,17 @@ the next commit with tests:
 | R2-003 | suggestion | `git()` returned text or a process object depending on a flag | Split into `git` (text) and `git_bytes` |
 | R3-changed-split-whitespace | suggestion | `changed` split names on whitespace | `--name-only -z` |
 
+RDD review of the fixes, `8364fb60..97428ab7` (readability and reliability, lineage `review-54c12e0fe293aafa`):
+approved, acknowledged, six non-blocking findings, all fixed in the next commit:
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| R2-001, R3-001 | warning | The message check used Python `re` while the files used `git grep -E`: one term, two dialects, and a term valid in one could crash the other | The message is searched with `git grep --no-index` too; an invalid term is a usage error (exit 2) |
+| R3-002 | suggestion | An empty range message became the placeholder `head`, which a term could match | The placeholder is used only for the commit; the check reads the real message |
+| R2-002 | suggestion | The docstring overstated the cleanup and named only the head commit's message | Docstring corrected |
+| R2-003 | suggestion | A test ran an unexplained extra build, and four tests repeated the invocation | One helper with `base`, `head` and `out`; the extra build removed |
+| R3-003 | suggestion | The `--paths` test proved only that a path outside the spec is ignored | It also shows that a difference inside the spec is still caught |
+
 **Results.** Pending: the reviews are running.
 
 **Adjudication.** Pending.

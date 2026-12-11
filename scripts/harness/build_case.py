@@ -10,20 +10,22 @@ Usage:
         [--repo <path>] [--candidate <patch>] [--paths <pathspec>[,<pathspec>...]] [--forbid <regex>]...
 
 Prints a JSON summary. Exit 0 when the case is built and checked; 1 when the rebuilt diff differs from the
-historical one or a --forbid term is readable in either commit's files or in the head commit's message; 2 on a
-usage or build error (an output folder that is not empty, an unknown revision, a candidate that does not apply),
-which leaves no output folder behind.
+historical one or a --forbid term (a POSIX extended regular expression, matched without case) is readable in
+either commit's files or in the head commit's message, which joins the messages of the range's commits; 2 on a
+usage or build error (an output folder that is not empty, an unknown revision, a candidate that does not apply,
+an invalid --forbid term). A build error removes the output folder when the script created it, and empties it
+otherwise.
 """
 
 import argparse
 import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 # Review evidence a reviewer must never read: earlier reviews and their resolutions, closing reports, archived
@@ -117,9 +119,9 @@ def build(args, repo: Path, out: Path) -> int:
 
     out.mkdir(parents=True, exist_ok=True)
     git(out, "init", "-q", "-b", "main")
-    message = git(repo, "log", "--reverse", "--format=%B", f"{base}..{head}").strip() or "head"
+    message = git(repo, "log", "--reverse", "--format=%B", f"{base}..{head}").strip()
     case_base = snapshot(repo, base, harness, candidate, out, "base")
-    case_head = snapshot(repo, head, harness, candidate, out, message)
+    case_head = snapshot(repo, head, harness, candidate, out, message or "head")
 
     spec = pathspec(args.paths)
     diff = ("diff", "--no-ext-diff", "--binary", "--full-index")
@@ -127,10 +129,13 @@ def build(args, repo: Path, out: Path) -> int:
                     == git_bytes(out, *diff, case_base, case_head, "--", *spec))
 
     leaks = []
-    for term in args.forbid:
-        leaks += git(out, "grep", "-n", "-i", "-E", term, case_base, case_head, ok=(0, 1)).splitlines()
-        if re.search(term, message, re.IGNORECASE):
-            leaks.append(f"head commit message: /{term}/")
+    with tempfile.TemporaryDirectory() as scratch:
+        # The message is searched with git grep too, so a term means the same thing everywhere.
+        (Path(scratch) / "message").write_text(message, encoding="utf-8")
+        for term in args.forbid:
+            leaks += git(out, "grep", "-n", "-i", "-E", "-e", term, case_base, case_head, ok=(0, 1)).splitlines()
+            hits = git(Path(scratch), "grep", "--no-index", "-n", "-i", "-E", "-e", term, "--", "message", ok=(0, 1))
+            leaks += [f"head commit message:{line.split(':', 1)[1]}" for line in hits.splitlines()]
 
     print(json.dumps({
         "source_base": base, "source_head": head, "harness": harness,

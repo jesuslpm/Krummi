@@ -28,6 +28,12 @@ def commit(repo: Path, message: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
+def commit_without_message(repo: Path) -> str:
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "--allow-empty-message", "-m", "")
+    return git(repo, "rev-parse", "HEAD")
+
+
 class BuildCaseTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -67,10 +73,10 @@ class BuildCaseTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def run_script(self, *extra: str) -> subprocess.CompletedProcess:
+    def run_script(self, *extra: str, base=None, head=None, out=None) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", self.base,
-             "--head", self.head, "--harness", self.harness, "--out", str(self.out), *extra],
+            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", base or self.base,
+             "--head", head or self.head, "--harness", self.harness, "--out", str(out or self.out), *extra],
             capture_output=True, text=True,
         )
 
@@ -111,61 +117,59 @@ class BuildCaseTests(unittest.TestCase):
         self.assertIn("commit message", run.stderr)
 
     def range_with_a_file_the_archive_drops(self) -> tuple:
-        write(self.src, ".gitattributes", "lost.txt export-ignore\n")
-        write(self.src, "lost.txt", "one\n")
+        write(self.src, ".gitattributes", "src/lost.txt export-ignore\n")
+        write(self.src, "src/lost.txt", "one\n")
         base = commit(self.src, "chore: lost file")
-        write(self.src, "lost.txt", "two\n")
+        write(self.src, "src/lost.txt", "two\n")
         return base, commit(self.src, "chore: change the lost file")
 
     def test_fails_when_the_rebuilt_diff_differs_from_the_historical_one(self) -> None:
         base, head = self.range_with_a_file_the_archive_drops()
-        run = subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", base, "--head", head,
-             "--harness", self.harness, "--out", str(self.out)],
-            capture_output=True, text=True,
-        )
+        run = self.run_script(base=base, head=head)
         self.assertEqual(run.returncode, 1)
         self.assertFalse(json.loads(run.stdout)["diff_matches"])
         self.assertIn("differs from the historical one", run.stderr)
 
     def test_compares_only_the_requested_paths(self) -> None:
         base, head = self.range_with_a_file_the_archive_drops()
-        run = subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", base, "--head", head,
-             "--harness", self.harness, "--out", str(self.out), "--paths", "src"],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(run.returncode, 0, run.stderr)
-        report = json.loads(run.stdout)
+        inside = self.run_script("--paths", "src", base=base, head=head)
+        self.assertEqual(inside.returncode, 1, inside.stderr)
+        self.assertFalse(json.loads(inside.stdout)["diff_matches"])
+        outside = self.run_script("--paths", "docs", base=base, head=head, out=self.out.with_name("docs-only"))
+        self.assertEqual(outside.returncode, 0, outside.stderr)
+        report = json.loads(outside.stdout)
         self.assertTrue(report["diff_matches"])
-        self.assertEqual(report["paths"], ["src"])
+        self.assertEqual(report["paths"], ["docs"])
 
     def test_keeps_text_that_is_not_utf8(self) -> None:
         (self.src / "src" / "latin.txt").write_bytes("Patr\xf3n\n".encode("cp1252"))
         base = commit(self.src, "feat: cp1252 text")
         (self.src / "src" / "latin.txt").write_bytes("Patr\xf3n\nCanci\xf3n\n".encode("cp1252"))
         head = commit(self.src, "feat: more cp1252 text")
-        run = subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", base, "--head", head,
-             "--harness", self.harness, "--out", str(self.out), "--forbid", "Canci"],
-            capture_output=True, text=True,
-        )
+        run = self.run_script("--forbid", "Canci", base=base, head=head)
         self.assertEqual(run.returncode, 1, run.stderr)
         report = json.loads(run.stdout)
         self.assertTrue(report["diff_matches"])
         self.assertEqual(report["forbidden_hits"], 1)
 
-    def test_a_bad_revision_is_a_usage_error(self) -> None:
-        run = self.run_script("--candidate", str(self.patch))
+    def test_an_empty_range_message_does_not_match_a_forbidden_term(self) -> None:
+        write(self.src, "src/lib.rs", "fn c() {}\n")
+        head = commit_without_message(self.src)
+        run = self.run_script("--forbid", "head", base=self.harness, head=head)
         self.assertEqual(run.returncode, 0, run.stderr)
-        run = subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), "--repo", str(self.src), "--base", "no-such-rev",
-             "--head", self.head, "--harness", self.harness, "--out", str(self.out.with_name("other"))],
-            capture_output=True, text=True,
-        )
+        self.assertEqual(json.loads(run.stdout)["forbidden_hits"], 0)
+
+    def test_a_bad_revision_is_a_usage_error_and_leaves_nothing(self) -> None:
+        run = self.run_script(base="no-such-rev")
         self.assertEqual(run.returncode, 2)
         self.assertIn("no-such-rev", run.stderr)
-        self.assertFalse(self.out.with_name("other").exists())
+        self.assertFalse(self.out.exists())
+
+    def test_an_invalid_forbid_term_is_a_usage_error_and_leaves_nothing(self) -> None:
+        run = self.run_script("--forbid", "(")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("git grep", run.stderr)
+        self.assertFalse(self.out.exists())
 
     def test_a_candidate_that_does_not_apply_is_a_usage_error_and_leaves_nothing(self) -> None:
         self.patch.write_text(self.patch.read_text(encoding="utf-8").replace(" - Specs.", " - Other."),
