@@ -18,7 +18,8 @@ import coverage_gate  # noqa: E402
 
 
 def prd_text(criteria, extra=''):
-    items = '\n'.join(f'{n}. **{c}** — Dado algo, cuando pasa, entonces sale bien.' for n, c in enumerate(criteria, 1))
+    items = '\n'.join(f'{n}. **{c}** — Dado algo, cuando pasa, entonces sale bien.'
+                      for n, c in enumerate(criteria, 1))
     return (f'# Algo — PRD\n\n## Objetivo y contexto\n\n{extra}\n\n## Criterios de aceptación\n\n'
             f'Valen los de los ascendientes.\n\n{items}\n\n## Referencias\n\n- Nada.\n')
 
@@ -155,12 +156,20 @@ class CitationTest(unittest.TestCase):
         tasks = [('T1', 'S12')] + [(f'T{n}', f'S{n}') for n in range(2, 12)]
         code, _, err = files(self, prd_text(['AC-X1', 'AC-X12']), doc_text(specs, tasks)).run()
         self.assertEqual(code, 1)
-        self.assertEqual(err, 'GAP: ninguna spec cita el criterio AC-X1 del PRD.\nGAP: ninguna tarea cita la spec S1.\n')
+        self.assertEqual(err, 'GAP: ninguna spec cita el criterio AC-X1 del PRD.\n'
+                              'GAP: ninguna tarea cita la spec S1.\n')
 
     def test_plain_numbered_criteria_are_read(self):
         code, out, _ = files(self, prd_text(['AC1', 'AC2']),
                              doc_text(['- **S1** — Both (AC1, AC2).'], [('T1', 'S1')])).run()
         self.assertEqual((code, out), (0, 'Cobertura completa (criterios: 2, specs: 1, tareas: 1).\n'))
+
+    def test_a_bad_task_range_is_drift_beside_a_valid_citation(self):
+        # Codex R2: the valid S1 must not hide the backwards range.
+        code, _, err = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']),
+                             doc_text(COMPLETE_SPECS, COMPLETE_TASKS + [('T4', 'S1, S9–S2')])).run()
+        self.assertEqual(code, 1)
+        self.assertEqual(err, 'DRIFT: la tarea T4 cita el rango no válido S9–S2.\n')
 
     def test_backwards_or_mixed_ranges_are_drift(self):
         specs = ['- **S1** — AC-Y3–AC-Y1 and AC-Y1–AC-Z2 (AC-Y1, AC-Y2, AC-Y3).']
@@ -204,7 +213,8 @@ class ExclusionTest(unittest.TestCase):
     def test_not_covered_without_a_reason_fails(self):
         for line in ('Not covered: AC-X3', 'Not covered: AC-X3 —', 'Not covered: AC-X3 —   '):
             with self.subTest(line=line):
-                f = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']), doc_text(COMPLETE_SPECS[:1], [('T1', 'S1')], line))
+                f = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']),
+                          doc_text(COMPLETE_SPECS[:1], [('T1', 'S1')], line))
                 code, out, err = f.run()
                 self.assertEqual((code, out), (1, ''))
                 self.assertEqual(err, f'{f.doc}: «{line.strip()}»: falta el motivo tras «—».\n')

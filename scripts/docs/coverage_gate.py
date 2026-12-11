@@ -53,7 +53,8 @@ class Problem(Exception):
 
 
 def citations(text, id_pattern):
-    """Yields ``(ids, bad_range)`` per citation in ``text``: one ID, the IDs of a range, or a range that is not valid."""
+    """Yields ``(ids, bad_range)`` per citation in ``text``: one ID, the IDs of a range, or a range that is not
+    valid, with no IDs."""
     pattern = re.compile(rf'\b(?P<a>{id_pattern})(?:{RANGE_SEPARATOR}(?P<b>{id_pattern}))?\b')
     for match in pattern.finditer(text):
         first, last = match['a'], match['b']
@@ -181,13 +182,14 @@ def check(doc, prd=None):
                 if c not in citing and c not in excluded_ids]
     findings += [f'GAP: ninguna tarea cita la spec {s}.' for s in spec_texts if s not in covered_specs]
     for spec, text in spec_texts.items():
-        for ids, bad in citations(text, CRITERION):
-            if bad:
-                findings.append(f'DRIFT: la spec {spec} cita el rango no válido {bad}.')
+        bad_ranges = [bad for _, bad in citations(text, CRITERION) if bad]
+        findings += [f'DRIFT: la spec {spec} cita el rango no válido {bad}.' for bad in bad_ranges]
         findings += [f'DRIFT: la spec {spec} cita el criterio {c}, que el PRD no tiene.'
                      for c in by_spec[spec] if c not in mentioned]
     for task, ids in task_specs.items():
-        if not ids and task_cells[task] != PROCESS_TASK:
+        bad_ranges = [bad for _, bad in citations(task_cells[task], SPEC) if bad]
+        findings += [f'DRIFT: la tarea {task} cita el rango no válido {bad}.' for bad in bad_ranges]
+        if not ids and not bad_ranges and task_cells[task] != PROCESS_TASK:
             findings.append(f'DRIFT: la tarea {task} no cita ninguna spec.')
         findings += [f'DRIFT: la tarea {task} cita la spec {s}, que no existe.' for s in ids if s not in spec_texts]
     for ids, _, bad_ranges in excluded:
