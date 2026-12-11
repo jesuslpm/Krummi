@@ -69,6 +69,10 @@ RDD review of the second fixes, `97428ab7..401940e1` (readability and reliabilit
 test now asserts that its range has no message (R3-001), and comments explain the hit format of the message check
 (R2-001), the second output folder of the `--paths` test (R2-002) and the base of the empty-message test (R2-003).
 
+RDD review of that commit, `401940e1..a5354ad3` (readability and reliability, lineage `review-d34c077d48010400`):
+approved, acknowledged, one suggestion (R2-001: explain why the test asserts the placeholder message of the built
+commit), fixed in the next commit with a comment.
+
 **Results.** Pending: the reviews are running.
 
 **Adjudication.** Pending.

@@ -1,5 +1,7 @@
 # Harness contrast: testing reviewer changes on historical cases
 
+> Spanish translation: [`harness-contrast.es.md`](harness-contrast.es.md).
+
 A change to the reviewer harness is adopted only when it has been seen to change what the reviewer does, on
 Krummi's own history. This document is the design of the first version, limited to review cases. It was agreed on
 2026-12-11 between Claude and ChatGPT and approved by the user; the experiments run under it are recorded in
@@ -59,7 +61,8 @@ and no other history:
   commit, as the reviewer had it; the archived copy in `odd/done/` holds later findings.
 - **Harness overlaid** on both commits from one frozen commit (A), plus the candidate patch (B), so the diff shows
   only the product change. The script checks that the rebuilt diff equals the historical one, outside the harness
-  and evidence paths, and fails when a `--forbid` term (wording of the expected finding) is readable.
+  and evidence paths, and fails when a `--forbid` term (wording of the expected finding) is readable in the files or in the head
+  commit's message.
 - The head commit's message joins the messages of the range's commits, which the reviewer would have seen.
 - **Codex's global state** is replaced by a clean `CODEX_HOME` outside `/tmp`: the user's `AGENTS.md` and skills
   and the `[agents]` settings, with no plugins, hooks, MCP servers, memories or model instructions file. Without
@@ -115,6 +118,7 @@ measured, and the record is enough to repeat the experiment. No candidate is ado
 | File | Holds |
 |---|---|
 | `docs/methodology/harness-contrast.md` | This design |
+| `docs/methodology/harness-contrast.es.md` | Its Spanish translation |
 | `docs/methodology/review-bench.tsv` | The cases |
 | `docs/methodology/harness-experiments.md` | One entry per experiment: inputs, runs, results, adjudication, decision |
 | `docs/methodology/harness-candidates/` | Candidate patches against the frozen harness |

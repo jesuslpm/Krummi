@@ -161,6 +161,7 @@ class BuildCaseTests(unittest.TestCase):
         run = self.run_script("--forbid", "head", base=self.harness, head=head)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout)["forbidden_hits"], 0)
+        # The built commit does contain "head", so zero hits proves the check reads the real, empty message.
         self.assertEqual(git(self.out, "log", "-1", "--format=%B"), "head")
 
     def test_a_bad_revision_is_a_usage_error_and_leaves_nothing(self) -> None:

@@ -39,6 +39,7 @@ EXCLUDED = (
     "docs/methodology/review-bench.tsv",
     "docs/methodology/harness-experiments.md",
     "docs/methodology/harness-contrast.md",
+    "docs/methodology/harness-contrast.es.md",
     "docs/methodology/harness-candidates",
     "scripts/harness",
 )
