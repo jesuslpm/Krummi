@@ -3,7 +3,7 @@
 Objective: implement the vectors in queries PRD ([queries-vectors.prd.md](../../docs/prd/krummi/queries/queries-vectors.prd.md), v1.0, 17.4).
 Branch `feat/queries-vectors` (worktree `C:\wt\krummi-queries-vectors`), delivery `ask-on-risk`, runner `cargo test --workspace`;
 measurements on Linux (`scripts/runner/Invoke-Linux.ps1`, authorized by the user on 2026-12-10) and Windows. Estimate
-16 to 26 h; start 2026-12-10 10:58:06 UTC.
+16 to 26 h; start 2026-12-10 10:58:06 UTC. Closing report: [queries-vectors-report.md](queries-vectors-report.md).
 
 ## Specs
 
@@ -108,7 +108,7 @@ CU19, PE7 and TJ18 apply unchanged.
 | T8 | S15 | delegated (writer, context backstop) | done | `bbae3011`, `653c568c`; see L29 |
 | T11 | S14 (R1, R3 of the Codex code review: approximate `nearest` memory and examined rows) | delegated (writer, context backstop; parallel with T12; surface extended with `cursor.rs`, `tree.rs`, `keyset.rs` for R3) | done | `aae65f25`, `41272866`, `2947eb8d`, `f5c65f77`; see L35, L37–L42 |
 | T12 | S3, S6, S13 (R2, R4, R5 of the Codex code review) | inline | done | `37a42b33` (R5), `1b09319f` (R4), `1134dfae` (R2); see L35 |
-| T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
+| T9 | closing (Codex cross review, closing report, archive) | inline | done (Codex approved in round 5, L43; verifier L45; last-slice RDD L46; report) | see L43–L46 |
 
 ## Log
 
@@ -695,7 +695,7 @@ CU19, PE7 and TJ18 apply unchanged.
   posting) measured W38 1.006, W39 0.929, 7 of 20 slower (`step-w39-20.md`): within the noise, so it was discarded
   (no measured gain to justify it). Bisect, 20 rounds: `aae65f25` (R1/R3) W39 0.915, 6 of 20 slower; `41272866`
   (fallback) W39 0.904, 18 of 20 slower (`bisect-*.md`); no single commit isolates it. W39 against its 7.6 direct
-  search with the step build (`branch-step.exe`: `0faba187` plus the step), 3 runs of `run krummi W38 full` (`work/t11/w39-1..3`): 0.883, 0.935, 0.940, 0.852 /
+  search with the step build (`branch-step.exe`: `0faba187` plus the step), 3 runs of `run krummi W38 full` (`work/t11-w39-1..3.log`): 0.883, 0.935, 0.940, 0.852 /
   0.959, 0.958, 0.857, 0.986 / 0.967, 0.978, 0.861, 0.841; it meets S13 (0.80). Default: the W39 cost of the memory
   accounting and the fallback (about 8 % of the statement against the pre-fix branch) is recorded as a follow-up.
 - **L45 (2026-12-11):** Independent verifier (sonnet/high) over `94e2ad9c..03d8b65d`, whole document: S1–S12, S14,
@@ -706,3 +706,7 @@ CU19, PE7 and TJ18 apply unchanged.
   `vq3_a_distance_is_a_row_operand_in_a_quantifiers_where`, which also pins that a null distance acts there as a
   null `f64` column does (`not any` keeps the row). Not run by the verifier: a differential run of 17.1–17.3
   commands against the baseline (their suites pass with their bytes).
+- **L46 (2026-12-11):** RDD of the last slice `0faba187..73707fe0` (L44, L45 and the quantifier test; assessment
+  medium, `under_budget`): approved, lineage `review-2a526210ed742189`, lens reliability, acknowledged; no findings,
+  no advisories. Default: no Codex follow-up for this slice, which adds one test and log entries after Codex's
+  approval of the code at `f5c65f77` and fixes no finding.

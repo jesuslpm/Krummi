@@ -3,3 +3,87 @@
 2026-12-10T12:28:02+00:00	mark	review	RDD T1
 2026-12-10T12:34:42+00:00	mark	implement	T1b, T2
 2026-12-10T13:54:45+00:00	mark	review	RDD T1b, T2
+2026-12-10T13:58:17+00:00	mark	implement	T2b, T3
+2026-12-10T15:32:18+00:00	mark	review	RDD T2b, T3
+2026-12-10T15:34:59+00:00	mark	verify	T1-T3
+2026-12-10T15:53:11+00:00	mark	fix	T3b
+2026-12-10T16:35:52+00:00	mark	review	RDD T3b, recheck
+2026-12-10T16:37:27+00:00	mark	implement	T3c, T4
+2026-12-10T17:20:09+00:00	mark	review	RDD T3c, T4
+2026-12-10T17:21:21+00:00	mark	implement	T4b, T5
+2026-12-10T18:09:42+00:00	mark	review	RDD T4b, T5
+2026-12-10T18:11:05+00:00	mark	implement	T6, T7
+2026-12-10T18:57:01+00:00	mark	review	RDD T7, T6
+2026-12-10T19:00:36+00:00	mark	fix	T10
+2026-12-10T20:43:40+00:00	mark	review	RDD T10
+2026-12-10T20:47:03+00:00	mark	acceptance	T7 measurements
+2026-12-10T20:47:03+00:00	bg-start	acceptance	bench Linux
+2026-12-10T20:51:47+00:00	bg-start	acceptance	bench Windows
+2026-12-10T20:51:47+00:00	bg-end	acceptance	bench Windows
+2026-12-10T20:51:54+00:00	bg-start	acceptance	bench Windows retry
+2026-12-10T20:52:34+00:00	bg-end	acceptance	bench Linux
+2026-12-10T20:52:56+00:00	bg-start	acceptance	bench Linux retry
+2026-12-10T21:11:38+00:00	bg-end	acceptance	bench Windows retry
+2026-12-10T21:12:00+00:00	bg-start	acceptance	N11 Windows round 1
+2026-12-10T21:19:59+00:00	bg-end	acceptance	bench Linux retry
+2026-12-10T21:20:03+00:00	bg-end	acceptance	N11 Windows round 1
+2026-12-10T21:20:38+00:00	bg-start	acceptance	N11 Windows round 1 retry
+2026-12-10T21:20:57+00:00	bg-start	acceptance	N11 Linux round 1
+2026-12-10T21:21:22+00:00	bg-end	acceptance	N11 Linux round 1
+2026-12-10T21:21:33+00:00	bg-start	acceptance	N11 Linux round 1 retry
+2026-12-10T21:28:43+00:00	bg-end	acceptance	N11 Windows round 1 retry
+2026-12-10T21:29:31+00:00	bg-start	acceptance	N11 Windows round 1 retry 2
+2026-12-10T21:44:30+00:00	bg-end	acceptance	N11 Linux round 1 retry
+2026-12-10T21:44:44+00:00	bg-start	acceptance	N11 Linux 10 rounds
+2026-12-10T21:46:26+00:00	bg-end	acceptance	N11 Windows round 1 retry 2
+2026-12-10T21:46:40+00:00	bg-start	acceptance	N11 Windows W36 10 rounds
+2026-12-10T22:25:44+00:00	bg-end	acceptance	N11 Windows W36 10 rounds
+2026-12-10T22:25:58+00:00	bg-start	acceptance	N11 Windows 10 rounds
+2026-12-10T22:29:34+00:00	bg-end	acceptance	N11 Windows 10 rounds
+2026-12-10T22:29:34+00:00	mark	wait	Windows update restarted the machine; session resumed by the user
+2026-12-11T00:19:36+00:00	bg-end	acceptance	N11 Linux 10 rounds
+2026-12-11T06:16:16+00:00	mark	acceptance	T7 measurements, resumed
+2026-12-11T06:16:30+00:00	bg-start	acceptance	N11 Windows 10 rounds retry
+2026-12-11T06:16:48+00:00	bg-start	acceptance	pgvector Linux
+2026-12-11T06:17:12+00:00	bg-end	acceptance	pgvector Linux
+2026-12-11T07:30:15+00:00	bg-end	acceptance	N11 Windows 10 rounds retry
+2026-12-11T07:30:36+00:00	mark	review	RDD of the last slice
+2026-12-11T07:30:50+00:00	bg-start	checks	final checks
+2026-12-11T07:48:29+00:00	bg-end	checks	final checks
+2026-12-11T07:48:37+00:00	bg-start	review	codex-R1
+2026-12-11T08:06:53+00:00	bg-end	review	codex-R1
+2026-12-11T08:07:36+00:00	mark	fix	Codex R1 findings
+2026-12-11T08:31:25+00:00	bg-start	checks	checks of the Codex R1 fixes
+2026-12-11T08:52:39+00:00	bg-end	checks	checks of the Codex R1 fixes
+2026-12-11T08:53:11+00:00	mark	review	RDD of the Codex R1 fixes
+2026-12-11T08:55:22+00:00	bg-start	review	codex-R2
+2026-12-11T09:16:46+00:00	bg-end	review	codex-R2
+2026-12-11T09:29:53+00:00	bg-start	checks	checks of the Codex R2 fix
+2026-12-11T09:51:47+00:00	bg-end	checks	checks of the Codex R2 fix
+2026-12-11T09:52:11+00:00	mark	review	RDD of the R1 fallback
+2026-12-11T09:53:08+00:00	bg-start	review	codex-R3
+2026-12-11T10:13:33+00:00	bg-end	review	codex-R3
+2026-12-11T10:14:04+00:00	mark	fix	Codex R3 findings
+2026-12-11T10:33:01+00:00	bg-start	checks	checks of the Codex R3 fixes
+2026-12-11T10:53:00+00:00	bg-end	checks	checks of the Codex R3 fixes
+2026-12-11T10:53:22+00:00	mark	review	RDD of the round 3 fixes
+2026-12-11T10:54:11+00:00	bg-start	review	codex-R4
+2026-12-11T11:12:30+00:00	bg-end	review	codex-R4
+2026-12-11T11:12:54+00:00	mark	fix	Codex R4 findings
+2026-12-11T11:22:07+00:00	bg-start	checks	checks of the Codex R4 fix
+2026-12-11T11:40:49+00:00	bg-end	checks	checks of the Codex R4 fix
+2026-12-11T11:40:50+00:00	mark	review	RDD of the round 4 fix
+2026-12-11T11:41:50+00:00	bg-start	review	codex-R5
+2026-12-11T11:59:36+00:00	bg-end	review	codex-R5
+2026-12-11T11:59:57+00:00	bg-start	acceptance	W38 W39 A/B after the Codex fixes
+2026-12-11T12:18:47+00:00	bg-end	acceptance	W38 W39 A/B after the Codex fixes
+2026-12-11T12:18:59+00:00	bg-start	acceptance	W39 A/B 20 rounds
+2026-12-11T12:54:57+00:00	bg-end	acceptance	W39 A/B 20 rounds
+2026-12-11T12:56:22+00:00	bg-start	acceptance	W39 A/B stepped footprint
+2026-12-11T13:33:12+00:00	bg-end	acceptance	W39 A/B stepped footprint
+2026-12-11T13:33:34+00:00	bg-start	acceptance	W39 bisect
+2026-12-11T14:47:57+00:00	bg-end	acceptance	W39 bisect
+2026-12-11T14:48:46+00:00	bg-start	acceptance	W39 vs direct after fixes
+2026-12-11T14:51:11+00:00	bg-end	acceptance	W39 vs direct after fixes
+2026-12-11T14:51:45+00:00	mark	verify	T9
+2026-12-11T15:14:49+00:00	end		
