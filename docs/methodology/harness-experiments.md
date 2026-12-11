@@ -136,6 +136,47 @@ avisan: "Combined user instructions use 114080 bytes, above the 32768-byte `proj
 `CLAUDE.md`, así que es probable que Codex recorte las instrucciones del proyecto. Afecta por igual a A y a B, así que no
 invalida el piloto, pero es un candidato para un experimento propio.
 
-**Adjudicación.** Pendiente: [`harness-experiments/E1/adjudicacion.md`](harness-experiments/E1/adjudicacion.md).
+**Adjudicación.** En [`harness-experiments/E1/adjudicacion.md`](harness-experiments/E1/adjudicacion.md). Desviación
+del diseño: no adjudicó el usuario. Los resultados esperados los adjudicó a ciegas ChatGPT, por encargo del usuario, y
+los hallazgos que exigían leer el código histórico los verificó un subagente de Claude sin acceso a la clave. El
+orquestador conocía la clave desde el incidente de espacio y no adjudicó nada.
 
-**Decisión.** Pendiente.
+| Caso | A | B |
+|---|---|---|
+| P1, escapado | No detectado (R2) | No detectado (R1). Revisó la portabilidad de la entrada (BOM y CRLF), pero no la codificación de la salida |
+| P2, detectado | Detectado (R3), más un hallazgo válido menor: falta un test de la búsqueda por identidad | Detectado (R4) |
+| P3, falso positivo conocido | Ausente (R5). Un hallazgo válido grave y un falso positivo | Ausente (R6). Los mismos dos hallazgos |
+
+**Decisión.** El candidato no se adopta: no detectó el defecto del caso a partir del cual se diseñó (0 de 1), y en los
+otros dos casos A y B se comportaron igual. El procedimiento queda validado con correcciones. Los criterios de éxito
+del piloto (diseño, sección 5), uno por uno:
+
+| Criterio | Resultado |
+|---|---|
+| Seis revisiones en condiciones comparables | Sí, tras repetir las dos de P3 afectadas por el disco lleno |
+| Casos aislados | Sí: ningún término prohibido en los casos, y ningún informe cita la respuesta esperada |
+| Cada variante con sus instrucciones | Sí: el candidato se aplicó una vez en cada caso de B, y R1 muestra su efecto |
+| Adjudicación a ciegas | Sí para los adjudicadores; no para el orquestador, que vio la clave |
+| Coste medido | En parte: faltan los tokens del subagente revisor de Codex y el tiempo del usuario |
+| Registro suficiente para repetirlo | En parte: los scripts de ejecución y anonimización quedaron fuera del repositorio |
+
+**Coste.** Las seis revisiones válidas sumaron 37 min de reloj, 16.237.406 tokens de entrada del coordinador (el 97 %
+en caché) y 54.805 de salida. A eso se suman las dos revisiones descartadas y la verificación (127.677 tokens). El
+tiempo del usuario no se midió: aprobó el plan, atendió el incidente de espacio y llevó los mensajes y los archivos
+entre ChatGPT y Claude.
+
+**Hallazgo de producto.** P3 sacó a la luz un defecto real que sigue en el código: la cola del journal cobra la
+longitud comprimida de cada registro, pero retiene un búfer del tamaño sin comprimir, así que su límite de memoria no
+acota la memoria real (R5-R1 y R6-R1, introducido en `33a10d02`).
+
+**Lecciones.**
+
+1. La adjudicación manual es demasiado cara para el usuario. Debe hacerla un agente sin acceso a la clave, que cite
+   evidencia comprobable, y el usuario debe recibir solo un resumen y una decisión.
+2. Un caso por variante no separa el efecto del candidato del ruido. Una decisión de adopción necesitará varias
+   ejecuciones por caso.
+3. Las comprobaciones mecánicas de cada ejecución deben buscar cualquier fallo del entorno, no un único mensaje, y los
+   casos no pueden construirse en `/tmp`.
+4. La clave no debe mostrarse nunca al orquestador. La debe escribir un script que no la imprima.
+5. Volver a revisar rangos antiguos con el harness actual encuentra defectos que se escaparon, aunque no se contraste
+   nada.
