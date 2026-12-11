@@ -689,3 +689,12 @@ CU19, PE7 and TJ18 apply unchanged.
   blocking findings. Codex round 5 (`2026-12-11-code-05.md`): **approved**, R1 verified; R1–R6 closed after five
   rounds.
 
+- **L44 (2026-12-11):** A/B of the review fixes on Windows (`ab_loads.py`, base `653c568c`, before the fixes, against
+  the branch): `0faba187` 10 rounds W38 1.027, W39 0.906 (`work/ab/fixes-w38-w39.md`); 20 rounds W38 1.029, W39 0.914,
+  8 of 20 slower (`fixes-w39-20.md`). A 4 KiB step in the search's memory report (one `Step::Memory` per step, not per
+  posting) measured W38 1.006, W39 0.929, 7 of 20 slower (`step-w39-20.md`): within the noise, so it was discarded
+  (no measured gain to justify it). Bisect, 20 rounds: `aae65f25` (R1/R3) W39 0.915, 6 of 20 slower; `41272866`
+  (fallback) W39 0.904, 18 of 20 slower (`bisect-*.md`); no single commit isolates it. W39 against its 7.6 direct
+  search with the step build (`branch-step.exe`: `0faba187` plus the step), 3 runs of `run krummi W38 full` (`work/t11/w39-1..3`): 0.883, 0.935, 0.940, 0.852 /
+  0.959, 0.958, 0.857, 0.986 / 0.967, 0.978, 0.861, 0.841; it meets S13 (0.80). Default: the W39 cost of the memory
+  accounting and the fallback (about 8 % of the statement against the pre-fix branch) is recorded as a follow-up.
