@@ -106,6 +106,8 @@ CU19, PE7 and TJ18 apply unchanged.
 | T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | done (N11 within 3 % on both systems; W35 a steady 0.985 on Linux, recorded; VQ16 run) | `a3dcce87`, `718e11fd`, `4e412506`; see L24, L29–L32 |
 | T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | done (W39 met, W38 0.73 recorded miss, L27) | `8d1a0282`, `b6c13437`, `dadee1c0`, `487dc58c`; see L25–L28 |
 | T8 | S15 | delegated (writer, context backstop) | done | `bbae3011`, `653c568c`; see L29 |
+| T11 | S14 (R1, R3 of the Codex code review: approximate `nearest` memory and examined rows) | delegated (writer, context backstop; parallel with T12; surface extended with `cursor.rs`, `tree.rs`, `keyset.rs` for R3) | done | `aae65f25`; see L35 |
+| T12 | S3, S6, S13 (R2, R4, R5 of the Codex code review) | inline | done | `37a42b33` (R5), `1b09319f` (R4), `1134dfae` (R2); see L35 |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
 ## Log
@@ -626,3 +628,20 @@ CU19, PE7 and TJ18 apply unchanged.
   execution log): approved, lineage `review-dc9e2331df3418f7`, lenses readability and reliability, acknowledged. Two
   SUGGESTION findings (R2-001, R2-002) on the task table rows of T7, T10 and T8: wording of T7's outcome and missing
   code formatting and log references in the commit cells; both applied. No blocking findings.
+
+- **L34 (2026-12-11):** Final checks at `af604f32`: fmt and clippy clean, `cargo test --workspace` 1,946 passed, 0
+  failed, 38 ignored. Codex code review round 1 (`docs/reviews/queries-vectors/2026-12-11-code.md`, range
+  `94e2ad9c..af604f32`): findings, R1 blocker (approximate `nearest` outside the execution memory budget), R2 major
+  (comparison ties L2 rows by the rounded distance), R3 major (`nearest` charges unread output rows as examined), R4
+  minor (plans accept duplicate distance sort keys and aggregates), R5 minor (bench readiness wait not bounded by its
+  deadline). R1 and R3 go to T11 (writer), R2, R4 and R5 to T12 (inline).
+- **L35 (2026-12-11):** Codex round 1 fixes, each with its RED test first (details and evidence in
+  `docs/reviews/queries-vectors/2026-12-11-code-resolutions.md`): R5 `37a42b33` (the bench wait for the vector
+  index waits for the worker only until its limit), R4 `1b09319f` (the plan binder shares `repeated_distance`), R2
+  `1134dfae` (`model::Distance` gains `key`, which no document writes; the comparison's reference adds a column with
+  the key of each `l2` sort key and ties by it), R1 and R3 `aae65f25` (one commit, both in `query/nearest.rs`: the
+  search through an index reports its memory with `Step::Memory`, reserved at the `nearest`'s path and given back
+  when it returns; the rows found stay reserved until the cursor drops them; past the budget the approximate search
+  fails with limit exceeded, since its working memory cannot spill, a default documented at `through_index`; each
+  row is examined just before its reread, through a `SortedSource` trait whose `next_row` takes `Control`). Checks at
+  `aae65f25`: fmt and clippy clean, `cargo test --workspace` 1,952 passed, 0 failed, 38 ignored.
