@@ -28,11 +28,11 @@ subido nada.
 - **Revisiones y verificación:**
   - Cinco revisiones RDD, todas aprobadas y reconocidas (detalle abajo).
   - Revisión cruzada de Codex en dos rondas:
-    - [Ronda 1](../../docs/reviews/coverage-gate/2026-12-11-code.md): `findings`, con tres hallazgos (R1 y R2
+    - [Ronda 1](../../../docs/reviews/coverage-gate/2026-12-11-code.md): `findings`, con tres hallazgos (R1 y R2
       *major*, R3 *minor*). Los tres se corrigieron.
-    - [Ronda 2](../../docs/reviews/coverage-gate/2026-12-11-code-02.md): `approved`. R1–R3 quedan verificados y no
+    - [Ronda 2](../../../docs/reviews/coverage-gate/2026-12-11-code-02.md): `approved`. R1–R3 quedan verificados y no
       hay regresiones en 1.152 combinaciones de casos de prueba.
-    - Resoluciones: [2026-12-11-code-resolutions.md](../../docs/reviews/coverage-gate/2026-12-11-code-resolutions.md).
+    - Resoluciones: [2026-12-11-code-resolutions.md](../../../docs/reviews/coverage-gate/2026-12-11-code-resolutions.md).
 - **Hallazgos corregidos por el camino:**
   - Un guion largo entre cláusulas se leía como rango y ocultaba un GAP real. Los rangos usan ahora guion medio,
     guion sin espacios, `to` o `a`.

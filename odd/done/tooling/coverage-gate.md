@@ -96,8 +96,8 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
 - **L7** (2026-12-11) — RDD review of `e5e81e41..41ce2147` (lens reliability, lineage `review-2b051afd3011875e`):
   approved and acknowledged with no findings. Every commit of the run has been through RDD.
 - **L8** (2026-12-11) — Codex code review, round 1, of `caa7652e..034ab10f`
-  ([report](../../docs/reviews/coverage-gate/2026-12-11-code.md),
-  [resolutions](../../docs/reviews/coverage-gate/2026-12-11-code-resolutions.md)): `findings`, "Changes required.".
+  ([report](../../../docs/reviews/coverage-gate/2026-12-11-code.md),
+  [resolutions](../../../docs/reviews/coverage-gate/2026-12-11-code-resolutions.md)): `findings`, "Changes required.".
   R1 major (a spec citing no criterion passed) → fixed in `a97f3cd3`, default D7; R2 major (a bad task range hidden
   by a valid citation) → fixed in `f93b6be5`; R3 minor (English help) → fixed in `376c0034`. Suite: 86 tests OK.
 - **L9** (2026-12-11) — RDD review of `034ab10f..3807077f` (lenses readability and reliability, lineage
@@ -108,7 +108,7 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   untested → `test_a_bad_range_alone_is_reported_once`; removing either guard fails it. R3-003 SUGGESTION: the help
   test depended on `COLUMNS` → fixed at 200. Suite: 87 tests OK.
 - **L10** (2026-12-11) — Codex follow-up, round 2, of `034ab10f..7e309219`
-  ([report](../../docs/reviews/coverage-gate/2026-12-11-code-02.md)): `approved`, R1–R3 verified resolved, no
+  ([report](../../../docs/reviews/coverage-gate/2026-12-11-code-02.md)): `approved`, R1–R3 verified resolved, no
   regression over 1,152 fixture combinations. The Codex loop ends.
 - **L11** (2026-12-11) — RDD review of `3807077f..0be1cc01` (lens reliability, lineage `review-1c845e87b2d3188d`):
   approved and acknowledged with no findings. Every commit of the run has been through RDD.
