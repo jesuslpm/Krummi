@@ -51,7 +51,7 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
 | ID | Specs | Route | Status | Evidence |
 |---|---|---|---|---|
 | T1 | S1, S2, S3, S5 | inline: `scripts/docs/coverage_gate.py` + tests | done | `f9900026`; L3 |
-| T2 | S4, S5 | inline: `CLAUDE.md`, `closing-report` skill and template, methodology docs | done | T2 commit; L4 |
+| T2 | S4, S5 | inline: `CLAUDE.md`, `closing-report` skill and template, methodology docs | done | `0db13f27`; L4 |
 | T3 | — | close: checks, archived documents as a sample, RDD, Codex review, closing report, archive | pending | |
 
 ## Log
