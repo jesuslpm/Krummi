@@ -113,3 +113,48 @@ Checks at `41272866`: `cargo fmt --all --check` clean; `cargo clippy --workspace
 
 Status: claimed, unverified until a follow-up review.
 
+## 2026-12-11 (verification, round 3)
+
+Review record: [2026-12-11-code-03.md](2026-12-11-code-03.md), fix range `08236f30..470d0ea0`, wrapper status
+`findings`, thread `01a26485-5ab3-7cc2-b957-abee922fba5a`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer
+`krummi-review-critical` `gpt-6-astra` / `xhigh`.
+
+Verdict, quoted: "Changes requested: R1 remains open; R6 is a new regression. R2–R5 remain verified resolved by the
+previous review."
+
+- R1: "partially corrected, still open" — the disk reproduction now spills for the query and the plan, but a plan's
+  fallback keeps the key set's whole reservation, so the exact sorter can use up the memory before it may spill.
+- R6 (new, major): "the fallback starts a fresh spill allowance for the same execution".
+
+## 2026-12-11 (round 3 fixes)
+
+Artifact versions: fix `2947eb8d`, after the reviewed head `470d0ea0`.
+
+### R1 — blocker: a plan's exact fallback can still exhaust memory instead of spilling
+
+Disposition: fixed. RED: `nearest_index::vq17_a_plan_falls_back_with_room_beside_its_keys` (store on disk, 300
+rows, threshold 10, k 100, the plan through the index, memory budgets from 8 to 96 KiB) failed at 81,920 bytes with
+`LimitExceeded`, `memory_bytes`, at `/root/input/input`, Codex's reproduction. Fix: a key set that stays in memory
+keeps only its keys' bytes and gives back the rest of its rows' reservation; and either sort of the `nearest` (the key
+set or the exact search) spills its own rows when the other cannot reach a run worth a file in the memory left
+(`Sorter::make_room_for`), a second form of the same failure found while probing (threshold 1,000, k 1,000 at 64 to
+384 KiB). GREEN: every budget of the sweep returns 100 rows, the exact query's when the path is `exact`.
+
+Status: claimed, unverified until a follow-up review.
+
+### R6 — major: the fallback starts a fresh spill allowance for the same execution
+
+Disposition: fixed. RED: `nearest_index::vq17_a_fall_back_spills_within_the_execution_s_spill_budget` (filter
+`id >= 0`, 3,000 rows on disk, threshold 100, k 1,000, `memory_bytes` 32,768, `spill_bytes` the total less 1,000)
+finished with "280179 spilled, 279179 allowed", Codex's reproduction. Fix: the sorts of one `nearest` (a plan's key set,
+the first exact search and the fallback) share one spill counter, checked against `spill_bytes`, also when they spill
+at the same time; other operators keep their own allowance, as `exec.rs` documents. GREEN: it fails on `spill_bytes`.
+`vq17_the_sorts_of_a_plan_nearest_share_one_spill_budget` and
+`vq17_the_explained_plan_of_a_filtered_query_spills_within_its_budget` cover the explained plan (Codex's 418,234
+against 300,000).
+
+Status: claimed, unverified until a follow-up review.
+
+Checks at `2947eb8d`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean;
+`cargo test --workspace --no-fail-fast` 1,958 passed, 0 failed, 38 ignored.
+

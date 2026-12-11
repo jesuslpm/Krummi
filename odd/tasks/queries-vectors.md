@@ -106,7 +106,7 @@ CU19, PE7 and TJ18 apply unchanged.
 | T7 | S13 | delegated bench writer (parallel units with T6), then inline measurements (runner) | done (N11 within 3 % on both systems; W35 a steady 0.985 on Linux, recorded; VQ16 run) | `a3dcce87`, `718e11fd`, `4e412506`; see L24, L29–L32 |
 | T10 | S4, S5, S13 (W38 and W39 statement overhead, L25), T6 and T7 review findings | delegated (writer, context backstop) | done (W39 met, W38 0.73 recorded miss, L27) | `8d1a0282`, `b6c13437`, `dadee1c0`, `487dc58c`; see L25–L28 |
 | T8 | S15 | delegated (writer, context backstop) | done | `bbae3011`, `653c568c`; see L29 |
-| T11 | S14 (R1, R3 of the Codex code review: approximate `nearest` memory and examined rows) | delegated (writer, context backstop; parallel with T12; surface extended with `cursor.rs`, `tree.rs`, `keyset.rs` for R3) | done | `aae65f25`, `41272866`; see L35, L37, L38 |
+| T11 | S14 (R1, R3 of the Codex code review: approximate `nearest` memory and examined rows) | delegated (writer, context backstop; parallel with T12; surface extended with `cursor.rs`, `tree.rs`, `keyset.rs` for R3) | done | `aae65f25`, `41272866`, `2947eb8d`; see L35, L37–L40 |
 | T12 | S3, S6, S13 (R2, R4, R5 of the Codex code review) | inline | done | `37a42b33` (R5), `1b09319f` (R4), `1134dfae` (R2); see L35 |
 | T9 | closing (Codex cross review, closing report, archive) | inline | pending | |
 
@@ -665,4 +665,13 @@ CU19, PE7 and TJ18 apply unchanged.
   query vector buffers are counted. RED was Codex's disk reproduction; a test of the plan's fallback over `ci`,
   `ci_ai` and composite keys passed at once. Gaps recorded in the resolutions. Checks: fmt and clippy clean, 1,954
   passed, 0 failed, 38 ignored.
+- **L39 (2026-12-11):** RDD of the R1 fallback `08236f30..470d0ea0`: approved, lineage `review-446a056854cbd549`,
+  lenses resilience and reliability, acknowledged; advisory WARNINGs R3-001, R3-002 and R4-fallback-full-scan (the
+  fallback's full scan, already a recorded gap), SUGGESTIONs R3-003 and R4-fallback-unobservable; no blocking findings.
+  Codex round 3 (`2026-12-11-code-03.md`): R1 still open (a plan's fallback keeps the key set's reservation, so the
+  exact sorter can use up the memory before it spills) and R6, new, major (the fallback sorter gets a second spill
+  allowance). Both to T11's writer, with `sort.rs` and `spill.rs` added to its surface.
+- **L40 (2026-12-11):** Round 3 fix `2947eb8d` (writer): a plan's in-memory key set keeps only its keys' bytes; the
+  `nearest`'s sorts share one spill counter; either sort spills to make room for the other (a second form of R1 found
+  while probing). Checks: fmt and clippy clean, 1,958 passed, 0 failed, 38 ignored.
 
