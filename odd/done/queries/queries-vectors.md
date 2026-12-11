@@ -1,6 +1,6 @@
 # queries-vectors
 
-Objective: implement the vectors in queries PRD ([queries-vectors.prd.md](../../docs/prd/krummi/queries/queries-vectors.prd.md), v1.0, 17.4).
+Objective: implement the vectors in queries PRD ([queries-vectors.prd.md](../../../docs/prd/krummi/queries/queries-vectors.prd.md), v1.0, 17.4).
 Branch `feat/queries-vectors` (worktree `C:\wt\krummi-queries-vectors`), delivery `ask-on-risk`, runner `cargo test --workspace`;
 measurements on Linux (`scripts/runner/Invoke-Linux.ps1`, authorized by the user on 2026-12-10) and Windows. Estimate
 16 to 26 h; start 2026-12-10 10:58:06 UTC. Closing report: [queries-vectors-report.md](queries-vectors-report.md).
@@ -117,7 +117,7 @@ CU19, PE7 and TJ18 apply unchanged.
 - **L3 (2026-12-10, user, verbatim):** "Sí, empieza". From here on no question is asked: defaults are recorded in this
   log and listed in the closing report.
 - **L4 (2026-12-10):** Branch `feat/queries-vectors` in the worktree, at `94e2ad9c`; the copy is not on `main`, so no
-  `git pull` or Engram import. Phase log `odd/tasks/queries-vectors-phases.tsv` started at 10:58:23 UTC. Route: the
+  `git pull` or Engram import. Phase log `odd/done/queries/queries-vectors-phases.tsv` started at 10:58:23 UTC. Route: the
   run is far beyond the parent context (18 decisions, 16 criteria, two crates), so every code task goes to a bounded
   writer (context backstop). All tasks compile in the `krummi` and `krummi-query` crates, so they run one after the
   other.

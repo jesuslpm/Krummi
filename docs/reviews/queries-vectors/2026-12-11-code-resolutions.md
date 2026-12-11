@@ -6,7 +6,7 @@ ones. A claimed fix stays unverified until a follow-up review confirms it.
 ## 2026-12-11
 
 Artifact versions: reviewed range `94e2ad9c..af604f32`; fixes in `37a42b33` (R5), `1b09319f` (R4), `1134dfae` (R2)
-and `aae65f25` (R1, R3), recorded in T11 and T12 of [queries-vectors.md](../../../odd/tasks/queries-vectors.md).
+and `aae65f25` (R1, R3), recorded in T11 and T12 of [queries-vectors.md](../../../odd/done/queries/queries-vectors.md).
 
 Review record: [2026-12-11-code.md](2026-12-11-code.md), wrapper status `findings` (R1–R5 open), thread
 `01a26413-9ac4-77d1-8abb-289d22cbd64c`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer

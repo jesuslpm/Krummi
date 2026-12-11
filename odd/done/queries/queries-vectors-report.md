@@ -1,7 +1,7 @@
 # Vectores en las consultas (17.4): implementados y verificados, con la revisión cruzada de Codex aprobada; W38 sigue por debajo de 0,80
 
 Informe de cierre de `queries-vectors` (2026-12-11). Enfoque de ejecución: ODD.
-Origen: [queries-vectors.prd.md](../../docs/prd/krummi/queries/queries-vectors.prd.md) (17.4, v1.0).
+Origen: [queries-vectors.prd.md](../../../docs/prd/krummi/queries/queries-vectors.prd.md) (17.4, v1.0).
 Documento de ejecución: [queries-vectors.md](queries-vectors.md).
 
 Rama `feat/queries-vectors`, en la copia `C:\wt\krummi-queries-vectors`, creada en `94e2ad9c`; último commit `73707fe0`
@@ -120,21 +120,21 @@ medio, `under_budget`, y se revisó igualmente como último tramo (L46).
 
 ## Revisión cruzada de Codex
 
-**PRD** ([informe](../../docs/reviews/queries-vectors/2026-12-10-prd.md), [seguimiento](../../docs/reviews/queries-vectors/2026-12-10-prd-02.md),
-[resoluciones](../../docs/reviews/queries-vectors/2026-12-10-prd-resolutions.md)), antes de la ejecución: R1 (major,
+**PRD** ([informe](../../../docs/reviews/queries-vectors/2026-12-10-prd.md), [seguimiento](../../../docs/reviews/queries-vectors/2026-12-10-prd-02.md),
+[resoluciones](../../../docs/reviews/queries-vectors/2026-12-10-prd-resolutions.md)), antes de la ejecución: R1 (major,
 la comparación de un `nearest` cuando la proyección oculta qué filas se dieron) se corrigió tras la decisión del usuario
 de juzgar los valores visibles; R2 (minor, la copia propia de la columna vector que faltaba en las anotaciones) se
 corrigió. La ronda 2 verificó los dos y aprobó.
 
-**Código** ([resoluciones](../../docs/reviews/queries-vectors/2026-12-11-code-resolutions.md)):
+**Código** ([resoluciones](../../../docs/reviews/queries-vectors/2026-12-11-code-resolutions.md)):
 
 | Ronda | Informe | Rango | Estado | Hallazgos → disposición → commit |
 |---|---|---|---|---|
-| 1 | [code](../../docs/reviews/queries-vectors/2026-12-11-code.md) | `94e2ad9c..af604f32` | cambios pedidos | R1 blocker, el `nearest` aproximado fuera del presupuesto de memoria → corregido en `aae65f25`; R2 major, la comparación empataba filas `l2` por la distancia redondeada → `1134dfae`; R3 major, `nearest` cargaba como examinadas filas aún no leídas → `aae65f25`; R4 minor, los planes aceptaban claves y agregados de distancia repetidos → `1b09319f`; R5 minor, la espera de índice listo del banco no estaba acotada → `37a42b33` |
-| 2 | [code-02](../../docs/reviews/queries-vectors/2026-12-11-code-02.md) | `af604f32..08236f30` | cambios pedidos; envoltorio `violation` por `refs` (L37) | R2–R5 verificados; R1 abierto: en un almacén en disco el camino aproximado fallaba donde VQ17 pide desbordar → `41272866` (vuelta a la búsqueda exacta) |
-| 3 | [code-03](../../docs/reviews/queries-vectors/2026-12-11-code-03.md) | `08236f30..470d0ea0` | cambios pedidos | R1 abierto: la vuelta de un plan conservaba la reserva de su conjunto de claves → `2947eb8d`; R6 nuevo, major: la vuelta empezaba otra asignación de desbordamiento → `2947eb8d` |
-| 4 | [code-04](../../docs/reviews/queries-vectors/2026-12-11-code-04.md) | `470d0ea0..1199c494` | cambios pedidos | R6 verificado; R1 abierto: con filas que ocupan casi todo un presupuesto pequeño, el conjunto de claves no desbordaba → `f5c65f77` |
-| 5 | [code-05](../../docs/reviews/queries-vectors/2026-12-11-code-05.md) | `1199c494..0faba187` | **aprobada** | R1 verificado; R1–R6 cerrados |
+| 1 | [code](../../../docs/reviews/queries-vectors/2026-12-11-code.md) | `94e2ad9c..af604f32` | cambios pedidos | R1 blocker, el `nearest` aproximado fuera del presupuesto de memoria → corregido en `aae65f25`; R2 major, la comparación empataba filas `l2` por la distancia redondeada → `1134dfae`; R3 major, `nearest` cargaba como examinadas filas aún no leídas → `aae65f25`; R4 minor, los planes aceptaban claves y agregados de distancia repetidos → `1b09319f`; R5 minor, la espera de índice listo del banco no estaba acotada → `37a42b33` |
+| 2 | [code-02](../../../docs/reviews/queries-vectors/2026-12-11-code-02.md) | `af604f32..08236f30` | cambios pedidos; envoltorio `violation` por `refs` (L37) | R2–R5 verificados; R1 abierto: en un almacén en disco el camino aproximado fallaba donde VQ17 pide desbordar → `41272866` (vuelta a la búsqueda exacta) |
+| 3 | [code-03](../../../docs/reviews/queries-vectors/2026-12-11-code-03.md) | `08236f30..470d0ea0` | cambios pedidos | R1 abierto: la vuelta de un plan conservaba la reserva de su conjunto de claves → `2947eb8d`; R6 nuevo, major: la vuelta empezaba otra asignación de desbordamiento → `2947eb8d` |
+| 4 | [code-04](../../../docs/reviews/queries-vectors/2026-12-11-code-04.md) | `470d0ea0..1199c494` | cambios pedidos | R6 verificado; R1 abierto: con filas que ocupan casi todo un presupuesto pequeño, el conjunto de claves no desbordaba → `f5c65f77` |
+| 5 | [code-05](../../../docs/reviews/queries-vectors/2026-12-11-code-05.md) | `1199c494..0faba187` | **aprobada** | R1 verificado; R1–R6 cerrados |
 
 El tramo final `0faba187..73707fe0` (un test y entradas del registro) no tuvo seguimiento de Codex (L46).
 
