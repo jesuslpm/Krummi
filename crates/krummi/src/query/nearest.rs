@@ -27,7 +27,7 @@ use super::cursor::{SortedRows, SortedSource};
 use super::exec::{Arg, Columns, Control, Held, OWNED, Predicate, RawRow, value_bytes};
 use super::extract::Extraction;
 use super::limits::ExecutionBudgets;
-use super::sort::{Sorter, SpillPlace, push_nearest};
+use super::sort::{SortedKeys, Sorter, SpillPlace, push_nearest};
 
 /// The path an execution of a `nearest` took (VQ6, VQ10 of the vectors in queries PRD), which its explanation with
 /// execution writes as its `path`.
@@ -349,10 +349,8 @@ impl<'t> NearestSearch<'t> {
                         key[place] = columns.value(slot, at).into_owned();
                     }
                     // Its two sorts make room for each other, where only the other can give memory back (CS8).
-                    if let Some(exact) = &mut self.exact {
-                        exact.make_room_for(keys, columns, control)?;
-                    }
-                    keys.push(&OWNED, RawRow::Owned(key), control)?;
+                    let beside = self.exact.as_mut().map(|exact| (exact, columns));
+                    keys.push_beside(&OWNED, RawRow::Owned(key), beside, control)?;
                     *pushed += 1;
                     // Past the threshold of pushes, the distinct keys are counted, at least: a repeated key counts once.
                     // While they are not past it, the next count waits until the pushes double, so the counts take time
@@ -380,14 +378,14 @@ impl<'t> NearestSearch<'t> {
             }
         }
         if let Some(exact) = &mut self.exact {
-            if let Some(Through {
-                passing: Passing::Keys { keys, .. },
-                ..
-            }) = &mut self.through
-            {
-                keys.make_room_for(exact, &OWNED, control)?;
-            }
-            push_nearest(exact, columns, slot, self.distance, control)?;
+            let beside = match &mut self.through {
+                Some(Through {
+                    passing: Passing::Keys { keys, .. },
+                    ..
+                }) => Some((&mut **keys, &OWNED)),
+                _ => None,
+            };
+            push_nearest(exact, columns, slot, self.distance, beside, control)?;
         }
         Ok(self.wants_rows())
     }
@@ -427,25 +425,25 @@ impl<'t> NearestSearch<'t> {
                         if let Some(exact) = exact {
                             exact.discard(control);
                         }
-                        let among = match (&keys, rows) {
-                            (Some(keys), _) => Among::Keys(keys),
-                            (None, Some(rows)) => Among::Rows(rows),
-                            (None, None) => unreachable!("a search by rows is told its rows"),
-                        };
                         let recorded = control.nearest_paths.len();
                         (control.nearest_paths)
                             .push((Arc::clone(&self.path), NearestPath::Approximate));
                         let table = Rc::clone(&through.table);
                         let found = (table, &through.through, through.vector, through.k);
                         if let Some((rows, taken)) =
-                            through_index(found, among, &self.path, control)?
+                            through_index(found, among(keys.as_ref(), rows), &self.path, control)?
                         {
                             control.nearest_paths[recorded].1 = taken;
                             return Ok(rows);
                         }
                         // The search used up the execution's memory: the exact search gives the rows.
                         control.nearest_paths[recorded].1 = NearestPath::Exact;
-                        let again = (&through.table, &through.through, among);
+                        // The keys held in memory give it back to the exact search, which may need all of it (CS8).
+                        let mut keys = keys;
+                        if let Some(keys) = &mut keys {
+                            keys.spill(control)?;
+                        }
+                        let again = (&through.table, &through.through, among(keys.as_ref(), rows));
                         let exact = through.fallback;
                         return fall_back(
                             exact,
@@ -573,6 +571,7 @@ fn fall_back<'t>(
             columns,
             &mut RawRow::Table(row),
             distance,
+            None,
             control,
         )
     };
@@ -605,6 +604,15 @@ fn fall_back<'t>(
         }
     }
     exact.finish(columns, control)
+}
+
+/// The rows a search through an index searches among: the caller's `keys`, or the `rows` that pass its query's predicate.
+fn among<'p>(keys: Option<&'p SortedKeys>, rows: Option<&'p dyn PassingRows>) -> Among<'p> {
+    match (keys, rows) {
+        (Some(keys), _) => Among::Keys(keys),
+        (None, Some(rows)) => Among::Rows(rows),
+        (None, None) => unreachable!("a search by rows is told its rows"),
+    }
 }
 
 /// Damage found by a `nearest` at `path`: a row or a key of this snapshot that is not as the search read it.

@@ -1143,6 +1143,107 @@ fn vq17_a_plan_falls_back_with_room_beside_its_keys() {
     assert!(fell_back > 0, "no budget fell back");
 }
 
+/// The dimension of the rows of [`wide_store`], whose vector takes most of a small memory budget.
+const WIDE: usize = 4_096;
+
+/// A store on disk with `p (id i64 key, v vector f32 4096)` holding 32 rows, row `id` with every element `id`, and the
+/// vector index `near` over `v` with `l2`, ready; and its folder.
+fn wide_store() -> (tempfile::TempDir, Store) {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(folder.path(), &StoreOptions::default()).unwrap();
+    store.set_vector_training_rows(Some(10_000));
+    let mut write = store.write().unwrap();
+    let wide = VectorType {
+        element: VectorElement::F32,
+        dimension: WIDE as u16,
+        cosine: false,
+    };
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::Vector(wide)),
+        ],
+        &["id"],
+    );
+    let p = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..32 {
+        let row = [("id", Value::I64(id)), ("v", f32s(&[id as f32; WIDE]))];
+        write.insert_row(&p, &row).unwrap();
+    }
+    write.commit().unwrap();
+    create_index(&store, "near", "v", VectorMetric::L2);
+    wait_state(&store, VectorIndexState::Ready);
+    (folder, store)
+}
+
+/// The plan of [`wide_store`] giving the `id` of the `k` rows nearest to the query vector, through the index `near`
+/// when `index`.
+fn wide_plan(store: &Store, index: bool) -> Statement {
+    let through = if index { r#","index":"near""# } else { "" };
+    let indexes: &[&str] = if index { &["near"] } else { &[] };
+    let root = format!(
+        r#"{{"op":"project","columns":["id"],"input":{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}}{through},"input":{{"op":"table_scan","table":"p","ranges":[{{}}],"dir":"forward","cols":["v","id"]}}}}}}"#
+    );
+    let plan = format!(
+        r#"{{"krummi":"plan/1.2","refs":{},"params":[{{"type":"vector","element":"f32","dim":{WIDE}}},{{"type":"u64"}}],"root":{root}}}"#,
+        plan_refs_of(store, "p", &["id", "v"], indexes)
+    );
+    prepare(store, &plan)
+}
+
+/// The rows of `statement` of [`wide_plan`] with the zero query vector and `k` 1, under `memory` bytes.
+fn wide_rows(
+    store: &Store,
+    statement: &Statement,
+    memory: u64,
+) -> krummi::Result<Vec<Vec<Value<'static>>>> {
+    let read = store.read().unwrap();
+    let mut args = statement.args();
+    args.set(0, f32s(&[0.0; WIDE])).unwrap();
+    args.set(1, Value::U64(1)).unwrap();
+    let mut cursor = statement.execute(&read, &args, &with_memory(memory))?;
+    let (rows, _) = try_read_all(&mut cursor)?;
+    Ok(rows)
+}
+
+/// R1 of the fourth round of the code review of 2026-12-11 (VQ17, CS8): a candidate that takes most of a small memory
+/// budget is admitted beside the keys of the rows that pass, which spill to make room for it however few they are,
+/// before the search decides its path. The plan through the index gives the row the plan without it gives.
+#[test]
+fn vq17_a_wide_candidate_makes_the_keys_of_a_plan_spill() {
+    let (_folder, store) = wide_store();
+    let want = vec![vec![Value::I64(0)]];
+    assert_eq!(
+        wide_rows(&store, &wide_plan(&store, false), 16_768).unwrap(),
+        want
+    );
+    assert_eq!(
+        wide_rows(&store, &wide_plan(&store, true), 16_768).unwrap(),
+        want
+    );
+}
+
+/// R1 of the fourth round of the code review of 2026-12-11 (VQ17, CS8): past the threshold, the search through the
+/// index uses up the memory and falls back to the exact search, whose first candidate takes most of the budget: the
+/// keys of the rows that pass, finished in memory, spill to make room for it. The plan through the index gives the row
+/// the plan without it gives.
+#[test]
+fn vq17_a_fall_back_makes_the_keys_of_a_plan_spill() {
+    let (_folder, store) = wide_store();
+    store.set_vector_search_threshold(Some(1));
+    let want = vec![vec![Value::I64(0)]];
+    assert_eq!(
+        wide_rows(&store, &wide_plan(&store, false), 17_408).unwrap(),
+        want
+    );
+    assert_eq!(
+        wide_rows(&store, &wide_plan(&store, true), 17_408).unwrap(),
+        want
+    );
+}
+
 /// R6 of the third round of the code review of 2026-12-11 (VQ17, CS8): the spill budget is the execution's, so the
 /// exact search a `nearest` falls back to counts what the exact search it dropped had spilled. A filtered query that
 /// spilled before it passed the threshold of VI6, then fell back, finishes within the budget or fails with limit

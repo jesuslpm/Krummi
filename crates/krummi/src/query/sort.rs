@@ -172,19 +172,33 @@ impl<'t> Sorter<'t> {
         slot: &mut RawRow<'t>,
         control: &mut Control,
     ) -> Result<()> {
-        self.push_with(columns, slot, None, control)
+        self.push_with(columns, slot, None, None, control)
+    }
+
+    /// Adds `row` as [`push`](Self::push) does, beside `other`, another sort of the same operator, which spills to make
+    /// room for it when it would not fit otherwise (see [`Beside`]).
+    pub(crate) fn push_beside(
+        &mut self,
+        columns: &Columns,
+        row: RawRow<'t>,
+        other: Beside<'_, '_>,
+        control: &mut Control,
+    ) -> Result<()> {
+        self.push_with(columns, &mut { row }, None, other, control)
     }
 
     /// Adds the row in `slot` as [`push_from`](Self::push_from) does, whose first key has the value `lead`, which the
     /// caller already computed, as a `nearest` does with its distance: its key reads it in place of computing it again.
+    /// It is pushed beside `other` when given (see [`Beside`]).
     pub(crate) fn push_lead(
         &mut self,
         columns: &Columns,
         slot: &mut RawRow<'t>,
         lead: &Value<'_>,
+        other: Beside<'_, '_>,
         control: &mut Control,
     ) -> Result<()> {
-        self.push_with(columns, slot, Some(lead), control)
+        self.push_with(columns, slot, Some(lead), other, control)
     }
 
     /// Whether the row in `slot`, whose first key is `lead` when given, is known to fall past the first `keep` rows by its
@@ -224,6 +238,7 @@ impl<'t> Sorter<'t> {
         columns: &Columns,
         slot: &mut RawRow<'t>,
         lead: Option<&Value<'_>>,
+        other: Beside<'_, '_>,
         control: &mut Control,
     ) -> Result<()> {
         control.tick()?;
@@ -243,6 +258,14 @@ impl<'t> Sorter<'t> {
             && (own > budget || (total > budget && self.memory as u64 >= self.run_floor()))
         {
             self.spill_run(columns, control)?;
+        }
+        // The other sort of its operator gives back the memory the row does not fit beside, however little it holds.
+        if let Some((other, other_columns)) = other
+            && other.spill.is_some()
+            && !other.rows.is_empty()
+            && control.memory().saturating_add(bytes as u64) > budget
+        {
+            other.spill_run(other_columns, control)?;
         }
         // Admitted before its key is encoded: a row past the budget fails without allocating in proportion to it.
         control.reserve_at(bytes as u64, &self.path)?;
@@ -337,18 +360,13 @@ impl<'t> Sorter<'t> {
 
     /// Counts `bytes` more written to disk: past the spill budget fails.
     fn count_spilled(&mut self, bytes: u64, control: &mut Control) -> Result<()> {
-        let spilled = self.spilled.get().saturating_add(bytes);
-        self.spilled.set(spilled);
-        control.spilled(bytes, &self.path);
-        if spilled > self.budgets.spill_bytes {
-            control.check()?;
-            return Err(exceeded(
-                names::SPILL_BYTES,
-                self.budgets.spill_bytes,
-                Some(&self.path),
-            ));
-        }
-        control.tick()
+        count_spilled(
+            &self.spilled,
+            self.budgets.spill_bytes,
+            bytes,
+            &self.path,
+            control,
+        )
     }
 
     /// Writes the rows in memory, sorted, as a run, and gives their memory back.
@@ -520,6 +538,9 @@ impl<'t> Sorter<'t> {
                 count: keys.len() as u64,
                 held: Keys::Memory { keys, _held: held },
                 path: self.path,
+                spill: self.spill,
+                spilled: self.spilled,
+                spill_bytes: self.budgets.spill_bytes,
             });
         }
         let (files, runs) = self.spilled_runs(columns, control)?;
@@ -533,6 +554,9 @@ impl<'t> Sorter<'t> {
             count,
             held: Keys::Files { files, runs },
             path: self.path,
+            spill: self.spill,
+            spilled: self.spilled,
+            spill_bytes: self.budgets.spill_bytes,
         })
     }
 
@@ -565,29 +589,31 @@ impl<'t> Sorter<'t> {
     fn run_floor(&self) -> u64 {
         (self.budgets.memory_bytes / RUN_FRACTION).min(RUN_FLOOR_CAP)
     }
+}
 
-    /// Spills its rows, read as `columns` reads them, when `other`, another sort of the same operator, could not reach a
-    /// run worth a file in the memory the execution has left, and its own rows make one (CS8): `other` would otherwise
-    /// fail for the memory this sort holds, which only this sort can give back. A `nearest` with an index keeps two such
-    /// sorts at once (VQ17).
-    pub(crate) fn make_room_for(
-        &mut self,
-        other: &Sorter<'_>,
-        columns: &Columns,
-        control: &mut Control,
-    ) -> Result<()> {
-        let floor = self.run_floor();
-        let room = self.budgets.memory_bytes.saturating_sub(control.memory());
-        if self.spill.is_some()
-            && !self.rows.is_empty()
-            && self.memory as u64 >= floor
-            && (other.memory as u64) < other.run_floor()
-            && room < floor
-        {
-            self.spill_run(columns, control)?;
-        }
-        Ok(())
+/// Another sort of the same operator as the one a row is pushed to, with what reads its rows: when the row would not fit
+/// in the memory beside the other sort's rows, and its own sort could not spill to make room, the other sort spills them,
+/// however few they are, before the row fails for memory (CS8). A `nearest` with an index keeps two such sorts at once,
+/// the keys of the rows that pass and its exact search (VQ17).
+pub(crate) type Beside<'a, 't> = Option<(&'a mut Sorter<'t>, &'a Columns)>;
+
+/// Counts `bytes` written to disk at `path` against the spill budget `limit` of the count `spilled`: past it, the
+/// execution fails with limit exceeded on `spill_bytes`.
+fn count_spilled(
+    spilled: &Cell<u64>,
+    limit: u64,
+    bytes: u64,
+    path: &str,
+    control: &mut Control,
+) -> Result<()> {
+    let total = spilled.get().saturating_add(bytes);
+    spilled.set(total);
+    control.spilled(bytes, path);
+    if total > limit {
+        control.check()?;
+        return Err(exceeded(names::SPILL_BYTES, limit, Some(path)));
     }
+    control.tick()
 }
 
 /// The distinct keys of a distinct sort, ascending (see [`Sorter::finish_keys`]): the set of encoded primary keys that a
@@ -598,6 +624,11 @@ pub(crate) struct SortedKeys {
     count: u64,
     held: Keys,
     path: Box<str>,
+    /// Where its sort could spill, and the spill budget it counted against: where the keys held in memory are written
+    /// when they must give their memory back ([`spill`](Self::spill)).
+    spill: Option<SpillPlace>,
+    spilled: Rc<Cell<u64>>,
+    spill_bytes: u64,
 }
 
 enum Keys {
@@ -629,6 +660,38 @@ impl SortedKeys {
     /// How many there are.
     pub(crate) fn count(&self) -> u64 {
         self.count
+    }
+
+    /// Writes the keys held in memory to a file, where their sort could spill, giving their memory back: what reads
+    /// them, such as the exact search a `nearest` falls back to, then has the memory they held (VQ17, CS8). What it
+    /// writes counts against their sort's spill budget.
+    pub(crate) fn spill(&mut self, control: &mut Control) -> Result<()> {
+        let path = self.path.clone();
+        self.write(control).map_err(|e| at(&path, e))
+    }
+
+    fn write(&mut self, control: &mut Control) -> Result<()> {
+        let (Keys::Memory { keys, .. }, Some(spill)) = (&self.held, &self.spill) else {
+            return Ok(());
+        };
+        let mut files = SortFiles::for_query(&spill.folder);
+        let mut writer = files.create()?;
+        let mut payload = Vec::new();
+        encode_row(&[], &mut payload);
+        for key in keys {
+            let written = write_record(&mut writer, key, &payload)?;
+            count_spilled(
+                &self.spilled,
+                self.spill_bytes,
+                written,
+                &self.path,
+                control,
+            )?;
+        }
+        let runs = vec![writer.finish()?];
+        // The keys in memory are dropped, and their memory with them.
+        self.held = Keys::Files { files, runs };
+        Ok(())
     }
 }
 
@@ -678,12 +741,14 @@ impl PassingKeys for SortedKeys {
 
 /// Adds the row in `slot` to the search of a `nearest` (VQ5, VQ8 of the vectors in queries PRD), as
 /// [`Sorter::push_from`] does, whose first key is the distance at the position `distance`: computed once, and the row
-/// left out when it is null, since a row without a distance is never a neighbour.
+/// left out when it is null, since a row without a distance is never a neighbour. It is pushed beside `other` when given
+/// (see [`Beside`]).
 pub(crate) fn push_nearest<'t>(
     sorter: &mut Sorter<'t>,
     columns: &Columns,
     slot: &mut RawRow<'t>,
     distance: usize,
+    other: Beside<'_, '_>,
     control: &mut Control,
 ) -> Result<()> {
     let value = columns.value(slot, distance).into_owned();
@@ -691,7 +756,7 @@ pub(crate) fn push_nearest<'t>(
     super::exec::testing::nearest_distance();
     match value {
         Value::Null => Ok(()),
-        value => sorter.push_lead(columns, slot, &value, control),
+        value => sorter.push_lead(columns, slot, &value, other, control),
     }
 }
 
