@@ -95,3 +95,8 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   R3-002 SUGGESTION: no test of a bare em dash. Both pinned by `test_a_spaced_hyphen_or_a_bare_em_dash_is_not_a_range`.
 - **L7** (2026-12-11) — RDD review of `e5e81e41..41ce2147` (lens reliability, lineage `review-2b051afd3011875e`):
   approved and acknowledged with no findings. Every commit of the run has been through RDD.
+- **L8** (2026-12-11) — Codex code review, round 1, of `caa7652e..034ab10f`
+  ([report](../../docs/reviews/coverage-gate/2026-12-11-code.md),
+  [resolutions](../../docs/reviews/coverage-gate/2026-12-11-code-resolutions.md)): `findings`, "Changes required.".
+  R1 major (a spec citing no criterion passed) → fixed in `a97f3cd3`, default D7; R2 major (a bad task range hidden
+  by a valid citation) → fixed in `f93b6be5`; R3 minor (English help) → fixed in `376c0034`. Suite: 86 tests OK.
