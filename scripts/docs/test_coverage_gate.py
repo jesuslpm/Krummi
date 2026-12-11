@@ -136,6 +136,14 @@ class CitationTest(unittest.TestCase):
         self.assertEqual(err, 'GAP: ninguna spec cita el criterio AC-X2 del PRD.\n'
                               'GAP: ninguna spec cita el criterio AC-X5 del PRD.\n')
 
+    def test_a_spaced_hyphen_or_a_bare_em_dash_is_not_a_range(self):
+        # A missed range shows as a gap the writer fixes with an en dash; a false one would hide a real gap.
+        for between in (' - ', '—'):
+            with self.subTest(between=between):
+                code, _, err = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']),
+                                     doc_text([f'- **S1** — AC-X1{between}AC-X3.'], [('T1', 'S1')])).run()
+                self.assertEqual((code, err), (1, 'GAP: ninguna spec cita el criterio AC-X2 del PRD.\n'))
+
     def test_an_en_dash_range_may_be_spaced(self):
         code, _, err = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']),
                              doc_text(['- **S1** — AC-X1 – AC-X3.'], [('T1', 'S1')])).run()

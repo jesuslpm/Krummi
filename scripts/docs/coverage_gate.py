@@ -8,7 +8,7 @@ numbered items ``N. **<ID>** — …`` of its ``## Criterios de aceptación`` se
 ``AC1``. The document's specs are the items ``- **S<n>…`` of its ``## Specs`` section, each with its
 indented lines; its tasks are the rows of its ``## Tasks`` table whose first cell is ``T<n>``, and the second cell
 lists the specs a task covers. Citations may be ranges: ``AC-Y1–AC-Y7`` (en dash, spaced or not), ``AC-Y1-AC-Y7``,
-``AC-Y1 to AC-Y7``, ``AC-Y1 a AC-Y7``, ``S1–S3``; never an em dash, which separates clauses.
+``AC-Y1 to AC-Y7``, ``AC-Y1 a AC-Y7``, ``S1–S3``; never an em dash or a spaced hyphen, which separate clauses.
 
 Findings, each on its own line in stderr, exit with 1:
 
@@ -35,7 +35,8 @@ from review_patterns import Unreadable, read_text, use_utf8_output  # noqa: E402
 
 CRITERION = r'AC(?:-[A-Z]+)?\d+'
 SPEC = r'S\d+'
-# An en dash, spaced or not, a bare hyphen, or a word. Never the em dash: specs separate clauses with a spaced one.
+# An en dash, spaced or not, a bare hyphen, or a word. Never an em dash or a spaced hyphen, which separate clauses:
+# a missed range shows as a gap, a false one would hide a real gap.
 RANGE_SEPARATOR = r'(?:\s*–\s*|-|\s+(?:to|a)\s+)'
 ROOT = Path(__file__).resolve().parents[2]
 # A Markdown link, relative to the document, or a code path, relative to the repository root.

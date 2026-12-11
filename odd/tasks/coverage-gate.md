@@ -38,9 +38,10 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   format of every PRD in `docs/prd/`). Criteria inherited from ancestors are not required: a spec may cite them, and
   citing any criterion ID that appears somewhere in the PRD is not DRIFT.
 - D4 — A spec is an item `- **S<n>…**` of `## Specs`; it covers the criteria cited in its text, ranges included
-  (`AC-Y1–AC-Y7`, `AC-Y1-AC-Y7`, `AC-Y1 to AC-Y7`, and `AC-Y1 a AC-Y7` as Spanish PRDs write them). A task is a row of `## Tasks` whose first cell is `T…`; it covers
-  the specs of its second cell, ranges included. A task whose specs cell is only `—` is a process task (checks,
-  review, close) and is not DRIFT; one with other text and no spec is.
+  (`AC-Y1–AC-Y7` with the en dash spaced or not, `AC-Y1-AC-Y7`, `AC-Y1 to AC-Y7`, and `AC-Y1 a AC-Y7` as Spanish PRDs
+  write them; never an em dash or a spaced hyphen, which separate clauses, L5–L6). A task is a row of `## Tasks` whose
+  first cell is `T…`; it covers the specs of its second cell, ranges included. A task whose specs cell is only `—` is
+  a process task (checks, review, close) and is not DRIFT; one with other text and no spec is.
 - D5 — `Not covered: <criteria> — <reason>` lines may be anywhere in the document; the reason is required. Excluding a
   criterion the PRD does not define, or one a spec also cites, is DRIFT.
 - D6 — Exit codes: 0 with no finding, 1 with findings or an unreadable document (each finding on its own line in
@@ -83,3 +84,8 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   R2-002 and R3-002 WARNING (the code-path test read a real repository PRD: it now patches `ROOT` to its temporary
   folder). The 5 changed tests fail against `818c8808` and pass after the fix; `scripts/docs` suite 82 tests OK; the
   archived sample still gives 10 of 36.
+- **L6** (2026-12-11) — RDD review of `818c8808..e5e81e41` (lens reliability, lineage
+  `review-9a966487ae4c707d`): approved and acknowledged, two advisory findings. R3-001 WARNING: the fix also stopped
+  reading a spaced hyphen as a range. Kept on purpose and now stated in the docstring and D4: ` - ` separates clauses
+  too, and a missed range shows as a GAP the writer fixes with an en dash, while a false range hides a real one.
+  R3-002 SUGGESTION: no test of a bare em dash. Both pinned by `test_a_spaced_hyphen_or_a_bare_em_dash_is_not_a_range`.
