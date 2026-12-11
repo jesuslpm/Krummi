@@ -1,0 +1,15 @@
+diff --git a/.agents/skills/review-code/SKILL.md b/.agents/skills/review-code/SKILL.md
+index 61c93d59..2b15fd73 100644
+--- a/.agents/skills/review-code/SKILL.md
++++ b/.agents/skills/review-code/SKILL.md
+@@ -46,6 +46,10 @@ same rubric inline and report the limitation when applicable.
+   - Error paths and partial writes.
+   - Concurrency and ordering.
+   - `unsafe` code.
++- **Portability.** Krummi is developed on Windows and runs on Linux. For every new or changed read or write of
++  files, pipes, the console or another process's input and output, check that text encoding, byte order marks,
++  line endings and paths behave as the expected contract says on both platforms. Report a difference only when
++  it breaks that contract or a supported use; do not require one encoding or format for its own sake.
+ - **Principles.**
+   - Duplicated logic, constants or messages that repeat existing code.
+   - Premature abstractions.
