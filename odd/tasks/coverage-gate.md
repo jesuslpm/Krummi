@@ -1,0 +1,72 @@
+# coverage-gate
+
+Objective: a coverage gate that checks an ODD execution document against its PRD before the first code commit:
+every acceptance criterion reaches a spec and every spec a task (GAP), and nothing cites what does not exist (DRIFT).
+Idea from the *analyze* stage of ASDD ([rsc-harness](https://github.com/ericrisco/rsc-harness)). Tooling, no PRD.
+Branch `feat/coverage-gate` from `caa7652e`, delivery `ask-on-risk`, runner
+`python3 -m unittest discover -s scripts/docs -p "test_*.py"` (Linux; `python` on Windows). Estimate 1 h to 2 h;
+start 2026-12-11 07:52:12 UTC.
+
+## Specs
+
+- **S1** — What the gate is, from the proposal the user accepted («¿Arrancamos con la compuerta de cobertura?», answered
+  "SÍ en una nueva rama"): "Compuerta de cobertura antes del código (el *analyze* de ASDD): cruza en los dos
+  sentidos los criterios de aceptación del PRD con las tareas del documento ODD: *GAP*, un criterio sin ninguna
+  tarea; *DRIFT*, una tarea sin ningún criterio que la justifique."
+- **S2** — The check, as the user's question defined it: "La compuerta de cobertura revisa, antes del primer commit de
+  código, el documento ODD contra su PRD. Un criterio de aceptación del PRD sin spec, o una spec sin tarea, es un
+  GAP; una tarea que cita una spec inexistente, o una spec que cita un criterio que el PRD no tiene, es un DRIFT."
+- **S3** — What it does on a finding, chosen by the user: "Bloquea, con excepción (Recommended)": "Termina con
+  código 1 y la ejecución no empieza hasta corregir el documento. Un criterio puede excluirse a propósito con una
+  línea `Not covered: AC-X — motivo` en el documento ODD; esa exclusión va al informe de cierre."
+- **S4** — Where it runs: in the ODD flow of `CLAUDE.md`, after the execution document is written and before the
+  first code commit, and again at the close (tasks added during the run), with the exclusions listed in the closing
+  report (`closing-report` skill).
+- **S5** — Repository rules: CLI messages in Spanish, code and docs in English; tests through the public interface;
+  works on Windows (`python`, UTF-8 output on cp1252 consoles, files with a byte order mark), reusing
+  `review_patterns.py`'s helpers.
+
+Defaults taken without asking (CLAUDE.md, *Questions first*):
+
+- D1 — The gate reads ODD execution documents only. Vibe coding has no execution document and SDD keeps its own
+  artifacts, so neither is checked.
+- D2 — The PRD is the first `*.prd.md` named before the document's first `##` heading, as a Markdown link (relative
+  to the document) or a code path (relative to the repository root, the form many archived documents use);
+  `--prd <path>` overrides it, and a document with neither fails. The gate is for executions that implement a PRD:
+  a bug fix whose header only mentions a PRD is not checked.
+- D3 — The PRD's criteria are the numbered items `N. **<ID>** — …` of its `## Criterios de aceptación` section (the
+  format of every PRD in `docs/prd/`). Criteria inherited from ancestors are not required: a spec may cite them, and
+  citing any criterion ID that appears somewhere in the PRD is not DRIFT.
+- D4 — A spec is an item `- **S<n>…**` of `## Specs`; it covers the criteria cited in its text, ranges included
+  (`AC-Y1–AC-Y7`, `AC-Y1-AC-Y7`, `AC-Y1 to AC-Y7`, and `AC-Y1 a AC-Y7` as Spanish PRDs write them). A task is a row of `## Tasks` whose first cell is `T…`; it covers
+  the specs of its second cell, ranges included. A task whose specs cell is only `—` is a process task (checks,
+  review, close) and is not DRIFT; one with other text and no spec is.
+- D5 — `Not covered: <criteria> — <reason>` lines may be anywhere in the document; the reason is required. Excluding a
+  criterion the PRD does not define, or one a spec also cites, is DRIFT.
+- D6 — Exit codes: 0 with no finding, 1 with findings or an unreadable document (each finding on its own line in
+  stderr), 2 for bad usage (argparse).
+
+## Tasks
+
+| ID | Specs | Route | Status | Evidence |
+|---|---|---|---|---|
+| T1 | S1, S2, S3, S5 | inline: `scripts/docs/coverage_gate.py` + tests | done | T1 commit; L3 |
+| T2 | S4, S5 | inline: `CLAUDE.md`, `closing-report` skill and template, methodology docs | pending | |
+| T3 | — | close: checks, archived documents as a sample, RDD, Codex review, closing report, archive | pending | |
+
+## Log
+
+- **L1** (2026-12-11) — User request: "SÍ en una nueva rama", answering «¿Arrancamos con la compuerta de cobertura?»
+  after the summary of what was left to adopt from RSC Harness and ASDD. Decision on findings: "Bloquea, con
+  excepción (Recommended)". Estimate 1 h to 2 h; the user said "sí, empieza".
+- **L2** (2026-12-11) — Exploration before the start: a prototype over the 14 archived executions that link a PRD found
+  9 without gaps; the other 5 cite ranges (`AC-Y1–AC-Y7`) the prototype did not expand (D4). Under `python -I` a
+  script cannot import its sibling module (`sys.flags.safe_path`), so the gate adds its own folder to `sys.path`.
+- **L3** (2026-12-11) — T1 done. `scripts/docs/coverage_gate.py` with 30 tests in `test_coverage_gate.py`: RED (module
+  missing, then the two code-path tests), GREEN. `review_patterns.py` gains `use_utf8_output()`, shared by both
+  scripts (RR7). Mutation check: 9 mutations of the gate's rules (spec extent, `Not covered` inside a spec, unknown
+  criterion, process task, backwards range, excluded and cited, exclusion counting, `-I` import, UTF-8 output) each
+  fail at least one test. `scripts/docs` suite: OK. Sample over the 36 archived executions whose header names a PRD:
+  10 pass; the rest use conventions this gate replaces (closing task written `all`, tasks `P1`, specs `C1–C8`, PRD
+  paths from before the rename to Krummi) or have real gaps, such as `tables-indexes` S5, an instruction of the user
+  no task cites. `transfer-background-thread` is a bug fix whose header mentions a PRD in passing (D2).

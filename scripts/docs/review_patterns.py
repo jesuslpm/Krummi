@@ -149,11 +149,15 @@ def positive(text):
     return value
 
 
-def main(argv):
-    # The messages are Spanish: UTF-8 also where a pipe or the console's code page would mangle them (Windows).
+def use_utf8_output():
+    """Writes stdout and stderr as UTF-8, where a pipe or the console's code page would mangle Spanish (Windows)."""
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8')
+
+
+def main(argv):
+    use_utf8_output()
     parser = argparse.ArgumentParser(description='Repeated review findings and the rules that cover them.')
     parser.add_argument('command', choices=['check', 'report'])
     parser.add_argument('--catalog', type=Path, default=CATALOG)
