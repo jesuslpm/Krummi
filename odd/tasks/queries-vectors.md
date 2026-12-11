@@ -698,3 +698,11 @@ CU19, PE7 and TJ18 apply unchanged.
   search with the step build (`branch-step.exe`: `0faba187` plus the step), 3 runs of `run krummi W38 full` (`work/t11/w39-1..3`): 0.883, 0.935, 0.940, 0.852 /
   0.959, 0.958, 0.857, 0.986 / 0.967, 0.978, 0.861, 0.841; it meets S13 (0.80). Default: the W39 cost of the memory
   accounting and the fallback (about 8 % of the statement against the pre-fix branch) is recorded as a follow-up.
+- **L45 (2026-12-11):** Independent verifier (sonnet/high) over `94e2ad9c..03d8b65d`, whole document: S1–S12, S14,
+  S15 PASS; S13 PASS with the recorded W38 miss; no blockers. Checks observed: fmt and clippy clean, `cargo test
+  --workspace` 1960 passed, 0 failed, 38 ignored. Its probes: S9 (`nearest` counts as a node in `nodes` and `depth`)
+  and S4 (`limit` over a `nearest` is `invalid_chain`; k 0 and a null query vector give no rows) passed and are
+  already covered; S2's distance inside a quantifier's `where` had no test: added as
+  `vq3_a_distance_is_a_row_operand_in_a_quantifiers_where`, which also pins that a null distance acts there as a
+  null `f64` column does (`not any` keeps the row). Not run by the verifier: a differential run of 17.1–17.3
+  commands against the baseline (their suites pass with their bytes).

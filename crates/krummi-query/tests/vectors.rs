@@ -565,6 +565,95 @@ fn ac_cs8_null_distances_follow_the_logic_of_three_values() {
     assert!(model.values().any(Option::is_none) && model.values().any(Option::is_some));
 }
 
+/// VQ3: a distance is a row operand inside a quantifier's `where` (TJ11), and a null distance there acts as any null
+/// operand of the row does. Independent verifier's probe.
+#[test]
+fn vq3_a_distance_is_a_row_operand_in_a_quantifiers_where() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let ty = VectorType {
+        element: VectorElement::F32,
+        dimension: 2,
+        cosine: false,
+    };
+    let mut write = store.write().unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("f", ColumnType::Vector(ty)),
+            Column::new("doc", ColumnType::Json),
+            Column::new("n", ColumnType::F64),
+        ],
+        &["id"],
+    );
+    let w = write
+        .open_table_with("w", TableMode::CreateNew(&schema))
+        .unwrap();
+    // Row `i` is at distance `i` from the origin, and `n` holds that distance; row 2's array is empty, row 5 is null.
+    for id in 0..6i64 {
+        let array = if id == 2 {
+            r#"{"t":[]}"#
+        } else {
+            r#"{"t":[1,2]}"#
+        };
+        let (f, n) = if id == 5 {
+            (Value::Null, Value::Null)
+        } else {
+            (f32s(&[id as f32, 0.0]), Value::F64(id as f64))
+        };
+        let doc = Value::Json(krummi::table::json::Json::new(array));
+        let row = [("id", Value::I64(id)), ("f", f), ("doc", doc), ("n", n)];
+        write.insert_row(&w, &row).unwrap();
+    }
+    write.commit().unwrap();
+    // The rows that pass the quantifier with `operand`, which takes the query vector as parameter 0 when it is a distance.
+    let ids = |operand: &str, quantifier: &str| -> Vec<i64> {
+        let vector = operand.contains("distance");
+        let threshold = usize::from(vector);
+        let any = format!(
+            r#"{{"op":"any","col":"doc","path":["t"],"where":{{"op":"lt",{operand},"value":{{"param":{threshold}}}}}}}"#
+        );
+        let predicate = match quantifier {
+            "not any" => format!(r#"{{"op":"not","arg":{any}}}"#),
+            "all" => any.replacen(r#""op":"any""#, r#""op":"all""#, 1),
+            _ => any,
+        };
+        let (params, args) = if vector {
+            (
+                format!(r#"{},{{"type":"f64"}}"#, descriptor(&ty)),
+                vec![f32s(&[0.0, 0.0]), Value::F64(2.5)],
+            )
+        } else {
+            (r#"{"type":"f64"}"#.to_owned(), vec![Value::F64(2.5)])
+        };
+        let doc = format!(
+            r#"{{"krummi":"query/1.2","table":"w","params":[{params}],"root":{{"op":"project","columns":["id"],"input":{{"op":"filter","predicate":{predicate},"input":{{"op":"scan"}}}}}}}}"#
+        );
+        let rows = run(&store, &doc, &args);
+        let mut ids: Vec<i64> = rows
+            .iter()
+            .map(|row| match row[0] {
+                Value::I64(id) => id,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let distance = format!(r#""col":"f",{}"#, distance(VectorMetric::L2, 0));
+    for (quantifier, expected) in [
+        ("any", vec![0, 1]),
+        ("all", vec![0, 1, 2]),
+        ("not any", vec![2, 3, 4, 5]),
+    ] {
+        assert_eq!(ids(&distance, quantifier), expected, "{quantifier}");
+        assert_eq!(
+            ids(r#""col":"n""#, quantifier),
+            expected,
+            "{quantifier} of n"
+        );
+    }
+}
+
 /// AC-VQ2: a threshold gives the same rows with a table scan and with a plan of a 7.2 index over another condition of
 /// the filter (README; VQ4), and keeps only the rows whose distance passes it. The part over a vector index is T3's.
 #[test]
