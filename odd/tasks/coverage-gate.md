@@ -75,3 +75,11 @@ Defaults taken without asking (CLAUDE.md, *Questions first*):
   report. The `closing-report` skill (1.5) reruns it in step 1 and puts its output and exclusions in *Acceptance
   criteria coverage*, as its template says; `AGENTS.md` (Methodology) and `desarrollo-asistido-por-ia.md` (8.2) point to
   the script.
+- **L5** (2026-12-11) — RDD review of `caa7652e..818c8808` (lenses readability and reliability, lineage
+  `review-442e1bb75f707f6a`): approved and acknowledged, with five advisory findings, all fixed in the T3 fix commit:
+  R3-001 WARNING (a spaced em dash between two criteria read as a range, covering the ones between and hiding a real
+  GAP: the range separator is now an en dash, spaced or not, a bare hyphen, `to` or `a`); R2-001 WARNING and R3-003
+  SUGGESTION (the two `Not covered` errors did not name the document, against `Problem`'s docstring: both now do);
+  R2-002 and R3-002 WARNING (the code-path test read a real repository PRD: it now patches `ROOT` to its temporary
+  folder). The 5 changed tests fail against `818c8808` and pass after the fix; `scripts/docs` suite 82 tests OK; the
+  archived sample still gives 10 of 36.

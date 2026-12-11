@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -126,6 +127,20 @@ class CitationTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ''))
         self.assertEqual(out, 'Cobertura completa (criterios: 11, specs: 4, tareas: 2).\n')
 
+    def test_a_dash_between_clauses_is_not_a_range(self):
+        # Specs separate clauses with a spaced em dash; reading one as a range would cover AC-X2 and hide its gap.
+        specs = ['- **S1** — First (AC-X1) — then AC-X3.', '- **S2** — Second (AC-X4 — AC-X6).']
+        code, _, err = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3', 'AC-X4', 'AC-X5', 'AC-X6']),
+                             doc_text(specs, [('T1', 'S1, S2')])).run()
+        self.assertEqual(code, 1)
+        self.assertEqual(err, 'GAP: ninguna spec cita el criterio AC-X2 del PRD.\n'
+                              'GAP: ninguna spec cita el criterio AC-X5 del PRD.\n')
+
+    def test_an_en_dash_range_may_be_spaced(self):
+        code, _, err = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']),
+                             doc_text(['- **S1** — AC-X1 – AC-X3.'], [('T1', 'S1')])).run()
+        self.assertEqual((code, err), (0, ''))
+
     def test_a_longer_id_is_not_read_as_a_shorter_one(self):
         # AC-X12 must not cover AC-X1, nor S12 cover S1.
         specs = ['- **S1** — First (AC-X12).'] + [f'- **S{n}** — More.' for n in range(2, 13)]
@@ -181,17 +196,17 @@ class ExclusionTest(unittest.TestCase):
     def test_not_covered_without_a_reason_fails(self):
         for line in ('Not covered: AC-X3', 'Not covered: AC-X3 —', 'Not covered: AC-X3 —   '):
             with self.subTest(line=line):
-                code, out, err = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']),
-                                       doc_text(COMPLETE_SPECS[:1], [('T1', 'S1')], line)).run()
+                f = files(self, prd_text(['AC-X1', 'AC-X2', 'AC-X3']), doc_text(COMPLETE_SPECS[:1], [('T1', 'S1')], line))
+                code, out, err = f.run()
                 self.assertEqual((code, out), (1, ''))
-                self.assertEqual(err, f'«{line.strip()}»: falta el motivo tras «—».\n')
+                self.assertEqual(err, f'{f.doc}: «{line.strip()}»: falta el motivo tras «—».\n')
 
     def test_not_covered_naming_no_criterion_fails(self):
         line = 'Not covered: todo — sin motivo real.'
-        code, _, err = files(self, prd_text(['AC-X1']),
-                             doc_text(['- **S1** — First (AC-X1).'], [('T1', 'S1')], line)).run()
+        f = files(self, prd_text(['AC-X1']), doc_text(['- **S1** — First (AC-X1).'], [('T1', 'S1')], line))
+        code, _, err = f.run()
         self.assertEqual(code, 1)
-        self.assertEqual(err, f'«{line}»: no nombra ningún criterio.\n')
+        self.assertEqual(err, f'{f.doc}: «{line}»: no nombra ningún criterio.\n')
 
     def test_excluding_a_criterion_the_prd_lacks_or_a_spec_cites_is_drift(self):
         extra = 'Not covered: AC-X1, AC-X9 — por probar.'
@@ -220,11 +235,13 @@ class InputTest(unittest.TestCase):
         self.assertEqual(f.run(), (1, '', 'GAP: ninguna spec cita el criterio AC-X2 del PRD.\n'))
 
     def test_prd_code_path_is_relative_to_the_repository_root(self):
-        f = files(self, prd_text(['AC-X1']), doc_text(['- **S1** — (AC-X1).'], [('T1', 'S1')],
-                                                      link='`docs/prd/krummi/krummi.prd.md`'))
-        code, out, err = f.run()
-        self.assertEqual((code, out), (1, ''))
-        self.assertTrue(err.startswith('GAP: ninguna spec cita el criterio AC1 del PRD.\n'), err)
+        # The repository root is the temporary folder, so the test reads no real PRD.
+        f = files(self, '', doc_text(['- **S1** — (AC-X1).'], [('T1', 'S1')], link='`docs/prd/m/algo.prd.md`'))
+        prd = f.doc.parent / 'docs' / 'prd' / 'm' / 'algo.prd.md'
+        prd.parent.mkdir(parents=True)
+        prd.write_text(prd_text(['AC-X1', 'AC-X2']), encoding='utf-8')
+        with unittest.mock.patch.object(coverage_gate, 'ROOT', f.doc.parent):
+            self.assertEqual(f.run(), (1, '', 'GAP: ninguna spec cita el criterio AC-X2 del PRD.\n'))
 
     def test_a_link_after_the_header_is_not_the_prd(self):
         doc = doc_text(['- **S1** — (AC-X1), see [algo.prd.md](algo.prd.md).'], [('T1', 'S1')], link='nothing')

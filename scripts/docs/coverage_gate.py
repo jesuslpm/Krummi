@@ -7,8 +7,8 @@ the document) or a code path (relative to the repository root), unless ``--prd``
 numbered items ``N. **<ID>** — …`` of its ``## Criterios de aceptación`` section, with IDs such as ``AC-TJ1`` or
 ``AC1``. The document's specs are the items ``- **S<n>…`` of its ``## Specs`` section, each with its
 indented lines; its tasks are the rows of its ``## Tasks`` table whose first cell is ``T<n>``, and the second cell
-lists the specs a task covers. Citations may be ranges: ``AC-Y1–AC-Y7``, ``AC-Y1-AC-Y7``, ``AC-Y1 to AC-Y7``,
-``AC-Y1 a AC-Y7``, ``S1–S3``.
+lists the specs a task covers. Citations may be ranges: ``AC-Y1–AC-Y7`` (en dash, spaced or not), ``AC-Y1-AC-Y7``,
+``AC-Y1 to AC-Y7``, ``AC-Y1 a AC-Y7``, ``S1–S3``; never an em dash, which separates clauses.
 
 Findings, each on its own line in stderr, exit with 1:
 
@@ -35,7 +35,8 @@ from review_patterns import Unreadable, read_text, use_utf8_output  # noqa: E402
 
 CRITERION = r'AC(?:-[A-Z]+)?\d+'
 SPEC = r'S\d+'
-RANGE_SEPARATOR = r'(?:\s*[–—-]\s*|\s+(?:to|a)\s+)'
+# An en dash, spaced or not, a bare hyphen, or a word. Never the em dash: specs separate clauses with a spaced one.
+RANGE_SEPARATOR = r'(?:\s*–\s*|-|\s+(?:to|a)\s+)'
 ROOT = Path(__file__).resolve().parents[2]
 # A Markdown link, relative to the document, or a code path, relative to the repository root.
 PRD_REFERENCE = re.compile(r'\]\((?P<link>[^)\s]+?\.prd\.md)(?:#[^)]*)?\)|`(?P<path>[^`\s]+?\.prd\.md)`')
@@ -140,7 +141,7 @@ def tasks(doc, lines):
     return unique(items, doc, 'la tarea {} está definida')
 
 
-def exclusions(lines):
+def exclusions(doc, lines):
     """The ``Not covered`` lines as ``(criteria, reason, bad_ranges)``, in document order."""
     result = []
     for line in lines:
@@ -148,10 +149,10 @@ def exclusions(lines):
             continue
         named, separator, reason = match[1].partition('—')
         if not separator or not reason.strip():
-            raise Problem(f'«{line.strip()}»: falta el motivo tras «—».')
+            raise Problem(f'{doc}: «{line.strip()}»: falta el motivo tras «—».')
         found = list(citations(named, CRITERION))
         if not found:
-            raise Problem(f'«{line.strip()}»: no nombra ningún criterio.')
+            raise Problem(f'{doc}: «{line.strip()}»: no nombra ningún criterio.')
         ids = list(dict.fromkeys(i for group, _ in found for i in group))
         result.append((ids, reason.strip(), [bad for _, bad in found if bad]))
     return result
@@ -164,7 +165,7 @@ def check(doc, prd=None):
     defined, mentioned = criteria(prd)
     spec_texts = specs(doc, lines)
     task_cells = tasks(doc, lines)
-    excluded = exclusions(lines)
+    excluded = exclusions(doc, lines)
 
     by_spec = {spec: cited(text, CRITERION) for spec, text in spec_texts.items()}
     citing = {}
