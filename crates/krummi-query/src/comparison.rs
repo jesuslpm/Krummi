@@ -23,9 +23,9 @@ use krummi::query::{
     Origin, Output, Pinned, Place, Plan, PrepareLimits, Projected, Query, QueryTx, Range,
     ResultColumn, Role, Row, Scan, ScanDir, SortKey, Statement, TableRef,
 };
-use krummi::table::Nulls;
 use krummi::table::collation::fold;
 use krummi::table::value::Value;
+use krummi::table::{Nulls, VectorMetric};
 use krummi::{Detail, DocumentCode, Error, ErrorKind, QueryError, Result};
 
 use crate::bounded::{comparison_version, values_text};
@@ -323,13 +323,25 @@ impl Shape {
                     let mut columns = project.clone().unwrap_or_else(every);
                     width = columns.len();
                     for (i, key) in keys.iter().enumerate() {
-                        let at = key_position(&columns, key).unwrap_or_else(|| {
-                            columns.push(match key.col.is_computed() {
-                                true => Projected {
+                        // An `l2` key sorts by the square of the distance, which R adds as a column of its own rather
+                        // than reuse the projected distance: two rows whose distances only round to the same `f64` do
+                        // not tie (VQ4).
+                        let squared = squared(&key.col);
+                        let found = match squared {
+                            Some(_) => None,
+                            None => key_position(&columns, key),
+                        };
+                        let at = found.unwrap_or_else(|| {
+                            columns.push(match (squared, key.col.is_computed()) {
+                                (Some(col), _) => Projected {
+                                    col,
+                                    alias: Some((sort_key_name(i), key.col.col.at.clone())),
+                                },
+                                (None, true) => Projected {
                                     col: key.col.clone(),
                                     alias: Some((sort_key_name(i), key.col.col.at.clone())),
                                 },
-                                false => Projected::column(key.col.col.clone()),
+                                (None, false) => Projected::column(key.col.col.clone()),
                             });
                             columns.len() - 1
                         });
@@ -602,6 +614,20 @@ fn key_position(columns: &[Projected], key: &SortKey) -> Option<usize> {
         Some(_) => key.col.is_computed() && p.col.same(&key.col),
         None => !key.col.is_computed() && p.col.col.name == key.col.col.name,
     })
+}
+
+/// The operand of the key an `l2` distance `operand` sorts by, the square of the distance (VQ4); `None` for any other
+/// operand, whose value is the key it sorts by.
+fn squared(operand: &Operand) -> Option<Operand> {
+    let d = operand.distance.as_ref()?;
+    if d.metric != VectorMetric::L2 {
+        return None;
+    }
+    let mut squared = operand.clone();
+    if let Some(d) = &mut squared.distance {
+        d.key = true;
+    }
+    Some(squared)
 }
 
 /// The name of the column the reference plan adds for its sort key `i`, an extraction that the query does not project.

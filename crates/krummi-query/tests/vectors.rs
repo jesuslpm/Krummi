@@ -1592,6 +1592,47 @@ fn ac_vq14_a_result_with_an_i8_column_writes_its_scale_in_result_1_1() {
     assert!(result.starts_with(r#"{"krummi":"result/1","#), "{result}");
 }
 
+/// AC-VQ13 (VQ4, PE16): a comparison ties two rows of an `l2` sort key only when the squares of their Euclidean
+/// distances tie, as the sort does: two rows whose distances only round to the same `f64` keep their order, and a
+/// candidate that swaps them is not admissible (Codex code review R2).
+#[test]
+fn ac_vq13_a_comparison_does_not_tie_l2_distances_that_only_round_to_the_same_value() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let ty = vector_columns()[0].1;
+    let columns = vec![
+        Column::new("id", ColumnType::I64).not_null(),
+        Column::new("f", ColumnType::Vector(ty)),
+    ];
+    let t =
+        (write.open_table_with("w", TableMode::CreateNew(&Schema::new(columns, &["id"])))).unwrap();
+    // The square of row 0's distance to zero is 2^24 + 2^-28, row 1's 2^24: both distances round to 4096.
+    for (id, v) in [
+        (0, [4096.0, 2f32.powi(-14), 0.0, 0.0]),
+        (1, [4096.0, 0.0, 0.0, 0.0]),
+    ] {
+        write
+            .insert_row(&t, &[("id", Value::I64(id)), ("f", f32s(&v))])
+            .unwrap();
+    }
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let doc = format!(
+        r#"{{"krummi":"execution/1.3","statement":{{"krummi":"query/1.2","table":"w","params":[{}],"root":{{"op":"project","columns":["id"],"input":{{"op":"sort","keys":[{{"col":"f",{}}}],"input":{{"op":"scan"}}}}}}}},"args":[[0,0,0,0]]}}"#,
+        descriptor(&ty),
+        distance(VectorMetric::L2, 0)
+    );
+    let compare = || krummi_query::compare(&read, &doc, &doc, &ExecuteOptions::default()).unwrap();
+    let same = compare();
+    assert!(same.contains(r#""verdict":"admissible""#), "{same}");
+    let swapped = krummi_query::with_altered_candidate(|rows| rows.swap(0, 1), compare);
+    assert!(
+        swapped
+            .contains(r#""verdict":"not_admissible","difference":{"kind":"order","position":"0"}"#),
+        "{swapped}"
+    );
+}
+
 /// AC-VQ14 (VQ14): a comparison whose results have an `i8` vector column is `comparison/1.1`, and the row of a
 /// difference writes its vectors with their scale; one whose results have none stays `comparison/1`. Both pass the
 /// JSON Schema of `comparison`.

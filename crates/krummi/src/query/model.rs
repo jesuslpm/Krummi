@@ -282,7 +282,7 @@ impl Operand {
     }
 
     /// Whether it is the same operand as `other`, wherever each is: the same column or element, path and read, and
-    /// the same distance (metric and parameter of `to`), or none.
+    /// the same distance (metric, parameter of `to` and whether it is the key), or none.
     pub fn same(&self, other: &Operand) -> bool {
         self.elem == other.elem
             && self.col.name == other.col.name
@@ -290,7 +290,9 @@ impl Operand {
             && self.read == other.read
             && match (&self.distance, &other.distance) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.metric == b.metric && a.to.index == b.to.index,
+                (Some(a), Some(b)) => {
+                    a.metric == b.metric && a.to.index == b.to.index && a.key == b.key
+                }
                 _ => false,
             }
     }
@@ -308,6 +310,11 @@ pub struct Distance {
     /// Where the object whose operand it is: the expression, the sort key, the element of `columns` or the aggregate,
     /// which its errors name (VQ13).
     pub holder: Place,
+    /// Whether its value is the key the kernels compare, the square of the Euclidean distance with `l2`, rather than
+    /// the distance: what a sort key orders by (VQ4). No document writes it: the readers and the fluent API leave it
+    /// `false`, and only a plan built in Rust sets it, as the reference of a comparison does to tie two rows only when
+    /// the sort ties them.
+    pub key: bool,
 }
 
 /// A column of a projection (CU9, TJ13): a column by its name, or an operand with the name of its result column, its

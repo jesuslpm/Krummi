@@ -380,6 +380,7 @@ impl Col {
                 to: param(&to.constant()),
                 metric_at: Place::default(),
                 holder: Place::default(),
+                key: false,
             }),
         }
     }

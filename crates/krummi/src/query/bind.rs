@@ -492,7 +492,7 @@ pub(crate) fn bind(query: &Query, schema: &TableSchema, prefix: &str) -> Result<
             let ColumnType::Vector(vector) = columns[col].kind.ty else {
                 unreachable!("the type phase checked that a distance is of a vector column")
             };
-            let distance = distance_of(d, vector, key);
+            let distance = distance_of(d, vector, key || d.key);
             return width + number_distance(&mut extractions, col, distance);
         }
         match operand.is_extraction() {

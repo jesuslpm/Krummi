@@ -263,6 +263,7 @@ impl<'a> Writer<'a> {
             metric_at: self.place(format!("{path}/distance/metric")),
             to: self.param(d.to.index, format!("{path}/distance/to")),
             holder,
+            key: d.key,
         });
         Operand {
             col,

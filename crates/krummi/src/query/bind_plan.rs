@@ -534,7 +534,7 @@ fn place(
             return at;
         };
         return input.op.output.len()
-            + number_distance(extractions, table, distance_of(d, vector, key));
+            + number_distance(extractions, table, distance_of(d, vector, key || d.key));
     }
     if !operand.is_extraction() {
         return at;

@@ -899,6 +899,7 @@ impl Reader<'_> {
             to,
             metric_at,
             holder: Place::new(o.path.clone(), o.order),
+            key: false,
         }))
     }
 
