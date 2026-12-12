@@ -1467,6 +1467,8 @@ mod tests {
         give_back(&spare, large);
         let small = encode_record(&mut buffers, &spare, 4, 2, &[(9, &pages[0], None)]).unwrap();
         let small_capacity = small.capacity();
+        // It did not take the large buffer, which is still the only spare one.
+        assert!(small_capacity < ENCODE_RETAIN, "{small_capacity} bytes");
         give_back(&spare, small);
         let kept: Vec<usize> = spare
             .lock()
