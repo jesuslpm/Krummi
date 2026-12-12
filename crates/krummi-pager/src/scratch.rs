@@ -557,7 +557,7 @@ impl Scratch {
             .map_or(self.lock().last_committed, Journal::durable)
     }
 
-    /// Sets the bytes the journal's queue holds before a commit waits for room (tests).
+    /// Sets the memory the journal's queued records may keep before a commit waits for room (tests).
     pub fn set_journal_queue_limit(&self, bytes: u64) {
         if let Some(journal) = &self.shared.journal {
             journal.set_queue_limit(bytes);

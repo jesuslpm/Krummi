@@ -393,14 +393,17 @@ fn room(len: usize) -> usize {
     }
 }
 
-/// The smallest buffer of `spare` that holds `len` bytes, taken out of it.
+/// The smallest buffer of `spare` that holds `len` bytes and is no larger than a new one would be ([`room`]), taken
+/// out of it. A record keeps its buffer while it waits in the queue, which counts that memory ([`queue_charge`]), so
+/// a small record does not take a much larger buffer that an earlier record left.
 fn take_spare(spare: &SpareRecords, len: usize) -> Option<AlignedBuf> {
     let len = len.max(1).next_multiple_of(sys::DIRECT_ALIGN);
+    let largest = room(len);
     let mut spare = spare.lock().unwrap_or_else(PoisonError::into_inner);
     let (at, _) = spare
         .iter()
         .enumerate()
-        .filter(|(_, buf)| buf.capacity() >= len)
+        .filter(|(_, buf)| (len..=largest).contains(&buf.capacity()))
         .min_by_key(|(_, buf)| buf.capacity())?;
     Some(spare.swap_remove(at))
 }
@@ -423,8 +426,17 @@ fn give_back(spare: &SpareRecords, record: AlignedBuf) {
     }
 }
 
-/// Bytes of records the journal queue holds before a commit waits for room (E2 of the grouped journal PRD).
+/// Bytes of records the journal queue holds before a commit waits for room (E2 of the grouped journal PRD), counted
+/// by [`queue_charge`].
 pub(crate) const DEFAULT_QUEUE_LIMIT: u64 = 8 << 20;
+
+/// The bytes a queued record counts against the queue's limit: the memory its buffer keeps until the record is
+/// durable. That is more than the record's length, since the buffer has room for the payload uncompressed (and up
+/// to the next power of two, [`room`]), so counting the length would let a queue of well compressed records keep
+/// many times its limit.
+fn queue_charge(record: &AlignedBuf) -> u64 {
+    record.capacity() as u64
+}
 
 const _: () = assert!(
     ALIGN.is_multiple_of(sys::DIRECT_ALIGN as u64),
@@ -494,6 +506,7 @@ struct State {
     /// Files a commit went on from, for the writer to close: closing a journal file can take long, on Windows
     /// above all, so the commit leaves it to the writer (candidate 3 of the writes diagnosis, performance plan).
     retired: Vec<Arc<OpenFile>>,
+    /// The memory the queued records keep, counted by [`queue_charge`].
     queued_bytes: u64,
     /// Why the last group failed; until the close retries it nothing more is written (E8, E12).
     failed: Option<(io::ErrorKind, String)>,
@@ -645,7 +658,7 @@ impl Journal {
         self.shared.file_limit.store(bytes, Ordering::Relaxed);
     }
 
-    /// Sets the bytes the queue holds before a commit waits for room (tests: AC-E17).
+    /// Sets the memory the queued records may keep before a commit waits for room (tests: AC-E17).
     pub(crate) fn set_queue_limit(&self, bytes: u64) {
         self.shared.queue_limit.store(bytes, Ordering::Relaxed);
     }
@@ -695,10 +708,11 @@ impl Journal {
             encode_record(&mut buffers, &self.shared.spare, txid, 0, pages)?
         };
         let len = record.len() as u64;
+        let charge = queue_charge(&record);
         let shared = &*self.shared;
         let mut state = shared.lock();
         while !state.queue.is_empty()
-            && state.queued_bytes + len > shared.queue_limit.load(Ordering::Relaxed)
+            && state.queued_bytes + charge > shared.queue_limit.load(Ordering::Relaxed)
             && state.failed.is_none()
             && pager.accepts_writes()
         {
@@ -730,7 +744,7 @@ impl Journal {
             offset,
             record,
         });
-        state.queued_bytes += len;
+        state.queued_bytes += charge;
         state.queued_upto = txid;
         drop(state);
         shared.work.notify_all();
@@ -1073,7 +1087,7 @@ impl Shared {
             Ok(()) => {
                 let last = group.last().map_or(state.synced_upto, |q| q.txid);
                 state.synced_upto = state.synced_upto.max(last);
-                state.queued_bytes -= group.iter().map(|q| q.record.len() as u64).sum::<u64>();
+                state.queued_bytes -= group.iter().map(|q| queue_charge(&q.record)).sum::<u64>();
                 self.durable.store(state.synced_upto, Ordering::Release);
                 drop(state);
                 for queued in group {
@@ -1356,6 +1370,76 @@ mod tests {
             .collect();
         encode_record(&mut buffers, &spare, 5, 2, &large).unwrap();
         assert!(buffers.raw.capacity() > DEFAULT_QUEUE_LIMIT as usize);
+    }
+
+    /// The journal queue counts against its limit the memory its records keep, not their length: a commit of
+    /// identical pages compresses to a few KiB but keeps a buffer with room for its payload uncompressed, and a
+    /// queue that counted the length could hold hundreds of times its limit. A group that becomes durable gives back
+    /// exactly what its records counted.
+    #[test]
+    fn the_queue_counts_the_memory_its_records_keep() {
+        use crate::pager::OpenOptions;
+
+        let folder = tempfile::tempdir().unwrap();
+        Pager::open(folder.path(), &OpenOptions::default())
+            .unwrap()
+            .close()
+            .unwrap();
+        let mut pager = Pager::open(folder.path(), &OpenOptions::default()).unwrap();
+        let journal = Journal::start(folder.path(), &pager).unwrap();
+        let recovered = crate::recovery::recover(&mut pager, folder.path()).unwrap();
+        journal.begin(recovered.last_txid, recovered.next_number);
+        journal.set_paused(true);
+        let pages = sample_pages();
+        let entries: Vec<JournalPage<'_>> = (0..64).map(|n| (10 + n, &pages[0], None)).collect();
+        let first = recovered.last_txid + 1;
+        for txid in [first, first + 1] {
+            journal.enqueue(&pager, txid, &entries).unwrap();
+        }
+        {
+            let state = journal.shared.lock();
+            let kept: usize = state.queue.iter().map(|q| q.record.capacity()).sum();
+            let length: usize = state.queue.iter().map(|q| q.record.len()).sum();
+            assert!(
+                kept > 16 * length,
+                "{kept} bytes kept by records of {length} bytes"
+            );
+            assert_eq!(state.queued_bytes, kept as u64);
+        }
+        journal.set_paused(false);
+        journal.wait_durable(first + 1).unwrap();
+        assert_eq!(journal.shared.lock().queued_bytes, 0);
+        journal.close(&pager).unwrap();
+    }
+
+    /// A small record does not take a spare buffer far larger than it needs, which would keep that memory while the
+    /// record waits in the queue and count it against the queue's limit.
+    #[test]
+    fn a_small_record_leaves_a_much_larger_spare_buffer() {
+        let pages = sample_pages();
+        let mut buffers = EncodeBuffers::default();
+        let spare = SpareRecords::default();
+        let large: Vec<JournalPage<'_>> =
+            (0..64).map(|n| (n, &pages[n as usize % 3], None)).collect();
+        let large = encode_record(&mut buffers, &spare, 3, 2, &large).unwrap();
+        let large_capacity = large.capacity();
+        give_back(&spare, large);
+        let small = encode_record(&mut buffers, &spare, 4, 2, &[(9, &pages[0], None)]).unwrap();
+        assert!(
+            small.capacity() < large_capacity / 2,
+            "{} bytes",
+            small.capacity()
+        );
+        assert!(
+            small[..] == encode(&mut EncodeBuffers::default(), 4, 2, &[(9, &pages[0], None)])[..]
+        );
+        let kept: Vec<usize> = spare
+            .lock()
+            .unwrap()
+            .iter()
+            .map(AlignedBuf::capacity)
+            .collect();
+        assert_eq!(kept, vec![large_capacity]);
     }
 
     #[test]
