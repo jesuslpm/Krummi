@@ -47,8 +47,9 @@ Rama `fix/journal-queue-capacity`, creada desde `main` (`47d9ca5a`), con tres co
 
 | Commits | Lentes | Resultado | Hallazgos y resolución | Lineage |
 |---|---|---|---|---|
-| `47d9ca5a..6fee01fe` | resilience, reliability | aprobada | <a id="review-b5e6cdedb1b65ec6"></a>1. Sugerencia: los registros pequeños rechazan un búfer sobrante grande y vuelven a reservar memoria. Corregido en `3ca9ce37` (expulsión por antigüedad). 2. Aviso: el mismo problema, con un búfer grande que expulsa a los pequeños del pool. Corregido en `3ca9ce37`. 3. Aviso: contar la capacidad admite menos confirmaciones comprimidas y el límite no se reajustó. Aceptado: es el efecto buscado; queda pendiente medirlo. 4. Sugerencia: ningún test ejercita la condición de admisión. Corregido en `3ca9ce37` con `Shared::has_room` y sus dos bordes. | `review-b5e6cdedb1b65ec6` |
-| `6fee01fe..3ca9ce37` | resilience, reliability | aprobada | <a id="review-58fab1a1f18bbf32"></a>1. Aviso: el test de expulsión seguiría pasando si el registro pequeño usara el búfer grande. Corregido en `74d95068`. 2. Aviso: cambiar el límite con el estado bloqueado podría causar un interbloqueo. Descartado: `set_queue_limit` es un `store` atómico (`journal.rs:661-663`) y no toma el mutex. | `review-58fab1a1f18bbf32` |
+| `47d9ca5a..6fee01fe` | resilience, reliability | aprobada | <a id="review-b5e6cdedb1b65ec6"></a>1. (R4-001) Sugerencia: los registros pequeños rechazan un búfer sobrante grande y vuelven a reservar memoria. Corregido en `3ca9ce37` (expulsión por antigüedad). 2. (R3-001) Aviso: el mismo problema, con un búfer grande que expulsa a los pequeños del pool. Corregido en `3ca9ce37`. 3. (R3-002) Aviso: contar la capacidad admite menos confirmaciones comprimidas y el límite no se reajustó. Aceptado: es el efecto buscado; queda pendiente medirlo. 4. (R3-003) Sugerencia: ningún test ejercita la condición de admisión. Corregido en `3ca9ce37` con `Shared::has_room` y sus dos bordes. | `review-b5e6cdedb1b65ec6` |
+| `6fee01fe..3ca9ce37` | resilience, reliability | aprobada | <a id="review-58fab1a1f18bbf32"></a>1. (R3-001) Aviso: el test de expulsión seguiría pasando si el registro pequeño usara el búfer grande. Corregido en `74d95068`. 2. (R3-002) Aviso: cambiar el límite con el estado bloqueado podría causar un interbloqueo. Descartado: `set_queue_limit` es un `store` atómico (`journal.rs:661-663`) y no toma el mutex. | `review-58fab1a1f18bbf32` |
+| `74d95068..db5874f2` | readability | aprobada | <a id="review-199f9c5cdcd6935a"></a>1. (R2-001) Aviso: «Riesgo: ninguno» choca con el rendimiento sin medir de *Pendiente*. Corregido: la línea de riesgo lo menciona. 2. (R2-002) Sugerencia: el bloque de tiempo repite el arranque y las esperas. Descartado: es la salida de `phase_times.py report`, que la skill `closing-report` exige pegar tal cual. 3. (R2-003) Sugerencia: las tablas cuentan la revisión de Codex como «Revisión RDD». Descartado por la misma razón; la nota bajo las tablas lo aclara. 4. (R2-004) Sugerencia: las resoluciones dan la telemetría del coordinador sin la salvedad del informe. Corregido con una nota en las resoluciones. 5. (R2-005) Sugerencia: el registro de fases usa IDs de lente que la tabla no mostraba. Corregido: cada hallazgo lleva su ID de lente. | `review-199f9c5cdcd6935a` |
 
 Assessments sin revisión: `6fee01fe` y `3ca9ce37` dieron `medium` / `under_budget`. Los dos se revisaron igual, por ser
 el último tramo, como pide `CLAUDE.md`. `74d95068`, que solo cambia un test, no pasó por RDD y quedó cubierto por la
@@ -60,9 +61,11 @@ revisión de Codex del rango completo.
 |---|---:|---:|---|
 | `untested-code-path` | 38 | 88 | RR2 |
 | `weak-test-assertion` | 37 | 92 | RR1 |
+| `doc-claim-unsupported` | 24 | 36 | RR4 |
 | `avoidable-allocation-or-copy` | 8 | 11 | RR14 |
+| `process-log-unclear` | 6 | 9 | RR4 |
 
-Todos tienen regla. Que RR1 y RR2 se repitan aunque se aplicaron al escribir los tests indica que esas reglas no
+Todos tienen regla. RR4 se repitió en el propio informe de cierre. Que RR1 y RR2 se repitan aunque se aplicaron al escribir los tests indica que esas reglas no
 bastan para el caso de un test que no falla cuando cambia otra rama del mismo código. No se propone ninguna regla
 nueva.
 
@@ -144,5 +147,6 @@ provocara nuevas reservas de memoria, el pool descarta por antigüedad.
   hallazgo.
 - **`trees_compile`** falla en `main` con `rustc 1.99.0`. Habría que regenerar sus 7 instantáneas en otro cambio.
 
-**Riesgo:** ninguno. Cambia cuándo una confirmación espera en la cola y qué búfer sobrante reutiliza, pero no el formato
+**Riesgo:** ninguno de los puntos de alto riesgo, aunque queda sin medir el efecto en el agrupamiento de
+confirmaciones (primer punto de *Pendiente*). Cambia cuándo una confirmación espera en la cola y qué búfer sobrante reutiliza, pero no el formato
 en disco, el orden de publicación ni los bloqueos.
