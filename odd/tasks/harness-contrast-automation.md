@@ -159,3 +159,6 @@ from the proposal the user accepted on 2026-12-13 (L1).
 - **L16** (2026-12-13) Codex follow-up R2 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-02.md)):
   R1 and R3 verified closed; R2 (each build reread the editable patch), R4 (`--help` in English) and the new R5 (a late
   sample overwrote the incomplete watch, introduced by the R3 fix) fixed in `639ee54a`.
+- **L17** (2026-12-13) Codex follow-up R3 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-03.md)):
+  R2, R4 and R5 verified; new R6 (a failed `prepare` deleted a candidate kept at `<workdir>/candidate.patch`,
+  introduced by the R2 fix) fixed in `2db949f5`.

@@ -92,3 +92,29 @@ Fix commit: `639ee54a` (one commit for the three findings, whose changes share `
 - Status: claimed, unverified until a follow-up review.
 
 Checks before the follow-up: `python3 -I -m unittest discover -s scripts/harness`: 60 tests, OK.
+
+## 2026-12-13 (verification)
+
+Follow-up report: [2026-12-13-code-03.md](2026-12-13-code-03.md), wrapper status `findings`, `threadId`
+`01a26f0d-7e04-7c63-9dfc-02fd672b7df4`. Telemetry: coordinator `gpt-6.1-sol` / `high`; reviewer
+`krummi-review-critical` `gpt-6-astra` / `xhigh`. Verdict quoted: "Changes requested — one major
+correction-induced regression remains open." R2, R4 and R5 are "Verified resolved"; R6 is new.
+
+## 2026-12-13
+
+Fix commit: `2db949f5`.
+
+### R6 — Major: failed preparation deletes the original candidate when it occupies the frozen-copy path
+
+- Disposition: fixed.
+- Fix: before writing anything, `prepare` refuses with an `ExperimentError` naming the path when the work folder
+  already holds `plan.tsv`, `candidate.patch` or `inputs.json` (a file or a link), so the cleanup only ever
+  removes files this preparation wrote; the cleanup now also removes `inputs.json`, since a partial one would
+  otherwise block the next `prepare`. Tests: `test_prepare_refuses_files_it_did_not_write_and_keeps_them` (the
+  candidate at `<workdir>/candidate.patch`, and a leftover plan or inputs file: each refused, kept unchanged, no
+  `codex-home`; RED before the fix: `SameFileError` and two missing refusals) and a partial `inputs.json` write
+  added to `test_a_failed_prepare_leaves_nothing_behind`. Mutation checks: removing the guard or the
+  `inputs.json` cleanup each fails a test.
+- Status: claimed, unverified until a follow-up review.
+
+Checks before the follow-up: `python3 -I -m unittest discover -s scripts/harness`: 61 tests, OK.
