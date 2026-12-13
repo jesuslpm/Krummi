@@ -30,8 +30,8 @@ from the proposal the user accepted on 2026-12-13 (L1).
 
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
-| T1 | S2, S3, S4, S5, S6 | inline (one unit, no parallel unit: no writer reason) | done | see L4 |
-| T2 | S1, S6, S7 | inline | pending | |
+| T1 | S2, S3, S4, S5, S6 | inline (one unit, no parallel unit: no writer reason) | done | `5580759a`, fixes `9564b487`, `fdb6ab78`, `a0946613`, `5bf54361`, `c162a1e0` (L4-L9) |
+| T2 | S1, S6, S7 | inline | done | see L10 |
 | T3 | — | inline: checks, RDD review, Codex review | pending | |
 | T4 | — | inline: closing report | pending | |
 
@@ -115,3 +115,9 @@ from the proposal the user accepted on 2026-12-13 (L1).
   fixed: only the sampler thread fails, once, and a handshake waits for its next sample. R3-002 (suggestion): the
   deadline on `kill_tree`'s wait was untested; fixed with a process whose `wait` times out. Mutations of both fixes
   fail a test.
+- **L10** (2026-12-13) T2: `.claude/skills/harness-contrast/SKILL.md` (rules: never read the work folder or the
+  reports before `reveal`; steps from `experiment.json` to the executive summary; the adjudicator's brief), the design
+  (`harness-contrast.md`: adjudication by an agent without the key, the user as beneficiary, `run_experiment.py`'s
+  commands and run rules, the adjudication file, the files table, next steps) and a dated *Seguimiento* in E1's entry
+  (the journal fix, the lessons applied, the rebuild check, `project_doc_max_bytes` dismissed with evidence).
+  Passive documentation: no runnable RED; checked by reading back the rendered sections.

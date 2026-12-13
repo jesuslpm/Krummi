@@ -53,8 +53,8 @@ modificado, y se comparan los informes.
 3. **Revisiones aisladas.** Cada caso se revisa con el harness actual (variante **A**) y con el candidato (variante
    **B**), en un entorno preparado para que el revisor no pueda ver la respuesta: sin los informes ni las correcciones
    posteriores.
-4. **Adjudicación a ciegas.** Una persona evalúa cada informe sin saber qué variante lo produjo: ¿encontró el defecto
-   esperado?, ¿qué más encontró?, ¿es cierto?
+4. **Adjudicación a ciegas.** Un agente sin acceso a la clave evalúa cada informe sin saber qué variante lo produjo:
+   ¿encontró el defecto esperado?, ¿qué más encontró?, ¿es cierto? Cada veredicto cita evidencia comprobable.
 5. **Decisión.** Se adopta el candidato, se rechaza o se declara el resultado no concluyente. Cuando hay dudas, se
    mantiene el harness actual.
 
@@ -80,7 +80,7 @@ modificado, y se comparan los informes.
    tercero con una falsa alarma conocida.
 4. **Las revisiones.** Cada caso se reconstruye tal como estaba antes de la corrección, sin ningún rastro de ella, y se
    revisa con A y con B: seis revisiones.
-5. **La adjudicación.** La persona que adjudica recibe seis informes con nombres aleatorios. En el primer caso, busca si
+5. **La adjudicación.** El agente que adjudica recibe seis informes con nombres aleatorios. En el primer caso, busca si
    el informe señala la codificación del texto en ese script, por el mismo motivo. En los otros dos, comprueba que el
    acierto se mantiene y que la falsa alarma no reaparece.
 6. **La decisión.** Si B detecta el defecto, A no, y B no pierde nada en los otros casos, el candidato es prometedor.
@@ -127,7 +127,10 @@ Para que un caso sirva:
 - **Aislar al revisor.** El revisor ve el código del cambio y el harness, nunca la evidencia de lo que pasó después.
 - **Comparar en igualdad de condiciones.** A y B se ejecutan con el mismo modelo, el mismo esfuerzo y el mismo entorno;
   solo cambia el candidato.
-- **Adjudicar a ciegas.** Quien evalúa no sabe qué variante produjo cada informe.
+- **Adjudicar a ciegas.** Quien evalúa no sabe qué variante produjo cada informe, y nadie que participe en el
+  experimento ve la clave antes de que termine la adjudicación.
+- **El usuario es el beneficiario, no el operador.** Los agentes construyen los casos, ejecutan las revisiones,
+  adjudican y registran el resultado. El usuario aprueba el inicio y recibe un resumen y una decisión.
 - **Separar diseño y validación.** Los casos que inspiraron un candidato no sirven para validarlo; se usan casos nuevos.
 - **Evidencia proporcional.** Se empieza con pocos casos y se añaden casos y repeticiones solo cuando los resultados
   son prometedores o ambiguos.
@@ -194,8 +197,8 @@ hallazgos catalogados ──► candidato ──► experimento (A frente a B) �
 
 ### Estado actual
 
-El contraste es experimental y se ejecuta bajo demanda. No es un paso obligatorio del ciclo y no cambia cómo se
-desarrolla ni cómo revisa RDD. Se integrará en el cierre de las funcionalidades solo si los primeros experimentos
+El contraste es experimental y se ejecuta bajo demanda, con la skill `harness-contrast`. No es un paso obligatorio del
+ciclo y no cambia cómo se desarrolla ni cómo revisa RDD. Se integrará en el cierre de las funcionalidades solo si los primeros experimentos
 demuestran que aporta más de lo que cuesta.
 
 ## 4. Implementación inicial en Krummi
@@ -247,8 +250,8 @@ del rango:
 - **Códigos de salida:** 0 si el caso es válido; 1 si el diff no coincide o aparece un término prohibido; 2 si hay un
   error de uso o de construcción, en cuyo caso no deja la carpeta a medias.
 
-El estado global de Codex se sustituye por un `CODEX_HOME` limpio fuera de `/tmp`, porque Codex no crea allí sus
-binarios auxiliares. Contiene el `AGENTS.md` y las skills del usuario y la configuración `[agents]`, sin plugins,
+El estado global de Codex se sustituye por un `CODEX_HOME` limpio en la carpeta de trabajo del experimento, que nunca está
+en `/tmp` (Codex no crea allí sus binarios auxiliares). Contiene el `AGENTS.md` y las skills del usuario y la configuración `[agents]`, sin plugins,
 hooks, servidores MCP, memorias ni archivo de instrucciones del modelo. Sin esto, el plugin de Engram de Codex cargaría
 las memorias de `krummi`, que describen los casos. `auth.json` es un enlace al del usuario.
 
@@ -262,28 +265,57 @@ Desviaciones conocidas respecto a producción, iguales para A y B:
 
 ### Ejecución
 
-Cada caso se revisa con A y con B a través del wrapper sin cambios:
+Un experimento se describe en `docs/methodology/harness-experiments/<experimento>/experiment.json`: el commit congelado
+del harness, el parche del candidato (sin él solo se ejecuta A), los casos del banco y las ejecuciones por variante.
+`scripts/harness/run_experiment.py` hace todos los pasos mecánicos, y la skill `harness-contrast` los encadena:
+
+| Orden | Qué hace |
+|---|---|
+| `prepare` | Comprueba la carpeta de trabajo (por defecto `~/.cache/krummi-harness/<experimento>/`) y escribe allí el `CODEX_HOME` limpio |
+| `run` | Revisa cada combinación de caso, variante y ejecución que aún no tiene una ejecución válida |
+| `status` | Cuenta las combinaciones con ejecución válida y los intentos inválidos |
+| `package` | Escribe los informes ciegos en la carpeta del experimento y la clave en la carpeta de trabajo, sin imprimirla |
+| `reveal` | Cuando la adjudicación está completa, la une con la clave y escribe los resultados |
+
+Cada revisión pasa por el wrapper sin cambios:
 
 ```text
 Invoke-CodexReview.ps1 -Repo <caso> -Range <base>..<head> -Feature <slug real> [-Paths …]
 ```
 
-Las revisiones se ejecutan de una en una, en orden aleatorio, cada una desde un repositorio recién construido. El modelo
-y el esfuerzo siguen la política de `AGENTS.md`, iguales para las dos variantes, y el registro guarda los que se usaron
-realmente. Las carpetas de los casos tienen nombres aleatorios, así que ni el revisor ni quien adjudica ven la variante.
+- **Una a una y en orden aleatorio**, cada una desde un caso construido justo antes, en una carpeta con nombre
+  aleatorio. Ni el revisor ni quien adjudica ven la variante, y el script solo imprime identificadores de intento.
+- **La carpeta de trabajo** no puede estar en `/tmp` ni en tmpfs, y necesita 20 GiB libres antes de cada revisión: las
+  compilaciones de una revisión llenaron 16 GB en E1. Al terminar cada revisión se borra su `target/`.
+- **Una ejecución es inválida** si el wrapper no devuelve una revisión, o si un comando fallido (con código de salida
+  distinto de cero) informa de un fallo del entorno: disco lleno, memoria agotada, demasiados archivos abiertos o un
+  proceso matado. El texto solo no basta, porque el código de Krummi nombra `DiskFull` y `ENOSPC`. Un mensaje de disco
+  lleno cuenta solo si el disco llegó a tener menos de 2 GiB libres durante la revisión, que se muestrea cada 2
+  segundos; si no, lo imprimió el producto revisado.
+- **Una ejecución inválida se repite** desde un caso nuevo, hasta tres intentos seguidos por combinación. Un intento
+  interrumpido se borra entero, y un wrapper colgado se detiene junto con todos los procesos que lanzó.
+- El modelo y el esfuerzo siguen la política de `AGENTS.md`, iguales para las dos variantes, y el registro guarda los
+  que se usaron realmente.
 
 ### Adjudicación
 
-Los informes se renombran con identificadores aleatorios y se les quitan los hashes del caso y las rutas locales. Lo que
-quede en un informe que pueda delatar la variante, como un fallo del entorno que solo sufrió una ejecución, es motivo
-para repetir esa ejecución, no para editar el informe. La clave que relaciona cada informe con su variante se guarda fuera del repositorio hasta que
-termina la adjudicación. Para cada informe se registra:
+`package` numera los informes al azar dentro de cada caso y les quita los commits del caso, su carpeta y las rutas
+locales. Lo que quede en un informe que pueda delatar la variante, como un fallo del entorno que solo sufrió una
+ejecución, es motivo para repetir esa ejecución, no para editar el informe.
 
-- el hallazgo esperado: **detectado**, **parcial** o **no detectado**;
-- otros hallazgos válidos, falsos positivos confirmados y hallazgos pendientes de adjudicar;
-- tokens y tiempo de reloj.
+Adjudica un subagente que no tiene acceso a la clave, con el encargo de la skill `harness-contrast`. Comprueba cada
+hallazgo contra el código del commit de cabeza del rango histórico y escribe, por informe, una fila de
+`adjudication.tsv`:
 
-Encontrar otro defecto legítimo en un caso `known-fp` no es un fallo.
+- el hallazgo esperado: detectado, parcial o no detectado (`detected`, `partial`, `missed`) en los casos escapados y
+  detectados; evitado o señalado (`avoided`, `reported`) en los falsos positivos conocidos; `n/a` en los limpios;
+- otros hallazgos válidos, falsos positivos confirmados y hallazgos pendientes;
+- la evidencia que decide el hallazgo esperado.
+
+Encontrar otro defecto legítimo en un caso `known-fp` no es un fallo. La clave queda en la carpeta de trabajo hasta que
+`reveal` comprueba que la adjudicación está completa; entonces escribe `results.md` (resultados por caso y variante,
+con tiempo y tokens) y publica `key.tsv` en la carpeta del experimento. El orquestador no lee la clave ni los informes
+antes de `reveal`, y el usuario recibe solo el resumen y la decisión.
 
 ### Archivos
 
@@ -292,9 +324,12 @@ Encontrar otro defecto legítimo en un caso `known-fp` no es un fallo.
 | `docs/methodology/harness-contrast.md` | Este diseño |
 | `docs/methodology/review-bench.tsv` | El banco de casos |
 | `docs/methodology/harness-experiments.md` | Una entrada por experimento: entradas, ejecución, resultados, adjudicación y decisión |
-| `docs/methodology/harness-experiments/<experimento>/` | Los informes anonimizados que se adjudican |
+| `docs/methodology/harness-experiments/<experimento>/` | `experiment.json`, los informes ciegos `R<n>.md`, la adjudicación (`adjudication.tsv`, `adjudication.md`) y lo que escribe `reveal` (`results.md`, `key.tsv`) |
 | `docs/methodology/harness-candidates/` | Los parches candidatos sobre el harness congelado |
-| `scripts/harness/build_case.py` | Construye y comprueba un caso aislado (tests: `python -I -m unittest discover -s scripts/harness`) |
+| `scripts/harness/build_case.py` | Construye y comprueba un caso aislado |
+| `scripts/harness/run_experiment.py` | Ejecuta un experimento de principio a fin sin mostrar su clave (tests de los dos scripts: `python -I -m unittest discover -s scripts/harness`) |
+| `.claude/skills/harness-contrast/SKILL.md` | El procedimiento para los agentes, con el encargo del adjudicador |
+| `~/.cache/krummi-harness/<experimento>/` | La carpeta de trabajo, fuera del repositorio: `CODEX_HOME`, casos, registros, plan y clave |
 
 ## 5. El experimento piloto (E1)
 
@@ -312,13 +347,20 @@ Tiene éxito cuando:
 - el registro basta para repetir el experimento.
 
 Ningún candidato se adopta con seis resultados. El registro completo está en
-[`harness-experiments.md`](harness-experiments.md), entrada E1.
+[`harness-experiments.md`](harness-experiments.md), entrada E1. E1 se ejecutó con scripts improvisados y adjudicación
+manual; sus lecciones dieron forma a `run_experiment.py` y a la skill, y su `experiment.json` permite repetirlo con
+ellos.
 
 ## 6. Siguientes pasos
 
-1. Adjudicar E1 y decidir si el procedimiento es válido.
-2. Si lo es, medir la variabilidad natural de Codex: repetir A varias veces sobre los mismos casos.
-3. Validar el candidato de portabilidad con casos que no se usaron para diseñarlo.
-4. Añadir casos limpios para medir el ruido.
-5. Estudiar un candidato observado durante el piloto: las instrucciones combinadas que recibe Codex superan el límite
-   de su configuración (`project_doc_max_bytes`), así que parte del `AGENTS.md` de Krummi podría no llegar al revisor.
+E1 está adjudicado: el procedimiento es válido con las correcciones que ya recogen `run_experiment.py` y la skill
+(registro, entrada E1). Quedan:
+
+1. Medir la variabilidad natural de Codex: un experimento sin candidato que repita A varias veces sobre los mismos
+   casos.
+2. Validar el candidato de portabilidad con casos que no se usaron para diseñarlo.
+3. Añadir casos limpios para medir el ruido.
+
+El candidato que E1 observó, que las instrucciones combinadas superan el límite `project_doc_max_bytes` de Codex, se
+descartó sin experimento: el aviso es informativo y el `AGENTS.md` de Krummi llega entero al revisor (registro, entrada
+E1, *Seguimiento*).

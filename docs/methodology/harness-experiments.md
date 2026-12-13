@@ -180,3 +180,26 @@ acota la memoria real (R5-R1 y R6-R1, introducido en `33a10d02`).
 4. La clave no debe mostrarse nunca al orquestador. La debe escribir un script que no la imprima.
 5. Volver a revisar rangos antiguos con el harness actual encuentra defectos que se escaparon, aunque no se contraste
    nada.
+
+**Seguimiento (2026-12-13).**
+
+- **Hallazgo de producto:** se corrigió en la rama `fix/journal-queue-capacity`, integrada en `main` con `3ec27b35`.
+  La cola cobra ahora la capacidad del búfer de cada registro, no su longitud comprimida (`6fee01fe`), y la reserva de
+  búferes descarta primero el devuelto hace más tiempo (`3ca9ce37`). Lo revisaron RDD y Codex.
+- **Lecciones aplicadas:** `scripts/harness/run_experiment.py` sustituye los scripts improvisados del piloto, y la skill
+  `harness-contrast` encadena el procedimiento (diseño, sección 4). Por lección:
+  1. Adjudica un subagente sin la clave, con evidencia por veredicto, y el usuario recibe un resumen y una decisión.
+  2. `experiment.json` fija las ejecuciones por variante.
+  3. `run` invalida una ejecución por cualquier fallo del entorno que informe un comando fallido. Además rechaza `/tmp`
+     y tmpfs como carpeta de trabajo.
+  4. La clave la escribe `package` sin imprimirla, y solo `reveal` la lee, cuando la adjudicación está completa.
+  5. Un experimento sin candidato vuelve a revisar rangos antiguos con el harness actual.
+- **Repetición:** [`E1/experiment.json`](harness-experiments/E1/experiment.json) describe este experimento. Al
+  reconstruir con `run_experiment.py` el caso de P2 con el candidato, salieron los mismos commits que en el piloto
+  (carpeta `8850f9`).
+- **`project_doc_max_bytes`:** el aviso es informativo, así que se descarta como candidato. El código de Codex
+  (`codex-rs/core/src/agents_md_manager.rs`, commit `cc9222fb` de `openai/codex`) lo emite cuando la suma de las
+  instrucciones globales, de hilo y de proyecto pasa del límite, pero solo recorta los archivos del proyecto, que en
+  Krummi ocupan 14.658 bytes. El registro de sesión del revisor de Codex en la revisión del 2026-12-12 contiene enteros
+  el `AGENTS.md` de Krummi y el global. Un recorte real habría producido otro aviso, "Loaded only N of M bytes" o
+  "Skipped project instructions", que no ha aparecido nunca.
