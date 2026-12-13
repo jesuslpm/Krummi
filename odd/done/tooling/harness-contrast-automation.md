@@ -179,3 +179,9 @@ from the proposal the user accepted on 2026-12-13 (L1).
   `0efa5507..057ddb86`: approved, no regressions from the RDD fixes. The Codex chain closes after five rounds.
 - **L22** (2026-12-13) Closing report: [harness-contrast-automation-report.md](harness-contrast-automation-report.md);
   41 findings catalogued in `docs/methodology/review-findings.tsv`, every pattern already covered by a rule.
+- **L23** (2026-12-13) RDD of the docs tail `0e0ecda7..bc2107c0`, lens readability: approved, lineage
+  `review-fe9be65386ae9d4a`, acknowledged. Gentle AI's whole-branch candidate `9f4e04ad..HEAD` stopped with
+  `lens_context_budget_exceeded` (no authority created); every code commit was already reviewed in slices. R2-001
+  WARNING (the archive rewrote paths in the Codex reports' audit records): reports restored to their text before the
+  archive, which adds no broken reference (`move_docs.py check` unchanged). R2-002 WARNING (the report claimed 41 fixed;
+  37 are) and R2-003 WARNING (RR13 counted five times instead of four; "dos patrones" for three): report corrected.

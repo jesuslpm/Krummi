@@ -28,7 +28,9 @@ fusionada en `main` ni subida al remoto: ambas cosas quedan para que las decida 
     (`ac_a20_ac_b11_tree_handles_and_references_at_compile_time`). Ese fallo es de los snapshots de `trybuild` con
     `rustc 1.99` y también falla en `main`.
   - La rama no cambia ningún fichero `.rs`, `Cargo.toml` ni `Cargo.lock` (`git diff --name-only 6ff9703d..HEAD`).
-- **Hallazgos corregidos por el camino:** cuarenta y uno en total, 35 de RDD y 6 de Codex. Los más importantes:
+- **Hallazgos corregidos por el camino:** 37 de 41 (35 de RDD y 6 de Codex). De los otros cuatro, dos se
+  descartaron con evidencia, uno se dejó sin corregir (L13) y de otro la revisión no devolvió el texto (L7). Los más
+  importantes:
   - Un `disk full` del propio producto revisado invalidaba una revisión válida. Ahora la falta de espacio solo
     cuenta si se midió de verdad, con muestreo cada 2 s.
   - El timeout del wrapper dejaba vivos a Codex y a cargo. Ahora se detiene todo el grupo de procesos, con esperas
@@ -104,12 +106,16 @@ no se propone ninguna regla nueva.
 | `empty-input-mishandled` | 5 | 6 | RR9 |
 | `failure-path-not-handled` | 4 | 6 | RR8 |
 
-Dos patrones se repitieron aunque ya tienen regla, lo que indica que conviene repasar su redacción:
+Tres patrones se repitieron aunque ya tienen regla, lo que indica que conviene repasar su redacción:
 
-- `hang-or-missing-timeout` y `unsynchronized-shared-state` (RR13) aparecen cinco veces. En código con hilos y
+- `hang-or-missing-timeout` (tres veces) y `unsynchronized-shared-state` (una vez), los dos de RR13. En código con hilos y
   procesos hijos, cada espera necesita un plazo y cada valor compartido un único dueño desde el primer commit.
 - `cli-message-wrong` (RR17 y la regla de `CLAUDE.md`): los mensajes se escribieron en inglés y hubo que
   traducirlos después.
+
+`move_docs.py archive` reescribió las rutas `odd/tasks/` dentro de los informes de Codex, incluidas sus tablas de
+auditoría. Se devolvieron a su texto original (RDD `review-fe9be65386ae9d4a`, R2-001), porque esas rutas registran
+dónde estaban los ficheros cuando se hizo cada revisión.
 
 ## Tiempo
 
