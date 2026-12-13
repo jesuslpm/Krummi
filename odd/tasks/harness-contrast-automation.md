@@ -162,3 +162,5 @@ from the proposal the user accepted on 2026-12-13 (L1).
 - **L17** (2026-12-13) Codex follow-up R3 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-03.md)):
   R2, R4 and R5 verified; new R6 (a failed `prepare` deleted a candidate kept at `<workdir>/candidate.patch`,
   introduced by the R2 fix) fixed in `2db949f5`.
+- **L18** (2026-12-13) Codex follow-up R4 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-04.md)):
+  approved, R6 verified; the Codex chain closes after four rounds with R1–R6 resolved.

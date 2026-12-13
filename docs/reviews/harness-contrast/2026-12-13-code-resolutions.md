@@ -118,3 +118,10 @@ Fix commit: `2db949f5`.
 - Status: claimed, unverified until a follow-up review.
 
 Checks before the follow-up: `python3 -I -m unittest discover -s scripts/harness`: 61 tests, OK.
+
+## 2026-12-13 (verification)
+
+Follow-up report: [2026-12-13-code-04.md](2026-12-13-code-04.md), wrapper status `approved`, `threadId`
+`01a26f16-99db-7170-acfc-769c6e68d2d6`. Telemetry: coordinator `gpt-6.1-sol` / `high`; reviewer
+`krummi-review-critical` `gpt-6-astra` / `xhigh`. Verdict quoted: "Approved — R6 verified resolved; no open findings
+in the requested scope." The chain closes with R1–R6 verified resolved.
