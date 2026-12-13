@@ -32,8 +32,8 @@ from the proposal the user accepted on 2026-12-13 (L1).
 |---|---|---|---|---|
 | T1 | S2, S3, S4, S5, S6 | inline (one unit, no parallel unit: no writer reason) | done | `5580759a`, fixes `9564b487`, `fdb6ab78`, `a0946613`, `5bf54361`, `c162a1e0` (L4-L9) |
 | T2 | S1, S6, S7 | inline | done | see L10 |
-| T3 | — | inline: checks, RDD review, Codex review | pending | |
-| T4 | — | inline: closing report | pending | |
+| T3 | — | inline: checks, RDD review, Codex review | done | `3062eeda`..`057ddb86` (L14-L21) |
+| T4 | — | inline: closing report | done | [report](harness-contrast-automation-report.md) |
 
 ## Log
 
@@ -177,3 +177,5 @@ from the proposal the user accepted on 2026-12-13 (L1).
   them.
 - **L21** (2026-12-13) Codex follow-up R5 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-05.md)) over
   `0efa5507..057ddb86`: approved, no regressions from the RDD fixes. The Codex chain closes after five rounds.
+- **L22** (2026-12-13) Closing report: [harness-contrast-automation-report.md](harness-contrast-automation-report.md);
+  41 findings catalogued in `docs/methodology/review-findings.tsv`, every pattern already covered by a rule.
