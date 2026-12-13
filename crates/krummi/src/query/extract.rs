@@ -80,11 +80,14 @@ pub(crate) struct Queries(Option<Arc<[Option<Exact<'static>>]>>);
 impl Queries {
     /// The query vectors of the distances among `extractions`, from the values `args` of an execution. The admission of
     /// the values gave each a normalized vector of its parameter's type, or a null; a cosine distance's is never zero.
-    /// What a prepared vector holds past its copy counts in `control`'s memory before it is prepared.
+    /// What a prepared vector holds past its copy counts in `control`'s memory before it is prepared, for the node at
+    /// `path`: the `nearest` that orders by it, when there is one (VQ17). An execution that gives no row needs none of
+    /// them, and its caller prepares none (VQ5).
     pub(crate) fn new(
         extractions: &[Extraction],
         args: &[Arg],
         control: &mut Control,
+        path: &str,
     ) -> Result<Queries> {
         if extractions.iter().all(|x| x.distance.is_none()) {
             return Ok(Queries(None));
@@ -100,7 +103,7 @@ impl Queries {
                     let mut copy = Vec::new();
                     krummi_tx::try_reserve(&mut copy, bytes.len())?;
                     copy.extend_from_slice(bytes);
-                    control.reserve(Exact::prepared_bytes(&d.vector, d.metric) as u64)?;
+                    control.reserve_at(Exact::prepared_bytes(&d.vector, d.metric) as u64, path)?;
                     Some(Exact::owned(d.vector, d.metric, copy))
                 }
                 _ => None,

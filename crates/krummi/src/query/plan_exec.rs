@@ -102,6 +102,33 @@ impl Route {
     }
 }
 
+/// The query vectors of the distances of a tree whose root is `root`, with the values `args`, for the stages of `bound`:
+/// counted in the memory of the `nearest` that orders by them (VQ17), at its path; none for a `nearest` of `k` 0, which
+/// gives no row (VQ5).
+fn queries(
+    root: &BoundOp,
+    bound: &BoundQuery,
+    args: &[Arg],
+    control: &mut Control,
+) -> Result<Queries> {
+    fn nearest(op: &BoundOp) -> Option<(&str, usize)> {
+        match &op.node {
+            BoundNode::Nearest { k, .. } => Some((&op.path, *k)),
+            _ => inputs(op).iter().find_map(nearest),
+        }
+    }
+    match nearest(root) {
+        Some((_, k)) if matches!(args.get(k), Some(Arg::Scalar(Value::U64(0)))) => {
+            Ok(Queries::default())
+        }
+        Some((path, _)) => Queries::new(&bound.extractions, args, control, path),
+        None => {
+            let path = Arc::clone(&control.scan_path);
+            Queries::new(&bound.extractions, args, control, &path)
+        }
+    }
+}
+
 /// What admitting an execution checks against `max_lookup_points` (PE8), in the order of the document.
 #[derive(Debug)]
 enum Check {
@@ -413,7 +440,7 @@ impl CompiledPlan {
             rows: Arc::clone(&self.rows),
             kinds: Arc::clone(&bound.kinds),
             extractions: Arc::clone(&bound.extractions),
-            queries: Queries::new(&bound.extractions, &kept, &mut control)?,
+            queries: queries(&self.bound.root, bound, &kept, &mut control)?,
             values: Rc::new(Values { args: kept, lists }),
             budgets,
             spill: spill.clone(),

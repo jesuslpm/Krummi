@@ -964,8 +964,25 @@ impl Stages<'_> {
             ),
         };
         // The rows also hold the query's extractions, past the table's columns, and its distances to the query vectors
-        // of its values.
-        let queries = Queries::new(&bound.extractions, &args, &mut control)?;
+        // of its values, which count in the memory of the `nearest` that orders by them (VQ17); without a row to give,
+        // as with a `k` or a `count` of 0, it prepares none (VQ5).
+        let queries = match &bound.output {
+            BoundOutput::Rows { count: Some(c), .. }
+                if matches!(args.get(*c), Some(Arg::Scalar(Value::U64(0)))) =>
+            {
+                Queries::default()
+            }
+            BoundOutput::Rows {
+                nearest: Some(_), ..
+            } => {
+                let path = bound.paths.nearest.as_deref().unwrap_or_default();
+                Queries::new(&bound.extractions, &args, &mut control, path)?
+            }
+            _ => {
+                let path = Arc::clone(&control.scan_path);
+                Queries::new(&bound.extractions, &args, &mut control, &path)?
+            }
+        };
         let columns = extended(columns, bound.columns.len(), &bound.extractions, &queries);
         let sorts =
             !ordered && matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());

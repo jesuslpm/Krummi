@@ -1376,3 +1376,75 @@ fn without_bind(doc: &str) -> String {
         _ => doc.to_owned(),
     }
 }
+
+/// The dimension of the vectors of [`wide`]: the query vector an `l2` distance prepares from them holds `8 * WIDE`
+/// bytes.
+const WIDE: usize = 4096;
+
+/// A temporary store with `p (id i64 key, v vector(f32, WIDE))` and one row whose vector is all zeros.
+fn wide() -> Store {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let mut write = store.write().unwrap();
+    let vector = VectorType {
+        element: VectorElement::F32,
+        dimension: WIDE as u16,
+        cosine: false,
+    };
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::Vector(vector)),
+        ],
+        &["id"],
+    );
+    let table = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    let row = [("id", Value::I64(0)), ("v", f32s(&[0.0; WIDE]))];
+    write.insert_row(&table, &row).unwrap();
+    write.commit().unwrap();
+    store
+}
+
+/// VQ5, VQ17: the query vector an `l2` distance of `f32` prepares counts in the memory of the `nearest` that orders by
+/// it, which fails at its own path past the budget, of a query and of a plan; and a `nearest` of `k` 0 gives no row
+/// whatever the budget, because it prepares nothing.
+#[test]
+fn vq17_the_prepared_query_vector_counts_at_the_path_of_its_nearest() {
+    let store = wide();
+    let params = format!(r#"{{"type":"vector","element":"f32","dim":{WIDE}}},{{"type":"u64"}}"#);
+    let of_query = query(&params, &nearest_node(r#"{"op":"scan"}"#));
+    let of_plan = plan(
+        &store,
+        &["id", "v"],
+        &[],
+        &params,
+        &nearest(&table_scan(r#"["id","v"]"#)),
+    );
+    let execute = |doc: &str, k: u64, memory: u64| {
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, doc).unwrap();
+        let mut a = statement.args();
+        a.set(0, f32s(&[0.0; WIDE])).unwrap();
+        a.set(1, Value::U64(k)).unwrap();
+        let options = ExecuteOptions {
+            limits: ExecutionLimits {
+                memory_bytes: Some(memory),
+                ..ExecutionLimits::default()
+            },
+            ..ExecuteOptions::default()
+        };
+        let mut cursor = statement.execute(&read, &a, &options)?;
+        rows_or_error(&mut cursor)
+    };
+    for doc in [&of_query, &of_plan] {
+        assert_eq!(
+            execute(doc, 0, 0).unwrap(),
+            Vec::<Vec<Value>>::new(),
+            "{doc}"
+        );
+        let e = execute(doc, 1, 8 * WIDE as u64 - 1).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+        assert_eq!(e.query().unwrap().path.as_deref(), Some("/root"), "{e}");
+    }
+}
