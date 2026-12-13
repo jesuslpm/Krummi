@@ -182,6 +182,8 @@ class ReviewCaseTests(Fixture):
                 calls.append((command, kwargs))
                 self.ended = False
 
+            returncode = 3
+
             def communicate(self, timeout=None):
                 if self.ended:
                     return "", "partial stderr"
@@ -218,7 +220,7 @@ class ReviewCaseTests(Fixture):
 
     def test_a_wrapper_that_gives_no_review_is_an_error_result(self):
         result, _, _ = self.review("not json")
-        self.assertEqual((result["status"], result["message"]), ("error", "no JSON result"))
+        self.assertEqual((result["status"], result["message"]), ("error", "no JSON result (exit 3)"))
         result, _, _ = self.review("", start_error=FileNotFoundError("pwsh"))
         self.assertEqual(result["status"], "error")
         self.assertIn("cannot run the wrapper", result["message"])

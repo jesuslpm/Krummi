@@ -296,7 +296,7 @@ def review_case(experiment: Experiment, case: Case, case_dir: Path, codex_home: 
     try:
         result = json.loads(stdout)
     except ValueError:
-        return {"status": "error", "message": "no JSON result"}
+        return {"status": "error", "message": f"no JSON result (exit {process.returncode})"}
     if result.get("logDir") and Path(result["logDir"]).is_dir():
         shutil.copytree(result["logDir"], logs, dirs_exist_ok=True)
     return result

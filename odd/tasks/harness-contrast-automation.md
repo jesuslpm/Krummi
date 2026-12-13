@@ -94,3 +94,10 @@ from the proposal the user accepted on 2026-12-13 (L1).
   The first version of the `kill_tree` test hung the suite under a mutation (the orphaned grandchild held the output
   pipe); it now detaches the grandchild's descriptors and kills it in the cleanup. 48 harness tests pass; mutations of
   each fix fail a test.
+- **L7** (2026-12-13) RDD review of `fdb6ab78` (reliability and resilience, lineage `review-744a0f52a70d7be2`):
+  **escalated** (cause `unknown_causality`), not approved. R3-001 (severe, corroborated by the refuter): the switch to
+  `Popen` dropped the wrapper's exit code from the "no JSON result" message, an unrequested change that loses what the
+  plan recorded; fixed in the next commit, with the test asserting the exit code. R4-001 (resilience): downgraded by
+  Gentle AI as `unverified_location`; its text was not returned (the capture only names it, and `status` has no
+  findings), so it could not be assessed. The lineage asks for manual recovery (`recovery_target_unrepresentable`);
+  the fix is reviewed again over `9564b487..` instead.
