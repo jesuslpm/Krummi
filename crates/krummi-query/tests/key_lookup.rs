@@ -453,7 +453,7 @@ fn a_list_of_keys_competes_with_the_full_scan() {
             r#"{"op":"sort","keys":[{"col":"name"},{"col":"id"}],"input":FILTER}"#,
         ] {
             let statement = listed(&read, "", root);
-            for keys in [1, 2, 3, 5, 50, 100, 101] {
+            for keys in [1, 2, 3, 5, 50, 100, 101, 150] {
                 let list: Vec<i64> = (0..keys).map(|i| (i * 7) % 400).collect();
                 let args = with_list(&statement, Some(&list), &[]);
                 paths.push(path(&statement, &read, &args).1);

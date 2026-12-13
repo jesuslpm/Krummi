@@ -620,7 +620,8 @@ fn lists_past_the_planners_prefix_limit_keep_the_filter() {
 }
 
 /// In a table of few rows the planner does not look at whether an index that does not cover the query follows its order,
-/// and leaves it near 7 % of the rows; one that covers it, or the rows of a limit, do not.
+/// and leaves it near 10 % of the rows, where its fetches cost as much as reading and filtering every row; one that
+/// covers it, or the rows of a limit, do not.
 #[test]
 fn an_index_of_a_small_table_is_read_up_to_seven_per_cent_of_the_rows() {
     const ROWS: i64 = 10_000;
@@ -669,7 +670,8 @@ fn an_index_of_a_small_table_is_read_up_to_seven_per_cent_of_the_rows() {
     for (p, path) in [
         (1, "index ix_v"),
         (5, "index ix_v"),
-        (10, "full scan"),
+        (8, "index ix_v"),
+        (12, "full scan"),
         (20, "full scan"),
         (30, "full scan"),
     ] {
@@ -766,19 +768,20 @@ fn check_the_order_of_the_indexes(text: usize) {
         chosen_path(&statement, tx, &args)
     };
     for tx in [&read as &dyn QueryTx, &write] {
-        // Where each index stops paying, as the costs of the planner put it: together, a third of the rows; going one
-        // way, about 8 % of small rows and 26 % when two fit in a leaf; apart, about 4 % and 14 %.
+        // Where each index stops paying, as the costs of the planner put it, against a full scan that filters every
+        // row: together, about 46 % of the rows; going one way, about 11 % of small rows and 37 % when two fit in a
+        // leaf; apart, about 5.6 % and 20 to 30 % (an estimate apart at each end).
         let large = text.len() > 1_000;
         let pays_up_to = |column: &str| match (column, large) {
-            ("seq" | "desc", _) => 33,
-            ("grp", false) => 7,
-            ("grp", true) => 25,
-            (_, false) => 4,
-            (_, true) => 14,
+            ("seq" | "desc", _) => 46,
+            ("grp", false) => 10,
+            ("grp", true) => 37,
+            (_, false) => 5,
+            (_, true) => 17,
         };
         for column in ["seq", "desc", "rnd", "grp"] {
             let index = format!("ix_{column}");
-            for percent in [2, 5, 10, 20, 28, 45] {
+            for percent in [2, 5, 10, 17, 45, 55] {
                 let path = if percent <= pays_up_to(column) {
                     format!("index {index}")
                 } else {
@@ -804,8 +807,8 @@ fn check_the_order_of_the_indexes(text: usize) {
             chosen_path(&statement, tx, &args)
         };
         assert_eq!(between(25, 40), "index ix_half");
-        assert_eq!(between(25, 45), "full scan", "in disorder at the end");
-        assert_eq!(between(45, 65), "full scan", "in disorder at the start");
+        assert_eq!(between(10, 45), "full scan", "in disorder at the end");
+        assert_eq!(between(45, 80), "full scan", "in disorder at the start");
         // Lists: 100 blocks of 40 rows together, 100 groups of 40 rows apart, and values of one row, whose entries tell
         // nothing.
         let listed = |column: &str, values: &mut dyn Iterator<Item = i64>| {
@@ -898,4 +901,59 @@ fn a_multi_entry_index_is_not_a_path_of_the_planner_yet() {
         every_alternative_agrees(&store, &statement, &args, true),
         50
     );
+}
+
+/// The full scan pays for evaluating the predicate on every row it reads, which a path whose interval holds exactly the
+/// rows does not (R1 of the vector query performance analysis): an equality that keeps a tenth of a table of wide rows,
+/// whose entries lead to rows each one or two leaves after the one before, reads the index, as W38 does.
+#[test]
+fn a_full_scan_pays_for_filtering_every_row() {
+    const ROWS: i64 = 20_000;
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("cat", ColumnType::I64).not_null(),
+            Column::new("text", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let mut write = store.write().unwrap();
+    let t = write
+        .open_table_with("t", TableMode::CreateNew(&schema))
+        .unwrap();
+    let text = "x".repeat(500);
+    for id in 0..ROWS {
+        let row = [
+            ("id", Value::I64(id)),
+            ("cat", Value::I64(id % 10)),
+            ("text", Value::String(text.as_str().into())),
+        ];
+        write.insert_row(&t, &row).unwrap();
+    }
+    let ix = IndexDefinition::new("ix_cat", vec![IndexKey::new("cat")]);
+    write.create_index(&t, &ix, IndexMode::CreateNew).unwrap();
+    write.commit().unwrap();
+    let read = store.read().unwrap();
+    let doc = r#"{"krummi":"query/1","table":"t","params":[{"type":"i64"}],"root":{"op":"filter","predicate":{"op":"eq","col":"cat","value":{"param":0}},"input":{"op":"scan"}}}"#;
+    let statement = krummi_query::prepare(&read, doc).unwrap();
+    let mut args = statement.args();
+    args.set(0, Value::I64(3)).unwrap();
+    let considered = statement.considered(&read, &args).unwrap();
+    let chosen = considered.iter().find(|c| c.chosen).unwrap();
+    assert_eq!(chosen.description, "index ix_cat", "{considered:?}");
+    assert!(!chosen.filtered);
+    let scan = considered
+        .iter()
+        .find(|c| c.description == "full scan")
+        .unwrap();
+    assert!(scan.filtered);
+    let mut cursor = statement
+        .execute(&read, &args, &ExecuteOptions::default())
+        .unwrap();
+    let mut count = 0;
+    while cursor.next().unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, ROWS / 10);
 }

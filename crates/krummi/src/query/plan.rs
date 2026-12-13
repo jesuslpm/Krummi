@@ -377,8 +377,14 @@ impl Candidates {
             return Ok(None);
         }
         // `key_lookup` takes a list only against the full scan, the first candidate.
-        let scan = table.row_count()? as f64 * ROW;
-        let scan = total_cost(scan, limit, sorted, self.list[0].ordered);
+        let rows = table.row_count()? as f64;
+        let scan = filtered_total(
+            rows * ROW,
+            rows * FILTER,
+            limit,
+            sorted,
+            self.list[0].ordered,
+        );
         let keyed = total_cost(keys as f64 * LOOKUP, limit, sorted, lookup.ordered);
         Ok((keyed < scan).then_some(lookup))
     }
@@ -461,15 +467,31 @@ fn row_limit(bound: &BoundQuery, args: &[Arg]) -> Option<u64> {
 /// `sorted` and it does not give them `ordered`. The rows of the limit cost what those of an index that does not cover the
 /// query, so that a path with fewer rows than the limit still wins over reading the table until it is reached.
 pub(crate) fn total_cost(read: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
-    let read = match limit {
-        Some(l) if ordered || !sorted => read.min(l as f64 * (ENTRY + FETCH) + LOOKUP),
-        _ => read,
-    };
+    let read = limited(read, limit, sorted, ordered);
     if sorted && !ordered {
         read + read * SORT * read.max(2.0).log2()
     } else {
         read
     }
+}
+
+/// What a path that costs `read` reads before a limit stops it, when the limit can stop it: it gives its rows in the
+/// order asked for, or no order is asked for.
+fn limited(read: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
+    match limit {
+        Some(l) if ordered || !sorted => read.min(l as f64 * (ENTRY + FETCH) + LOOKUP),
+        _ => read,
+    }
+}
+
+/// [`total_cost`] of a path that costs `read` and evaluates the predicate at a cost of `filter` over the rows it reads:
+/// of the predicate, as much as of the reading when a limit stops it early; apart from the sort's surcharge.
+fn filtered_total(read: f64, filter: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
+    let total = total_cost(read, limit, sorted, ordered);
+    if filter == 0.0 || read <= 0.0 {
+        return total;
+    }
+    total + filter * limited(read, limit, sorted, ordered) / read
 }
 
 /// The leaves of the top-level conjunction of a predicate.
@@ -1485,6 +1507,12 @@ pub(crate) const LOOKUP: f64 = 4.0;
 /// memory: an entry and its row cost about 3 rows read in sequence when the index follows that order, since the scan keeps
 /// the last leaf of the table, and about 25 when it does not.
 pub(crate) const FETCH: f64 = 13.5;
+/// What evaluating a query's predicate costs for each row a path filters, against the [`ROW`] of reading it (R1 of
+/// `docs/reviews/queries-vectors-performance/2026-12-12-code.md`): measured on Kubuntu in memory, an equality on a
+/// column costs about 12 ns against about 29 ns of reading a row of 530 bytes in sequence. With it, the crossovers that
+/// the example `planner_crossover` measures there for rows of 75 to 1,500 bytes, 1.3 to 2 times those of the model
+/// without it, lose most of what a wrong choice costs.
+const FILTER: f64 = 0.4;
 /// As [`FETCH`], of an index whose entries at both ends follow the order of the table ([`Order::Together`]), of one whose
 /// rows go one way through the table, each far from the one before ([`Order::Forward`], S1 of queries-planner-io), and of
 /// one whose rows jump through it, for rows of about 100 bytes. Measured in memory, the second pays up to about 8 % of the
@@ -1812,27 +1840,51 @@ pub(crate) fn choose(
                             continue;
                         }
                         None => {
-                            let total = |read| total_cost(read, limit, sorted, c.ordered);
                             let columns = &bound.columns;
                             let r = &options[i].1;
+                            // The predicate's cost over the rows the path reads, when it filters them.
+                            let filter =
+                                if bound.predicate.is_some() && needs_filter(candidates, i, r) {
+                                    FILTER
+                                } else {
+                                    0.0
+                                };
+                            let total = |read, input: f64| {
+                                filtered_total(read, filter * input, limit, sorted, c.ordered)
+                            };
                             let mut cost =
                                 |k, r| keyed_cost(k, r, table, columns, rows, &mut *planning);
-                            let read = match &c.access {
-                                Access::FullScan { .. } => rows * ROW,
+                            match &c.access {
+                                Access::FullScan { .. } => total(rows * ROW, rows),
                                 Access::Keyed(k) => {
-                                    let read = cost(k, &r[0])?;
-                                    looked_cost(k, &r[0], table, read, best.1, total, planning)?
+                                    let (read, fetched, input) = cost(k, &r[0])?;
+                                    let at = |read| total(read, input);
+                                    let read = looked_cost(
+                                        k,
+                                        &r[0],
+                                        table,
+                                        (read, fetched),
+                                        best.1,
+                                        at,
+                                        planning,
+                                    )?;
+                                    total(read, input)
                                 }
                                 Access::Union(ks) => {
-                                    let mut sum = 0.0;
+                                    let (mut sum, mut input) = (0.0, 0.0);
                                     for (k, r) in ks.iter().zip(r) {
-                                        sum += cost(k, r)?.0;
+                                        let (read, _, rows) = cost(k, r)?;
+                                        sum += read;
+                                        input += rows;
                                     }
-                                    sum
+                                    total(sum, input)
                                 }
-                                Access::Intersect(a, b) => cost(a, &r[0])?.0 + cost(b, &r[1])?.0,
-                            };
-                            total(read)
+                                Access::Intersect(a, b) => {
+                                    let (read_a, _, rows_a) = cost(a, &r[0])?;
+                                    let (read_b, _, rows_b) = cost(b, &r[1])?;
+                                    total(read_a + read_b, rows_a.min(rows_b))
+                                }
+                            }
                         }
                     };
                     options[i].0 = Some(cost);
@@ -1881,8 +1933,8 @@ fn needs_filter(candidates: &Candidates, at: usize, ranges: &[Ranges]) -> bool {
     }
 }
 
-/// The cost of reading a keyed path: its lookups or its rows, and for an index the row of each entry unless it covers; and
-/// how many of those rows it counts, each at [`FETCH`].
+/// The cost of reading a keyed path: its lookups or its rows, and for an index the row of each entry unless it covers;
+/// how many of those rows it counts, each at [`FETCH`]; and how many rows it reads, which a filter evaluates.
 fn keyed_cost(
     k: &Keyed,
     r: &Ranges,
@@ -1890,16 +1942,16 @@ fn keyed_cost(
     columns: &[super::bind::BoundColumn],
     rows: f64,
     planning: &mut Planning<'_>,
-) -> Result<(f64, f64)> {
+) -> Result<(f64, f64, f64)> {
     let starts = r.prefixes.len() as f64 * LOOKUP;
     if r.prefixes.is_empty() || r.points {
-        return Ok((starts, 0.0));
+        return Ok((starts, 0.0, r.prefixes.len() as f64));
     }
     let n = estimate_rows(k, r, table, columns, rows, planning)?;
     Ok(match (k.index, &k.covering) {
-        (None, _) => (starts + n * ROW, 0.0),
-        (Some(_), Some(_)) => (starts + n * ENTRY, 0.0),
-        (Some(_), None) => (starts + n * (ENTRY + FETCH), n),
+        (None, _) => (starts + n * ROW, 0.0, n),
+        (Some(_), Some(_)) => (starts + n * ENTRY, 0.0, n),
+        (Some(_), None) => (starts + n * (ENTRY + FETCH), n, n),
     })
 }
 
@@ -1922,7 +1974,7 @@ fn looked_cost(
     };
     let with = |fetch: f64| read + fetched * (fetch - FETCH);
     // An index that pays even with its rows on the disk, or not even with them together, is worth no look.
-    let (near, far) = (with(NEAR_FETCH), with(LOOK_BELOW));
+    let (near, far) = (with(NEAR_FETCH), with(LOOK_BELOW * (1.0 + FILTER)));
     if best < LOOK_FROM || total(near) >= best || total(far) < best || !planning.allow()? {
         return Ok(read);
     }
@@ -1959,7 +2011,10 @@ fn looked_cost(
         rows => Some(rows.iter().sum::<f64>() / rows.len() as f64),
     };
     let (forward, apart) = if disk.0 > disk.1 {
-        disk_fetch(rows.unwrap_or(55.0), off_leaf)
+        // Measured against a full scan that filtered its rows, which now pays [`FILTER`] for each: so that the
+        // crossovers on the disk stay those measured.
+        let (forward, apart) = disk_fetch(rows.unwrap_or(55.0), off_leaf);
+        (forward * (1.0 + FILTER), apart * (1.0 + FILTER))
     } else {
         let scale = rows.map_or(1.0, far_scale);
         (FORWARD_FETCH * scale, FAR_FETCH * scale)
