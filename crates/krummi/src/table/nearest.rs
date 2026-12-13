@@ -611,6 +611,9 @@ pub enum Step {
     /// charges them to its memory budget, which may stop the search with its error, and gives them all back when the
     /// search returns (VQ17).
     Memory(u64),
+    /// An [`Entry`](Step::Entry), then so many more bytes held, as [`Memory`](Step::Memory) tells them: both in one call,
+    /// in that order, for an entry whose posting the search holds and which passes the most it held before.
+    EntryHeld(u64),
 }
 
 /// What a search through an index holds for each posting it reads from its lists, until it returns (VQ17 of the vectors
@@ -650,13 +653,18 @@ struct Footprint {
 impl Footprint {
     /// `bytes` more held, told to `on_step` when they pass the most held before.
     fn add(&mut self, bytes: usize, on_step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
-        self.now = self.now.saturating_add(bytes);
-        if self.now > self.told {
-            let more = self.now - self.told;
-            self.told = self.now;
-            on_step(Step::Memory(more as u64))?;
+        match self.grow(bytes) {
+            0 => Ok(()),
+            more => on_step(Step::Memory(more)),
         }
-        Ok(())
+    }
+
+    /// `bytes` more held: how many pass the most held before, which the caller must be told of.
+    fn grow(&mut self, bytes: usize) -> u64 {
+        self.now = self.now.saturating_add(bytes);
+        let more = self.now.saturating_sub(self.told);
+        self.told = self.told.max(self.now);
+        more as u64
     }
 
     /// `bytes` no longer held.
@@ -1032,19 +1040,30 @@ impl Searched<'_> {
                             lower: Unbounded,
                             upper: Unbounded,
                         };
+                        let long = posting == super::vector_index::tag::LONG_POSTING;
                         for entry in krummi_tree::Range::new(tx, roots.data, list_entries)? {
                             let (key, code) = entry?;
-                            // The lists read may hold every row of the index: each entry is work the caller may stop.
-                            on_step(Step::Entry)?;
                             let mut primary = &key[prefix.len()..];
-                            if posting == super::vector_index::tag::LONG_POSTING {
+                            // The lists read may hold every row of the index: each entry is work the caller may stop.
+                            // The posting of a long primary key reads its key first, which may fail after the entry.
+                            if long {
+                                on_step(Step::Entry)?;
                                 primary =
                                     super::vector_worker::long_primary(tx, roots.data, primary)?;
                             }
-                            if pending.is_empty() || !pending.contains(primary) {
-                                // As many as the entries of the lists read: held before, and a failure to hold them is
-                                // an error (RR8).
-                                footprint.add(POSTING_BYTES, on_step)?;
+                            let held = pending.is_empty() || !pending.contains(primary);
+                            // As many as the entries of the lists read: held before, and a failure to hold them is an
+                            // error (RR8). The entry and the memory it holds are told in one call.
+                            match (long, held) {
+                                (true, true) => footprint.add(POSTING_BYTES, on_step)?,
+                                (true, false) => {}
+                                (false, true) => match footprint.grow(POSTING_BYTES) {
+                                    0 => on_step(Step::Entry)?,
+                                    more => on_step(Step::EntryHeld(more))?,
+                                },
+                                (false, false) => on_step(Step::Entry)?,
+                            }
+                            if held {
                                 krummi_tx::try_reserve(&mut round, 1)?;
                                 round.push(((at, prepared.distance(code)), primary));
                             }
@@ -1613,7 +1632,7 @@ mod tests {
             Among::Keys(&keys),
             &mut |step| match step {
                 Step::Key => Err(crate::QueryError::new(ErrorKind::Cancelled, "stopped").into()),
-                Step::Row | Step::Entry | Step::Memory(_) => Ok(()),
+                Step::Row | Step::Entry | Step::Memory(_) | Step::EntryHeld(_) => Ok(()),
             },
         );
         assert_eq!(stop.err().map(|e| e.kind()), Some(ErrorKind::Cancelled));

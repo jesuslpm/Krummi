@@ -224,14 +224,27 @@ fn step<'c>(
     move |step| match step {
         Step::Row => control.examine(),
         Step::Key | Step::Entry => control.tick(),
-        Step::Memory(bytes) => {
-            let kept = held.reserve(control, bytes, path);
-            // A reservation fails with limit exceeded only past the memory budget; the cancellation and the deadline,
-            // which it checks first, fail with their own kinds.
-            *exhausted = matches!(&kept, Err(e) if e.kind() == ErrorKind::LimitExceeded);
-            kept
+        Step::Memory(bytes) => reserve(control, held, exhausted, bytes, path),
+        Step::EntryHeld(bytes) => {
+            control.tick()?;
+            reserve(control, held, exhausted, bytes, path)
         }
     }
+}
+
+/// `bytes` more kept in `held` for the `nearest` at `path`, which sets `exhausted` when they pass the memory budget.
+fn reserve(
+    control: &mut Control,
+    held: &mut Held,
+    exhausted: &mut bool,
+    bytes: u64,
+    path: &str,
+) -> Result<()> {
+    let kept = held.reserve(control, bytes, path);
+    // A reservation fails with limit exceeded only past the memory budget; the cancellation and the deadline, which it
+    // checks first, fail with their own kinds.
+    *exhausted = matches!(&kept, Err(e) if e.kind() == ErrorKind::LimitExceeded);
+    kept
 }
 
 /// The rows that pass a query's whole filter (VQ7 of the vectors in queries PRD), told to the search through an index by
