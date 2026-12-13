@@ -676,7 +676,7 @@ fn lists_past_the_planners_prefix_limit_keep_the_filter() {
 /// and leaves it near 10 % of the rows, where its fetches cost as much as reading and filtering every row; one that
 /// covers it, or the rows of a limit, do not.
 #[test]
-fn an_index_of_a_small_table_is_read_up_to_seven_per_cent_of_the_rows() {
+fn an_index_of_a_small_table_is_read_up_to_about_ten_per_cent_of_the_rows() {
     const ROWS: i64 = 10_000;
     let store = Store::open_temporary(&StoreOptions::default()).unwrap();
     let schema = Schema::new(
@@ -754,7 +754,7 @@ fn chosen_path(
     chosen.description
 }
 
-/// Between about 4 % and a third of the rows, an index that does not cover the query is read as far as the entries at
+/// Between about 4 % and nearly half of the rows, an index that does not cover the query is read as far as the entries at
 /// both ends of its interval tell how its rows follow one another in the table: together, going one way each far from the
 /// one before, or apart; and as the leaves they reach tell how large the rows are (S1, S3 of queries-planner-io). In a
 /// read and in a write, and for a list of values, whose entries are told apart from one value to the next.
@@ -885,13 +885,13 @@ fn check_the_order_of_the_indexes(text: usize) {
 }
 
 #[test]
-fn an_index_in_the_order_of_the_table_is_read_up_to_a_third_of_the_rows() {
+fn an_index_in_the_order_of_the_table_is_read_up_to_nearly_half_of_the_rows() {
     check_the_order_of_the_indexes(10);
 }
 
 /// Also when only two rows fit in a page, so that those in order change of page every other one.
 #[test]
-fn an_index_in_the_order_of_a_table_of_large_rows_is_read_up_to_a_third_of_them() {
+fn an_index_in_the_order_of_a_table_of_large_rows_is_read_up_to_nearly_half_of_them() {
     check_the_order_of_the_indexes(3_500);
 }
 
