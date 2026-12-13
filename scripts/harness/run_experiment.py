@@ -17,10 +17,11 @@ Usage:
 - prepare: checks the work folder (default ~/.cache/krummi-harness/<experiment>) and writes a clean CODEX_HOME there.
 - run: reviews every slot (case, variant, run) that has no valid run yet, in random order, each from a case built
   just before it, through the codex-review wrapper. A run whose wrapper result is not a review, or whose logs show a
-  failed command naming an environment failure (a disk-full message only while the disk is nearly full), is invalid
+  failed command naming an environment failure (a disk-full message only if the disk got nearly full), is invalid
   and is repeated from a new case, up to MAX_ATTEMPTS attempts per slot in one invocation. Each attempt's compiled
   target/ is removed when it ends; an interrupted attempt, and any attempt folder without a plan row, is removed
-  whole. Prints only attempt IDs, never a case's variant.
+  whole, and a wrapper that hangs is stopped with its whole process group. Prints only attempt IDs, never a case's
+  variant.
 - status: counts slots and attempts.
 - package: writes the blind reports R<n>.md in the experiment folder and the key in the work folder, unprinted.
 - reveal: once adjudication.tsv in the experiment folder adjudicates every report, joins it with the key, writes
@@ -30,6 +31,7 @@ Exit 0 on success; 1 when slots are left without a valid run; 2 on a usage or ex
 """
 
 import argparse
+import contextlib
 import csv
 import json
 import os
@@ -37,8 +39,10 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from dataclasses import dataclass
@@ -55,9 +59,11 @@ FORBIDDEN_ROOTS = (Path("/tmp"),)
 # An environment failure repeats the run; a slot that keeps failing stops this invocation instead of looping. A later
 # invocation, once the cause is fixed, gets MAX_ATTEMPTS new attempts.
 MAX_ATTEMPTS = 3
-# A disk-full message only counts while the work folder is nearly full: a reviewer reproducing a disk-full defect of
-# the product prints the same message on a disk with room.
+# A disk-full message only counts if the work folder was nearly full at some point of the review: a reviewer
+# reproducing a disk-full defect of the product prints the same message on a disk with room. Free space is sampled
+# during the review, because a failed build deletes its partial outputs and frees the disk again.
 DISK_LOW = 2 << 30
+DISK_SAMPLE_SECONDS = 2
 # The wrapper stops Codex after 90 minutes (-TimeoutMinutes); this only catches a wrapper that hangs itself.
 WRAPPER_TIMEOUT = 100 * 60
 PWSH = "pwsh"
@@ -271,20 +277,39 @@ def review_case(experiment: Experiment, case: Case, case_dir: Path, codex_home: 
     if case.paths:
         command += ["-Paths", case.paths]
     try:
-        done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=WRAPPER_TIMEOUT,
-                              env={**os.environ, "CODEX_HOME": str(codex_home)})
-    except subprocess.TimeoutExpired:
-        return {"status": "error", "message": f"the wrapper did not finish in {WRAPPER_TIMEOUT // 60} min"}
+        # Its own process group, so stopping it also stops the Codex and cargo processes it started.
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   encoding="utf-8", env={**os.environ, "CODEX_HOME": str(codex_home)},
+                                   start_new_session=os.name == "posix")
     except OSError as error:
         return {"status": "error", "message": f"cannot run the wrapper: {error}"}
-    (logs / "wrapper.err").write_text(done.stderr, encoding="utf-8")
     try:
-        result = json.loads(done.stdout)
+        stdout, stderr = process.communicate(timeout=WRAPPER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        kill_tree(process)
+        (logs / "wrapper.err").write_text(process.communicate()[1] or "", encoding="utf-8")
+        return {"status": "error", "message": f"the wrapper did not finish in {WRAPPER_TIMEOUT // 60} min"}
+    except BaseException:
+        kill_tree(process)
+        raise
+    (logs / "wrapper.err").write_text(stderr, encoding="utf-8")
+    try:
+        result = json.loads(stdout)
     except ValueError:
-        return {"status": "error", "message": f"no JSON result (exit {done.returncode})"}
+        return {"status": "error", "message": "no JSON result"}
     if result.get("logDir") and Path(result["logDir"]).is_dir():
         shutil.copytree(result["logDir"], logs, dirs_exist_ok=True)
     return result
+
+
+def kill_tree(process) -> None:
+    """Stops the wrapper and every process of its group, so nothing of this attempt runs into the next one."""
+    if os.name == "posix":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+    else:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+    process.wait()
 
 
 def read_build(case_dir: Path) -> dict:
@@ -330,9 +355,31 @@ def disk_free(path: Path) -> int:
     return shutil.disk_usage(path).free
 
 
-def real_failures(failures: list, work: Path) -> list:
-    """Drops disk-full messages while the disk has room: those come from the product under review."""
-    if any(DISK_FAILURE.search(f) for f in failures) and disk_free(work) >= DISK_LOW:
+class FreeSpaceWatch:
+    """Samples the work folder's free space while a review runs and keeps the lowest sample."""
+
+    def __init__(self, path: Path):
+        self.path, self.stop = path, threading.Event()
+
+    def __enter__(self):
+        self.lowest = disk_free(self.path)
+        self.thread = threading.Thread(target=self.sample, daemon=True)
+        self.thread.start()
+        return self
+
+    def sample(self):
+        while not self.stop.wait(DISK_SAMPLE_SECONDS):
+            self.lowest = min(self.lowest, disk_free(self.path))
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join()
+        self.lowest = min(self.lowest, disk_free(self.path))
+
+
+def real_failures(failures: list, lowest_free: int) -> list:
+    """Drops disk-full messages when the disk kept room all along: those come from the product under review."""
+    if lowest_free >= DISK_LOW:
         return [f for f in failures if not DISK_FAILURE.search(f)]
     return failures
 
@@ -385,13 +432,14 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
         trust(home, case_dir)
         before = session_files(home)
         started, clock = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), time.time()
-        result = review(experiment, case, case_dir, home, logs)
+        with FreeSpaceWatch(work) as watch:
+            result = review(experiment, case, case_dir, home, logs)
         seconds = round(time.time() - clock)
         # Runs are sequential, so the reviewer sessions this review created or changed are its own.
         sessions = [p for p, stamp in session_files(home).items() if before.get(p) != stamp]
         if result.get("status") not in ("approved", "findings"):
             reason = f"wrapper {result.get('status', 'error')}: {result.get('message', '')}".strip()
-        elif failures := real_failures(environment_failures([*logs.glob("*.jsonl"), *sessions]), work):
+        elif failures := real_failures(environment_failures([*logs.glob("*.jsonl"), *sessions]), watch.lowest):
             reason = f"environment failure: {failures[0]}"
         else:
             reason = ""

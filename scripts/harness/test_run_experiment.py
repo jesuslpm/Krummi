@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -168,41 +169,98 @@ class ReviewCaseTests(Fixture):
         (self.work / "cases/abc123.build.json").write_text(json.dumps({"base": "b", "head": "h"}), encoding="utf-8")
         self.case = self.experiment().cases["P1"]
 
-    def review(self, outcome):
-        calls = []
+    def review(self, outcome, start_error=None):
+        """Reviews with a fake wrapper process whose communicate returns outcome as stdout, or raises it."""
+        calls, killed = [], []
 
-        def fake(command, **kwargs):
-            calls.append((command, kwargs))
-            if isinstance(outcome, BaseException):
-                raise outcome
-            return rx.subprocess.CompletedProcess(command, 0, outcome, "warning")
+        class Process:
+            pid = 4242
 
-        with mock.patch.object(rx.subprocess, "run", fake):
-            result = rx.review_case(self.experiment(), self.case, self.case_dir, self.work / "home", self.logs)
-        return result, calls
+            def __init__(self, command, **kwargs):
+                if start_error:
+                    raise start_error
+                calls.append((command, kwargs))
+                self.ended = False
+
+            def communicate(self, timeout=None):
+                if self.ended:
+                    return "", "partial stderr"
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome, "warning"
+
+        def kill(process):
+            killed.append(process.pid)
+            process.ended = True
+
+        with mock.patch.object(rx.subprocess, "Popen", Process), mock.patch.object(rx, "kill_tree", kill):
+            try:
+                result = rx.review_case(self.experiment(), self.case, self.case_dir, self.work / "home", self.logs)
+            except BaseException as error:
+                result = error
+        return result, calls, killed
 
     def test_the_wrapper_gets_the_case_range_feature_paths_and_codex_home(self):
         log_dir = self.tmp / "wrapper-logs"
         log_dir.mkdir()
         (log_dir / "events.jsonl").write_text("{}", encoding="utf-8")
-        result, calls = self.review(json.dumps({"status": "findings", "logDir": str(log_dir)}))
+        result, calls, killed = self.review(json.dumps({"status": "findings", "logDir": str(log_dir)}))
         command, kwargs = calls[0]
         self.assertEqual(command[:3], [rx.PWSH, "-NoProfile", "-File"])
         self.assertEqual(command[4:], ["-Repo", str(self.case_dir), "-Range", "b..h", "-Feature", "feat-one",
                                        "-Paths", "scripts/docs"])
         self.assertEqual(kwargs["env"]["CODEX_HOME"], str(self.work / "home"))
-        self.assertGreater(kwargs["timeout"], 90 * 60)
+        self.assertEqual(kwargs["start_new_session"], rx.os.name == "posix")
+        self.assertEqual(killed, [])
         self.assertEqual(result["status"], "findings")
         self.assertTrue((self.logs / "events.jsonl").is_file())
         self.assertEqual((self.logs / "wrapper.err").read_text(encoding="utf-8"), "warning")
 
     def test_a_wrapper_that_gives_no_review_is_an_error_result(self):
-        for outcome, message in (("not json", "no JSON result"), (FileNotFoundError("pwsh"), "cannot run"),
-                                 (rx.subprocess.TimeoutExpired("pwsh", 1), "did not finish")):
-            with self.subTest(outcome=outcome):
-                result, _ = self.review(outcome)
-                self.assertEqual(result["status"], "error")
-                self.assertIn(message, result["message"])
+        result, _, _ = self.review("not json")
+        self.assertEqual((result["status"], result["message"]), ("error", "no JSON result"))
+        result, _, _ = self.review("", start_error=FileNotFoundError("pwsh"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("cannot run the wrapper", result["message"])
+
+    def test_a_hung_wrapper_is_stopped_with_everything_it_started(self):
+        result, _, killed = self.review(rx.subprocess.TimeoutExpired("pwsh", rx.WRAPPER_TIMEOUT))
+        self.assertEqual(killed, [4242])
+        self.assertEqual(result["status"], "error")
+        self.assertIn("did not finish", result["message"])
+        self.assertEqual((self.logs / "wrapper.err").read_text(encoding="utf-8"), "partial stderr")
+
+    def test_an_interrupted_review_stops_the_wrapper_tree(self):
+        result, _, killed = self.review(KeyboardInterrupt())
+        self.assertIsInstance(result, KeyboardInterrupt)
+        self.assertEqual(killed, [4242])
+
+
+class KillTreeTests(unittest.TestCase):
+    @unittest.skipUnless(rx.os.name == "posix", "process groups are POSIX")
+    def test_the_wrapper_and_the_processes_it_started_are_stopped(self):
+        # The grandchild keeps none of this process's pipes, so a kill_tree that misses it fails here instead of
+        # hanging whoever reads the test output; the cleanup stops it either way.
+        process = rx.subprocess.Popen(["sh", "-c", "sleep 300 </dev/null >/dev/null 2>&1 & echo $!; wait"],
+                                      stdout=rx.subprocess.PIPE, text=True, start_new_session=True)
+        grandchild = int(process.stdout.readline())
+        self.addCleanup(lambda: alive(grandchild) and rx.os.kill(grandchild, rx.signal.SIGKILL))
+        rx.kill_tree(process)
+        process.stdout.close()
+        self.assertIsNotNone(process.returncode)
+        # The grandchild is reaped by init, not by this process, so its end is observed with a deadline.
+        deadline = rx.time.monotonic() + 10
+        while rx.time.monotonic() < deadline and alive(grandchild):
+            rx.time.sleep(0.01)
+        self.assertFalse(alive(grandchild))
+
+
+def alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
 
 
 class MainTests(unittest.TestCase):
@@ -297,8 +355,33 @@ class RunTests(Fixture):
         with mock.patch.object(rx, "disk_free", return_value=rx.DISK_LOW):
             quiet(rx.run, experiment, self.work, build=build, review=review)
         self.assertEqual([row["status"] for row in table(self.work / rx.PLAN)], ["valid"])
-        with mock.patch.object(rx, "disk_free", return_value=rx.DISK_LOW - 1):
-            self.assertEqual(rx.real_failures(["No space left on device"], self.work), ["No space left on device"])
+        disk, other = "No space left on device", "Too many open files"
+        self.assertEqual(rx.real_failures([disk, other], rx.DISK_LOW), [other])
+        self.assertEqual(rx.real_failures([disk, other], rx.DISK_LOW - 1), [disk, other])
+
+    def test_a_disk_that_filled_during_the_review_counts_even_once_freed(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        calls, build, review = fake_build(failures=(1,))
+        free, sampled_full = {"bytes": rx.DISK_LOW}, threading.Event()
+
+        def disk_free(path):
+            value = free["bytes"]
+            if value < rx.DISK_LOW:
+                sampled_full.set()
+            return value
+
+        def filling_review(*args):
+            free["bytes"] = 0
+            # Handshake: the watcher has seen the full disk before the build frees it again.
+            self.assertTrue(sampled_full.wait(10))
+            free["bytes"] = rx.DISK_LOW
+            return review(*args)
+
+        with mock.patch.object(rx, "disk_free", disk_free), mock.patch.object(rx, "DISK_SAMPLE_SECONDS", 0.001):
+            quiet(rx.run, experiment, self.work, build=build, review=filling_review)
+        plan = table(self.work / rx.PLAN)
+        self.assertEqual([row["status"] for row in plan], ["invalid", "valid"])
+        self.assertIn("No space left on device", plan[0]["reason"])
 
     def test_a_reviewer_session_failure_written_during_the_run_counts(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)

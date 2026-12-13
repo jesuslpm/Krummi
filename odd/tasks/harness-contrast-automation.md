@@ -82,3 +82,15 @@ from the proposal the user accepted on 2026-12-13 (L1).
   A new test found that selecting reviewer sessions by modification time (with one second of slack) could charge one
   attempt's session to the next; sessions are now the ones a review created or changed. 45 harness tests pass;
   mutations of each fix fail a test.
+- **L6** (2026-12-13) RDD review of `9564b487` (reliability and resilience, lineage `review-453cf01a7a21f870`):
+  approved and acknowledged; four warnings and one suggestion, all fixed in the next commit:
+
+  | ID | Severity | Finding | Resolution |
+  |---|---|---|---|
+  | R4-001, R3-002 | warning | Free space was read once after the review, so a disk that filled and was freed again by the failed build hid a real failure | Fixed: `FreeSpaceWatch` samples free space every 2 s during the review and keeps the lowest sample; test with a handshake |
+  | R4-002, R3-001 | warning | The wrapper timeout killed only `pwsh`, leaving Codex and cargo running into the next attempt | Fixed: the wrapper runs in its own session (`start_new_session`) and `kill_tree` stops the whole group on a timeout or an interrupt; tested with fakes and, on POSIX, with a real grandchild process |
+  | R4-003 | suggestion | A timeout dropped the wrapper's partial stderr | Fixed: written to `wrapper.err` |
+
+  The first version of the `kill_tree` test hung the suite under a mutation (the orphaned grandchild held the output
+  pipe); it now detaches the grandchild's descriptors and kills it in the cleanup. 48 harness tests pass; mutations of
+  each fix fail a test.
