@@ -175,3 +175,5 @@ from the proposal the user accepted on 2026-12-13 (L1).
 - **L20** (2026-12-13) RDD `0efa5507..0e0ecda7`, lenses reliability, resilience: approved without findings, lineage
   `review-62438ba58163cd80`, acknowledged. The Codex approval (L18) predates these fixes, so a Codex follow-up covers
   them.
+- **L21** (2026-12-13) Codex follow-up R5 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-05.md)) over
+  `0efa5507..057ddb86`: approved, no regressions from the RDD fixes. The Codex chain closes after five rounds.

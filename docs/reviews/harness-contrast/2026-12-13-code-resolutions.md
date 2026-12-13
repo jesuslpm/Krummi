@@ -135,3 +135,10 @@ exception, shares one `PREPARED` constant between `prepare`'s guard and its clea
 Spanish help. Tests: `test_a_damaged_work_folder_is_refused_with_a_diagnostic`, the discard and reveal commands added
 to `test_changed_inputs_stop_a_resume_but_more_runs_do_not`, and `test_the_help_is_in_spanish`. Checks:
 `python3 -I -m unittest discover -s scripts/harness`: 62 tests, OK.
+
+## 2026-12-13 (verification)
+
+Follow-up report: [2026-12-13-code-05.md](2026-12-13-code-05.md), wrapper status `approved`, `threadId`
+`01a26f1f-7674-7f33-b0c0-12f397d4b8dd`. Telemetry: coordinator `gpt-6.1-sol` / `high`; reviewer `krummi-review`
+`gpt-6.1-sol` / `high`. Verdict quoted: "Approved — no open findings or correction-induced regressions in the
+requested scope."
