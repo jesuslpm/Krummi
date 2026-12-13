@@ -1547,3 +1547,66 @@ fn vq17_a_plan_prepares_the_query_vectors_of_the_branches_that_search() {
         1
     );
 }
+
+/// VQ5, VQ8, VQ17: in a plan, each `nearest` prepares only its own query vector, when it reads its first row, counted
+/// at its own path; a `nearest` of `k` 0 beside other inputs prepares nothing, whatever reads the rest of the plan.
+#[test]
+fn vq17_each_nearest_of_a_plan_prepares_its_own_query_vector() {
+    let store = wide();
+    let vector = format!(r#"{{"type":"vector","element":"f32","dim":{WIDE}}}"#);
+    let params = format!(r#"{vector},{vector},{{"type":"u64"}},{{"type":"u64"}}"#);
+    let near = |q: usize, k: usize| {
+        format!(
+            r#"{{"op":"nearest","col":"v","distance":{{"metric":"l2","to":{{"param":{q}}}}},"k":{{"param":{k}}},"input":{}}}"#,
+            table_scan(r#"["id","v"]"#)
+        )
+    };
+    let union = format!(
+        r#"{{"op":"key_union","inputs":[{},{}]}}"#,
+        near(0, 2),
+        near(1, 3)
+    );
+    let beside = format!(
+        r#"{{"op":"key_union","inputs":[{},{},{}]}}"#,
+        table_scan(r#"["id"]"#),
+        near(0, 2),
+        near(1, 3)
+    );
+    let execute = |root: &str, k0: u64, k1: u64, memory: u64| {
+        let doc = plan(&store, &["id", "v"], &[], &params, root);
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut a = statement.args();
+        a.set(0, f32s(&[0.0; WIDE])).unwrap();
+        a.set(1, f32s(&[0.0; WIDE])).unwrap();
+        a.set(2, Value::U64(k0)).unwrap();
+        a.set(3, Value::U64(k1)).unwrap();
+        let options = ExecuteOptions {
+            limits: ExecutionLimits {
+                memory_bytes: Some(memory),
+                ..ExecutionLimits::default()
+            },
+            ..ExecuteOptions::default()
+        };
+        let mut cursor = statement.execute(&read, &a, &options)?;
+        rows_or_error(&mut cursor)
+    };
+    // One vector of 32,768 bytes fits in 50,000, two do not.
+    assert_eq!(
+        execute(&union, 0, 1, 50_000).unwrap().len(),
+        1,
+        "the first of k 0"
+    );
+    let e = execute(&union, 1, 1, 50_000).err().unwrap();
+    assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+    assert_eq!(
+        e.query().unwrap().path.as_deref(),
+        Some("/root/inputs/1"),
+        "{e}"
+    );
+    assert_eq!(
+        execute(&beside, 0, 0, 1_000).unwrap().len(),
+        1,
+        "beside a scan"
+    );
+}

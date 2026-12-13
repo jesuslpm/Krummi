@@ -449,6 +449,25 @@ pub(crate) fn remap(pred: &Pred, positions: &[usize]) -> Pred {
     }
 }
 
+/// Adds to `out` the positions of the columns `pred` reads, as [`remap`] maps them.
+pub(crate) fn positions(pred: &Pred, out: &mut Vec<usize>) {
+    match pred {
+        Pred::Cmp { col, .. }
+        | Pred::In { col, .. }
+        | Pred::Text { col, .. }
+        | Pred::IsNull { col }
+        | Pred::Exists { col, .. } => out.push(*col),
+        Pred::Not(arg) => positions(arg, out),
+        Pred::Quantified {
+            array, condition, ..
+        } => {
+            out.push(*array);
+            positions(condition, out);
+        }
+        Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| positions(a, out)),
+    }
+}
+
 /// The sort keys `keys`, over positions of an input, with `positions`.
 pub(crate) fn remap_keys(keys: &[BoundKey], positions: &[usize]) -> Vec<BoundKey> {
     keys.iter()

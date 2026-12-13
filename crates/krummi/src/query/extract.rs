@@ -73,9 +73,10 @@ impl DistanceOf {
 
 /// The query vectors of an execution's distances, by the number of their extraction, each prepared once for all the
 /// rows (RR14): `None` for an extraction that is no distance, or whose query vector is null. Empty for an execution
-/// without distances, which allocates nothing. A query prepares them when it opens ([`new`](Queries::new)); a plan
-/// copies them then ([`copied`](Queries::copied)) and prepares them before the first row whose distances are read
-/// ([`prepare`](Queries::prepare)), so that a branch that gives no row, as a `nearest` of `k` 0, prepares none (VQ5).
+/// without distances, which allocates nothing. A query prepares them all when it opens ([`new`](Queries::new)); a plan
+/// copies them then ([`copied`](Queries::copied)), and each node that reads a distance prepares its query vector before
+/// it reads its first row ([`prepare`](Queries::prepare)), so that a branch that gives no row, as a `nearest` of `k` 0,
+/// prepares none (VQ5), and each is counted for the node that reads it (VQ17).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Queries(Option<Vectors>);
 
@@ -83,39 +84,37 @@ pub(crate) struct Queries(Option<Vectors>);
 enum Vectors {
     /// Prepared.
     Ready(Arc<[Option<Exact<'static>>]>),
-    /// Copied, to prepare.
-    Deferred(Arc<Prepared>),
+    /// Copied, each to prepare.
+    Deferred(Arc<[Slot]>),
 }
 
-/// The copies of an execution's query vectors with their distances, by the number of their extraction.
-type Copies = Vec<Option<(DistanceOf, Vec<u8>)>>;
-
+/// The query vector of a distance of a plan: its copy with its distance until it is prepared, then prepared.
 #[derive(Debug)]
-struct Prepared {
-    /// The copies of the query vectors, until they are prepared.
-    copies: Mutex<Copies>,
-    vectors: OnceLock<Box<[Option<Exact<'static>>]>>,
+struct Slot {
+    copy: Mutex<Option<(DistanceOf, Vec<u8>)>>,
+    vector: OnceLock<Option<Exact<'static>>>,
 }
 
-impl Prepared {
-    /// The query vectors from `copies`, which it leaves empty.
-    fn build(copies: &mut Copies) -> Vec<Option<Exact<'static>>> {
-        (copies.drain(..))
-            .map(|c| c.map(|(d, copy)| Exact::owned(d.vector, d.metric, copy)))
-            .collect()
+impl Slot {
+    /// Its query vector from its copy, which it takes.
+    fn build(&self) -> Option<Exact<'static>> {
+        let copy = self.copy.lock().unwrap_or_else(|e| e.into_inner()).take();
+        copy.map(|(d, copy)| Exact::owned(d.vector, d.metric, copy))
     }
 
-    /// The prepared query vectors. A read before [`Queries::prepare`] is a broken invariant: it prepares them without
-    /// counting them, so that its distances are still right.
+    /// Its query vector. A read before [`Queries::prepare`] is a broken invariant: it prepares it without counting it,
+    /// so that its distances are still right.
     #[cold]
-    fn unprepared(&self) -> &[Option<Exact<'static>>] {
-        self.vectors.get_or_init(|| {
-            debug_assert!(
-                false,
-                "a distance read before its query vector was prepared"
-            );
-            Prepared::build(&mut self.copies.lock().unwrap_or_else(|e| e.into_inner())).into()
-        })
+    fn unprepared(&self) -> Option<&Exact<'static>> {
+        self.vector
+            .get_or_init(|| {
+                debug_assert!(
+                    false,
+                    "a distance read before its query vector was prepared"
+                );
+                self.build()
+            })
+            .as_ref()
     }
 }
 
@@ -124,12 +123,16 @@ impl Queries {
     /// to [`prepare`](Queries::prepare). The admission of the values gave each a normalized vector of its parameter's
     /// type, or a null; a cosine distance's is never zero.
     pub(crate) fn copied(extractions: &[Extraction], args: &[Arg]) -> Result<Queries> {
-        Ok(Queries(copies(extractions, args)?.map(|copies| {
-            Vectors::Deferred(Arc::new(Prepared {
-                copies: Mutex::new(copies),
-                vectors: OnceLock::new(),
-            }))
-        })))
+        let Some(copies) = copies(extractions, args)? else {
+            return Ok(Queries(None));
+        };
+        let mut slots = Vec::new();
+        krummi_tx::try_reserve(&mut slots, copies.len())?;
+        slots.extend(copies.into_iter().map(|copy| Slot {
+            copy: Mutex::new(copy),
+            vector: OnceLock::new(),
+        }));
+        Ok(Queries(Some(Vectors::Deferred(slots.into()))))
     }
 
     /// The query vectors [`copied`](Queries::copied) and prepared at once: what each holds past its copy counts in
@@ -141,33 +144,56 @@ impl Queries {
         control: &mut Control,
         nearest: Option<&str>,
     ) -> Result<Queries> {
-        let Some(mut copies) = copies(extractions, args)? else {
+        let Some(copies) = copies(extractions, args)? else {
             return Ok(Queries(None));
         };
-        reserve(&copies, control, nearest)?;
-        Ok(Queries(Some(Vectors::Ready(
-            Prepared::build(&mut copies).into(),
-        ))))
+        for (d, _) in copies.iter().flatten() {
+            reserve(d, control, nearest)?;
+        }
+        let mut vectors = Vec::new();
+        krummi_tx::try_reserve(&mut vectors, copies.len())?;
+        vectors.extend(
+            (copies.into_iter()).map(|c| c.map(|(d, copy)| Exact::owned(d.vector, d.metric, copy))),
+        );
+        Ok(Queries(Some(Vectors::Ready(vectors.into()))))
     }
 
-    /// Whether its query vectors wait for [`prepare`](Queries::prepare).
-    pub(crate) fn pending(&self) -> bool {
-        matches!(&self.0, Some(Vectors::Deferred(p)) if p.vectors.get().is_none())
+    /// Whether the query vector of a distance among the extractions `numbers` waits for
+    /// [`prepare`](Queries::prepare).
+    pub(crate) fn pending(&self, numbers: &[usize]) -> bool {
+        let Some(Vectors::Deferred(slots)) = &self.0 else {
+            return false;
+        };
+        (numbers.iter()).any(|&n| slots.get(n).is_some_and(|s| s.vector.get().is_none()))
     }
 
-    /// Prepares its query vectors, once. What each holds past its copy counts in `control`'s memory before they are
-    /// prepared, for the node at `nearest`, the `nearest` that orders by it (VQ17), or for the scan without one.
-    pub(crate) fn prepare(&self, control: &mut Control, nearest: Option<&str>) -> Result<()> {
-        let Some(Vectors::Deferred(prepared)) = &self.0 else {
+    /// Prepares the query vectors of the distances among the extractions `numbers` not prepared yet. What each holds
+    /// past its copy counts in `control`'s memory before it is prepared, for the node at `path`, the one that reads it
+    /// first (VQ17), or for the scan without one.
+    pub(crate) fn prepare(
+        &self,
+        control: &mut Control,
+        path: Option<&str>,
+        numbers: &[usize],
+    ) -> Result<()> {
+        let Some(Vectors::Deferred(slots)) = &self.0 else {
             return Ok(());
         };
-        if prepared.vectors.get().is_some() {
-            return Ok(());
+        for slot in numbers.iter().filter_map(|&n| slots.get(n)) {
+            if slot.vector.get().is_some() {
+                continue;
+            }
+            let distance = slot
+                .copy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(d, _)| *d);
+            if let Some(d) = distance {
+                reserve(&d, control, path)?;
+            }
+            let _ = slot.vector.set(slot.build());
         }
-        let mut copies = prepared.copies.lock().unwrap_or_else(|e| e.into_inner());
-        reserve(&copies, control, nearest)?;
-        let vectors = Prepared::build(&mut copies);
-        let _ = prepared.vectors.set(vectors.into());
         Ok(())
     }
 
@@ -178,17 +204,22 @@ impl Queries {
         x: &DistanceOf,
         value: Value<'_>,
     ) -> Value<'static> {
-        let vectors = match &self.0 {
-            None => return x.of(None, value),
-            Some(Vectors::Ready(vectors)) => vectors,
-            Some(Vectors::Deferred(p)) => match p.vectors.get() {
-                Some(vectors) => vectors,
-                None => p.unprepared(),
-            },
+        let query = match &self.0 {
+            None => None,
+            Some(Vectors::Ready(vectors)) => vectors.get(number).and_then(Option::as_ref),
+            Some(Vectors::Deferred(slots)) => {
+                slots.get(number).and_then(|s| match s.vector.get() {
+                    Some(vector) => vector.as_ref(),
+                    None => s.unprepared(),
+                })
+            }
         };
-        x.of(vectors.get(number).and_then(Option::as_ref), value)
+        x.of(query, value)
     }
 }
+
+/// The copies of an execution's query vectors with their distances, by the number of their extraction.
+type Copies = Vec<Option<(DistanceOf, Vec<u8>)>>;
 
 /// The copies of the query vectors of the distances among `extractions`, from the values `args`; none without
 /// distances.
@@ -216,17 +247,14 @@ fn copies(extractions: &[Extraction], args: &[Arg]) -> Result<Option<Copies>> {
     Ok(Some(copies))
 }
 
-/// Keeps in `control`'s memory what the query vectors of `copies` hold past their copies, for the node at `nearest` or
-/// for the scan (VQ17).
-fn reserve(copies: &Copies, control: &mut Control, nearest: Option<&str>) -> Result<()> {
-    for (d, _) in copies.iter().flatten() {
-        let bytes = Exact::prepared_bytes(&d.vector, d.metric) as u64;
-        match nearest {
-            Some(path) => control.reserve_at(bytes, path)?,
-            None => control.reserve(bytes)?,
-        }
+/// Keeps in `control`'s memory what the query vector of the distance `d` holds past its copy, for the node at `path`
+/// or for the scan (VQ17).
+fn reserve(d: &DistanceOf, control: &mut Control, path: Option<&str>) -> Result<()> {
+    let bytes = Exact::prepared_bytes(&d.vector, d.metric) as u64;
+    match path {
+        Some(path) => control.reserve_at(bytes, path),
+        None => control.reserve(bytes),
     }
-    Ok(())
 }
 
 impl Extraction {

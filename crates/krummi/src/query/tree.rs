@@ -34,7 +34,8 @@ use super::extract::{Extraction, Queries};
 use super::keyset::{Combine, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::limits::ExecutionBudgets;
 use super::lower::{
-    Interval, Slot, filter_slots, intervals, properties, remap, remap_keys, scan_key_columns,
+    Interval, Slot, filter_slots, intervals, positions, properties, remap, remap_keys,
+    scan_key_columns,
 };
 use super::metrics::measured;
 use super::model::AggregateFn;
@@ -66,15 +67,11 @@ enum Node {
         /// The entry position of each of the table's positions, for an index's entries.
         entries: Option<Vec<usize>>,
         backward: bool,
-        /// The path of the `nearest` above it, whose memory the query vectors of its rows' distances count in.
-        nearest: Option<Arc<str>>,
     },
     KeyLookup {
         path: Arc<str>,
         key: Vec<usize>,
         input: Box<Node>,
-        /// As a scan's.
-        nearest: Option<Arc<str>>,
     },
     Filter {
         path: Arc<str>,
@@ -119,8 +116,6 @@ enum Node {
         kept: KeptColumns,
         inputs: Vec<Node>,
         laid_out: bool,
-        /// As a scan's.
-        nearest: Option<Arc<str>>,
     },
 }
 
@@ -158,8 +153,6 @@ struct Builder<'a> {
     extractions: &'a [Extraction],
     primary: Vec<(usize, KeyColumn)>,
     slots: Vec<Slot>,
-    /// The path of the `nearest` above the node being built, if any.
-    nearest: Option<Arc<str>>,
 }
 
 /// A node built, with the position of each of its columns in its rows and the kinds of those positions.
@@ -187,7 +180,6 @@ impl Template {
             extractions: &plan.extractions,
             primary: key_columns(&plan.columns, schema, None),
             slots: filter_slots(plan),
-            nearest: None,
         };
         let built = builder.build(op);
         Template {
@@ -290,7 +282,6 @@ impl Builder<'_> {
                     order,
                     entries,
                     backward: scan.backward,
-                    nearest: self.nearest.clone(),
                 };
                 table(&self.kinds, node, scan.cols.clone())
             }
@@ -306,7 +297,6 @@ impl Builder<'_> {
                     path,
                     key,
                     input: Box::new(built.node),
-                    nearest: self.nearest.clone(),
                 };
                 table(&self.kinds, node, layout)
             }
@@ -449,10 +439,7 @@ impl Builder<'_> {
                 index,
                 input,
             } => {
-                // Its input's rows hold the distance it orders by, whose query vector counts in its memory (VQ17).
-                let above = self.nearest.replace(Arc::clone(&path));
                 let built = self.build(input);
-                self.nearest = above;
                 let distance = self.with_extractions(&built.layout)[*distance];
                 // The rows' vector column and primary key, which the search through the index reads (VQ6).
                 let through = index.as_ref().map(|index| ThroughIndex {
@@ -510,7 +497,6 @@ impl Builder<'_> {
                     kept: KeptColumns::keys(self.primary.clone(), self.columns.len()),
                     inputs,
                     laid_out,
-                    nearest: self.nearest.clone(),
                 };
                 let layout = self.primary.iter().map(|(at, _)| *at).collect();
                 table(&self.kinds, node, layout)
@@ -541,8 +527,6 @@ pub(crate) struct Context<'t> {
     pub extractions: Arc<[Extraction]>,
     /// The query vectors of its distances, for the execution's values, prepared before the first row that holds them.
     pub queries: Queries,
-    /// The path of the `nearest` of the stages above the tree, if any, for the rows of a node without one above it.
-    pub nearest: Option<Arc<str>>,
     pub values: Rc<Values>,
     pub budgets: ExecutionBudgets,
     pub spill: Option<SpillPlace>,
@@ -551,21 +535,35 @@ pub(crate) struct Context<'t> {
     pub max_points: usize,
 }
 
-/// `source`, whose rows hold the execution's distances, preparing their query vectors before it gives its first row
-/// ([`Queries::prepare`]): counted in the memory of `nearest`, the `nearest` above it, else of the stages' (VQ17). A
-/// node that is never read, below a `nearest` of `k` 0, prepares none (VQ5).
-fn preparing<'t>(
+/// The numbers of the distances among the extractions at the positions `at` of the rows, past the table's columns.
+pub(crate) fn distances(context: &Context<'_>, at: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let width = context.kinds.len() - context.extractions.len();
+    let mut numbers: Vec<usize> = (at.into_iter())
+        .filter_map(|at| at.checked_sub(width))
+        .filter(|&n| (context.extractions.get(n)).is_some_and(|x| x.distance.is_some()))
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+/// `source`, the input of the node at `path`, preparing the query vectors of the distances `numbers` that the node
+/// reads before it gives its first row ([`Queries::prepare`]): counted in the node's memory, a `nearest`'s (VQ17), or
+/// the scan's without a path. A node that never reads a row, as one below a `nearest` of `k` 0, prepares none (VQ5).
+pub(crate) fn preparing<'t>(
     source: Box<dyn Source<'t> + 't>,
-    context: &Context<'t>,
-    nearest: &Option<Arc<str>>,
+    queries: &Queries,
+    path: Option<Arc<str>>,
+    numbers: Vec<usize>,
 ) -> Box<dyn Source<'t> + 't> {
-    if !context.queries.pending() {
+    if !queries.pending(&numbers) {
         return source;
     }
     Box::new(Preparing {
         source,
-        queries: context.queries.clone(),
-        nearest: nearest.clone().or_else(|| context.nearest.clone()),
+        queries: queries.clone(),
+        path,
+        numbers,
     })
 }
 
@@ -573,14 +571,15 @@ fn preparing<'t>(
 struct Preparing<'t> {
     source: Box<dyn Source<'t> + 't>,
     queries: Queries,
-    nearest: Option<Arc<str>>,
+    path: Option<Arc<str>>,
+    numbers: Vec<usize>,
 }
 
 impl<'t> Source<'t> for Preparing<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
         let row = self.source.next(control)?;
         if row.is_some() {
-            self.queries.prepare(control, self.nearest.as_deref())?;
+            (self.queries).prepare(control, self.path.as_deref(), &self.numbers)?;
         }
         Ok(row)
     }
@@ -588,7 +587,7 @@ impl<'t> Source<'t> for Preparing<'t> {
     fn next_into(&mut self, control: &mut Control, slot: &mut RawRow<'t>) -> Result<bool> {
         let got = self.source.next_into(control, slot)?;
         if got {
-            self.queries.prepare(control, self.nearest.as_deref())?;
+            (self.queries).prepare(control, self.path.as_deref(), &self.numbers)?;
         }
         Ok(got)
     }
@@ -672,7 +671,6 @@ impl Node {
                 order,
                 entries,
                 backward,
-                nearest,
             } => {
                 let columns = rows(match entries {
                     Some(map) => Columns::Entry(map.clone()),
@@ -715,15 +713,9 @@ impl Node {
                     values: Rc::clone(values),
                     kinds: Arc::clone(&context.kinds),
                 });
-                let source = preparing(source, context, nearest);
                 Ok((source, columns))
             }
-            Node::KeyLookup {
-                path,
-                key,
-                input,
-                nearest,
-            } => {
+            Node::KeyLookup { path, key, input } => {
                 let (input, input_columns) = input.open(context, control)?;
                 let source = Lookup {
                     input,
@@ -733,8 +725,7 @@ impl Node {
                     path: Arc::clone(path),
                     folder: context.folder.clone(),
                 };
-                let source = preparing(Box::new(source), context, nearest);
-                Ok((source, rows(table_columns())))
+                Ok((Box::new(source), rows(table_columns())))
             }
             Node::Filter {
                 path,
@@ -743,6 +734,10 @@ impl Node {
                 input,
             } => {
                 let (input, columns) = input.open(context, control)?;
+                let mut read = Vec::new();
+                positions(pred, &mut read);
+                let numbers = distances(context, read);
+                let input = preparing(input, &context.queries, Some(Arc::clone(path)), numbers);
                 let source = Filter {
                     path: Arc::clone(path),
                     patterns: None,
@@ -793,6 +788,13 @@ impl Node {
                     return Ok((Box::new(Empty), table_columns()));
                 }
                 let (input, columns) = input.open(context, control)?;
+                // Its keys and the columns it keeps, a `nearest`'s distance among them (VQ17).
+                let read = keys
+                    .iter()
+                    .map(|(at, _)| *at)
+                    .chain(project.iter().copied());
+                let numbers = distances(context, read);
+                let input = preparing(input, &context.queries, Some(Arc::clone(path)), numbers);
                 let sorter = Sorter::new(
                     keys.clone(),
                     Arc::clone(project),
@@ -858,14 +860,16 @@ impl Node {
                 Ok((source, columns))
             }
             Node::Aggregate {
+                path,
                 aggregates,
                 kinds,
                 result,
                 count_rows,
                 input,
-                ..
             } => {
                 let (input, columns) = input.open(context, control)?;
+                let numbers = distances(context, aggregates.iter().filter_map(|a| a.col));
+                let input = preparing(input, &context.queries, Some(Arc::clone(path)), numbers);
                 let source = Aggregate {
                     input,
                     columns,
@@ -885,7 +889,6 @@ impl Node {
                 kept,
                 inputs,
                 laid_out,
-                nearest,
             } => {
                 if !laid_out {
                     return Err(broken(
@@ -916,8 +919,7 @@ impl Node {
                     set: Some(set),
                     rows: None,
                 };
-                let source = preparing(Box::new(source), context, nearest);
-                Ok((source, rows(table_columns())))
+                Ok((Box::new(source), rows(table_columns())))
             }
         }
     }

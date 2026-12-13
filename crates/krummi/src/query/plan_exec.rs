@@ -24,7 +24,7 @@ use super::exec::{Arg, Control, cancelled, normalize_list};
 use super::explain::preorder_paths;
 use super::extract::Queries;
 use super::limits::{CancelToken, ExecuteOptions, ExecutionBudgets, exceeded, names};
-use super::lower::{Lowered, LoweredRows, Slot, inputs, lower};
+use super::lower::{Lowered, LoweredRows, Slot, inputs, lower, positions};
 use super::metrics::Meter;
 use super::model::{Expr, NodePaths, Operand, Param};
 use super::operators::{Op, Operator, Plan};
@@ -32,7 +32,7 @@ use super::plan::{counts_rows, max_points};
 use super::record::Taken;
 use super::sort::SpillPlace;
 use super::statement::{Compiled, Opened, Stages};
-use super::tree::{Context, Template, Values};
+use super::tree::{Context, Template, Values, distances, preparing};
 
 /// How a compiled plan runs.
 #[derive(Debug)]
@@ -100,6 +100,29 @@ impl Route {
             }
         }
     }
+}
+
+/// The positions of the rows of a tree's root that the stages of `bound` read: those of its filter, its sort keys and
+/// its columns, or its aggregates'.
+fn stage_reads(bound: &BoundQuery) -> Vec<usize> {
+    let mut at = Vec::new();
+    if let Some(predicate) = &bound.predicate {
+        positions(predicate, &mut at);
+    }
+    match &bound.output {
+        BoundOutput::Rows {
+            sort,
+            project,
+            nearest,
+            ..
+        } => {
+            at.extend(sort.iter().map(|k| k.col));
+            at.extend(project.iter().copied());
+            at.extend(*nearest);
+        }
+        BoundOutput::Aggregate(aggregates) => at.extend(aggregates.iter().filter_map(|a| a.col)),
+    }
+    at
 }
 
 /// What admitting an execution checks against `max_lookup_points` (PE8), in the order of the document.
@@ -413,8 +436,8 @@ impl CompiledPlan {
             rows: Arc::clone(&self.rows),
             kinds: Arc::clone(&bound.kinds),
             extractions: Arc::clone(&bound.extractions),
-            // Prepared before the first row that holds their distances, for the `nearest` above it (VQ17); none for
-            // stages that give no row, as with a `k` or a `count` of 0 (VQ5).
+            // Each prepared by the first node that reads it, before its first row (VQ17); none for stages that give no
+            // row, as with a `k` or a `count` of 0 (VQ5).
             queries: match &bound.output {
                 BoundOutput::Rows { count: Some(c), .. }
                     if matches!(kept.get(*c), Some(Arg::Scalar(Value::U64(0)))) =>
@@ -423,12 +446,6 @@ impl CompiledPlan {
                 }
                 _ => Queries::copied(&bound.extractions, &kept)?,
             },
-            nearest: match &bound.output {
-                BoundOutput::Rows {
-                    nearest: Some(_), ..
-                } => bound.paths.nearest.as_deref().map(Arc::from),
-                _ => None,
-            },
             values: Rc::new(Values { args: kept, lists }),
             budgets,
             spill: spill.clone(),
@@ -436,6 +453,15 @@ impl CompiledPlan {
             max_points: max_points(budgets.max_lookup_points),
         };
         let (root, columns) = template.open(&context, &mut control)?;
+        // The distances the stages read, counted for their `nearest`, if any, or for the scan.
+        let path = match &bound.output {
+            BoundOutput::Rows {
+                nearest: Some(_), ..
+            } => bound.paths.nearest.as_deref().map(Arc::from),
+            _ => None,
+        };
+        let numbers = distances(&context, stage_reads(bound));
+        let root = preparing(root, &context.queries, path, numbers);
         // Only a sort of the stages spills.
         let sorts = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
         let exec = Execution {
