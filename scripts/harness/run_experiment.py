@@ -438,6 +438,13 @@ def sweep(work: Path, plan: list) -> None:
                     remove(path)
 
 
+def reviewer_settings(telemetry) -> dict:
+    """The first reviewer's model and effort; the wrapper reports unavailable telemetry as a string, not a map."""
+    reviewers = telemetry.get("reviewers") if isinstance(telemetry, dict) else None
+    first = reviewers[0] if isinstance(reviewers, list) and reviewers else {}
+    return first if isinstance(first, dict) else {}
+
+
 def attempt_once(experiment, work, plan, slot, build, review) -> dict:
     """Builds a fresh case, reviews it and checks the run; returns its plan row. An interrupted attempt is removed."""
     cid, variant, run_no = slot
@@ -470,7 +477,7 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
     finally:
         # The compiled target/ is tens of GB and no part of the review; the report stays for packaging.
         remove(case_dir / "target")
-    reviewer = ((result.get("telemetry") or {}).get("reviewers") or [{}])[0]
+    reviewer = reviewer_settings(result.get("telemetry"))
     return {"attempt": attempt, "case": cid, "variant": variant, "run": run_no,
             "status": "invalid" if reason else "valid", "reason": reason, "start": started, "seconds": seconds,
             "base": built["base"], "head": built["head"], "wrapper_status": result.get("status", ""),

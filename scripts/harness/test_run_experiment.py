@@ -480,6 +480,18 @@ class RunTests(Fixture):
         self.assertEqual(sorted(p.name for p in (self.work / "cases").iterdir()), [attempt, f"{attempt}.build.json"])
         self.assertEqual([p.name for p in (self.work / "logs").iterdir()], [attempt])
 
+    def test_a_review_without_telemetry_is_kept(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        calls, build, review = fake_build()
+
+        def no_telemetry(*args):
+            # The wrapper's documented fallback when it cannot read the session files.
+            return {**review(*args), "telemetry": "no disponible: sessions folder missing"}
+
+        out, code = quiet(rx.run, experiment, self.work, build=build, review=no_telemetry)
+        row = table(self.work / rx.PLAN)[0]
+        self.assertEqual((code, row["status"], row["model"], row["effort"]), (0, "valid", "", ""))
+
     def test_a_wrapper_error_is_an_invalid_run(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
         calls, build, review = fake_build()
