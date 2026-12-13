@@ -295,7 +295,7 @@ Invoke-CodexReview.ps1 -Repo <caso> -Range <base>..<head> -Feature <slug real> [
   distinto de cero) informa de un fallo del entorno: disco lleno, memoria agotada, demasiados archivos abiertos o un
   proceso matado. El texto solo no basta, porque el código de Krummi nombra `DiskFull` y `ENOSPC`. Un mensaje de disco
   lleno cuenta solo si el disco llegó a tener menos de 2 GiB libres durante la revisión, que se muestrea cada 2
-  segundos; si no, lo imprimió el producto revisado.
+  segundos; si no, lo imprimió el producto revisado. Un muestreo que falla o no termina cuenta como disco lleno.
 - **Una ejecución inválida se repite** desde un caso nuevo, hasta `MAX_ATTEMPTS` (3) intentos seguidos por combinación
   en cada invocación de `run`. Un intento
   interrumpido se borra entero, y un wrapper colgado se detiene junto con todos los procesos que lanzó.

@@ -435,6 +435,24 @@ class RunTests(Fixture):
                 self.assertTrue(resumed.wait(10))
         self.assertEqual(watch.lowest, 0)
 
+    def test_a_stalled_free_space_sample_does_not_block_the_end_of_a_review(self):
+        release, stalled = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def disk_free(path):
+            if threading.current_thread() is threading.main_thread():
+                return rx.DISK_LOW
+            stalled.set()
+            release.wait()
+            return rx.DISK_LOW
+
+        with mock.patch.object(rx, "disk_free", disk_free), mock.patch.object(rx, "DISK_SAMPLE_SECONDS", 0.001), \
+                mock.patch.object(rx, "WATCH_JOIN_SECONDS", 0.05):
+            with rx.FreeSpaceWatch(self.work) as watch:
+                self.assertTrue(stalled.wait(10))
+        self.assertFalse(watch.complete)
+        self.assertEqual(watch.lowest, 0)
+
     def test_a_reviewer_session_failure_written_during_the_run_counts(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
         calls, build, review = fake_build(session_failures=(1,))

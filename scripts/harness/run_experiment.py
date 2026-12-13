@@ -76,6 +76,9 @@ DISK_LOW = 2 << 30
 DISK_SAMPLE_SECONDS = 2
 # How long to wait for the stopped wrapper's pipes and exit: a descendant that left its group can keep them open.
 DRAIN_SECONDS = 30
+# How long the end of a review waits for the free-space sampler, whose stat call can stall on a hung file system. A
+# sampler that does not answer leaves the sampling incomplete, which counts as a full disk.
+WATCH_JOIN_SECONDS = 30
 # The wrapper stops Codex after 90 minutes (-TimeoutMinutes); this only catches a wrapper that hangs itself.
 WRAPPER_TIMEOUT = 100 * 60
 PWSH = "pwsh"
@@ -388,10 +391,13 @@ def disk_free(path: Path) -> int:
 
 
 class FreeSpaceWatch:
-    """Samples the work folder's free space while a review runs and keeps the lowest sample."""
+    """Samples the work folder's free space while a review runs and keeps the lowest sample.
+
+    The sampler thread also takes the last sample, so the end of a review never waits on a stat call longer than
+    WATCH_JOIN_SECONDS; when it would, complete is False and lowest is 0."""
 
     def __init__(self, path: Path):
-        self.path, self.stop = path, threading.Event()
+        self.path, self.stop, self.complete = path, threading.Event(), True
 
     def free(self) -> int:
         try:
@@ -406,13 +412,17 @@ class FreeSpaceWatch:
         return self
 
     def sample(self):
-        while not self.stop.wait(DISK_SAMPLE_SECONDS):
+        while True:
+            stopping = self.stop.wait(DISK_SAMPLE_SECONDS)
             self.lowest = min(self.lowest, self.free())
+            if stopping:
+                return
 
     def __exit__(self, *exc):
         self.stop.set()
-        self.thread.join()
-        self.lowest = min(self.lowest, self.free())
+        self.thread.join(WATCH_JOIN_SECONDS)
+        if self.thread.is_alive():
+            self.complete, self.lowest = False, 0
 
 
 def real_failures(failures: list, lowest_free: int) -> list:
