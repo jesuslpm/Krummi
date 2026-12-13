@@ -262,6 +262,11 @@ def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
     home = work / "codex-home"
     if home.exists():
         raise ExperimentError(f"El experimento ya está preparado: {home}")
+    # The cleanup below removes every file prepare writes, so none of them may exist before it starts: one could be
+    # the candidate itself, or a file another run left.
+    for path in (work / PLAN, work / FROZEN_CANDIDATE, work / INPUTS):
+        if path.exists() or path.is_symlink():
+            raise ExperimentError(f"La carpeta de trabajo ya contiene un fichero que prepare escribe: {path}")
     if not (codex_source / "auth.json").is_file():
         raise ExperimentError(f"No hay un inicio de sesión de Codex que enlazar: {codex_source / 'auth.json'}")
     agents = {}
@@ -285,7 +290,7 @@ def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
             shutil.copyfile(experiment.candidate, work / FROZEN_CANDIDATE)
         (work / INPUTS).write_text(json.dumps(experiment.inputs(), indent=2), encoding="utf-8")
     except BaseException:
-        for path in (home, work / PLAN, work / FROZEN_CANDIDATE):
+        for path in (home, work / PLAN, work / FROZEN_CANDIDATE, work / INPUTS):
             remove(path)
         raise
     print(f"Preparadas {len(slots(experiment))} combinaciones en {work}")

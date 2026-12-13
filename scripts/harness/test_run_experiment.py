@@ -4,6 +4,7 @@ import contextlib
 import csv
 import io
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -154,8 +155,34 @@ class ExperimentTests(Fixture):
                 self.assertRaisesRegex(OSError, "disk error"):
             rx.prepare(experiment, self.work, self.home)
         self.assertFalse((self.work / "codex-home").exists())
+        write_text = Path.write_text
+
+        def partial_inputs(path, text, **kwargs):
+            if path.name == rx.INPUTS:
+                write_text(path, text[:5], **kwargs)
+                raise OSError("disk error")
+            return write_text(path, text, **kwargs)
+
+        with mock.patch.object(Path, "write_text", partial_inputs), self.assertRaisesRegex(OSError, "disk error"):
+            rx.prepare(experiment, self.work, self.home)
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), [])
         quiet(rx.prepare, experiment, self.work, self.home)
         self.assertEqual((self.work / "codex-home/config.toml").read_text(encoding="utf-8"), "[agents]\n")
+
+    def test_prepare_refuses_files_it_did_not_write_and_keeps_them(self):
+        # The candidate kept where prepare freezes its copy, or a file a crashed run left: prepare owns neither.
+        for name in (rx.FROZEN_CANDIDATE, rx.PLAN, rx.INPUTS):
+            with self.subTest(name=name):
+                rx.remove(self.work)
+                self.work.mkdir(parents=True)
+                existing = self.work / name
+                existing.write_text("operator file", encoding="utf-8")
+                experiment = self.experiment(candidate=str(existing) if name == rx.FROZEN_CANDIDATE else
+                                             "docs/methodology/harness-candidates/c.patch")
+                with self.assertRaisesRegex(rx.ExperimentError, re.escape(str(existing))):
+                    rx.prepare(experiment, self.work, self.home)
+                self.assertEqual(existing.read_text(encoding="utf-8"), "operator file")
+                self.assertFalse((self.work / "codex-home").exists())
 
 
 class ReviewCaseTests(Fixture):
