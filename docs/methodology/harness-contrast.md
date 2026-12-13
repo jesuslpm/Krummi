@@ -266,7 +266,10 @@ Desviaciones conocidas respecto a producción, iguales para A y B:
 ### Ejecución
 
 Un experimento se describe en `docs/methodology/harness-experiments/<experimento>/experiment.json`: el commit congelado
-del harness, el parche del candidato (sin él solo se ejecuta A), los casos del banco y las ejecuciones por variante.
+del harness (su hash completo), el parche del candidato (sin él solo se ejecuta A), los casos del banco y las
+ejecuciones por variante. `prepare` guarda el harness, el contenido del candidato y los casos, y las demás órdenes se
+niegan a seguir si alguno cambia: mezclarían ejecuciones que no se pueden comparar. Solo puede crecer el número de
+ejecuciones.
 `scripts/harness/run_experiment.py` hace todos los pasos mecánicos, y la skill `harness-contrast` los encadena:
 
 | Orden | Qué hace |

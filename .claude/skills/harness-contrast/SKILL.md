@@ -35,11 +35,13 @@ between is done by agents.
    `docs/methodology/harness-experiments/E<n>/experiment.json`:
 
    ```json
-   {"harness": "<frozen commit, usually main>", "candidate": "docs/methodology/harness-candidates/<patch>",
+   {"harness": "<full hash of the frozen commit, usually main's>", "candidate": "docs/methodology/harness-candidates/<patch>",
     "cases": ["P1", "P2"], "runs": 3}
    ```
 
-   An adoption decision needs several runs per case (`runs` of 3 or more); `runs: 1` only tests the procedure.
+   An adoption decision needs several runs per case (`runs` of 3 or more); `runs: 1` only tests the procedure. Once
+   prepared, the harness, the candidate and the cases are frozen: the script refuses to mix runs of changed inputs.
+   Only `runs` may grow.
 2. **Ask to start.** Send the user only the time range and the question whether to start (project rule). Size it from
    E1: about 6 min of wall clock and 2.7 million input tokens (97 % cached) per review; reviews run one at a time.
 3. **Prepare and run.**
@@ -52,7 +54,7 @@ between is done by agents.
    A slot is one combination of case, variant and run. Exit 1 means slots are left after `MAX_ATTEMPTS` (3) invalid
    attempts in a row: read the reasons in `run`'s output, fix the cause (disk, login, wrapper) and run again; a new
    invocation retries them. Exit 2 is a setup error, such as
-   a case that does not build (fix the bench row).
+   a case that does not build: fix the bench row and run the fixed inputs as a new experiment.
 4. **Package.** `python -I scripts/harness/run_experiment.py package E<n>` writes the blind reports `R<n>.md` in the
    experiment folder.
 5. **Adjudicate blind.** Launch one subagent (General delegation in `CLAUDE.md`: `sonnet`, effort `medium`) with the

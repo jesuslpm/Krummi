@@ -63,7 +63,7 @@ class Fixture(unittest.TestCase):
             encoding="utf-8")
 
     def experiment(self, **fields):
-        spec = {"harness": "abc", "candidate": "docs/methodology/harness-candidates/c.patch",
+        spec = {"harness": "a" * 40, "candidate": "docs/methodology/harness-candidates/c.patch",
                 "cases": ["P1", "P3"], "runs": 2}
         spec.update(fields)
         (self.exp / "experiment.json").write_text(json.dumps(spec), encoding="utf-8")
@@ -113,7 +113,8 @@ class ExperimentTests(Fixture):
 
     def test_an_invalid_experiment_is_refused(self):
         for fields, message in (({"cases": ["P7"]}, "P7"), ({"runs": 0}, "runs"), ({"cases": []}, "cases"),
-                                ({"candidate": "missing.patch"}, "missing.patch"), ({"harness": ""}, "harness")):
+                                ({"candidate": "missing.patch"}, "missing.patch"), ({"harness": ""}, "harness"),
+                                ({"harness": "main"}, "full commit hash")):
             with self.subTest(fields=fields), self.assertRaisesRegex(rx.ExperimentError, message):
                 self.experiment(**fields)
 
@@ -479,6 +480,30 @@ class RunTests(Fixture):
         attempt = table(self.work / rx.PLAN)[0]["attempt"]
         self.assertEqual(sorted(p.name for p in (self.work / "cases").iterdir()), [attempt, f"{attempt}.build.json"])
         self.assertEqual([p.name for p in (self.work / "logs").iterdir()], [attempt])
+
+    def test_changed_inputs_stop_a_resume_but_more_runs_do_not(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        calls, build, review = fake_build()
+        quiet(rx.run, experiment, self.work, build=build, review=review)
+        bench = self.repo / "docs/methodology/review-bench.tsv"
+        changes = (
+            ("bench row", lambda: bench.write_text(BENCH.replace("\th1\t", "\tcorrected\t"), encoding="utf-8")),
+            ("harness", lambda: self.experiment(cases=["P1"], runs=1, candidate=None, harness="b" * 40)),
+            ("candidate", lambda: self.experiment(cases=["P1"], runs=1)),
+        )
+        for name, change in changes:
+            with self.subTest(change=name):
+                change()
+                changed = rx.load_experiment(self.repo, self.exp)
+                for command in (lambda: rx.run(changed, self.work, build=build, review=review),
+                                lambda: rx.package(changed, self.work)):
+                    with self.assertRaisesRegex(rx.ExperimentError, "inputs changed"):
+                        command()
+                bench.write_text(BENCH, encoding="utf-8")
+                self.experiment(cases=["P1"], runs=1, candidate=None)
+        more = self.experiment(cases=["P1"], runs=2, candidate=None)
+        out, code = quiet(rx.run, more, self.work, build=build, review=review)
+        self.assertEqual((code, len(table(self.work / rx.PLAN))), (0, 2))
 
     def test_a_review_without_telemetry_is_kept(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)

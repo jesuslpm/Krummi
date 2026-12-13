@@ -2,7 +2,8 @@
 
 An experiment is described by docs/methodology/harness-experiments/<experiment>/experiment.json:
 
-    {"harness": "<frozen harness commit>", "candidate": "<patch path or null>", "cases": ["P1", ...], "runs": 2}
+    {"harness": "<frozen harness commit, full hash>", "candidate": "<patch path or null>", "cases": ["P1", ...],
+     "runs": 2}
 
 Variant A is the frozen harness; variant B adds the candidate patch, and exists only when there is one. Every case of
 docs/methodology/review-bench.tsv listed in "cases" is reviewed "runs" times with each variant.
@@ -15,7 +16,9 @@ Usage:
     python -I scripts/harness/run_experiment.py reveal <experiment> [--workdir <folder>]
     python -I scripts/harness/run_experiment.py discard <experiment> <report>... [--workdir <folder>]
 
-- prepare: checks the work folder (default ~/.cache/krummi-harness/<experiment>) and writes a clean CODEX_HOME there.
+- prepare: checks the work folder (default ~/.cache/krummi-harness/<experiment>), writes a clean CODEX_HOME there and
+  records the inputs every run must share (harness, candidate bytes, cases). run, package, discard and reveal refuse
+  to go on when they changed; only the number of runs may grow.
 - run: reviews every slot (case, variant, run) that has no valid run yet, in random order, each from a case built
   just before it, through the codex-review wrapper. A run whose wrapper result is not a review, or whose logs show a
   failed command naming an environment failure (a disk-full message only if the disk got nearly full), is invalid
@@ -37,6 +40,7 @@ Exit 0 on success; 1 when slots are left without a valid run; 2 on a usage or ex
 import argparse
 import contextlib
 import csv
+import hashlib
 import json
 import os
 import random
@@ -77,6 +81,7 @@ WRAPPER_TIMEOUT = 100 * 60
 PWSH = "pwsh"
 
 PLAN = "plan.tsv"
+INPUTS = "inputs.json"
 KEY = "key.tsv"
 ADJUDICATION = "adjudication.tsv"
 ADJUDICATION_NOTES = "adjudication.md"
@@ -132,6 +137,13 @@ class Experiment:
     def variants(self) -> tuple:
         return ("A", "B") if self.candidate else ("A",)
 
+    def inputs(self) -> dict:
+        """What every run of the experiment must share: the harness, the candidate's bytes and the cases. The number of
+        runs is left out, so more runs can be added."""
+        candidate = hashlib.sha256(self.candidate.read_bytes()).hexdigest() if self.candidate else None
+        cases = {c.id: [c.kind, c.feature, c.base, c.head, c.paths, c.forbid] for c in self.cases.values()}
+        return {"harness": self.harness, "candidate_sha256": candidate, "cases": cases}
+
 
 def remove(path: Path) -> None:
     if path.is_symlink() or path.is_file():
@@ -159,6 +171,9 @@ def load_experiment(repo: Path, folder: Path) -> Experiment:
         raise ExperimentError(f"Cannot read {folder / 'experiment.json'}: {error}") from error
     if not isinstance(spec.get("harness"), str) or not spec["harness"]:
         raise ExperimentError("experiment.json needs the frozen harness commit in 'harness'.")
+    if not re.fullmatch(r"[0-9a-f]{40}", spec["harness"]):
+        raise ExperimentError("'harness' must be a full commit hash, so the experiment stays frozen: "
+                              f"{spec['harness']}")
     runs = spec.get("runs", 1)
     if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
         raise ExperimentError("experiment.json needs 'runs' to be a whole number of at least 1.")
@@ -259,8 +274,10 @@ def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
                                 if not isinstance(v, (dict, list))]
         (home / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
         write_table(work / PLAN, PLAN_FIELDS, [])
+        (work / INPUTS).write_text(json.dumps(experiment.inputs(), indent=2), encoding="utf-8")
     except BaseException:
         remove(home)
+        remove(work / PLAN)
         raise
     print(f"Prepared {len(slots(experiment))} slots in {work}")
 
@@ -485,10 +502,21 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
             "model": reviewer.get("model", ""), "effort": reviewer.get("effort", "")}
 
 
-def run(experiment: Experiment, work: Path, build=build_case, review=review_case) -> int:
-    plan_path = work / PLAN
-    if not plan_path.is_file():
+def check_inputs(experiment: Experiment, work: Path) -> None:
+    """Refuses to mix runs of different inputs under the same slot labels."""
+    if not (work / INPUTS).is_file():
         raise ExperimentError(f"The experiment is not prepared: run prepare first ({work})")
+    stored = json.loads((work / INPUTS).read_text(encoding="utf-8"))
+    current = experiment.inputs()
+    if stored != current:
+        changed = [k for k in current if stored.get(k) != current[k]]
+        raise ExperimentError(f"The experiment's inputs changed since prepare ({', '.join(changed)}): its runs "
+                              f"would not be comparable. Describe the change as a new experiment.")
+
+
+def run(experiment: Experiment, work: Path, build=build_case, review=review_case) -> int:
+    check_inputs(experiment, work)
+    plan_path = work / PLAN
     plan = read_table(plan_path)
     sweep(work, plan)
     done = {(r["case"], r["variant"], r["run"]) for r in plan if r["status"] == "valid"}
@@ -536,6 +564,7 @@ def blind(text: str, row: dict, case_dir: Path) -> str:
 
 
 def package(experiment: Experiment, work: Path) -> None:
+    check_inputs(experiment, work)
     if (work / KEY).exists() or any(re.fullmatch(r"R\d+\.md", p.name) for p in experiment.folder.iterdir()):
         raise ExperimentError(f"The reports are already packaged in {experiment.folder}")
     plan = read_table(work / PLAN)
@@ -569,6 +598,7 @@ def package(experiment: Experiment, work: Path) -> None:
 
 
 def discard_reports(experiment: Experiment, work: Path, reports: list) -> None:
+    check_inputs(experiment, work)
     if not reports:
         raise ExperimentError("Name the reports to discard, such as R3")
     if (experiment.folder / RESULTS).exists():
@@ -620,6 +650,7 @@ def read_adjudication(experiment: Experiment, key: list) -> dict:
 
 
 def reveal(experiment: Experiment, work: Path) -> None:
+    check_inputs(experiment, work)
     key = read_table(work / KEY)
     adjudication = read_adjudication(experiment, key)
     lines = ["| Case | Variant | Runs | Expected finding | Other valid | False positives | Pending | Mean time | "
