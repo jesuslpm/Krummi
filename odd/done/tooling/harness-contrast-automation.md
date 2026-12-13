@@ -152,17 +152,17 @@ from the proposal the user accepted on 2026-12-13 (L1).
   (`ac_a20_ac_b11_tree_handles_and_references_at_compile_time`, the `trybuild` snapshots under `rustc 1.99` that also
   fail on `main`); the branch changes no Rust file.
 - **L15** (2026-12-13) Codex review R1 over the whole branch `47d9ca5a..8bfd42d5`
-  ([report](../../docs/reviews/harness-contrast/2026-12-13-code.md),
-  [resolutions](../../docs/reviews/harness-contrast/2026-12-13-code-resolutions.md)): `findings`, R1-R3 major and R4
+  ([report](../../../docs/reviews/harness-contrast/2026-12-13-code.md),
+  [resolutions](../../../docs/reviews/harness-contrast/2026-12-13-code-resolutions.md)): `findings`, R1-R3 major and R4
   minor, all fixed: R1 `3062eeda` (string telemetry), R2 `288858ea` (inputs bound at `prepare`), R3 `f978fc2d`
   (bounded sampler shutdown), R4 `2be9a784` (Spanish CLI messages), wrapping `b44ad5cb`.
-- **L16** (2026-12-13) Codex follow-up R2 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-02.md)):
+- **L16** (2026-12-13) Codex follow-up R2 ([report](../../../docs/reviews/harness-contrast/2026-12-13-code-02.md)):
   R1 and R3 verified closed; R2 (each build reread the editable patch), R4 (`--help` in English) and the new R5 (a late
   sample overwrote the incomplete watch, introduced by the R3 fix) fixed in `639ee54a`.
-- **L17** (2026-12-13) Codex follow-up R3 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-03.md)):
+- **L17** (2026-12-13) Codex follow-up R3 ([report](../../../docs/reviews/harness-contrast/2026-12-13-code-03.md)):
   R2, R4 and R5 verified; new R6 (a failed `prepare` deleted a candidate kept at `<workdir>/candidate.patch`,
   introduced by the R2 fix) fixed in `2db949f5`.
-- **L18** (2026-12-13) Codex follow-up R4 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-04.md)):
+- **L18** (2026-12-13) Codex follow-up R4 ([report](../../../docs/reviews/harness-contrast/2026-12-13-code-04.md)):
   approved, R6 verified; the Codex chain closes after four rounds with R1–R6 resolved.
 - **L19** (2026-12-13) RDD last slice `8bfd42d5..0efa5507`, lenses reliability, resilience, readability: approved,
   lineage `review-d9f03a1f78850113`, acknowledged. Findings: R3-001/R4-002 WARNING (a truncated `inputs.json` or a
@@ -175,7 +175,7 @@ from the proposal the user accepted on 2026-12-13 (L1).
 - **L20** (2026-12-13) RDD `0efa5507..0e0ecda7`, lenses reliability, resilience: approved without findings, lineage
   `review-62438ba58163cd80`, acknowledged. The Codex approval (L18) predates these fixes, so a Codex follow-up covers
   them.
-- **L21** (2026-12-13) Codex follow-up R5 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-05.md)) over
+- **L21** (2026-12-13) Codex follow-up R5 ([report](../../../docs/reviews/harness-contrast/2026-12-13-code-05.md)) over
   `0efa5507..057ddb86`: approved, no regressions from the RDD fixes. The Codex chain closes after five rounds.
 - **L22** (2026-12-13) Closing report: [harness-contrast-automation-report.md](harness-contrast-automation-report.md);
   41 findings catalogued in `docs/methodology/review-findings.tsv`, every pattern already covered by a rule.

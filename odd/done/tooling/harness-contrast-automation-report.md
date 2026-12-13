@@ -60,15 +60,15 @@ la revisión del último tramo `8bfd42d5..0efa5507`.
 ### Revisión cruzada de Codex
 
 Cinco rondas sobre la rama entera desde `47d9ca5a`. Resoluciones:
-[2026-12-13-code-resolutions.md](../../docs/reviews/harness-contrast/2026-12-13-code-resolutions.md).
+[2026-12-13-code-resolutions.md](../../../docs/reviews/harness-contrast/2026-12-13-code-resolutions.md).
 
 | Ronda | Informe | Estado | Hallazgos |
 |---|---|---|---|
-| R1 | [2026-12-13-code.md](../../docs/reviews/harness-contrast/2026-12-13-code.md) | `findings` | R1-R3 major y R4 minor. Corregidos en `3062eeda`, `288858ea`, `f978fc2d` y `2be9a784` |
-| R2 | [2026-12-13-code-02.md](../../docs/reviews/harness-contrast/2026-12-13-code-02.md) | `findings` | R1 y R3 verificados. Siguen abiertos R2 y R4. R5 es nuevo. Los tres corregidos en `639ee54a` |
-| R3 | [2026-12-13-code-03.md](../../docs/reviews/harness-contrast/2026-12-13-code-03.md) | `findings` | R2, R4 y R5 verificados. R6 es nuevo y está corregido en `2db949f5` |
-| R4 | [2026-12-13-code-04.md](../../docs/reviews/harness-contrast/2026-12-13-code-04.md) | `approved` | R6 verificado |
-| R5 | [2026-12-13-code-05.md](../../docs/reviews/harness-contrast/2026-12-13-code-05.md) | `approved` | Revisa los arreglos de la RDD posteriores a R4. Sin regresiones |
+| R1 | [2026-12-13-code.md](../../../docs/reviews/harness-contrast/2026-12-13-code.md) | `findings` | R1-R3 major y R4 minor. Corregidos en `3062eeda`, `288858ea`, `f978fc2d` y `2be9a784` |
+| R2 | [2026-12-13-code-02.md](../../../docs/reviews/harness-contrast/2026-12-13-code-02.md) | `findings` | R1 y R3 verificados. Siguen abiertos R2 y R4. R5 es nuevo. Los tres corregidos en `639ee54a` |
+| R3 | [2026-12-13-code-03.md](../../../docs/reviews/harness-contrast/2026-12-13-code-03.md) | `findings` | R2, R4 y R5 verificados. R6 es nuevo y está corregido en `2db949f5` |
+| R4 | [2026-12-13-code-04.md](../../../docs/reviews/harness-contrast/2026-12-13-code-04.md) | `approved` | R6 verificado |
+| R5 | [2026-12-13-code-05.md](../../../docs/reviews/harness-contrast/2026-12-13-code-05.md) | `approved` | Revisa los arreglos de la RDD posteriores a R4. Sin regresiones |
 
 En la ronda 5 cambió el orden: la RDD del último tramo se pasó después de la aprobación de Codex. Como sus arreglos
 eran código nuevo, Codex hizo otra ronda sobre `0efa5507..057ddb86`.
