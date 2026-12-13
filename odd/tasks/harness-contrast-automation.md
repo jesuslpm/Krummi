@@ -110,3 +110,8 @@ from the proposal the user accepted on 2026-12-13 (L1).
   | R3-002 | warning | A `disk_free` error killed the sampler thread silently | Fixed: a failed sample counts as a full disk; tested |
   | R3-003 | warning | The `kill_tree` test reads `/proc` but was skipped only off POSIX | Fixed: skipped where `/proc` is missing |
   | R3-004 | suggestion | The sampling interval's blind spot was undocumented | Fixed: comment at `DISK_SAMPLE_SECONDS` |
+- **L9** (2026-12-13) RDD review of `5bf54361` (reliability and resilience, lineage `review-d8722a68b0538b81`):
+  approved and acknowledged. R3-001 (warning): the sampler test did not prove the thread survives a failed sample;
+  fixed: only the sampler thread fails, once, and a handshake waits for its next sample. R3-002 (suggestion): the
+  deadline on `kill_tree`'s wait was untested; fixed with a process whose `wait` times out. Mutations of both fixes
+  fail a test.

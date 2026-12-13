@@ -265,6 +265,23 @@ class KillTreeTests(unittest.TestCase):
         self.assertFalse(alive(grandchild))
 
 
+class KillTreeDeadlineTests(unittest.TestCase):
+    def test_a_wrapper_that_does_not_exit_after_the_kill_does_not_block(self):
+        class Process:
+            pid = 4242
+
+            def wait(self, timeout=None):
+                self.timeout = timeout
+                raise rx.subprocess.TimeoutExpired("pwsh", timeout)
+
+        process = Process()
+        with mock.patch.object(rx.os, "killpg", create=True) as killpg, mock.patch.object(rx.subprocess, "run"):
+            rx.kill_tree(process)
+        self.assertEqual(process.timeout, rx.DRAIN_SECONDS)
+        if rx.os.name == "posix":
+            killpg.assert_called_once_with(4242, rx.signal.SIGKILL)
+
+
 def alive(pid: int) -> bool:
     try:
         state = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
@@ -393,18 +410,22 @@ class RunTests(Fixture):
         self.assertEqual([row["status"] for row in plan], ["invalid", "valid"])
         self.assertIn("No space left on device", plan[0]["reason"])
 
-    def test_a_free_space_sample_that_fails_counts_as_a_full_disk(self):
-        calls = []
+    def test_a_free_space_sample_that_fails_counts_as_a_full_disk_and_sampling_goes_on(self):
+        sampler_calls, resumed = [], threading.Event()
 
         def disk_free(path):
-            calls.append(path)
-            if len(calls) > 1:
+            if threading.current_thread() is threading.main_thread():
+                return rx.DISK_LOW
+            sampler_calls.append(path)
+            if len(sampler_calls) == 1:
                 raise OSError("stat failed")
+            resumed.set()
             return rx.DISK_LOW
 
         with mock.patch.object(rx, "disk_free", disk_free), mock.patch.object(rx, "DISK_SAMPLE_SECONDS", 0.001):
             with rx.FreeSpaceWatch(self.work) as watch:
-                pass
+                # Handshake: the sampler thread failed once and sampled again, so it survived the failure.
+                self.assertTrue(resumed.wait(10))
         self.assertEqual(watch.lowest, 0)
 
     def test_a_reviewer_session_failure_written_during_the_run_counts(self):
