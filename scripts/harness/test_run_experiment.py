@@ -39,9 +39,11 @@ class Fixture(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="run-experiment-test-"))
         self.addCleanup(lambda: rx.remove(self.tmp))
         # The scratch folder is under /tmp, which the work folder check refuses by design (WorkFolderTests).
-        patcher = mock.patch.object(rx, "check_workdir")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # The disk is reported full unless a test says otherwise, so a disk-full message counts as a failure.
+        for name, value in (("check_workdir", None), ("disk_free", 0)):
+            patcher = mock.patch.object(rx, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.repo = self.tmp / "repo"
         self.exp = self.repo / "docs/methodology/harness-experiments/E9"
         self.exp.mkdir(parents=True)
@@ -134,9 +136,89 @@ class ExperimentTests(Fixture):
         self.assertEqual(len(table(self.work / rx.PLAN)), 0)
         self.assertNotRegex(out, r"\b[AB]\b")
 
+    def test_a_failed_prepare_leaves_nothing_behind(self):
+        experiment = self.experiment()
+        (self.home / "config.toml").write_text("[agents\n", encoding="utf-8")
+        with self.assertRaisesRegex(rx.ExperimentError, "config.toml"):
+            rx.prepare(experiment, self.work, self.home)
+        self.assertFalse((self.work / "codex-home").exists())
+        (self.home / "config.toml").unlink()
+        (self.home / "auth.json").unlink()
+        with self.assertRaisesRegex(rx.ExperimentError, "auth.json"):
+            rx.prepare(experiment, self.work, self.home)
+        self.assertFalse((self.work / "codex-home").exists())
+        (self.home / "auth.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(rx.shutil, "copytree", side_effect=OSError("disk error")), \
+                self.assertRaisesRegex(OSError, "disk error"):
+            rx.prepare(experiment, self.work, self.home)
+        self.assertFalse((self.work / "codex-home").exists())
+        quiet(rx.prepare, experiment, self.work, self.home)
+        self.assertEqual((self.work / "codex-home/config.toml").read_text(encoding="utf-8"), "[agents]\n")
 
-def fake_build(failures=()):
-    """A build that makes an empty case and a review that writes a report, failing the listed attempts first."""
+
+class ReviewCaseTests(Fixture):
+    """The wrapper call, with subprocess.run replaced so the test runs on any platform and starts no Codex."""
+
+    def setUp(self):
+        super().setUp()
+        self.case_dir = self.work / "cases/abc123"
+        self.logs = self.work / "logs/abc123"
+        for path in (self.case_dir, self.logs):
+            path.mkdir(parents=True)
+        (self.work / "cases/abc123.build.json").write_text(json.dumps({"base": "b", "head": "h"}), encoding="utf-8")
+        self.case = self.experiment().cases["P1"]
+
+    def review(self, outcome):
+        calls = []
+
+        def fake(command, **kwargs):
+            calls.append((command, kwargs))
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return rx.subprocess.CompletedProcess(command, 0, outcome, "warning")
+
+        with mock.patch.object(rx.subprocess, "run", fake):
+            result = rx.review_case(self.experiment(), self.case, self.case_dir, self.work / "home", self.logs)
+        return result, calls
+
+    def test_the_wrapper_gets_the_case_range_feature_paths_and_codex_home(self):
+        log_dir = self.tmp / "wrapper-logs"
+        log_dir.mkdir()
+        (log_dir / "events.jsonl").write_text("{}", encoding="utf-8")
+        result, calls = self.review(json.dumps({"status": "findings", "logDir": str(log_dir)}))
+        command, kwargs = calls[0]
+        self.assertEqual(command[:3], [rx.PWSH, "-NoProfile", "-File"])
+        self.assertEqual(command[4:], ["-Repo", str(self.case_dir), "-Range", "b..h", "-Feature", "feat-one",
+                                       "-Paths", "scripts/docs"])
+        self.assertEqual(kwargs["env"]["CODEX_HOME"], str(self.work / "home"))
+        self.assertGreater(kwargs["timeout"], 90 * 60)
+        self.assertEqual(result["status"], "findings")
+        self.assertTrue((self.logs / "events.jsonl").is_file())
+        self.assertEqual((self.logs / "wrapper.err").read_text(encoding="utf-8"), "warning")
+
+    def test_a_wrapper_that_gives_no_review_is_an_error_result(self):
+        for outcome, message in (("not json", "no JSON result"), (FileNotFoundError("pwsh"), "cannot run"),
+                                 (rx.subprocess.TimeoutExpired("pwsh", 1), "did not finish")):
+            with self.subTest(outcome=outcome):
+                result, _ = self.review(outcome)
+                self.assertEqual(result["status"], "error")
+                self.assertIn(message, result["message"])
+
+
+class MainTests(unittest.TestCase):
+    def test_an_unknown_experiment_exits_2_with_its_reason(self):
+        done = rx.subprocess.run([sys.executable, "-I", str(Path(rx.__file__)), "status", "no-such-experiment"],
+                                 capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("no-such-experiment", done.stderr)
+        self.assertEqual(done.stdout, "")
+
+
+def fake_build(failures=(), session_failures=()):
+    """A build that makes an empty case and a review that writes a report, failing the listed attempts.
+
+    A review in failures logs a failed command that ran out of disk; one in session_failures logs, in a reviewer
+    session file, a failed command that ran out of file handles."""
     calls = []
 
     def build(experiment, case, variant, out):
@@ -149,7 +231,14 @@ def fake_build(failures=()):
         (case_dir / "docs/reviews/f/2026-12-13-code.md").write_text(
             f"Range {HASH}..{HASH[::-1]} in {case_dir} and /home/someone/x\nShort {HASH[:9]} and {HASH[::-1][:7]}.\n",
             encoding="utf-8")
-        failed = len([c for c in calls if c[0] == "review"]) in failures
+        number = len([c for c in calls if c[0] == "review"])
+        failed = number in failures
+        (case_dir / "target/debug").mkdir(parents=True)
+        if number in session_failures:
+            (codex_home / "sessions").mkdir(exist_ok=True)
+            (codex_home / "sessions" / f"s{number}.jsonl").write_text(json.dumps(
+                {"payload": {"type": "function_call_output", "output": "Process exited with code 1\nToo many open files"}}),
+                encoding="utf-8")
         output = "error: No space left on device (os error 28)" if failed else "ok"
         (logs / "events.jsonl").write_text(
             json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": 101 if failed
@@ -192,13 +281,70 @@ class RunTests(Fixture):
         self.assertNotEqual(plan[0]["attempt"], plan[1]["attempt"])
         self.assertIn("invalid: environment failure", out)
 
-    def test_a_slot_that_keeps_failing_stops_the_run(self):
+    def test_a_slot_that_keeps_failing_stops_the_run_and_a_later_run_retries_it(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
         calls, build, review = fake_build(failures=range(1, 10))
         out, code = quiet(rx.run, experiment, self.work, build=build, review=review)
         self.assertEqual(code, 1)
         self.assertEqual(len(table(self.work / rx.PLAN)), rx.MAX_ATTEMPTS)
         self.assertIn("1 slots left", out)
+        out, code = quiet(rx.run, experiment, self.work, build=build, review=review)
+        self.assertEqual((code, len(table(self.work / rx.PLAN))), (1, 2 * rx.MAX_ATTEMPTS))
+
+    def test_a_disk_full_message_with_free_disk_is_the_product_not_the_environment(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        calls, build, review = fake_build(failures=(1,))
+        with mock.patch.object(rx, "disk_free", return_value=rx.DISK_LOW):
+            quiet(rx.run, experiment, self.work, build=build, review=review)
+        self.assertEqual([row["status"] for row in table(self.work / rx.PLAN)], ["valid"])
+        with mock.patch.object(rx, "disk_free", return_value=rx.DISK_LOW - 1):
+            self.assertEqual(rx.real_failures(["No space left on device"], self.work), ["No space left on device"])
+
+    def test_a_reviewer_session_failure_written_during_the_run_counts(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        calls, build, review = fake_build(session_failures=(1,))
+        quiet(rx.run, experiment, self.work, build=build, review=review)
+        plan = table(self.work / rx.PLAN)
+        self.assertEqual([row["status"] for row in plan], ["invalid", "valid"])
+        self.assertIn("Too many open files", plan[0]["reason"])
+
+    def test_the_compiled_target_is_removed_and_the_report_kept(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        calls, build, review = fake_build()
+        quiet(rx.run, experiment, self.work, build=build, review=review)
+        case_dir = self.work / "cases" / table(self.work / rx.PLAN)[0]["attempt"]
+        self.assertFalse((case_dir / "target").exists())
+        self.assertTrue((case_dir / "docs/reviews/f/2026-12-13-code.md").is_file())
+
+    def test_an_interrupted_attempt_leaves_nothing_behind(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        calls, build, review = fake_build()
+
+        def interrupted(experiment, case, case_dir, codex_home, logs):
+            (case_dir / "target").mkdir()
+            raise KeyboardInterrupt
+
+        def failing_build(experiment, case, variant, out):
+            raise rx.ExperimentError("Building a case of P1 failed")
+
+        for kwargs, error in (({"build": build, "review": interrupted}, KeyboardInterrupt),
+                              ({"build": failing_build, "review": review}, rx.ExperimentError)):
+            with self.subTest(error=error), self.assertRaises(error):
+                rx.run(experiment, self.work, **kwargs)
+            self.assertEqual(list((self.work / "cases").iterdir()), [])
+            self.assertEqual(list((self.work / "logs").iterdir()), [])
+            self.assertEqual(table(self.work / rx.PLAN), [])
+
+    def test_folders_of_attempts_without_a_plan_row_are_swept(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        for path in (self.work / "cases/dead01/target", self.work / "logs/dead01"):
+            path.mkdir(parents=True)
+        (self.work / "cases/dead01.build.json").write_text("{}", encoding="utf-8")
+        calls, build, review = fake_build()
+        quiet(rx.run, experiment, self.work, build=build, review=review)
+        attempt = table(self.work / rx.PLAN)[0]["attempt"]
+        self.assertEqual(sorted(p.name for p in (self.work / "cases").iterdir()), [attempt, f"{attempt}.build.json"])
+        self.assertEqual([p.name for p in (self.work / "logs").iterdir()], [attempt])
 
     def test_a_wrapper_error_is_an_invalid_run(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
@@ -214,7 +360,7 @@ class EnvironmentFailureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "events.jsonl"
             path.write_text("\n".join(json.dumps(r) for r in records) + "\n\nnot json\n", encoding="utf-8")
-            return rx.environment_failure([path])
+            return "\n".join(rx.environment_failures([path])) or None
 
     def command(self, exit_code, output):
         return {"type": "item.completed",
@@ -275,6 +421,11 @@ class PackageAndRevealTests(Fixture):
         self.assertEqual(key[0]["input_tokens"], "10")
         with self.assertRaisesRegex(rx.ExperimentError, "already"):
             rx.package(self.experiment_, self.work)
+
+    def test_package_ignores_other_files_of_the_experiment_folder(self):
+        (self.exp / "README.md").write_text("notes", encoding="utf-8")
+        quiet(rx.package, self.experiment_, self.work)
+        self.assertEqual(len(list(self.exp.glob("R[0-9]*.md"))), 4)
 
     def test_package_refuses_a_slot_without_a_valid_run(self):
         plan = self.work / rx.PLAN

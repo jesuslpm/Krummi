@@ -64,3 +64,21 @@ from the proposal the user accepted on 2026-12-13 (L1).
   nested-table cases were added after the first mutation pass missed them). `E1/experiment.json` describes the pilot;
   a real `build_case` call for P2 with the candidate rebuilt the pilot's exact case commits (`8850f9`). Not run end to
   end with Codex: the first experiment run with the script will be the first real use.
+- **L5** (2026-12-13) RDD review of `5580759a` (reliability and resilience, lineage `review-159394289279444e`):
+  approved and acknowledged; eight warnings and one suggestion, handled in the next commit:
+
+  | ID | Severity | Finding | Resolution |
+  |---|---|---|---|
+  | R4-001 | warning | A disk-full message printed by the product under review (a seeded disk-full defect) discards a valid review | Fixed: a disk-full message counts only while the work folder has less than 2 GiB free (`DISK_LOW`) |
+  | R4-002 | warning | An interrupted or failing review leaves its `target/` (tens of GB) behind | Fixed: `target/` is removed in a `finally`; an interrupted attempt is removed whole, and `run` sweeps attempt folders with no plan row |
+  | R3-001 | warning | Any `R*.md`, such as a README, blocks packaging | Fixed: only `R<digits>.md` counts |
+  | R3-002 | warning | No timeout on the wrapper; a missing `pwsh` ends in a traceback | Fixed: a 100 min backstop over the wrapper's own 90 min limit; both cases return an error result |
+  | R3-003 | warning | A failed case build aborts the run and leaves orphan folders | Partly fixed: the attempt's folders are removed. Dismissed for the abort: `build_case` is deterministic over git, so a failure (a forbidden term, a diff mismatch) repeats and needs the bench fixed, not a retry |
+  | R3-004 | warning | `MAX_ATTEMPTS` counts earlier invocations, so a fixed setup fault can never be retried | Fixed: the limit is per invocation; `prepare` also refuses a missing `auth.json` |
+  | R3-005 | warning | A failed `prepare` leaves `codex-home` behind and blocks the next one | Fixed: inputs are checked before writing, and a failure removes `codex-home` |
+  | R3-006 | warning | Intermediate commit hashes cited in a report could reveal the variant | Dismissed with evidence: a case has only two commits, base and head (`build_case.py` docstring and `build()`, two `snapshot` calls), and both are blinded |
+  | R3-007 | suggestion | `review_case`, `main` and the session scan are untested | Fixed: tests for the wrapper command, `CODEX_HOME`, timeout, `logDir` copy, non-JSON and missing-executable results, the exit code of `main`, and a reviewer session failure |
+
+  A new test found that selecting reviewer sessions by modification time (with one second of slack) could charge one
+  attempt's session to the next; sessions are now the ones a review created or changed. 45 harness tests pass;
+  mutations of each fix fail a test.

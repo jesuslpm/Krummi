@@ -17,8 +17,10 @@ Usage:
 - prepare: checks the work folder (default ~/.cache/krummi-harness/<experiment>) and writes a clean CODEX_HOME there.
 - run: reviews every slot (case, variant, run) that has no valid run yet, in random order, each from a case built
   just before it, through the codex-review wrapper. A run whose wrapper result is not a review, or whose logs show a
-  failed command naming an environment failure, is invalid and is repeated from a new case, up to MAX_ATTEMPTS
-  attempts per slot. Prints only attempt IDs, never a case's variant.
+  failed command naming an environment failure (a disk-full message only while the disk is nearly full), is invalid
+  and is repeated from a new case, up to MAX_ATTEMPTS attempts per slot in one invocation. Each attempt's compiled
+  target/ is removed when it ends; an interrupted attempt, and any attempt folder without a plan row, is removed
+  whole. Prints only attempt IDs, never a case's variant.
 - status: counts slots and attempts.
 - package: writes the blind reports R<n>.md in the experiment folder and the key in the work folder, unprinted.
 - reveal: once adjudication.tsv in the experiment folder adjudicates every report, joins it with the key, writes
@@ -50,8 +52,15 @@ WORK_ROOT = Path.home() / ".cache" / "krummi-harness"
 # A review's cargo builds fill tens of GB: E1 filled a 16 GB tmpfs. A case is never built on tmpfs or under /tmp.
 MIN_FREE = 20 << 30
 FORBIDDEN_ROOTS = (Path("/tmp"),)
-# An environment failure repeats the run; a slot that keeps failing stops the run instead of looping.
+# An environment failure repeats the run; a slot that keeps failing stops this invocation instead of looping. A later
+# invocation, once the cause is fixed, gets MAX_ATTEMPTS new attempts.
 MAX_ATTEMPTS = 3
+# A disk-full message only counts while the work folder is nearly full: a reviewer reproducing a disk-full defect of
+# the product prints the same message on a disk with room.
+DISK_LOW = 2 << 30
+# The wrapper stops Codex after 90 minutes (-TimeoutMinutes); this only catches a wrapper that hangs itself.
+WRAPPER_TIMEOUT = 100 * 60
+PWSH = "pwsh"
 
 PLAN = "plan.tsv"
 KEY = "key.tsv"
@@ -73,6 +82,7 @@ ENV_FAILURE = re.compile(
     r"No space left on device|os error 28\b|Disk quota exceeded|os error 122\b|Cannot allocate memory|os error 12\b"
     r"|memory allocation of \d+ bytes failed|Too many open files|os error 24\b|SIGKILL|signal: 9\b|^Killed$",
     re.IGNORECASE | re.MULTILINE)
+DISK_FAILURE = re.compile(r"No space left on device|os error 28\b|Disk quota exceeded|os error 122\b", re.IGNORECASE)
 EXIT_CODE = re.compile(r'"exit_code"\s*:\s*(-?\d+)|Process exited with code (-?\d+)|Exit code:\s*(-?\d+)')
 LOCAL_PATH = re.compile(r"(?:/tmp|/home/[^/\s]+)(?:/[^\s`'\")\],;]*)?")
 
@@ -207,24 +217,35 @@ def toml_value(value) -> str:
 
 
 def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
-    """Writes the clean CODEX_HOME: the user's AGENTS.md, skills and [agents] settings, no plugins, MCP or memories."""
+    """Writes the clean CODEX_HOME: the user's AGENTS.md, skills and [agents] settings, no plugins, MCP or memories.
+
+    Nothing is left behind when it fails, so prepare can simply run again."""
     check_workdir(work, MIN_FREE)
     home = work / "codex-home"
     if home.exists():
         raise ExperimentError(f"The experiment is already prepared: {home}")
-    home.mkdir(parents=True)
-    for name in ("AGENTS.md",):
-        if (codex_source / name).is_file():
-            shutil.copy2(codex_source / name, home / name)
-    if (codex_source / "skills").is_dir():
-        shutil.copytree(codex_source / "skills", home / "skills", symlinks=True)
-    (home / "auth.json").symlink_to((codex_source / "auth.json").resolve())
+    if not (codex_source / "auth.json").is_file():
+        raise ExperimentError(f"There is no Codex login to link: {codex_source / 'auth.json'}")
     agents = {}
     if (codex_source / "config.toml").is_file():
-        agents = tomllib.loads((codex_source / "config.toml").read_text(encoding="utf-8")).get("agents", {})
-    lines = ["[agents]"] + [f"{k} = {toml_value(v)}" for k, v in agents.items() if not isinstance(v, (dict, list))]
-    (home / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    write_table(work / PLAN, PLAN_FIELDS, [])
+        try:
+            agents = tomllib.loads((codex_source / "config.toml").read_text(encoding="utf-8")).get("agents", {})
+        except tomllib.TOMLDecodeError as error:
+            raise ExperimentError(f"Cannot read {codex_source / 'config.toml'}: {error}") from error
+    home.mkdir(parents=True)
+    try:
+        if (codex_source / "AGENTS.md").is_file():
+            shutil.copy2(codex_source / "AGENTS.md", home / "AGENTS.md")
+        if (codex_source / "skills").is_dir():
+            shutil.copytree(codex_source / "skills", home / "skills", symlinks=True)
+        (home / "auth.json").symlink_to((codex_source / "auth.json").resolve())
+        lines = ["[agents]"] + [f"{k} = {toml_value(v)}" for k, v in agents.items()
+                                if not isinstance(v, (dict, list))]
+        (home / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        write_table(work / PLAN, PLAN_FIELDS, [])
+    except BaseException:
+        remove(home)
+        raise
     print(f"Prepared {len(slots(experiment))} slots in {work}")
 
 
@@ -245,12 +266,17 @@ def build_case(experiment: Experiment, case: Case, variant: str, out: Path) -> d
 
 def review_case(experiment: Experiment, case: Case, case_dir: Path, codex_home: Path, logs: Path) -> dict:
     built = read_build(case_dir)
-    command = ["pwsh", "-NoProfile", "-File", str(experiment.repo / WRAPPER), "-Repo", str(case_dir),
+    command = [PWSH, "-NoProfile", "-File", str(experiment.repo / WRAPPER), "-Repo", str(case_dir),
                "-Range", f"{built['base']}..{built['head']}", "-Feature", case.feature]
     if case.paths:
         command += ["-Paths", case.paths]
-    done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                          env={**os.environ, "CODEX_HOME": str(codex_home)})
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=WRAPPER_TIMEOUT,
+                              env={**os.environ, "CODEX_HOME": str(codex_home)})
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "message": f"the wrapper did not finish in {WRAPPER_TIMEOUT // 60} min"}
+    except OSError as error:
+        return {"status": "error", "message": f"cannot run the wrapper: {error}"}
     (logs / "wrapper.err").write_text(done.stderr, encoding="utf-8")
     try:
         result = json.loads(done.stdout)
@@ -280,8 +306,9 @@ def failed_outputs(record):
             yield text
 
 
-def environment_failure(paths) -> str | None:
-    """The first environment failure a failed command reports in these JSON-lines logs, or None."""
+def environment_failures(paths) -> list:
+    """The environment failures failed commands report in these JSON-lines logs, one line each."""
+    found_lines = []
     for path in paths:
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
@@ -295,8 +322,19 @@ def environment_failure(paths) -> str | None:
                 if found:
                     start = output.rfind("\n", 0, found.start()) + 1
                     end = output.find("\n", found.end())
-                    return output[start:end if end >= 0 else None].strip()[:200]
-    return None
+                    found_lines.append(output[start:end if end >= 0 else None].strip()[:200])
+    return found_lines
+
+
+def disk_free(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
+def real_failures(failures: list, work: Path) -> list:
+    """Drops disk-full messages while the disk has room: those come from the product under review."""
+    if any(DISK_FAILURE.search(f) for f in failures) and disk_free(work) >= DISK_LOW:
+        return [f for f in failures if not DISK_FAILURE.search(f)]
+    return failures
 
 
 def trust(codex_home: Path, case_dir: Path) -> None:
@@ -311,52 +349,86 @@ def new_attempt(plan: list) -> str:
     return attempt
 
 
+def session_files(codex_home: Path) -> dict:
+    """Codex's session logs (the reviewer subagents' commands) with their size and modification time."""
+    folder = codex_home / "sessions"
+    return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in folder.rglob("*.jsonl")} if folder.is_dir() else {}
+
+
+def discard(work: Path, attempt: str) -> None:
+    for path in (work / "cases" / attempt, work / "cases" / f"{attempt}.build.json", work / "logs" / attempt):
+        remove(path)
+
+
+def sweep(work: Path, plan: list) -> None:
+    """Removes the folders of attempts that never got a plan row, such as one killed with its process."""
+    planned = {row["attempt"] for row in plan}
+    for folder in (work / "cases", work / "logs"):
+        if folder.is_dir():
+            for path in folder.iterdir():
+                if path.name.removesuffix(".build.json") not in planned:
+                    remove(path)
+
+
+def attempt_once(experiment, work, plan, slot, build, review) -> dict:
+    """Builds a fresh case, reviews it and checks the run; returns its plan row. An interrupted attempt is removed."""
+    cid, variant, run_no = slot
+    home = work / "codex-home"
+    attempt = new_attempt(plan)
+    case_dir, logs = work / "cases" / attempt, work / "logs" / attempt
+    try:
+        case_dir.mkdir(parents=True)
+        logs.mkdir(parents=True)
+        case = experiment.cases[cid]
+        built = build(experiment, case, variant, case_dir)
+        (case_dir.parent / f"{attempt}.build.json").write_text(json.dumps(built), encoding="utf-8")
+        trust(home, case_dir)
+        before = session_files(home)
+        started, clock = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), time.time()
+        result = review(experiment, case, case_dir, home, logs)
+        seconds = round(time.time() - clock)
+        # Runs are sequential, so the reviewer sessions this review created or changed are its own.
+        sessions = [p for p, stamp in session_files(home).items() if before.get(p) != stamp]
+        if result.get("status") not in ("approved", "findings"):
+            reason = f"wrapper {result.get('status', 'error')}: {result.get('message', '')}".strip()
+        elif failures := real_failures(environment_failures([*logs.glob("*.jsonl"), *sessions]), work):
+            reason = f"environment failure: {failures[0]}"
+        else:
+            reason = ""
+    except BaseException:
+        discard(work, attempt)
+        raise
+    finally:
+        # The compiled target/ is tens of GB and no part of the review; the report stays for packaging.
+        remove(case_dir / "target")
+    reviewer = ((result.get("telemetry") or {}).get("reviewers") or [{}])[0]
+    return {"attempt": attempt, "case": cid, "variant": variant, "run": run_no,
+            "status": "invalid" if reason else "valid", "reason": reason, "start": started, "seconds": seconds,
+            "base": built["base"], "head": built["head"], "wrapper_status": result.get("status", ""),
+            "open_findings": len(result.get("openFindings") or []),
+            "model": reviewer.get("model", ""), "effort": reviewer.get("effort", "")}
+
+
 def run(experiment: Experiment, work: Path, build=build_case, review=review_case) -> int:
-    home, plan_path = work / "codex-home", work / PLAN
+    plan_path = work / PLAN
     if not plan_path.is_file():
         raise ExperimentError(f"The experiment is not prepared: run prepare first ({work})")
     plan = read_table(plan_path)
+    sweep(work, plan)
     done = {(r["case"], r["variant"], r["run"]) for r in plan if r["status"] == "valid"}
     pending = [s for s in slots(experiment) if s not in done]
     random.SystemRandom().shuffle(pending)
     ran, left = 0, 0
-    for cid, variant, run_no in pending:
-        valid = False
-        while not valid and sum((r["case"], r["variant"], r["run"]) == (cid, variant, run_no) for r in plan) \
-                < MAX_ATTEMPTS:
+    for slot in pending:
+        valid, tries = False, 0
+        while not valid and tries < MAX_ATTEMPTS:
             check_workdir(work, MIN_FREE)
-            attempt = new_attempt(plan)
-            case_dir, logs = work / "cases" / attempt, work / "logs" / attempt
-            case_dir.mkdir(parents=True)
-            logs.mkdir(parents=True)
-            case = experiment.cases[cid]
-            built = build(experiment, case, variant, case_dir)
-            (case_dir.parent / f"{attempt}.build.json").write_text(json.dumps(built), encoding="utf-8")
-            trust(home, case_dir)
-            started, clock = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), time.time()
-            result = review(experiment, case, case_dir, home, logs)
-            seconds = round(time.time() - clock)
-            sessions = [p for p in (home / "sessions").rglob("*.jsonl") if p.stat().st_mtime >= clock - 1] \
-                if (home / "sessions").is_dir() else []
-            if result.get("status") not in ("approved", "findings"):
-                reason = f"wrapper {result.get('status', 'error')}: {result.get('message', '')}".strip()
-            elif failure := environment_failure([*logs.glob("*.jsonl"), *sessions]):
-                reason = f"environment failure: {failure}"
-            else:
-                reason = ""
-            # The compiled target/ is tens of GB and no part of the review; the report stays for packaging.
-            remove(case_dir / "target")
-            reviewer = ((result.get("telemetry") or {}).get("reviewers") or [{}])[0]
-            valid = not reason
-            plan.append({"attempt": attempt, "case": cid, "variant": variant, "run": run_no,
-                         "status": "valid" if valid else "invalid", "reason": reason, "start": started,
-                         "seconds": seconds, "base": built["base"], "head": built["head"],
-                         "wrapper_status": result.get("status", ""),
-                         "open_findings": len(result.get("openFindings") or []),
-                         "model": reviewer.get("model", ""), "effort": reviewer.get("effort", "")})
+            row = attempt_once(experiment, work, plan, slot, build, review)
+            plan.append(row)
             write_table(plan_path, PLAN_FIELDS, plan)
-            ran += 1
-            print(f"attempt {attempt}: {'valid' if valid else 'invalid: ' + reason} ({seconds} s)")
+            valid, tries, ran = row["status"] == "valid", tries + 1, ran + 1
+            print(f"attempt {row['attempt']}: {'valid' if valid else 'invalid: ' + row['reason']} "
+                  f"({row['seconds']} s)")
         left += not valid
     print(f"ran {ran} attempts; {left} slots left")
     return 1 if left else 0
@@ -388,7 +460,7 @@ def blind(text: str, row: dict, case_dir: Path) -> str:
 
 
 def package(experiment: Experiment, work: Path) -> None:
-    if (work / KEY).exists() or any(experiment.folder.glob("R*.md")):
+    if (work / KEY).exists() or any(re.fullmatch(r"R\d+\.md", p.name) for p in experiment.folder.iterdir()):
         raise ExperimentError(f"The reports are already packaged in {experiment.folder}")
     plan = read_table(work / PLAN)
     chosen = {}
