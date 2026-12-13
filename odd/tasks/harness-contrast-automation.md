@@ -172,3 +172,6 @@ from the proposal the user accepted on 2026-12-13 (L1).
   (discard/reveal input guards and the frozen-copy mismatch untested) tests added in `465eeb5f`; R2-001 SUGGESTION (the
   prepared outputs listed twice) one `PREPARED` constant in `465eeb5f`; R2-002 SUGGESTION (build_case help checked by one
   word) `build_case.HELP` compared whole in `465eeb5f`. Checks: 62 harness tests OK.
+- **L20** (2026-12-13) RDD `0efa5507..0e0ecda7`, lenses reliability, resilience: approved without findings, lineage
+  `review-62438ba58163cd80`, acknowledged. The Codex approval (L18) predates these fixes, so a Codex follow-up covers
+  them.
