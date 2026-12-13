@@ -125,3 +125,13 @@ Follow-up report: [2026-12-13-code-04.md](2026-12-13-code-04.md), wrapper status
 `01a26f16-99db-7170-acfc-769c6e68d2d6`. Telemetry: coordinator `gpt-6.1-sol` / `high`; reviewer
 `krummi-review-critical` `gpt-6-astra` / `xhigh`. Verdict quoted: "Approved — R6 verified resolved; no open findings
 in the requested scope." The chain closes with R1–R6 verified resolved.
+
+## 2026-12-13
+
+Changes after the approval in report 04, from the last-slice RDD review (lineage `review-d9f03a1f78850113`), not from
+a Codex finding: `465eeb5f` makes `check_inputs` refuse a damaged work folder (truncated or non-object `inputs.json`,
+missing or altered frozen copy, `inputs.json` missing beside `codex-home`) with an `ExperimentError` instead of a raw
+exception, shares one `PREPARED` constant between `prepare`'s guard and its cleanup, and compares `build_case`'s whole
+Spanish help. Tests: `test_a_damaged_work_folder_is_refused_with_a_diagnostic`, the discard and reveal commands added
+to `test_changed_inputs_stop_a_resume_but_more_runs_do_not`, and `test_the_help_is_in_spanish`. Checks:
+`python3 -I -m unittest discover -s scripts/harness`: 62 tests, OK.
