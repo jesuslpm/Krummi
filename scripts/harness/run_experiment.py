@@ -175,7 +175,8 @@ def load_experiment(repo: Path, folder: Path) -> Experiment:
     if not isinstance(spec.get("harness"), str) or not spec["harness"]:
         raise ExperimentError("experiment.json necesita en 'harness' el commit congelado del harness.")
     if not re.fullmatch(r"[0-9a-f]{40}", spec["harness"]):
-        raise ExperimentError("'harness' debe ser el hash completo de un commit, para que el experimento quede congelado: "
+        raise ExperimentError("'harness' debe ser el hash completo de un commit, para que el experimento quede "
+                              "congelado: "
                               f"{spec['harness']}")
     runs = spec.get("runs", 1)
     if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
@@ -296,7 +297,8 @@ def build_case(experiment: Experiment, case: Case, variant: str, out: Path) -> d
         command += ["--forbid", term]
     done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
     if done.returncode != 0:
-        raise ExperimentError(f"Falló la construcción de un caso de {case.id} (salida {done.returncode}): {done.stderr.strip()}")
+        raise ExperimentError(f"Falló la construcción de un caso de {case.id} (salida {done.returncode}): "
+                              f"{done.stderr.strip()}")
     return json.loads(done.stdout)
 
 
@@ -584,7 +586,8 @@ def package(experiment: Experiment, work: Path) -> None:
             chosen.setdefault((row["case"], row["variant"], row["run"]), row)
     missing = [s for s in slots(experiment) if s not in chosen]
     if missing:
-        raise ExperimentError(f"{len(missing)} combinaciones no tienen una ejecución válida: ejecute antes el experimento")
+        raise ExperimentError(f"{len(missing)} combinaciones no tienen una ejecución válida: "
+                              "ejecute antes el experimento")
     rng, key, number = random.SystemRandom(), [], 1
     blinded = []
     for cid in experiment.cases:
@@ -664,7 +667,8 @@ def reveal(experiment: Experiment, work: Path) -> None:
     key = read_table(work / KEY)
     adjudication = read_adjudication(experiment, key)
     lines = ["| Caso | Variante | Ejecuciones | Hallazgo esperado | Otros válidos | Falsos positivos | Pendientes | "
-             "Tiempo medio | Tokens de entrada (en caché) | Tokens de salida |", "|---|---|---|---|---|---|---|---|---|---|"]
+             "Tiempo medio | Tokens de entrada (en caché) | Tokens de salida |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for cid in experiment.cases:
         for variant in experiment.variants:
             group = [k for k in key if k["case"] == cid and k["variant"] == variant]

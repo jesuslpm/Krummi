@@ -1,4 +1,4 @@
-"""Tests of run_experiment.py: the work folder checks, the runs, the environment failure check, the key and the reveal."""
+"""Tests of run_experiment.py: work folder checks, runs, the environment failure check, the key and the reveal."""
 
 import contextlib
 import csv
@@ -329,7 +329,8 @@ def fake_build(failures=(), session_failures=()):
         if number in session_failures:
             (codex_home / "sessions").mkdir(exist_ok=True)
             (codex_home / "sessions" / f"s{number}.jsonl").write_text(json.dumps(
-                {"payload": {"type": "function_call_output", "output": "Process exited with code 1\nToo many open files"}}),
+                {"payload": {"type": "function_call_output",
+                             "output": "Process exited with code 1\nToo many open files"}}),
                 encoding="utf-8")
         output = "error: No space left on device (os error 28)" if failed else "ok"
         (logs / "events.jsonl").write_text(
@@ -356,7 +357,8 @@ class RunTests(Fixture):
         builds = [c[3] for c in calls if c[0] == "build"]
         self.assertEqual(len(set(builds)), 8)
         for line in out.splitlines():
-            self.assertRegex(line, r"^(intento [0-9a-f]{6}: válido \(\d+ s\)|8 intentos ejecutados; quedan 0 combinaciones)$")
+            self.assertRegex(line,
+                             r"^(intento [0-9a-f]{6}: válido \(\d+ s\)|8 intentos ejecutados; quedan 0 combinaciones)$")
         config = (self.work / "codex-home/config.toml").read_text(encoding="utf-8")
         self.assertEqual(config.count('trust_level = "trusted"'), 8)
         out, code = quiet(rx.run, experiment, self.work, build=build, review=review)
