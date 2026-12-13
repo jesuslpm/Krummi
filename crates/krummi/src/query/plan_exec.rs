@@ -32,7 +32,7 @@ use super::plan::{counts_rows, max_points};
 use super::record::Taken;
 use super::sort::SpillPlace;
 use super::statement::{Compiled, Opened, Stages};
-use super::tree::{Context, Template, Values, distances, preparing};
+use super::tree::{Context, Template, Values, distance_numbers, preparing};
 
 /// How a compiled plan runs.
 #[derive(Debug)]
@@ -47,13 +47,46 @@ pub(crate) enum Route {
     KeySet {
         template: Template,
         bound: Arc<BoundQuery>,
+        reads: StageReads,
         description: String,
     },
     /// In the general executor, whose root the cursor reads through `bound`, a query that only projects.
     General {
         template: Template,
         bound: Arc<BoundQuery>,
+        reads: StageReads,
     },
+}
+
+/// The query vectors that the stages of a route over a tree prepare before the first row of its root (VQ17).
+#[derive(Debug)]
+pub(crate) struct StageReads {
+    /// The numbers of the distances the stages read ([`distance_numbers`]).
+    distances: Arc<[usize]>,
+    /// The path of the stages' `nearest`, which counts them; without one, the scan's.
+    path: Option<Arc<str>>,
+}
+
+impl StageReads {
+    /// What the stages of `bound` read of the rows of `template`'s root: no distance when they are an aggregate's,
+    /// whose columns are its results.
+    fn new(template: &Template, bound: &BoundQuery) -> StageReads {
+        let distances = match template.aggregated {
+            true => Arc::default(),
+            false => distance_numbers(
+                bound.columns.len(),
+                &bound.extractions,
+                stage_positions(bound),
+            ),
+        };
+        let path = match &bound.output {
+            BoundOutput::Rows {
+                nearest: Some(_), ..
+            } => bound.paths.nearest.as_deref().map(Arc::from),
+            _ => None,
+        };
+        StageReads { distances, path }
+    }
 }
 
 /// How the stages of a cursor read the rows of a route's tree.
@@ -70,23 +103,30 @@ pub(crate) struct TreeStages {
 impl Route {
     /// The tree of a route over the general executor, the query whose stages read its root, and how they read it;
     /// `None` for a lowered plan.
-    pub(crate) fn tree(&self) -> Option<(&Template, &Arc<BoundQuery>, TreeStages)> {
+    pub(crate) fn tree(&self) -> Option<(&Template, &Arc<BoundQuery>, &StageReads, TreeStages)> {
         match self {
             Route::Lowered { .. } => None,
             // The key set gives its rows in the order of their keys, never in the order of a sort of the chain above
             // its lookup, and the stages filter, sort and cut them as the plan says.
             Route::KeySet {
-                template, bound, ..
+                template,
+                bound,
+                reads,
+                ..
             } => {
                 let stages = TreeStages {
                     values: true,
                     filter: bound.predicate.is_some(),
                     ordered: false,
                 };
-                Some((template, bound, stages))
+                Some((template, bound, reads, stages))
             }
             // The root gives the plan's rows in the plan's order: the stages only project them, and never sort them.
-            Route::General { template, bound } => {
+            Route::General {
+                template,
+                bound,
+                reads,
+            } => {
                 debug_assert!(
                     matches!(&bound.output, BoundOutput::Rows { sort, .. } if sort.is_empty()),
                     "the query of a general route has no sort"
@@ -96,7 +136,7 @@ impl Route {
                     filter: false,
                     ordered: true,
                 };
-                Some((template, bound, stages))
+                Some((template, bound, reads, stages))
             }
         }
     }
@@ -104,7 +144,7 @@ impl Route {
 
 /// The positions of the rows of a tree's root that the stages of `bound` read: those of its filter, its sort keys and
 /// its columns, or its aggregates'.
-fn stage_reads(bound: &BoundQuery) -> Vec<usize> {
+fn stage_positions(bound: &BoundQuery) -> Vec<usize> {
     let mut at = Vec::new();
     if let Some(predicate) = &bound.predicate {
         positions(predicate, &mut at);
@@ -239,6 +279,7 @@ impl CompiledPlan {
                 ..
             }) => {
                 let route = Route::KeySet {
+                    reads: StageReads::new(&template, &query),
                     template,
                     bound: Arc::new(query),
                     description,
@@ -282,6 +323,7 @@ impl CompiledPlan {
                 };
                 let slots = template.slots.clone();
                 let route = Route::General {
+                    reads: StageReads::new(&template, &query),
                     template,
                     bound: Arc::new(query),
                 };
@@ -423,7 +465,7 @@ impl CompiledPlan {
             };
             return stages.run(tx, table, &mut Opened::default());
         }
-        let (template, bound, stages) = self.route.tree().expect("a route over a tree");
+        let (template, bound, reads, stages) = self.route.tree().expect("a route over a tree");
         let mut control = control(&bound.scan_path);
         let folder = tx.folder().map(|f| f.to_path_buf());
         let spill = folder.clone().map(|folder| SpillPlace { folder });
@@ -453,15 +495,12 @@ impl CompiledPlan {
             max_points: max_points(budgets.max_lookup_points),
         };
         let (root, columns) = template.open(&context, &mut control)?;
-        // The distances the stages read, counted for their `nearest`, if any, or for the scan.
-        let path = match &bound.output {
-            BoundOutput::Rows {
-                nearest: Some(_), ..
-            } => bound.paths.nearest.as_deref().map(Arc::from),
-            _ => None,
-        };
-        let numbers = distances(&context, stage_reads(bound));
-        let root = preparing(root, &context.queries, path, numbers);
+        let root = preparing(
+            root,
+            &context.queries,
+            reads.path.as_ref(),
+            &reads.distances,
+        );
         // Only a sort of the stages spills.
         let sorts = matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());
         let exec = Execution {

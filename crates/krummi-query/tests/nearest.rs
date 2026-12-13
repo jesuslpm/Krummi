@@ -1610,3 +1610,30 @@ fn vq17_each_nearest_of_a_plan_prepares_its_own_query_vector() {
         "beside a scan"
     );
 }
+
+/// VQ5, VQ17: the columns of an aggregate's rows are its results, never the extractions of the rows below it, so an
+/// aggregate over a `nearest` of `k` 0 gives its row without preparing the query vector, whatever the budget.
+#[test]
+fn vq17_an_aggregate_over_a_nearest_prepares_no_query_vector_for_its_results() {
+    let store = wide();
+    let params = format!(r#"{{"type":"vector","element":"f32","dim":{WIDE}}},{{"type":"u64"}}"#);
+    let root = format!(
+        r#"{{"op":"aggregate","aggregates":[{{"fn":"min","col":"id","as":"lo"}},{{"fn":"max","col":"id","as":"hi"}},{{"fn":"count","col":"id","as":"n"}}],"input":{{"op":"nearest","col":"v","distance":{{"metric":"l2","to":{{"param":0}}}},"k":{{"param":1}},"input":{}}}}}"#,
+        table_scan(r#"["id","v"]"#)
+    );
+    let doc = plan(&store, &["id", "v"], &[], &params, &root);
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    let mut a = statement.args();
+    a.set(0, f32s(&[0.0; WIDE])).unwrap();
+    a.set(1, Value::U64(0)).unwrap();
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(0),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let mut cursor = statement.execute(&read, &a, &options).unwrap();
+    assert_eq!(rows_or_error(&mut cursor).unwrap().len(), 1);
+}
