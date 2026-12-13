@@ -17,8 +17,8 @@ Usage:
     python -I scripts/harness/run_experiment.py discard <experiment> <report>... [--workdir <folder>]
 
 - prepare: checks the work folder (default ~/.cache/krummi-harness/<experiment>), writes a clean CODEX_HOME there and
-  records the inputs every run must share (harness, candidate bytes, cases). run, package, discard and reveal refuse
-  to go on when they changed; only the number of runs may grow.
+  records the inputs every run must share (harness, candidate bytes, cases), with a copy of the candidate that every
+  build uses. run, package, discard and reveal refuse to go on when they changed; only the number of runs may grow.
 - run: reviews every slot (case, variant, run) that has no valid run yet, in random order, each from a case built
   just before it, through the codex-review wrapper. A run whose wrapper result is not a review, or whose logs show a
   failed command naming an environment failure (a disk-full message only if the disk got nearly full), is invalid
@@ -53,7 +53,7 @@ import sys
 import threading
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -85,6 +85,9 @@ PWSH = "pwsh"
 
 PLAN = "plan.tsv"
 INPUTS = "inputs.json"
+# The candidate's bytes as prepare saw them; every build reads this copy, never the editable original.
+FROZEN_CANDIDATE = "candidate.patch"
+HELP = "Ejecuta de principio a fin un experimento de contraste del harness sin mostrar su clave."
 KEY = "key.tsv"
 ADJUDICATION = "adjudication.tsv"
 ADJUDICATION_NOTES = "adjudication.md"
@@ -278,10 +281,12 @@ def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
                                 if not isinstance(v, (dict, list))]
         (home / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
         write_table(work / PLAN, PLAN_FIELDS, [])
+        if experiment.candidate:
+            shutil.copyfile(experiment.candidate, work / FROZEN_CANDIDATE)
         (work / INPUTS).write_text(json.dumps(experiment.inputs(), indent=2), encoding="utf-8")
     except BaseException:
-        remove(home)
-        remove(work / PLAN)
+        for path in (home, work / PLAN, work / FROZEN_CANDIDATE):
+            remove(path)
         raise
     print(f"Preparadas {len(slots(experiment))} combinaciones en {work}")
 
@@ -400,6 +405,8 @@ class FreeSpaceWatch:
 
     def __init__(self, path: Path):
         self.path, self.stop, self.complete = path, threading.Event(), True
+        # Guards lowest and complete: a sample that returns after the end gave up must not restore a passing value.
+        self.lock = threading.Lock()
 
     def free(self) -> int:
         try:
@@ -416,15 +423,20 @@ class FreeSpaceWatch:
     def sample(self):
         while True:
             stopping = self.stop.wait(DISK_SAMPLE_SECONDS)
-            self.lowest = min(self.lowest, self.free())
+            value = self.free()
+            with self.lock:
+                if not self.complete:
+                    return
+                self.lowest = min(self.lowest, value)
             if stopping:
                 return
 
     def __exit__(self, *exc):
         self.stop.set()
         self.thread.join(WATCH_JOIN_SECONDS)
-        if self.thread.is_alive():
-            self.complete, self.lowest = False, 0
+        with self.lock:
+            if self.thread.is_alive():
+                self.complete, self.lowest = False, 0
 
 
 def real_failures(failures: list, lowest_free: int) -> list:
@@ -496,7 +508,8 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
         sessions = [p for p, stamp in session_files(home).items() if before.get(p) != stamp]
         if result.get("status") not in ("approved", "findings"):
             reason = f"el wrapper devolvió {result.get('status', 'error')}: {result.get('message', '')}".strip()
-        elif failures := real_failures(environment_failures([*logs.glob("*.jsonl"), *sessions]), watch.lowest):
+        elif failures := real_failures(environment_failures([*logs.glob("*.jsonl"), *sessions]),
+                                       watch.lowest if watch.complete else 0):
             reason = f"fallo del entorno: {failures[0]}"
         else:
             reason = ""
@@ -514,8 +527,9 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
             "model": reviewer.get("model", ""), "effort": reviewer.get("effort", "")}
 
 
-def check_inputs(experiment: Experiment, work: Path) -> None:
-    """Refuses to mix runs of different inputs under the same slot labels."""
+def check_inputs(experiment: Experiment, work: Path) -> Experiment:
+    """Refuses to mix runs of different inputs under the same slot labels, and returns the experiment with its
+    candidate pointing at the copy frozen by prepare."""
     if not (work / INPUTS).is_file():
         raise ExperimentError(f"El experimento no está preparado: ejecute prepare primero ({work})")
     stored = json.loads((work / INPUTS).read_text(encoding="utf-8"))
@@ -524,10 +538,16 @@ def check_inputs(experiment: Experiment, work: Path) -> None:
         changed = [k for k in current if stored.get(k) != current[k]]
         raise ExperimentError(f"Las entradas del experimento cambiaron desde prepare ({', '.join(changed)}): sus "
                               f"ejecuciones no serían comparables. Describa el cambio como un experimento nuevo.")
+    if not experiment.candidate:
+        return experiment
+    frozen = replace(experiment, candidate=work / FROZEN_CANDIDATE)
+    if frozen.inputs() != stored:
+        raise ExperimentError(f"La copia congelada del candidato no coincide con prepare: {work / FROZEN_CANDIDATE}")
+    return frozen
 
 
 def run(experiment: Experiment, work: Path, build=build_case, review=review_case) -> int:
-    check_inputs(experiment, work)
+    experiment = check_inputs(experiment, work)
     plan_path = work / PLAN
     plan = read_table(plan_path)
     sweep(work, plan)
@@ -688,7 +708,7 @@ def reveal(experiment: Experiment, work: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=HELP)
     parser.add_argument("command", choices=("prepare", "run", "status", "package", "reveal", "discard"))
     parser.add_argument("experiment")
     parser.add_argument("reports", nargs="*", help="discard: los informes ciegos, por ejemplo R3")

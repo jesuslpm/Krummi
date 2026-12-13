@@ -268,7 +268,8 @@ Desviaciones conocidas respecto a producción, iguales para A y B:
 Un experimento se describe en `docs/methodology/harness-experiments/<experimento>/experiment.json`: el commit congelado
 del harness (su hash completo), el parche del candidato (sin él solo se ejecuta A), los casos del banco y las
 ejecuciones por variante. `prepare` guarda el harness, el contenido del candidato y los casos, y las demás órdenes se
-niegan a seguir si alguno cambia: mezclarían ejecuciones que no se pueden comparar. Solo puede crecer el número de
+niegan a seguir si alguno cambia: mezclarían ejecuciones que no se pueden comparar. Cada construcción usa la copia del
+candidato que guardó `prepare`, no el archivo original, que se puede editar. Solo puede crecer el número de
 ejecuciones.
 `scripts/harness/run_experiment.py` hace todos los pasos mecánicos, y la skill `harness-contrast` los encadena:
 
@@ -295,7 +296,8 @@ Invoke-CodexReview.ps1 -Repo <caso> -Range <base>..<head> -Feature <slug real> [
   distinto de cero) informa de un fallo del entorno: disco lleno, memoria agotada, demasiados archivos abiertos o un
   proceso matado. El texto solo no basta, porque el código de Krummi nombra `DiskFull` y `ENOSPC`. Un mensaje de disco
   lleno cuenta solo si el disco llegó a tener menos de 2 GiB libres durante la revisión, que se muestrea cada 2
-  segundos; si no, lo imprimió el producto revisado. Un muestreo que falla o no termina cuenta como disco lleno.
+  segundos; si no, lo imprimió el producto revisado. Un muestreo que falla o no termina cuenta como disco lleno, aunque
+  la muestra pendiente llegue después.
 - **Una ejecución inválida se repite** desde un caso nuevo, hasta `MAX_ATTEMPTS` (3) intentos seguidos por combinación
   en cada invocación de `run`. Un intento
   interrumpido se borra entero, y un wrapper colgado se detiene junto con todos los procesos que lanzó.

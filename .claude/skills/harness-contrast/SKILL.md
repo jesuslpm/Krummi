@@ -115,4 +115,4 @@ evidence. Return only the table of verdicts and the list of reports to repeat.
 | `docs/methodology/harness-experiments/E<n>/R<n>.md` | The blind reports |
 | `docs/methodology/harness-experiments/E<n>/adjudication.tsv`, `adjudication.md` | The blind adjudication |
 | `docs/methodology/harness-experiments/E<n>/results.md`, `key.tsv` | Written by `reveal` |
-| `~/.cache/krummi-harness/E<n>/` | Work folder: `CODEX_HOME`, cases, logs, plan and key (never read it) |
+| `~/.cache/krummi-harness/E<n>/` | Work folder: `CODEX_HOME`, the frozen inputs and candidate, cases, logs, plan and key (never read it) |

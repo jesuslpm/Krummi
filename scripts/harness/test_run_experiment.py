@@ -292,6 +292,17 @@ def alive(pid: int) -> bool:
 
 
 class MainTests(unittest.TestCase):
+    def test_the_help_is_in_spanish(self):
+        for script in (Path(rx.__file__), Path(rx.__file__).with_name("build_case.py")):
+            done = rx.subprocess.run([sys.executable, "-I", str(script), "--help"], capture_output=True, text=True)
+            with self.subTest(script=script.name):
+                self.assertEqual(done.returncode, 0)
+                # argparse wraps the description, so compare with the line breaks folded.
+                folded = " ".join(done.stdout.split())
+                self.assertIn(rx.HELP if script.name == "run_experiment.py" else "Construye", folded)
+                self.assertNotIn("experiment end to end", done.stdout)
+                self.assertNotIn("Build the isolated", done.stdout)
+
     def test_report_names_are_only_for_discard(self):
         done = rx.subprocess.run([sys.executable, "-I", str(Path(rx.__file__)), "status", "E1", "R3"],
                                  capture_output=True, text=True)
@@ -452,8 +463,31 @@ class RunTests(Fixture):
                 mock.patch.object(rx, "WATCH_JOIN_SECONDS", 0.05):
             with rx.FreeSpaceWatch(self.work) as watch:
                 self.assertTrue(stalled.wait(10))
-        self.assertFalse(watch.complete)
-        self.assertEqual(watch.lowest, 0)
+            self.assertFalse(watch.complete)
+            self.assertEqual(watch.lowest, 0)
+            # The stalled sample returns late, with room on the disk: it must not restore a passing value.
+            release.set()
+            watch.thread.join(10)
+            self.assertFalse(watch.thread.is_alive())
+            self.assertEqual((watch.complete, watch.lowest), (False, 0))
+
+    def test_an_incomplete_free_space_watch_keeps_a_disk_full_failure(self):
+        experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
+        calls, build, review = fake_build(failures=(1,))
+
+        class Incomplete:
+            def __init__(self, path):
+                self.complete, self.lowest = False, rx.DISK_LOW
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+        with mock.patch.object(rx, "FreeSpaceWatch", Incomplete):
+            quiet(rx.run, experiment, self.work, build=build, review=review)
+        self.assertEqual([row["status"] for row in table(self.work / rx.PLAN)], ["invalid", "valid"])
 
     def test_a_reviewer_session_failure_written_during_the_run_counts(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
@@ -524,6 +558,26 @@ class RunTests(Fixture):
         more = self.experiment(cases=["P1"], runs=2, candidate=None)
         out, code = quiet(rx.run, more, self.work, build=build, review=review)
         self.assertEqual((code, len(table(self.work / rx.PLAN))), (0, 2))
+
+    def test_every_build_uses_the_candidate_frozen_at_prepare(self):
+        experiment = self.prepare(cases=["P1"], runs=2)
+        source = self.repo / "docs/methodology/harness-candidates/c.patch"
+        calls, build, review = fake_build()
+        used = []
+
+        def recording_build(experiment, case, variant, out):
+            if variant == "B":
+                used.append((experiment.candidate, experiment.candidate.read_text(encoding="utf-8")))
+            return build(experiment, case, variant, out)
+
+        def editing_review(*args):
+            # Someone edits the patch in the middle of the experiment; the builds must not see it.
+            source.write_text("edited " + str(len(calls)), encoding="utf-8")
+            return review(*args)
+
+        quiet(rx.run, experiment, self.work, build=recording_build, review=editing_review)
+        self.assertEqual([text for _, text in used], ["patch", "patch"])
+        self.assertTrue(all(path == self.work / rx.FROZEN_CANDIDATE for path, _ in used))
 
     def test_a_review_without_telemetry_is_kept(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
