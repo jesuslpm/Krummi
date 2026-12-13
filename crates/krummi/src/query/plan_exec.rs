@@ -24,7 +24,7 @@ use super::exec::{Arg, Control, cancelled, normalize_list};
 use super::explain::preorder_paths;
 use super::extract::Queries;
 use super::limits::{CancelToken, ExecuteOptions, ExecutionBudgets, exceeded, names};
-use super::lower::{Lowered, LoweredRows, Slot, inputs, lower, positions};
+use super::lower::{Lowered, LoweredRows, Slot, each_position, inputs, lower};
 use super::metrics::Meter;
 use super::model::{Expr, NodePaths, Operand, Param};
 use super::operators::{Op, Operator, Plan};
@@ -32,7 +32,7 @@ use super::plan::{counts_rows, max_points};
 use super::record::Taken;
 use super::sort::SpillPlace;
 use super::statement::{Compiled, Opened, Stages};
-use super::tree::{Context, Template, Values, distance_numbers, preparing};
+use super::tree::{Context, DistanceFinder, Distances, Template, Values, preparing};
 
 /// How a compiled plan runs.
 #[derive(Debug)]
@@ -61,31 +61,53 @@ pub(crate) enum Route {
 /// The query vectors that the stages of a route over a tree prepare before the first row of its root (VQ17).
 #[derive(Debug)]
 pub(crate) struct StageReads {
-    /// The numbers of the distances the stages read ([`distance_numbers`]).
-    distances: Arc<[usize]>,
+    /// The distances the stages read.
+    distances: Distances,
     /// The path of the stages' `nearest`, which counts them; without one, the scan's.
     path: Option<Arc<str>>,
 }
 
 impl StageReads {
-    /// What the stages of `bound` read of the rows of `template`'s root: no distance when they are an aggregate's,
-    /// whose columns are its results.
-    fn new(template: &Template, bound: &BoundQuery) -> StageReads {
-        let distances = match template.aggregated {
-            true => Arc::default(),
-            false => distance_numbers(
-                bound.columns.len(),
-                &bound.extractions,
-                stage_positions(bound),
-            ),
-        };
+    /// What the stages of `bound` read of the rows of `template`'s root: those of its filter, its sort keys and its
+    /// columns, or its aggregates'; no distance when they are an aggregate's rows, whose columns are its results. Finds
+    /// the distances each node of `template` reads ([`Template::read_distances`]), and fails with the out-of-memory
+    /// class if the system does not provide their lists (RR8).
+    fn new(template: &mut Template, bound: &BoundQuery) -> Result<StageReads> {
+        let width = bound.columns.len();
+        let mut found = DistanceFinder::new(width, &bound.extractions);
+        if !template.read_distances(width, &bound.extractions)? {
+            if let Some(predicate) = &bound.predicate {
+                each_position(predicate, &mut |at| found.add(at))?;
+            }
+            match &bound.output {
+                BoundOutput::Rows {
+                    sort,
+                    project,
+                    nearest,
+                    ..
+                } => {
+                    let at = (sort.iter().map(|k| k.col))
+                        .chain(project.iter().copied())
+                        .chain(*nearest);
+                    for at in at {
+                        found.add(at)?;
+                    }
+                }
+                BoundOutput::Aggregate(aggregates) => {
+                    for at in aggregates.iter().filter_map(|a| a.col) {
+                        found.add(at)?;
+                    }
+                }
+            }
+        }
+        let distances = found.finish();
         let path = match &bound.output {
             BoundOutput::Rows {
                 nearest: Some(_), ..
             } => bound.paths.nearest.as_deref().map(Arc::from),
             _ => None,
         };
-        StageReads { distances, path }
+        Ok(StageReads { distances, path })
     }
 }
 
@@ -140,29 +162,6 @@ impl Route {
             }
         }
     }
-}
-
-/// The positions of the rows of a tree's root that the stages of `bound` read: those of its filter, its sort keys and
-/// its columns, or its aggregates'.
-fn stage_positions(bound: &BoundQuery) -> Vec<usize> {
-    let mut at = Vec::new();
-    if let Some(predicate) = &bound.predicate {
-        positions(predicate, &mut at);
-    }
-    match &bound.output {
-        BoundOutput::Rows {
-            sort,
-            project,
-            nearest,
-            ..
-        } => {
-            at.extend(sort.iter().map(|k| k.col));
-            at.extend(project.iter().copied());
-            at.extend(*nearest);
-        }
-        BoundOutput::Aggregate(aggregates) => at.extend(aggregates.iter().filter_map(|a| a.col)),
-    }
-    at
 }
 
 /// What admitting an execution checks against `max_lookup_points` (PE8), in the order of the document.
@@ -272,14 +271,14 @@ impl CompiledPlan {
                 query,
                 rows:
                     LoweredRows::KeySet {
-                        template,
+                        mut template,
                         description,
                     },
                 slots,
                 ..
             }) => {
                 let route = Route::KeySet {
-                    reads: StageReads::new(&template, &query),
+                    reads: StageReads::new(&mut template, &query)?,
                     template,
                     bound: Arc::new(query),
                     description,
@@ -287,7 +286,7 @@ impl CompiledPlan {
                 (route, slots)
             }
             None => {
-                let template = Template::new(&bound, schema);
+                let mut template = Template::new(&bound, schema);
                 let query = BoundQuery {
                     table_id: bound.table_id,
                     schema_state: bound.schema_state,
@@ -323,7 +322,7 @@ impl CompiledPlan {
                 };
                 let slots = template.slots.clone();
                 let route = Route::General {
-                    reads: StageReads::new(&template, &query),
+                    reads: StageReads::new(&mut template, &query)?,
                     template,
                     bound: Arc::new(query),
                 };

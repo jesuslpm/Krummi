@@ -1637,3 +1637,41 @@ fn vq17_an_aggregate_over_a_nearest_prepares_no_query_vector_for_its_results() {
     let mut cursor = statement.execute(&read, &a, &options).unwrap();
     assert_eq!(rows_or_error(&mut cursor).unwrap().len(), 1);
 }
+
+/// RR8, VQ17: preparing a plan reserves the list of the distances its `nearest` reads fallibly: every allocation that
+/// fails makes `prepare` fail with the out-of-memory class, one of them at that list, of one number.
+#[test]
+fn vq17_preparing_a_plan_fails_with_out_of_memory_at_the_list_of_its_distances() {
+    use krummi_pager::testing::{self as faults, Action, Op};
+    let store = wide();
+    let params = format!(r#"{{"type":"vector","element":"f32","dim":{WIDE}}},{{"type":"u64"}}"#);
+    let root = format!(
+        r#"{{"op":"nearest","col":"v","distance":{{"metric":"l2","to":{{"param":0}}}},"k":{{"param":1}},"input":{}}}"#,
+        table_scan(r#"["id","v"]"#)
+    );
+    let doc = plan(&store, &["id", "v"], &[], &params, &root);
+    let read = store.read().unwrap();
+    faults::reset();
+    krummi_query::prepare(&read, &doc).unwrap();
+    let reservations = faults::count(Op::Alloc);
+    let mut requested = Vec::new();
+    for nth in 0..reservations {
+        faults::reset();
+        faults::inject(
+            Op::Alloc,
+            nth,
+            Action::Fail(std::io::ErrorKind::OutOfMemory),
+        );
+        let prepared = krummi_query::prepare(&read, &doc);
+        faults::reset();
+        let Err(error) = prepared else { continue };
+        let krummi::Error::OutOfMemory { requested: bytes } = error else {
+            panic!("{nth}: {error}");
+        };
+        requested.push(bytes);
+    }
+    assert!(
+        requested.contains(&(size_of::<usize>() as u64)),
+        "{requested:?}"
+    );
+}

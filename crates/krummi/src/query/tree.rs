@@ -34,7 +34,7 @@ use super::extract::{Extraction, Queries};
 use super::keyset::{Combine, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::limits::ExecutionBudgets;
 use super::lower::{
-    Interval, Slot, filter_slots, intervals, positions, properties, remap, remap_keys,
+    Interval, Slot, each_position, filter_slots, intervals, properties, remap, remap_keys,
     scan_key_columns,
 };
 use super::metrics::measured;
@@ -53,8 +53,6 @@ pub(crate) struct Template {
     root: Node,
     pub layout: Arc<[usize]>,
     pub slots: Vec<Slot>,
-    /// Whether its root gives an aggregate's rows, whose columns are the aggregate's results, never extractions.
-    pub aggregated: bool,
 }
 
 /// An operator of the tree, with the positions of its columns in its input's rows.
@@ -79,8 +77,8 @@ enum Node {
         path: Arc<str>,
         pred: Pred,
         kinds: Arc<[ColumnKind]>,
-        /// The numbers of the distances its predicate reads ([`distance_numbers`]).
-        distances: Arc<[usize]>,
+        /// The distances its predicate reads ([`Template::read_distances`]).
+        distances: Distances,
         input: Box<Node>,
     },
     Limit {
@@ -101,8 +99,8 @@ enum Node {
         top_k: bool,
         /// For a `nearest`, the position of its distance and the vector index its search goes through (VQ6, VQ8).
         nearest: Option<(usize, Option<ThroughIndex>)>,
-        /// The numbers of the distances its keys and the columns it keeps read ([`distance_numbers`]).
-        distances: Arc<[usize]>,
+        /// The distances its keys and the columns it keeps read, a `nearest`'s among them (VQ17).
+        distances: Distances,
         input: Box<Node>,
     },
     Aggregate {
@@ -112,8 +110,8 @@ enum Node {
         result: Vec<ResultColumn>,
         /// The path of a whole `table_scan` whose rows its `count`s alone count, by the table's row count (PE8).
         count_rows: Option<Arc<str>>,
-        /// The numbers of the distances its aggregates read ([`distance_numbers`]).
-        distances: Arc<[usize]>,
+        /// The distances its aggregates read.
+        distances: Distances,
         input: Box<Node>,
     },
     /// A `key_union` or `key_intersect`: its inputs give the primary key at the table's positions, which `laid_out`
@@ -168,8 +166,6 @@ struct Built {
     node: Node,
     layout: Vec<usize>,
     kinds: Arc<[ColumnKind]>,
-    /// Whether its rows are an aggregate's, whose positions are the aggregate's results.
-    aggregated: bool,
 }
 
 impl Template {
@@ -196,8 +192,18 @@ impl Template {
             root: built.node,
             layout: built.layout.into(),
             slots: builder.slots,
-            aggregated: built.aggregated,
         }
+    }
+
+    /// Finds the distances among `extractions` that each node reads at positions of rows that hold them past the
+    /// table's `width` columns, and returns whether the root gives an aggregate's rows, whose columns are its results
+    /// and never distances. Fails with the out-of-memory class if the system does not provide their lists (RR8).
+    pub(crate) fn read_distances(
+        &mut self,
+        width: usize,
+        extractions: &[Extraction],
+    ) -> Result<bool> {
+        self.root.read_distances(width, extractions)
     }
 
     /// The root's source and how its rows hold their columns; with a meter in `control`, each operator measured
@@ -261,7 +267,6 @@ impl Builder<'_> {
             node,
             layout,
             kinds: Arc::clone(kinds),
-            aggregated: false,
         };
         match &op.node {
             BoundNode::TableScan(scan) | BoundNode::IndexScan { scan, .. } => {
@@ -314,13 +319,10 @@ impl Builder<'_> {
             }
             BoundNode::Filter { predicate, input } => {
                 let built = self.build(input);
-                let pred = remap(predicate, &self.with_extractions(&built.layout));
-                let mut read = Vec::new();
-                positions(&pred, &mut read);
                 let node = Node::Filter {
                     path,
-                    distances: self.distances(&built, read),
-                    pred,
+                    pred: remap(predicate, &self.with_extractions(&built.layout)),
+                    distances: None,
                     kinds: Arc::clone(&built.kinds),
                     input: Box::new(built.node),
                 };
@@ -336,16 +338,14 @@ impl Builder<'_> {
                 let built = self.build(input);
                 let positions = self.with_extractions(&built.layout);
                 let keys = self.sort_keys(&remap_keys(keys, &positions), &built.kinds);
-                let project: Arc<[usize]> = built.layout.clone().into();
-                let distances = self.sort_distances(&built, &keys, &project);
                 let node = Node::Sort {
                     path,
                     keys,
-                    project,
+                    project: built.layout.clone().into(),
                     window: None,
                     top_k: false,
                     nearest: None,
-                    distances,
+                    distances: None,
                     input: Box::new(built.node),
                 };
                 Built { node, ..built }
@@ -396,11 +396,10 @@ impl Builder<'_> {
                     _ => None,
                 };
                 let kinds: Arc<[ColumnKind]> = op.output.iter().map(|c| c.kind).collect();
-                let distances = self.distances(&built, aggregates.iter().filter_map(|a| a.col));
                 let node = Node::Aggregate {
                     path,
                     aggregates,
-                    distances,
+                    distances: None,
                     kinds: built.kinds,
                     result: op.output.iter().map(result_column).collect(),
                     count_rows,
@@ -410,7 +409,6 @@ impl Builder<'_> {
                     node,
                     layout: (0..op.output.len()).collect(),
                     kinds,
-                    aggregated: true,
                 }
             }
             BoundNode::TopK {
@@ -437,23 +435,20 @@ impl Builder<'_> {
                     .into_iter()
                     .map(|at| positions[at])
                     .collect();
-                let project: Arc<[usize]> = layout.clone().into();
-                let distances = self.sort_distances(&built, &columns, &project);
                 let node = Node::Sort {
                     path,
                     keys: columns,
-                    project,
+                    project: layout.clone().into(),
                     window: Some((Some(*k), *offset)),
                     top_k: true,
                     nearest: None,
-                    distances,
+                    distances: None,
                     input: Box::new(built.node),
                 };
                 Built {
                     node,
                     layout,
                     kinds: built.kinds,
-                    aggregated: built.aggregated,
                 }
             }
             BoundNode::Nearest {
@@ -489,23 +484,20 @@ impl Builder<'_> {
                 let layout = std::iter::once(self.columns.len() + copy)
                     .chain(primary)
                     .collect();
-                let project: Arc<[usize]> = project.collect();
-                let distances = self.sort_distances(&built, &keys, &project);
                 let node = Node::Sort {
                     path,
                     keys,
-                    project,
+                    project: project.collect(),
                     window: Some((Some(*k), None)),
                     top_k: true,
                     nearest: Some((distance, through)),
-                    distances,
+                    distances: None,
                     input: Box::new(built.node),
                 };
                 Built {
                     node,
                     layout,
                     kinds: built.kinds,
-                    aggregated: built.aggregated,
                 }
             }
             BoundNode::KeyUnion { keys, inputs } | BoundNode::KeyIntersect { keys, inputs } => {
@@ -532,30 +524,6 @@ impl Builder<'_> {
                 table(&self.kinds, node, layout)
             }
         }
-    }
-
-    /// The numbers of the distances that a node reads at the positions `at` of the rows of `input`: none when they are
-    /// an aggregate's.
-    fn distances(&self, input: &Built, at: impl IntoIterator<Item = usize>) -> Arc<[usize]> {
-        match input.aggregated {
-            true => Arc::default(),
-            false => distance_numbers(self.columns.len(), self.extractions, at),
-        }
-    }
-
-    /// The numbers of the distances that a sort of the rows of `input` reads: at its keys and the columns it keeps, a
-    /// `nearest`'s distance among them (VQ17).
-    fn sort_distances(
-        &self,
-        input: &Built,
-        keys: &[(usize, KeyColumn)],
-        project: &[usize],
-    ) -> Arc<[usize]> {
-        let at = keys
-            .iter()
-            .map(|(at, _)| *at)
-            .chain(project.iter().copied());
-        self.distances(input, at)
     }
 
     fn sort_keys(&self, keys: &[BoundKey], kinds: &[ColumnKind]) -> Vec<(usize, KeyColumn)> {
@@ -589,20 +557,49 @@ pub(crate) struct Context<'t> {
     pub max_points: usize,
 }
 
-/// The numbers of the distances among `extractions` at the positions `at` of rows that hold them past the table's
-/// `width` columns, sorted, each once; computed when the plan compiles, so that an execution allocates none.
-pub(crate) fn distance_numbers(
+/// The numbers of the distances among a plan's extractions that a node reads, sorted, each once; `None` when it reads
+/// none. They are found when the plan compiles, so that an execution allocates no list.
+pub(crate) type Distances = Option<Arc<Vec<usize>>>;
+
+/// Finds the distances among `extractions` at positions of rows that hold them past the table's `width` columns,
+/// reserving their list fallibly (RR8).
+pub(crate) struct DistanceFinder<'a> {
     width: usize,
-    extractions: &[Extraction],
-    at: impl IntoIterator<Item = usize>,
-) -> Arc<[usize]> {
-    let mut numbers: Vec<usize> = (at.into_iter())
-        .filter_map(|at| at.checked_sub(width))
-        .filter(|&n| (extractions.get(n)).is_some_and(|x| x.distance.is_some()))
-        .collect();
-    numbers.sort_unstable();
-    numbers.dedup();
-    numbers.into()
+    extractions: &'a [Extraction],
+    numbers: Vec<usize>,
+}
+
+impl<'a> DistanceFinder<'a> {
+    pub(crate) fn new(width: usize, extractions: &'a [Extraction]) -> DistanceFinder<'a> {
+        DistanceFinder {
+            width,
+            extractions,
+            numbers: Vec::new(),
+        }
+    }
+
+    /// Adds the distance at the position `at` of the rows, if one is there; fails with the out-of-memory class if the
+    /// system does not provide the room.
+    pub(crate) fn add(&mut self, at: usize) -> Result<()> {
+        let Some(n) = at.checked_sub(self.width) else {
+            return Ok(());
+        };
+        let distance = (self.extractions.get(n)).is_some_and(|x| x.distance.is_some());
+        if distance && !self.numbers.contains(&n) {
+            krummi_tx::try_reserve(&mut self.numbers, 1)?;
+            self.numbers.push(n);
+        }
+        Ok(())
+    }
+
+    /// The distances found.
+    pub(crate) fn finish(mut self) -> Distances {
+        if self.numbers.is_empty() {
+            return None;
+        }
+        self.numbers.sort_unstable();
+        Some(Arc::new(self.numbers))
+    }
 }
 
 /// `source`, the input of the node at `path`, preparing the query vectors of the distances `numbers` that the node
@@ -612,8 +609,11 @@ pub(crate) fn preparing<'t>(
     source: Box<dyn Source<'t> + 't>,
     queries: &Queries,
     path: Option<&Arc<str>>,
-    numbers: &Arc<[usize]>,
+    numbers: &Distances,
 ) -> Box<dyn Source<'t> + 't> {
+    let Some(numbers) = numbers else {
+        return source;
+    };
     if !queries.pending(numbers) {
         return source;
     }
@@ -630,7 +630,7 @@ struct Preparing<'t> {
     source: Box<dyn Source<'t> + 't>,
     queries: Queries,
     path: Option<Arc<str>>,
-    numbers: Arc<[usize]>,
+    numbers: Arc<Vec<usize>>,
 }
 
 impl<'t> Source<'t> for Preparing<'t> {
@@ -689,6 +689,68 @@ fn at_path(control: &mut Control, path: &Arc<str>) {
 }
 
 impl Node {
+    /// See [`Template::read_distances`]: whether its rows are an aggregate's.
+    fn read_distances(&mut self, width: usize, extractions: &[Extraction]) -> Result<bool> {
+        let mut found = DistanceFinder::new(width, extractions);
+        match self {
+            Node::Scan { .. } => Ok(false),
+            Node::KeyLookup { input, .. } => {
+                input.read_distances(width, extractions)?;
+                Ok(false)
+            }
+            Node::Limit { input, .. } => input.read_distances(width, extractions),
+            Node::Keys { inputs, .. } => {
+                for input in inputs {
+                    input.read_distances(width, extractions)?;
+                }
+                Ok(false)
+            }
+            Node::Filter {
+                pred,
+                distances,
+                input,
+                ..
+            } => {
+                let aggregated = input.read_distances(width, extractions)?;
+                if !aggregated {
+                    each_position(pred, &mut |at| found.add(at))?;
+                    *distances = found.finish();
+                }
+                Ok(aggregated)
+            }
+            Node::Sort {
+                keys,
+                project,
+                distances,
+                input,
+                ..
+            } => {
+                let aggregated = input.read_distances(width, extractions)?;
+                if !aggregated {
+                    for at in (keys.iter().map(|(at, _)| *at)).chain(project.iter().copied()) {
+                        found.add(at)?;
+                    }
+                    *distances = found.finish();
+                }
+                Ok(aggregated)
+            }
+            Node::Aggregate {
+                aggregates,
+                distances,
+                input,
+                ..
+            } => {
+                if !input.read_distances(width, extractions)? {
+                    for at in aggregates.iter().filter_map(|a| a.col) {
+                        found.add(at)?;
+                    }
+                    *distances = found.finish();
+                }
+                Ok(true)
+            }
+        }
+    }
+
     /// The path of its operator.
     fn path(&self) -> &str {
         match self {

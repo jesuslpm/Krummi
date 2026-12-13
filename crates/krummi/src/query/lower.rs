@@ -449,22 +449,25 @@ pub(crate) fn remap(pred: &Pred, positions: &[usize]) -> Pred {
     }
 }
 
-/// Adds to `out` the positions of the columns `pred` reads, as [`remap`] maps them.
-pub(crate) fn positions(pred: &Pred, out: &mut Vec<usize>) {
+/// Calls `f` with the position of each column `pred` reads, as [`remap`] maps them, up to its first error.
+pub(crate) fn each_position<F>(pred: &Pred, f: &mut F) -> crate::Result<()>
+where
+    F: FnMut(usize) -> crate::Result<()>,
+{
     match pred {
         Pred::Cmp { col, .. }
         | Pred::In { col, .. }
         | Pred::Text { col, .. }
         | Pred::IsNull { col }
-        | Pred::Exists { col, .. } => out.push(*col),
-        Pred::Not(arg) => positions(arg, out),
+        | Pred::Exists { col, .. } => f(*col),
+        Pred::Not(arg) => each_position(arg, f),
         Pred::Quantified {
             array, condition, ..
         } => {
-            out.push(*array);
-            positions(condition, out);
+            f(*array)?;
+            each_position(condition, f)
         }
-        Pred::And(args) | Pred::Or(args) => args.iter().for_each(|a| positions(a, out)),
+        Pred::And(args) | Pred::Or(args) => args.iter().try_for_each(|a| each_position(a, f)),
     }
 }
 
