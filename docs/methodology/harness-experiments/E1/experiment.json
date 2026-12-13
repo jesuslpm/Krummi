@@ -1,0 +1,6 @@
+{
+  "harness": "47d9ca5afe10ce7a232fedcd9b16326f6cc14fd6",
+  "candidate": "docs/methodology/harness-candidates/2026-12-11-portability.patch",
+  "cases": ["P1", "P2", "P3"],
+  "runs": 1
+}
