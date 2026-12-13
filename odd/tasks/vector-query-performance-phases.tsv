@@ -1,0 +1,72 @@
+2026-12-13T08:03:47+00:00	mark	explore	Codex report
+2026-12-13T08:03:47+00:00	mark	wait	estimate sent, waiting for the start
+2026-12-13T09:21:05+00:00	start	plan	
+2026-12-13T09:29:13+00:00	mark	implement	T1
+2026-12-13T09:30:45+00:00	bg-start	acceptance	T1 base crossovers
+2026-12-13T09:30:50+00:00	bg-end	acceptance	T1 base crossovers
+2026-12-13T09:31:08+00:00	bg-start	acceptance	T1 base crossovers
+2026-12-13T09:32:55+00:00	bg-end	acceptance	T1 base crossovers
+2026-12-13T10:09:18+00:00	bg-start	acceptance	T4 builds
+2026-12-13T10:09:24+00:00	mark	review	T1
+2026-12-13T10:10:04+00:00	bg-end	acceptance	T4 builds
+2026-12-13T10:10:04+00:00	bg-start	acceptance	T4 A/B
+2026-12-13T10:10:07+00:00	mark	docs	T4
+2026-12-13T12:08:36+00:00	bg-end	acceptance	T4 A/B
+2026-12-13T12:11:33+00:00	bg-start	acceptance	T4 W38 path probe
+2026-12-13T12:11:48+00:00	bg-start	checks	T4 workspace tests
+2026-12-13T12:11:52+00:00	bg-end	acceptance	T4 W38 path probe
+2026-12-13T12:14:11+00:00	bg-start	acceptance	T4 bench builds
+2026-12-13T12:15:38+00:00	bg-end	acceptance	T4 bench builds
+2026-12-13T12:15:38+00:00	bg-start	acceptance	T4 bench A/B
+2026-12-13T12:35:53+00:00	bg-end	checks	T4 workspace tests
+2026-12-13T13:51:58+00:00	bg-end	acceptance	T4 bench A/B
+2026-12-13T13:52:29+00:00	bg-start	acceptance	T4 all-load A/B
+2026-12-13T13:57:30+00:00	bg-start	checks	T3 budget checks
+2026-12-13T14:15:24+00:00	bg-end	acceptance	T4 all-load A/B
+2026-12-13T14:15:38+00:00	bg-start	acceptance	T4 far-load A/B
+2026-12-13T14:16:10+00:00	bg-end	checks	T3 budget checks
+2026-12-13T14:17:07+00:00	bg-start	review	RDD slice 7206929e..f621a228
+2026-12-13T14:18:11+00:00	bg-end	review	RDD slice 7206929e..f621a228
+2026-12-13T16:17:09+00:00	bg-end	acceptance	T4 far-load A/B
+2026-12-13T16:17:36+00:00	mark	review	T5
+2026-12-13T16:17:41+00:00	bg-start	review	codex-R1
+2026-12-13T16:33:48+00:00	bg-end	review	codex-R1
+2026-12-13T16:42:43+00:00	bg-start	acceptance	codex R3 final-head build
+2026-12-13T16:42:50+00:00	mark	checks	T5
+2026-12-13T16:43:00+00:00	bg-end	acceptance	codex R3 final-head build
+2026-12-13T16:43:02+00:00	bg-start	acceptance	codex R3 final-head A/B
+2026-12-13T17:40:09+00:00	bg-end	acceptance	codex R3 final-head A/B
+2026-12-13T17:40:54+00:00	bg-start	acceptance	codex R3 far loads
+2026-12-13T18:25:21+00:00	bg-end	acceptance	codex R3 far loads
+2026-12-13T18:27:15+00:00	bg-start	acceptance	W33-W35 at the head
+2026-12-13T19:01:28+00:00	bg-end	acceptance	W33-W35 at the head
+2026-12-13T19:19:55+00:00	bg-start	review	codex-R2
+2026-12-13T19:25:08+00:00	bg-end	review	codex-R2
+2026-12-13T19:33:36+00:00	mark	fix	T5
+2026-12-13T19:52:22+00:00	bg-start	acceptance	vector_queries at the head
+2026-12-13T20:09:18+00:00	bg-end	acceptance	vector_queries at the head
+2026-12-13T20:09:37+00:00	bg-start	acceptance	W39 head against head
+2026-12-13T20:24:48+00:00	bg-end	acceptance	W39 head against head
+2026-12-13T20:25:06+00:00	bg-start	acceptance	W39 bisect
+2026-12-13T20:40:19+00:00	bg-end	acceptance	W39 bisect
+2026-12-13T20:43:54+00:00	bg-start	acceptance	W39 ready slice
+2026-12-13T20:59:13+00:00	bg-end	acceptance	W39 ready slice
+2026-12-13T21:19:15+00:00	mark	review	T5
+2026-12-13T21:19:15+00:00	bg-start	review	codex-R3
+2026-12-13T21:25:05+00:00	bg-end	review	codex-R3
+2026-12-13T21:51:33+00:00	bg-start	acceptance	W39 per-node
+2026-12-13T22:06:51+00:00	bg-end	acceptance	W39 per-node
+2026-12-13T22:07:05+00:00	bg-start	review	codex-R4
+2026-12-13T22:11:47+00:00	bg-end	review	codex-R4
+2026-12-13T22:16:56+00:00	mark	checks	codex-R4
+2026-12-13T22:37:04+00:00	mark	review	T5
+2026-12-13T22:37:04+00:00	bg-start	review	codex-R5
+2026-12-13T22:41:50+00:00	bg-end	review	codex-R5
+2026-12-13T22:46:23+00:00	mark	checks	codex-R5
+2026-12-13T23:06:27+00:00	mark	review	T5
+2026-12-13T23:06:27+00:00	bg-start	review	codex-R6
+2026-12-13T23:11:40+00:00	bg-end	review	codex-R6
+2026-12-13T23:12:04+00:00	mark	review	T5-rdd
+2026-12-13T23:15:16+00:00	mark	checks	final
+2026-12-13T23:29:39+00:00	mark	close	T5
+2026-12-13T23:29:49+00:00	end		
