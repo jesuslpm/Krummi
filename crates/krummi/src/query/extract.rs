@@ -20,7 +20,7 @@ use crate::table::json::{Json, JsonKind, JsonRead, JsonStep, JsonValue};
 use crate::table::value::{ColumnType, Value, VectorType};
 
 use super::compare::ColumnKind;
-use super::exec::Arg;
+use super::exec::{Arg, Control};
 
 /// An extraction: the value at `path` of the JSON column at `col` (a position of the rows), read as JSON or with
 /// `read` (TJ6); or, for an element operand (TJ11), the value at `path` of the element of the innermost quantifier,
@@ -80,7 +80,12 @@ pub(crate) struct Queries(Option<Arc<[Option<Exact<'static>>]>>);
 impl Queries {
     /// The query vectors of the distances among `extractions`, from the values `args` of an execution. The admission of
     /// the values gave each a normalized vector of its parameter's type, or a null; a cosine distance's is never zero.
-    pub(crate) fn new(extractions: &[Extraction], args: &[Arg]) -> Result<Queries> {
+    /// What a prepared vector holds past its copy counts in `control`'s memory before it is prepared.
+    pub(crate) fn new(
+        extractions: &[Extraction],
+        args: &[Arg],
+        control: &mut Control,
+    ) -> Result<Queries> {
         if extractions.iter().all(|x| x.distance.is_none()) {
             return Ok(Queries(None));
         }
@@ -95,6 +100,7 @@ impl Queries {
                     let mut copy = Vec::new();
                     krummi_tx::try_reserve(&mut copy, bytes.len())?;
                     copy.extend_from_slice(bytes);
+                    control.reserve(Exact::prepared_bytes(&d.vector, d.metric) as u64)?;
                     Some(Exact::owned(d.vector, d.metric, copy))
                 }
                 _ => None,

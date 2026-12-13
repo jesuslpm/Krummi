@@ -896,11 +896,12 @@ impl Searched<'_> {
             .expect("a live column");
         let roots = self.vector_roots[at];
         let state = super::vector_index::read_state(tx, &roots)?;
+        // The memory the search holds, told to `on_step` (VQ17): first the query vector it prepares.
+        let mut footprint = Footprint::default();
+        footprint.add(Exact::prepared_bytes(&vector, metric), on_step)?;
         let exact = Exact::new(vector, metric, bytes);
         let hooks = shared.vectors.search_hooks();
         let threshold = exact_threshold(shared);
-        // The memory the search holds, told to `on_step` (VQ17).
-        let mut footprint = Footprint::default();
         // The exact distance of every row that passes (VI5, VI6).
         let exact_all =
             |top: &mut TopK,
@@ -1577,6 +1578,35 @@ mod tests {
         assert_eq!(among, with_filter, "ready");
         assert!(!among.exact);
         assert!(read_rows > 0);
+    }
+
+    /// S3 of the vector query performance run: a search tells first of the memory of the query vector it prepares, its
+    /// four `f32` elements in `f64` for `l2`, before any other step, with a generation ready or without.
+    #[test]
+    fn a_search_tells_first_of_its_prepared_query() {
+        let store = table();
+        store.set_vector_search_threshold(Some(10));
+        let first = |store: &Store| {
+            let read = store.read().unwrap();
+            let t = read.open_table("t").unwrap();
+            let keys = Keys::of(0..2_000);
+            let mut steps = Vec::new();
+            read.nearest_among(
+                &t,
+                "near",
+                &Nearest::new(vector(5), 10),
+                Among::Keys(&keys),
+                &mut |step| {
+                    steps.push(step);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            steps[0]
+        };
+        assert_eq!(first(&store), Step::Memory(32), "no generation");
+        store.wait_vector_idle();
+        assert_eq!(first(&store), Step::Memory(32), "ready");
     }
 
     /// R1-001, R3 and R4 of the T3 review (RR14): when few rows pass, the search goes on to list after list, and the

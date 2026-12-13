@@ -126,6 +126,16 @@ impl<'q> Exact<'q> {
         Exact::of(vector, metric, Cow::Owned(query))
     }
 
+    /// The bytes a query vector of a column of type `vector` holds past its own when prepared for `metric`: its
+    /// elements in `f64` for L2 on `f32`, which an execution counts in its memory before preparing it.
+    pub(crate) fn prepared_bytes(vector: &VectorType, metric: VectorMetric) -> usize {
+        if metric == VectorMetric::L2 && vector.element == VectorElement::F32 {
+            vector.value_len() * 2
+        } else {
+            0
+        }
+    }
+
     fn of(vector: VectorType, metric: VectorMetric, query: Cow<'q, [u8]>) -> Exact<'q> {
         debug_assert!(metric.fits(&vector) && query.len() == vector.value_len());
         let norm = if metric == VectorMetric::Cosine {
@@ -134,8 +144,7 @@ impl<'q> Exact<'q> {
             0.0
         };
         let mut l2_f32 = Vec::new();
-        if metric == VectorMetric::L2
-            && vector.element == VectorElement::F32
+        if Exact::prepared_bytes(&vector, metric) > 0
             && l2_f32.try_reserve_exact(query.len() / 4).is_ok()
         {
             l2_f32.extend(query.as_chunks::<4>().0.iter().map(|x| f32_at(*x)));

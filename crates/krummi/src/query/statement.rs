@@ -965,7 +965,7 @@ impl Stages<'_> {
         };
         // The rows also hold the query's extractions, past the table's columns, and its distances to the query vectors
         // of its values.
-        let queries = Queries::new(&bound.extractions, &args)?;
+        let queries = Queries::new(&bound.extractions, &args, &mut control)?;
         let columns = extended(columns, bound.columns.len(), &bound.extractions, &queries);
         let sorts =
             !ordered && matches!(&bound.output, BoundOutput::Rows { sort, .. } if !sort.is_empty());

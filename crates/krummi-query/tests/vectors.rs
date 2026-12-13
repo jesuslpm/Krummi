@@ -1838,3 +1838,37 @@ fn ac_vq14_a_store_with_a_vector_index_is_store_1_2_with_its_metric() {
         .replace(r#""krummi":"store/1.2""#, r#""krummi":"store/1""#);
     assert!(valid(&schema, &value(&old)), "{old}");
 }
+
+/// R3 of the vector query performance review (S3): an execution of an `l2` distance on an `f32` column prepares the
+/// query vector's elements in `f64` once, eight bytes each, and counts them in its memory before it prepares them; a
+/// `dot` distance on the same column prepares nothing more.
+#[test]
+fn a_prepared_f32_l2_query_counts_in_the_execution_memory() {
+    let store = store(false);
+    let read = store.read().unwrap();
+    let ty = vector_columns()[0].1;
+    let memory = |metric| {
+        let d = distance(metric, 0);
+        let doc = query(
+            &descriptor(&ty),
+            &format!(
+                r#"{{"op":"project","columns":["id",{{"col":"f",{d},"as":"d"}}],"input":{{"op":"scan"}}}}"#
+            ),
+        );
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut args = statement.args();
+        args.set(0, query_vector("f")).unwrap();
+        let options = ExecuteOptions::default();
+        let doc =
+            krummi_query::explain(&read, &statement, Explain::Executed(&args, &options)).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        let bytes = doc["diagnostics"]["execution"]["memory_bytes"].as_str();
+        bytes
+            .and_then(|b| b.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("{doc}"))
+    };
+    assert_eq!(
+        memory(VectorMetric::L2),
+        memory(VectorMetric::Dot) + 8 * u64::from(ty.dimension)
+    );
+}

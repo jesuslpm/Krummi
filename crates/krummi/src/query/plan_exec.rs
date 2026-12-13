@@ -413,7 +413,7 @@ impl CompiledPlan {
             rows: Arc::clone(&self.rows),
             kinds: Arc::clone(&bound.kinds),
             extractions: Arc::clone(&bound.extractions),
-            queries: Queries::new(&bound.extractions, &kept)?,
+            queries: Queries::new(&bound.extractions, &kept, &mut control)?,
             values: Rc::new(Values { args: kept, lists }),
             budgets,
             spill: spill.clone(),

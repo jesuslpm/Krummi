@@ -1146,6 +1146,10 @@ fn vq17_a_plan_falls_back_with_room_beside_its_keys() {
 /// The dimension of the rows of [`wide_store`], whose vector takes most of a small memory budget.
 const WIDE: usize = 4_096;
 
+/// What an execution holds of its query vector of [`wide_store`] prepared for `l2`, its elements in `f64` (S3 of the
+/// vector query performance run), counted in its memory before any candidate.
+const PREPARED: u64 = 8 * WIDE as u64;
+
 /// A store on disk with `p (id i64 key, v vector f32 4096)` holding 32 rows, row `id` with every element `id`, and the
 /// vector index `near` over `v` with `l2`, ready; and its folder.
 fn wide_store() -> (tempfile::TempDir, Store) {
@@ -1216,11 +1220,11 @@ fn vq17_a_wide_candidate_makes_the_keys_of_a_plan_spill() {
     let (_folder, store) = wide_store();
     let want = vec![vec![Value::I64(0)]];
     assert_eq!(
-        wide_rows(&store, &wide_plan(&store, false), 16_768).unwrap(),
+        wide_rows(&store, &wide_plan(&store, false), PREPARED + 16_768).unwrap(),
         want
     );
     assert_eq!(
-        wide_rows(&store, &wide_plan(&store, true), 16_768).unwrap(),
+        wide_rows(&store, &wide_plan(&store, true), PREPARED + 16_768).unwrap(),
         want
     );
 }
@@ -1235,11 +1239,11 @@ fn vq17_a_fall_back_makes_the_keys_of_a_plan_spill() {
     store.set_vector_search_threshold(Some(1));
     let want = vec![vec![Value::I64(0)]];
     assert_eq!(
-        wide_rows(&store, &wide_plan(&store, false), 17_408).unwrap(),
+        wide_rows(&store, &wide_plan(&store, false), PREPARED + 17_408).unwrap(),
         want
     );
     assert_eq!(
-        wide_rows(&store, &wide_plan(&store, true), 17_408).unwrap(),
+        wide_rows(&store, &wide_plan(&store, true), PREPARED + 17_408).unwrap(),
         want
     );
 }
