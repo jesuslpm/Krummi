@@ -1,7 +1,7 @@
 # R1, R2 y R3 de rendimiento de vectores en consultas: los tres se quedan, verificados y sin fusionar
 
 Informe de cierre de `vector-query-performance` (2026-12-13). Enfoque de ejecución: ODD, sin PRD (optimización sin
-cambio de producto). Fuente: [análisis de rendimiento de Codex](../../docs/reviews/queries-vectors-performance/2026-12-12-code.md).
+cambio de producto). Fuente: [análisis de rendimiento de Codex](../../../docs/reviews/queries-vectors-performance/2026-12-12-code.md).
 Documento de ejecución: [vector-query-performance.md](vector-query-performance.md).
 
 Rama `feat/queries-vectors`, de `7206929e` a `1f22d21f` más los commits de documentación de este cierre. No se fusionó
@@ -30,10 +30,10 @@ ni se subió nada.
 - **Revisiones y verificación:**
   - Tres revisiones RDD, todas aprobadas (tabla de abajo).
   - Seis rondas de Codex sobre todo el rango. R1, R2, R4, R5 y R6 quedaron verificados como resueltos. R3 sigue
-    abierto y pendiente de tu decisión: [informe](../../docs/reviews/vector-query-performance/2026-12-13-code.md),
-    [seguimientos 02](../../docs/reviews/vector-query-performance/2026-12-13-code-02.md) a
-    [06](../../docs/reviews/vector-query-performance/2026-12-13-code-06.md) y
-    [resoluciones](../../docs/reviews/vector-query-performance/2026-12-13-code-resolutions.md).
+    abierto y pendiente de tu decisión: [informe](../../../docs/reviews/vector-query-performance/2026-12-13-code.md),
+    [seguimientos 02](../../../docs/reviews/vector-query-performance/2026-12-13-code-02.md) a
+    [06](../../../docs/reviews/vector-query-performance/2026-12-13-code-06.md) y
+    [resoluciones](../../../docs/reviews/vector-query-performance/2026-12-13-code-resolutions.md).
 - **Hallazgos corregidos por el camino:**
   - El A/B del bench de L7 era nulo: comparaba un mismo binario desactualizado consigo mismo. Se rehízo con
     binarios por commit (L8, L10).

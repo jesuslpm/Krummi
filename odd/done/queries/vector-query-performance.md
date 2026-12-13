@@ -7,7 +7,7 @@ start 2026-12-13 09:21:05 UTC.
 
 ## Specs
 
-Source: [docs/reviews/queries-vectors-performance/2026-12-12-code.md](../../docs/reviews/queries-vectors-performance/2026-12-12-code.md).
+Source: [docs/reviews/queries-vectors-performance/2026-12-12-code.md](../../../docs/reviews/queries-vectors-performance/2026-12-12-code.md).
 Baseline of every experiment: `040abdbb35bd2c236db0894a42a86c5db51766d1`.
 
 - **S1 (R1).** "add a candidate-specific predicate CPU term, gated by an actual predicate and `needs_filter`, using
@@ -142,12 +142,12 @@ measurements taken one at a time (the runner is serial), so no writer trigger fi
   W36 1.053 (0 of 10), W37 1.055 (0 of 10). W1, W4 and W5 changed sign against the one-round run (1.050, 1.037,
   1.048) and the branch was slower in at most 4 of 10 rounds, so the gaps are noise; W25 and W30 run no planner or
   vector code. No load regresses; T4 is done.
-- **L15 (T5, Codex R1).** [2026-12-13-code.md](../../docs/reviews/vector-query-performance/2026-12-13-code.md) over
+- **L15 (T5, Codex R1).** [2026-12-13-code.md](../../../docs/reviews/vector-query-performance/2026-12-13-code.md) over
   `7206929e..f621a228`: `findings`, verdict "Changes requested". R1 (major, a limit lowered the predicate charge of a
   path that fetches rows) → fixed `bb3518b8`; R2 (major, the prepared vector failed `k` 0 under a small budget and
   failed at the scan's path) → fixed `c129fcd2`, `72c0647e`; R3 (minor, no final-head timing, no cold residency) →
   final head measured, cold residency qualified; R4 (minor, stale test names) → fixed `37438944`. Resolutions:
-  [2026-12-13-code-resolutions.md](../../docs/reviews/vector-query-performance/2026-12-13-code-resolutions.md).
+  [2026-12-13-code-resolutions.md](../../../docs/reviews/vector-query-performance/2026-12-13-code-resolutions.md).
 - **L16 (RDD, the Codex fixes).** `gentle-ai review assess --base-ref f621a228 --committed-only` on `37438944`:
   medium, `under_budget`, 6 paths, 219 lines; reviewed as the last slice (`CLAUDE.md`, *Closing*). Lenses reliability
   and resilience, consent granted, lineage `review-5f4e4dffda0ac61b`: **approved**, acknowledged and burned. Advisory
@@ -175,7 +175,7 @@ measurements taken one at a time (the runner is serial), so no writer trigger fi
   even without a distance, so `a7a1062f` resolves it only when a prepared vector is charged (`Queries::new` takes
   `Option<&str>`). `nearest` 20, `nearest_index` 34 and `vectors` 24 passed.  Ten rounds base → `a7a1062f` (`work/runner/20261213T182718.262Z-a7a1062f3819-run`, `ab-q-head2.md`): W33 0.996
   (4 of 10), W34 1.013 (0 of 10), W35 1.003 (0 of 10). No load regresses at the head.
-- **L19 (T5, Codex R2).** [2026-12-13-code-02.md](../../docs/reviews/vector-query-performance/2026-12-13-code-02.md)
+- **L19 (T5, Codex R2).** [2026-12-13-code-02.md](../../../docs/reviews/vector-query-performance/2026-12-13-code-02.md)
   over `f621a228..a7a1062f`: `findings`. R1 and R4 verified resolved; R2 still open in plans (an empty branch still
   prepared, and the charge carried the first `nearest`'s path) → fixed `14953276`: a plan copies its query vectors when
   it opens and the sources whose rows hold distances prepare them before their first row, at the path of the
@@ -190,7 +190,7 @@ measurements taken one at a time (the runner is serial), so no writer trigger fi
   query's vectors, prepared when it opens, in a ready `Arc<[_]>` as before, and only a plan's deferred; `a7a1062f` →
   `214453ce` (`work/runner/20261213T204356.375Z-214453ce5d40-run`): W39 0.999 (0 of 10), W38 0.991 (6 of 10). No load
   of the bench reads distances in a plan, so the deferred read of a plan is not measured.
-- **L21 (T5, Codex R3).** [2026-12-13-code-03.md](../../docs/reviews/vector-query-performance/2026-12-13-code-03.md)
+- **L21 (T5, Codex R3).** [2026-12-13-code-03.md](../../../docs/reviews/vector-query-performance/2026-12-13-code-03.md)
   over `a7a1062f..214453ce`: `findings`. R2 still open (the first source prepared every distance of the plan at its
   path) and R5 new (an infallible allocation of the prepared array) → fixed `3a428d9d`: one slot per distance, each
   prepared by the node that reads it (`filter`, `sort`/`top_k`/`nearest`, `aggregate`, the stages) before its first
@@ -198,19 +198,19 @@ measurements taken one at a time (the runner is serial), so no writer trigger fi
   clippy clean, 1,970 passed, 0 failed, 38 ignored (`work/codex-fix6-checks.log`).  Kubuntu, `214453ce` → `3a428d9d`, 10 rounds (`work/runner/20261213T215135.687Z-3a428d9d9757-run`): W39 0.996 (1 of 10
   slower), W38 1.008 (0 of 10).
 
-- **L22 (T5, Codex R4).** [2026-12-13-code-04.md](../../docs/reviews/vector-query-performance/2026-12-13-code-04.md)
+- **L22 (T5, Codex R4).** [2026-12-13-code-04.md](../../../docs/reviews/vector-query-performance/2026-12-13-code-04.md)
   over `214453ce..3a428d9d`: `findings`. R5 verified resolved. R2 still open (an aggregate's result positions were
   taken as distances) and R6 new (infallible consumer lists at execution) → fixed `fbdb52a7`: each node's distances
   and the stages' are found when the plan compiles, never among an aggregate's results. R3 pending. Checks at
   `fbdb52a7`: fmt and clippy clean, 1,971 passed, 0 failed, 38 ignored (`work/codex-fix7-checks.log`). The query route
   is unchanged, so there was no bench run.
-- **L23 (T5, Codex R5).** [2026-12-13-code-05.md](../../docs/reviews/vector-query-performance/2026-12-13-code-05.md)
+- **L23 (T5, Codex R5).** [2026-12-13-code-05.md](../../../docs/reviews/vector-query-performance/2026-12-13-code-05.md)
   over `3a428d9d..fbdb52a7`: wrapper `violation`, caused by Claude, who relabelled a phase mark in the phase log while
   Codex ran; nothing was reverted. R2 verified resolved. R6 still open (the lists moved to compilation were still
   infallible) → fixed `1f22d21f`: one pass after the build fills each node's distances, and a `try_reserve` per
   number; `Op::Alloc` injection test, RED before. R3 pending. Checks at `1f22d21f`: fmt and clippy clean, 1,972 passed,
   0 failed, 38 ignored (`work/codex-fix8-checks.log`).
-- **L24 (T5, Codex R6).** [2026-12-13-code-06.md](../../docs/reviews/vector-query-performance/2026-12-13-code-06.md)
+- **L24 (T5, Codex R6).** [2026-12-13-code-06.md](../../../docs/reviews/vector-query-performance/2026-12-13-code-06.md)
   over `fbdb52a7..1f22d21f`: `findings`, R6 verified resolved; only R3 (minor, cold residency) open, pending the
   user's decision. The Codex loop ends after six rounds.
 - **L25 (T5, RDD of the last slice).** `37438944..1f22d21f` (`72c0647e`, `a7a1062f`, `14953276`, `214453ce`,

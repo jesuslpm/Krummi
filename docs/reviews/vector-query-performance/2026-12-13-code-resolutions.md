@@ -44,7 +44,7 @@ Status: claimed, unverified until a follow-up review.
 Disposition: fixed for the final-head timing; qualified for the cold residency, as the report suggests.
 
 - Final head: measured on Kubuntu, base `040abdbb` against the head of the fixes (L17–L18 of
-  `odd/tasks/vector-query-performance.md`). At `37438944` (`work/runner/20261213T164326.703Z-374389440b41-run`):
+  `odd/done/queries/vector-query-performance.md`). At `37438944` (`work/runner/20261213T164326.703Z-374389440b41-run`):
   W38 1.321 and W39 1.049 op/s head/base in 20 rounds, the head slower in none; `vector_queries` alternated with R3,
   W38 p50 4.18–4.23 ms against 4.16–4.20 and threshold p50 13.50–13.64 ms against 13.39–14.59; `planner_crossover`
   regret 0.1/1.2/1.5/0.9 % at 75/500/1,500/3,500 B (R1: 0.0/1.3/2.1/1.4 %). The one-round all-load A/B put W2, W5,
@@ -119,7 +119,7 @@ Status: claimed, unverified until a follow-up review.
 
 ### R3 — minor: cold-residency acceptance remains unverified
 
-Disposition: pending. The limitation stays explicit; T4 of `odd/tasks/vector-query-performance.md` now says the cold
+Disposition: pending. The limitation stays explicit; T4 of `odd/done/queries/vector-query-performance.md` now says the cold
 residency is pending. A matched cold-resident planner measurement needs the store evicted from the page cache, which
 this run cannot do without administrator rights; whether to measure it, and how, is the user's decision.
 
@@ -235,7 +235,7 @@ the four rounds pass. Not measured: the query route (`statement.rs`) is unchange
 ## 2026-12-13 (verification 4)
 
 Follow-up [2026-12-13-code-05.md](2026-12-13-code-05.md) over `3a428d9d..fbdb52a7`, wrapper status `violation`
-(`unexpectedChanges`: `odd/tasks/vector-query-performance-phases.tsv`), verdict "Changes requested", `threadId`
+(`unexpectedChanges`: `odd/done/queries/vector-query-performance-phases.tsv`), verdict "Changes requested", `threadId`
 `01a2718d-793b-7963-9fc1-8083d67bf658`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer `krummi-review`
 `gpt-6.1-sol` / `high`. Claude caused the violation: right after the wrapper started, Claude relabelled the run's own
 phase mark from `wait` to `review` in that file. The file holds only that line and the chain's `bg-end`, and the report
