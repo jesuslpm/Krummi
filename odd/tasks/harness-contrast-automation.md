@@ -164,3 +164,11 @@ from the proposal the user accepted on 2026-12-13 (L1).
   introduced by the R2 fix) fixed in `2db949f5`.
 - **L18** (2026-12-13) Codex follow-up R4 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-04.md)):
   approved, R6 verified; the Codex chain closes after four rounds with R1–R6 resolved.
+- **L19** (2026-12-13) RDD last slice `8bfd42d5..0efa5507`, lenses reliability, resilience, readability: approved,
+  lineage `review-d9f03a1f78850113`, acknowledged. Findings: R3-001/R4-002 WARNING (a truncated `inputs.json` or a
+  missing frozen copy raised a raw exception) fixed in `465eeb5f`; R3-002/R4-001 WARNING (folders prepared before
+  `inputs.json` existed have no resume path) — no such folder exists, since `run_experiment.py` never left this
+  branch, but the message no longer sends the operator to a `prepare` that refuses, fixed in `465eeb5f`; R3-003 WARNING
+  (discard/reveal input guards and the frozen-copy mismatch untested) tests added in `465eeb5f`; R2-001 SUGGESTION (the
+  prepared outputs listed twice) one `PREPARED` constant in `465eeb5f`; R2-002 SUGGESTION (build_case help checked by one
+  word) `build_case.HELP` compared whole in `465eeb5f`. Checks: 62 harness tests OK.
