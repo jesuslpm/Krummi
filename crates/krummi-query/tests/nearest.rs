@@ -1448,3 +1448,36 @@ fn vq17_the_prepared_query_vector_counts_at_the_path_of_its_nearest() {
         assert_eq!(e.query().unwrap().path.as_deref(), Some("/root"), "{e}");
     }
 }
+
+/// VQ5: a `nearest` of `k` 0 gives no row, but another of the same plan still gives its own: the query vector their
+/// distance shares is prepared for it.
+#[test]
+fn vq5_a_nearest_of_k_0_leaves_the_other_nearest_of_its_plan_its_rows() {
+    let store = store(None);
+    let nearest_k = |param: usize| {
+        format!(
+            r#"{{"op":"nearest","col":"v",{DISTANCE},"k":{{"param":{param}}},"input":{}}}"#,
+            table_scan(r#"["id","v"]"#)
+        )
+    };
+    let root = format!(
+        r#"{{"op":"key_union","inputs":[{},{}]}}"#,
+        nearest_k(1),
+        nearest_k(2)
+    );
+    let params = format!(r#"{PARAMS},{{"type":"u64"}}"#);
+    let doc = plan(&store, &["id", "v"], &[], &params, &root);
+    let query = f32s(&QUERY);
+    for (first, second) in [(0, 5), (5, 0)] {
+        let rows = run(
+            &store,
+            &doc,
+            &[query.clone(), Value::U64(first), Value::U64(second)],
+        );
+        let mut ids: Vec<i64> = rows.iter().map(|r| id_of(&r[0])).collect();
+        ids.sort_unstable();
+        let mut expected = nearest_ids(|_| true, 5);
+        expected.sort_unstable();
+        assert_eq!(ids, expected, "k {first} and {second}");
+    }
+}

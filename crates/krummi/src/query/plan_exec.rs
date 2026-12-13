@@ -103,25 +103,31 @@ impl Route {
 }
 
 /// The query vectors of the distances of a tree whose root is `root`, with the values `args`, for the stages of `bound`:
-/// counted in the memory of the `nearest` that orders by them (VQ17), at its path; none for a `nearest` of `k` 0, which
-/// gives no row (VQ5).
+/// counted in the memory of a `nearest` that orders by them (VQ17), at the path of the first in document order; none
+/// when the root's rows come, through operators of one input, from a `nearest` of `k` 0, which gives no row (VQ5).
 fn queries(
     root: &BoundOp,
     bound: &BoundQuery,
     args: &[Arg],
     control: &mut Control,
 ) -> Result<Queries> {
-    fn nearest(op: &BoundOp) -> Option<(&str, usize)> {
+    fn first(op: &BoundOp) -> Option<&str> {
         match &op.node {
-            BoundNode::Nearest { k, .. } => Some((&op.path, *k)),
-            _ => inputs(op).iter().find_map(nearest),
+            BoundNode::Nearest { .. } => Some(&op.path),
+            _ => inputs(op).iter().find_map(first),
         }
     }
-    match nearest(root) {
-        Some((_, k)) if matches!(args.get(k), Some(Arg::Scalar(Value::U64(0)))) => {
-            Ok(Queries::default())
+    fn gives(op: &BoundOp) -> Option<usize> {
+        match (&op.node, inputs(op)) {
+            (BoundNode::Nearest { k, .. }, _) => Some(*k),
+            (_, [input]) => gives(input),
+            _ => None,
         }
-        Some((path, _)) => Queries::new(&bound.extractions, args, control, path),
+    }
+    let none = gives(root).is_some_and(|k| matches!(args.get(k), Some(Arg::Scalar(Value::U64(0)))));
+    match first(root) {
+        _ if none => Ok(Queries::default()),
+        Some(path) => Queries::new(&bound.extractions, args, control, path),
         None => {
             let path = Arc::clone(&control.scan_path);
             Queries::new(&bound.extractions, args, control, &path)
