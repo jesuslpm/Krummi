@@ -97,14 +97,17 @@ impl VectorMetric {
     }
 }
 
-/// A query vector prepared for exact distances to the values of one column: its bytes, borrowed or owned, and, for the
-/// cosine, its norm.
+/// A query vector prepared for exact distances to the values of one column: its bytes, borrowed or owned; for the
+/// cosine, its norm; and for L2 on `f32`, its elements already in `f64`, so that each distance converts only the row's.
 #[derive(Debug)]
 pub(crate) struct Exact<'q> {
     vector: VectorType,
     metric: VectorMetric,
     query: Cow<'q, [u8]>,
     norm: f64,
+    /// The query's `f32` elements in `f64`, for L2; empty for other metrics and elements, or when there was no memory
+    /// for them, and then the distance converts both sides, with the same bits.
+    l2_f32: Vec<f64>,
 }
 
 impl<'q> Exact<'q> {
@@ -130,11 +133,19 @@ impl<'q> Exact<'q> {
         } else {
             0.0
         };
+        let mut l2_f32 = Vec::new();
+        if metric == VectorMetric::L2
+            && vector.element == VectorElement::F32
+            && l2_f32.try_reserve_exact(query.len() / 4).is_ok()
+        {
+            l2_f32.extend(query.as_chunks::<4>().0.iter().map(|x| f32_at(*x)));
+        }
         Exact {
             vector,
             metric,
             query,
             norm,
+            l2_f32,
         }
     }
 
@@ -142,6 +153,7 @@ impl<'q> Exact<'q> {
     /// a cosine column stores, which is the same [`vector_norm`] computes here).
     pub(crate) fn key(&self, value: &[u8]) -> f64 {
         match self.metric {
+            VectorMetric::L2 if !self.l2_f32.is_empty() => l2_squared_f32(&self.l2_f32, value),
             VectorMetric::L2 => l2_squared(&self.vector, &self.query, value),
             VectorMetric::Dot => -dot(&self.vector, &self.query, value),
             VectorMetric::Cosine => {
@@ -230,6 +242,25 @@ fn scale(vector: &VectorType, value: &[u8]) -> f64 {
     f64::from(f32::from_le_bytes(
         value[dim..dim + 4].try_into().expect("a scale"),
     ))
+}
+
+/// Σ(aᵢ - bᵢ)² of a query whose `f32` elements are already in `f64` and a value of its `f32` column: the bits of
+/// [`l2_squared`], in the same lanes, tree and tail.
+fn l2_squared_f32(a: &[f64], b: &[u8]) -> f64 {
+    let (a_chunks, a_tail) = a.as_chunks::<LANES>();
+    let (b_chunks, b_tail) = b.as_chunks::<{ 4 * LANES }>();
+    let mut lanes = [0f64; LANES];
+    for (x, y) in a_chunks.iter().zip(b_chunks) {
+        for j in 0..LANES {
+            let d = x[j] - f32_at(y[4 * j..4 * (j + 1)].try_into().expect("an element"));
+            lanes[j] += d * d;
+        }
+    }
+    let tail = a_tail.iter().zip(b_tail.as_chunks::<4>().0);
+    tail.fold(reduce(lanes), |sum, (x, y)| {
+        let d = x - f32_at(*y);
+        sum + d * d
+    })
 }
 
 /// Σaᵢbᵢ of two values of `vector`.

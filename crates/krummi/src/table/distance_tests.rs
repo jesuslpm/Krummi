@@ -316,3 +316,38 @@ fn work_vectors_and_kernels() {
     let check: f32 = (0..35).map(|i| i as f32 * a[i] + b[i]).sum();
     assert!((pass - check).abs() < 1e-2);
 }
+
+/// VQ3: an exact L2 on `f32`, whose query is prepared in `f64` once, has the bits of the kernel that converts both sides,
+/// for every tail length, extremes, subnormals, zeros, equal vectors and a value at an offset of its buffer; borrowed and
+/// owned alike.
+#[test]
+fn prepared_f32_l2_keeps_the_bits_of_the_kernel() {
+    let mut pairs = Vec::new();
+    for len in (1usize..=70).chain([127, 128, 129, 768]) {
+        pairs.push((
+            varied(len, len as u32, false),
+            varied(len, 1_000 + len as u32, false),
+        ));
+        pairs.push((
+            varied(len, 2 * len as u32, true),
+            varied(len, 3 * len as u32, true),
+        ));
+        pairs.push((vec![0.0; len], varied(len, 7, true)));
+        let same = varied(len, 11, false);
+        pairs.push((same.clone(), same));
+    }
+    for (a, b) in &pairs {
+        let ty = f32_type(a.len() as u16, false);
+        let (ba, bb) = (bytes_of(a), bytes_of(b));
+        let kernel = l2_squared(&ty, &ba, &bb).to_bits();
+        assert_eq!(
+            Exact::new(ty, VectorMetric::L2, &ba).key(&bb).to_bits(),
+            kernel
+        );
+        let owned = Exact::owned(ty, VectorMetric::L2, ba.clone());
+        assert_eq!(owned.key(&bb).to_bits(), kernel);
+        let mut shifted = vec![0u8; 3];
+        shifted.extend(&bb);
+        assert_eq!(owned.key(&shifted[3..]).to_bits(), kernel);
+    }
+}
