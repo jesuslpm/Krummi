@@ -121,3 +121,14 @@ from the proposal the user accepted on 2026-12-13 (L1).
   commands and run rules, the adjudication file, the files table, next steps) and a dated *Seguimiento* in E1's entry
   (the journal fix, the lessons applied, the rebuild check, `project_doc_max_bytes` dismissed with evidence).
   Passive documentation: no runnable RED; checked by reading back the rendered sections.
+- **L11** (2026-12-13) RDD review of the last slice `5bf54361..405bf840` (readability and reliability, lineage
+  `review-20989fbe81f123f9`): approved and acknowledged:
+
+  | ID | Severity | Finding | Resolution |
+  |---|---|---|---|
+  | R2-001 | warning | The skill asked to repeat a run whose report betrays it, but nobody could see it without reading the reports, and no command repeated a valid run | Fixed: the adjudicator lists such reports instead of adjudicating them, and the new `discard` command invalidates their runs through the key, without printing it, and removes the packaged reports, key and adjudication; tested |
+  | R2-002 | suggestion | "slots" and "combinaciones", `MAX_ATTEMPTS` and a literal 3 | Fixed: the skill defines a slot as a combination, and both documents name `MAX_ATTEMPTS` (3) |
+  | R3-001 | warning | The link to `E1/experiment.json` might be broken | Dismissed with evidence: the file was added by `5580759a` (`git show --stat 5580759a`), outside the reviewed slice |
+
+  Adding `discard` exposed a name clash with the helper that removes an interrupted attempt (a test caught it); the
+  helper is now `remove_attempt` and the command `discard_reports`.

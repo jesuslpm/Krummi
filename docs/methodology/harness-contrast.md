@@ -276,6 +276,7 @@ del harness, el parche del candidato (sin él solo se ejecuta A), los casos del 
 | `status` | Cuenta las combinaciones con ejecución válida y los intentos inválidos |
 | `package` | Escribe los informes ciegos en la carpeta del experimento y la clave en la carpeta de trabajo, sin imprimirla |
 | `reveal` | Cuando la adjudicación está completa, la une con la clave y escribe los resultados |
+| `discard` | Invalida, a través de la clave y sin mostrarla, las ejecuciones de los informes que el adjudicador manda repetir |
 
 Cada revisión pasa por el wrapper sin cambios:
 
@@ -292,7 +293,8 @@ Invoke-CodexReview.ps1 -Repo <caso> -Range <base>..<head> -Feature <slug real> [
   proceso matado. El texto solo no basta, porque el código de Krummi nombra `DiskFull` y `ENOSPC`. Un mensaje de disco
   lleno cuenta solo si el disco llegó a tener menos de 2 GiB libres durante la revisión, que se muestrea cada 2
   segundos; si no, lo imprimió el producto revisado.
-- **Una ejecución inválida se repite** desde un caso nuevo, hasta tres intentos seguidos por combinación. Un intento
+- **Una ejecución inválida se repite** desde un caso nuevo, hasta `MAX_ATTEMPTS` (3) intentos seguidos por combinación
+  en cada invocación de `run`. Un intento
   interrumpido se borra entero, y un wrapper colgado se detiene junto con todos los procesos que lanzó.
 - El modelo y el esfuerzo siguen la política de `AGENTS.md`, iguales para las dos variantes, y el registro guarda los
   que se usaron realmente.
@@ -301,7 +303,9 @@ Invoke-CodexReview.ps1 -Repo <caso> -Range <base>..<head> -Feature <slug real> [
 
 `package` numera los informes al azar dentro de cada caso y les quita los commits del caso, su carpeta y las rutas
 locales. Lo que quede en un informe que pueda delatar la variante, como un fallo del entorno que solo sufrió una
-ejecución, es motivo para repetir esa ejecución, no para editar el informe.
+ejecución, es motivo para repetir esa ejecución, no para editar el informe: el adjudicador lo señala en lugar de
+adjudicarlo, `discard` invalida esa ejecución y se vuelven a ejecutar `run` y `package` y a adjudicar todos los
+informes.
 
 Adjudica un subagente que no tiene acceso a la clave, con el encargo de la skill `harness-contrast`. Comprueba cada
 hallazgo contra el código del commit de cabeza del rango histórico y escribe, por informe, una fila de

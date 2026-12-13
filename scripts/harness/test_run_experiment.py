@@ -555,6 +555,30 @@ class PackageAndRevealTests(Fixture):
         quiet(rx.package, self.experiment_, self.work)
         self.assertEqual(len(list(self.exp.glob("R[0-9]*.md"))), 4)
 
+    def test_discard_repeats_the_runs_of_reports_that_betray_them_without_showing_the_key(self):
+        quiet(rx.package, self.experiment_, self.work)
+        self.adjudicate([["R1", "missed", "0", "0", "0", "e"]])
+        attempt = {k["report"]: k["attempt"] for k in table(self.work / rx.KEY)}["R2"]
+        out, _ = quiet(rx.discard_reports, self.experiment_, self.work, ["R2"])
+        self.assertEqual(out.strip(), "Discarded 1 reports; run, package and adjudicate again")
+        self.assertNotIn(attempt, out)
+        row = next(r for r in table(self.work / rx.PLAN) if r["attempt"] == attempt)
+        self.assertEqual((row["status"], row["reason"]), ("invalid", rx.DISCARDED))
+        self.assertFalse((self.work / rx.KEY).exists())
+        self.assertEqual(sorted(p.name for p in self.exp.iterdir()), ["experiment.json"])
+        calls, build, review = fake_build()
+        out, code = quiet(rx.run, self.experiment_, self.work, build=build, review=review)
+        self.assertEqual((code, len([c for c in calls if c[0] == "review"])), (0, 1))
+        quiet(rx.package, self.experiment_, self.work)
+        self.assertNotIn(attempt, {k["attempt"] for k in table(self.work / rx.KEY)})
+
+    def test_discard_refuses_an_unknown_report_and_changes_nothing(self):
+        quiet(rx.package, self.experiment_, self.work)
+        with self.assertRaisesRegex(rx.ExperimentError, "R9"):
+            rx.discard_reports(self.experiment_, self.work, ["R1", "R9"])
+        self.assertTrue((self.work / rx.KEY).is_file())
+        self.assertTrue(all(r["status"] == "valid" for r in table(self.work / rx.PLAN)))
+
     def test_package_refuses_a_slot_without_a_valid_run(self):
         plan = self.work / rx.PLAN
         rows = table(plan)

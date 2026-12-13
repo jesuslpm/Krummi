@@ -22,8 +22,8 @@ between is done by agents.
 - **You do not adjudicate.** A subagent without the key does (step 5). Do not read the blind reports `R<n>.md` before
   `reveal`, so nothing you say can steer the adjudication.
 - **A failed run is repeated, never edited.** `run` repeats a run with an environment failure from a new case. A
-  report that still betrays its variant (an environment failure only one run suffered) means that run must be
-  repeated: never edit a report.
+  report that still betrays its run (an environment failure only that run suffered) is found by the adjudicator,
+  who lists it instead of adjudicating it; `discard` then repeats that run (step 5). Never edit a report.
 - Codex runs through the `codex-review` wrapper, unchanged, with the clean `CODEX_HOME` that `prepare` writes.
 
 ## Steps
@@ -49,13 +49,16 @@ between is done by agents.
    python -I scripts/harness/run_experiment.py run E<n>      (in the background; it takes the whole experiment)
    ```
 
-   Exit 1 means slots are left after `MAX_ATTEMPTS` invalid attempts in a row: read the reasons in `run`'s output,
-   fix the cause (disk, login, wrapper) and run again; a new invocation retries them. Exit 2 is a setup error, such as
+   A slot is one combination of case, variant and run. Exit 1 means slots are left after `MAX_ATTEMPTS` (3) invalid
+   attempts in a row: read the reasons in `run`'s output, fix the cause (disk, login, wrapper) and run again; a new
+   invocation retries them. Exit 2 is a setup error, such as
    a case that does not build (fix the bench row).
 4. **Package.** `python -I scripts/harness/run_experiment.py package E<n>` writes the blind reports `R<n>.md` in the
    experiment folder.
 5. **Adjudicate blind.** Launch one subagent (General delegation in `CLAUDE.md`: `sonnet`, effort `medium`) with the
-   brief below, filled in. Check that it wrote `adjudication.tsv` and `adjudication.md`, nothing else.
+   brief below, filled in. Check that it wrote `adjudication.tsv` and `adjudication.md`, nothing else. If it lists
+   reports to repeat, run `python -I scripts/harness/run_experiment.py discard E<n> R<k>...`, then `run` and `package`
+   again, and adjudicate every report anew with a new subagent: the numbers are drawn again.
 6. **Reveal.** `python -I scripts/harness/run_experiment.py reveal E<n>` checks the adjudication, joins it with the key,
    and writes `results.md` and `key.tsv` in the experiment folder.
 7. **Record and decide.** Append the entry `E<n>` to `harness-experiments.md`: inputs, execution (from `run`'s output
@@ -91,11 +94,15 @@ For each report decide:
 
 Another real defect found in a known-fp case is not a failure: count it in other_valid.
 
+If a report shows something only its own run could show, such as an environment failure (a full disk, a killed
+process) or a reviewer that stopped early, do not adjudicate it: list it under "Reports to repeat" in adjudication.md,
+with the quoted passage, and leave it out of adjudication.tsv.
+
 Write docs/methodology/harness-experiments/E<n>/adjudication.tsv, tab-separated, with this header and one row per
 report:
 report	expected	other_valid	false_positives	pending	evidence
 Write docs/methodology/harness-experiments/E<n>/adjudication.md with, per report, each finding's verdict and its
-evidence. Return only the table of verdicts.
+evidence. Return only the table of verdicts and the list of reports to repeat.
 ```
 
 ## Files

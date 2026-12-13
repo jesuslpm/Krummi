@@ -13,6 +13,7 @@ Usage:
     python -I scripts/harness/run_experiment.py status <experiment> [--workdir <folder>]
     python -I scripts/harness/run_experiment.py package <experiment> [--workdir <folder>]
     python -I scripts/harness/run_experiment.py reveal <experiment> [--workdir <folder>]
+    python -I scripts/harness/run_experiment.py discard <experiment> <report>... [--workdir <folder>]
 
 - prepare: checks the work folder (default ~/.cache/krummi-harness/<experiment>) and writes a clean CODEX_HOME there.
 - run: reviews every slot (case, variant, run) that has no valid run yet, in random order, each from a case built
@@ -26,6 +27,9 @@ Usage:
 - package: writes the blind reports R<n>.md in the experiment folder and the key in the work folder, unprinted.
 - reveal: once adjudication.tsv in the experiment folder adjudicates every report, joins it with the key, writes
   results.md and key.tsv in the experiment folder and prints the results.
+- discard: for blind reports the adjudicator found betraying their run (an environment failure only one run suffered),
+  marks their runs invalid through the key, without printing it, and removes the packaged reports, the key and the
+  adjudication, so run, package and the adjudication are done again.
 
 Exit 0 on success; 1 when slots are left without a valid run; 2 on a usage or experiment error.
 """
@@ -81,6 +85,7 @@ PLAN_FIELDS = ("attempt", "case", "variant", "run", "status", "reason", "start",
 KEY_FIELDS = ("report", "case", "variant", "run", "attempt", "start", "seconds", "wrapper_status", "open_findings",
               "model", "effort", "input_tokens", "cached_input_tokens", "output_tokens")
 ADJUDICATION_FIELDS = ("report", "expected", "other_valid", "false_positives", "pending", "evidence")
+DISCARDED = "discarded after packaging: its report betrays its run"
 
 # The outcome of the expected finding, by case kind (design, "Tipos de caso"); a clean case has none.
 DETECTION = ("detected", "partial", "missed")
@@ -417,7 +422,7 @@ def session_files(codex_home: Path) -> dict:
     return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in folder.rglob("*.jsonl")} if folder.is_dir() else {}
 
 
-def discard(work: Path, attempt: str) -> None:
+def remove_attempt(work: Path, attempt: str) -> None:
     for path in (work / "cases" / attempt, work / "cases" / f"{attempt}.build.json", work / "logs" / attempt):
         remove(path)
 
@@ -459,7 +464,7 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
         else:
             reason = ""
     except BaseException:
-        discard(work, attempt)
+        remove_attempt(work, attempt)
         raise
     finally:
         # The compiled target/ is tens of GB and no part of the review; the report stays for packaging.
@@ -555,6 +560,26 @@ def package(experiment: Experiment, work: Path) -> None:
     print(f"Packaged {len(blinded)} blind reports in {experiment.folder}")
 
 
+def discard_reports(experiment: Experiment, work: Path, reports: list) -> None:
+    key = read_table(work / KEY)
+    attempts = {k["report"]: k["attempt"] for k in key}
+    unknown = [r for r in reports if r not in attempts]
+    if unknown:
+        raise ExperimentError(f"Unknown reports: {', '.join(unknown)}")
+    chosen = {attempts[r] for r in reports}
+    plan = read_table(work / PLAN)
+    for row in plan:
+        if row["attempt"] in chosen:
+            row["status"], row["reason"] = "invalid", DISCARDED
+    write_table(work / PLAN, PLAN_FIELDS, plan)
+    # Numbers are drawn again by the next package, so every report, the key and the adjudication go.
+    for path in experiment.folder.iterdir():
+        if re.fullmatch(r"R\d+\.md", path.name) or path.name in (ADJUDICATION, "adjudication.md"):
+            path.unlink()
+    (work / KEY).unlink()
+    print(f"Discarded {len(chosen)} reports; run, package and adjudicate again")
+
+
 def read_adjudication(experiment: Experiment, key: list) -> dict:
     path = experiment.folder / ADJUDICATION
     if not path.is_file():
@@ -605,8 +630,9 @@ def reveal(experiment: Experiment, work: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("prepare", "run", "status", "package", "reveal"))
+    parser.add_argument("command", choices=("prepare", "run", "status", "package", "reveal", "discard"))
     parser.add_argument("experiment")
+    parser.add_argument("reports", nargs="*", help="discard: the blind reports, such as R3")
     parser.add_argument("--workdir", type=Path)
     args = parser.parse_args()
     try:
@@ -620,6 +646,8 @@ def main() -> int:
             status(experiment, work)
         elif args.command == "package":
             package(experiment, work)
+        elif args.command == "discard":
+            discard_reports(experiment, work, args.reports)
         else:
             reveal(experiment, work)
     except ExperimentError as error:
