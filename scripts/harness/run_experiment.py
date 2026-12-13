@@ -87,6 +87,8 @@ PLAN = "plan.tsv"
 INPUTS = "inputs.json"
 # The candidate's bytes as prepare saw them; every build reads this copy, never the editable original.
 FROZEN_CANDIDATE = "candidate.patch"
+# The files prepare writes next to codex-home: it refuses to start when one exists and removes them all on failure.
+PREPARED = (PLAN, FROZEN_CANDIDATE, INPUTS)
 HELP = "Ejecuta de principio a fin un experimento de contraste del harness sin mostrar su clave."
 KEY = "key.tsv"
 ADJUDICATION = "adjudication.tsv"
@@ -264,7 +266,7 @@ def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
         raise ExperimentError(f"El experimento ya está preparado: {home}")
     # The cleanup below removes every file prepare writes, so none of them may exist before it starts: one could be
     # the candidate itself, or a file another run left.
-    for path in (work / PLAN, work / FROZEN_CANDIDATE, work / INPUTS):
+    for path in (work / name for name in PREPARED):
         if path.exists() or path.is_symlink():
             raise ExperimentError(f"La carpeta de trabajo ya contiene un fichero que prepare escribe: {path}")
     if not (codex_source / "auth.json").is_file():
@@ -290,7 +292,7 @@ def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
             shutil.copyfile(experiment.candidate, work / FROZEN_CANDIDATE)
         (work / INPUTS).write_text(json.dumps(experiment.inputs(), indent=2), encoding="utf-8")
     except BaseException:
-        for path in (home, work / PLAN, work / FROZEN_CANDIDATE, work / INPUTS):
+        for path in (home, *(work / name for name in PREPARED)):
             remove(path)
         raise
     print(f"Preparadas {len(slots(experiment))} combinaciones en {work}")
@@ -535,9 +537,18 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
 def check_inputs(experiment: Experiment, work: Path) -> Experiment:
     """Refuses to mix runs of different inputs under the same slot labels, and returns the experiment with its
     candidate pointing at the copy frozen by prepare."""
-    if not (work / INPUTS).is_file():
+    inputs = work / INPUTS
+    if not inputs.is_file():
+        if (work / "codex-home").exists():
+            raise ExperimentError(f"La carpeta de trabajo está incompleta, falta {inputs}: bórrela y ejecute prepare "
+                                  f"de nuevo")
         raise ExperimentError(f"El experimento no está preparado: ejecute prepare primero ({work})")
-    stored = json.loads((work / INPUTS).read_text(encoding="utf-8"))
+    try:
+        stored = json.loads(inputs.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ExperimentError(f"No se puede leer {inputs}: {error}") from error
+    if not isinstance(stored, dict):
+        raise ExperimentError(f"No se puede leer {inputs}: no contiene un objeto JSON")
     current = experiment.inputs()
     if stored != current:
         changed = [k for k in current if stored.get(k) != current[k]]
@@ -546,7 +557,11 @@ def check_inputs(experiment: Experiment, work: Path) -> Experiment:
     if not experiment.candidate:
         return experiment
     frozen = replace(experiment, candidate=work / FROZEN_CANDIDATE)
-    if frozen.inputs() != stored:
+    try:
+        matches = frozen.inputs() == stored
+    except OSError:
+        matches = False
+    if not matches:
         raise ExperimentError(f"La copia congelada del candidato no coincide con prepare: {work / FROZEN_CANDIDATE}")
     return frozen
 

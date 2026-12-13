@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_case  # noqa: E402
 import run_experiment as rx  # noqa: E402
 
 BENCH = (
@@ -326,7 +327,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 0)
                 # argparse wraps the description, so compare with the line breaks folded.
                 folded = " ".join(done.stdout.split())
-                self.assertIn(rx.HELP if script.name == "run_experiment.py" else "Construye", folded)
+                self.assertIn(rx.HELP if script.name == "run_experiment.py" else build_case.HELP, folded)
                 self.assertNotIn("experiment end to end", done.stdout)
                 self.assertNotIn("Build the isolated", done.stdout)
 
@@ -577,7 +578,9 @@ class RunTests(Fixture):
                 change()
                 changed = rx.load_experiment(self.repo, self.exp)
                 for command in (lambda: rx.run(changed, self.work, build=build, review=review),
-                                lambda: rx.package(changed, self.work)):
+                                lambda: rx.package(changed, self.work),
+                                lambda: rx.discard_reports(changed, self.work, ["R1"]),
+                                lambda: rx.reveal(changed, self.work)):
                     with self.assertRaisesRegex(rx.ExperimentError, "entradas del experimento cambiaron"):
                         command()
                 bench.write_text(BENCH, encoding="utf-8")
@@ -585,6 +588,32 @@ class RunTests(Fixture):
         more = self.experiment(cases=["P1"], runs=2, candidate=None)
         out, code = quiet(rx.run, more, self.work, build=build, review=review)
         self.assertEqual((code, len(table(self.work / rx.PLAN))), (0, 2))
+
+    def test_a_damaged_work_folder_is_refused_with_a_diagnostic(self):
+        experiment = self.prepare(cases=["P1"], runs=1)
+        inputs, frozen = self.work / rx.INPUTS, self.work / rx.FROZEN_CANDIDATE
+        calls, build, review = fake_build()
+        commands = (lambda: rx.run(experiment, self.work, build=build, review=review),
+                    lambda: rx.package(experiment, self.work),
+                    lambda: rx.discard_reports(experiment, self.work, ["R1"]),
+                    lambda: rx.reveal(experiment, self.work))
+        stored = inputs.read_text(encoding="utf-8")
+        damages = (
+            ("altered copy", lambda: frozen.write_text("edited", encoding="utf-8"), "copia congelada"),
+            ("missing copy", frozen.unlink, "copia congelada"),
+            ("truncated inputs", lambda: inputs.write_text(stored[:5], encoding="utf-8"), "No se puede leer"),
+            ("inputs not an object", lambda: inputs.write_text("[]", encoding="utf-8"), "No se puede leer"),
+            ("missing inputs", inputs.unlink, "incompleta"),
+        )
+        for name, damage, message in damages:
+            with self.subTest(damage=name):
+                damage()
+                for command in commands:
+                    with self.assertRaisesRegex(rx.ExperimentError, message):
+                        command()
+                inputs.write_text(stored, encoding="utf-8")
+                frozen.write_text("patch", encoding="utf-8")
+        self.assertEqual(calls, [])
 
     def test_every_build_uses_the_candidate_frozen_at_prepare(self):
         experiment = self.prepare(cases=["P1"], runs=2)

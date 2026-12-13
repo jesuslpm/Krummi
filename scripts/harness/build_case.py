@@ -155,9 +155,11 @@ def build(args, repo: Path, out: Path) -> int:
     return 0 if diff_matches and not leaks else 1
 
 
+HELP = "Construye el repositorio aislado de dos commits que revisa un experimento del harness."
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Construye el repositorio aislado de dos commits que revisa un experimento del harness.")
+    parser = argparse.ArgumentParser(description=HELP)
     parser.add_argument("--repo", type=Path, default=Path("."))
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
