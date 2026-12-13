@@ -4,3 +4,9 @@
 2026-12-13T10:11:40+00:00	mark	review	T1
 2026-12-13T10:17:38+00:00	mark	review	T1
 2026-12-13T10:21:28+00:00	mark	docs	T2
+2026-12-13T10:23:03+00:00	mark	checks	T3
+2026-12-13T10:23:03+00:00	bg-start	checks	cargo checks
+2026-12-13T10:23:10+00:00	mark	review	T3
+2026-12-13T10:29:43+00:00	bg-end	checks	cargo checks
+2026-12-13T10:30:03+00:00	bg-start	review	codex-R1
+2026-12-13T10:40:30+00:00	bg-end	review	codex-R1

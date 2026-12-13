@@ -143,3 +143,16 @@ from the proposal the user accepted on 2026-12-13 (L1).
   | R3-004 | suggestion | `discard` after `reveal` left stale results | Fixed: refused once `results.md` exists; tested |
   | R2-003 | suggestion | `adjudication.md` was a literal next to the `ADJUDICATION` constant | Fixed: `ADJUDICATION_NOTES` |
   | R2-004 | suggestion | L11 called the command `discard_reports` | Fixed: L11 names the command and its function |
+- **L13** (2026-12-13) RDD review of `02f361ab..8bfd42d5` (readability and reliability, lineage
+  `review-39fd81d52ca3fa44`): approved and acknowledged. R2-001 (suggestion): a bare `4` in the discard test stands
+  for the fixture's slot count; not fixed, since it does not change what the test proves, and a test-only commit would
+  open another review round for a readability detail. Every commit of the run has now been through RDD.
+- **L14** (2026-12-13) T3 checks on `8bfd42d5`: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets
+  -- -D warnings` pass; `cargo test --workspace --no-fail-fast`: 1857 pass, 1 fails
+  (`ac_a20_ac_b11_tree_handles_and_references_at_compile_time`, the `trybuild` snapshots under `rustc 1.99` that also
+  fail on `main`); the branch changes no Rust file.
+- **L15** (2026-12-13) Codex review R1 over the whole branch `47d9ca5a..8bfd42d5`
+  ([report](../../docs/reviews/harness-contrast/2026-12-13-code.md),
+  [resolutions](../../docs/reviews/harness-contrast/2026-12-13-code-resolutions.md)): `findings`, R1-R3 major and R4
+  minor, all fixed: R1 `3062eeda` (string telemetry), R2 `288858ea` (inputs bound at `prepare`), R3 `f978fc2d`
+  (bounded sampler shutdown), R4 `2be9a784` (Spanish CLI messages), wrapping `b44ad5cb`.
