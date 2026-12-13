@@ -127,11 +127,7 @@ fn queries(
     let none = gives(root).is_some_and(|k| matches!(args.get(k), Some(Arg::Scalar(Value::U64(0)))));
     match first(root) {
         _ if none => Ok(Queries::default()),
-        Some(path) => Queries::new(&bound.extractions, args, control, path),
-        None => {
-            let path = Arc::clone(&control.scan_path);
-            Queries::new(&bound.extractions, args, control, &path)
-        }
+        path => Queries::new(&bound.extractions, args, control, path),
     }
 }
 

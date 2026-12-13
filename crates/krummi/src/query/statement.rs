@@ -976,12 +976,9 @@ impl Stages<'_> {
                 nearest: Some(_), ..
             } => {
                 let path = bound.paths.nearest.as_deref().unwrap_or_default();
-                Queries::new(&bound.extractions, &args, &mut control, path)?
+                Queries::new(&bound.extractions, &args, &mut control, Some(path))?
             }
-            _ => {
-                let path = Arc::clone(&control.scan_path);
-                Queries::new(&bound.extractions, &args, &mut control, &path)?
-            }
+            _ => Queries::new(&bound.extractions, &args, &mut control, None)?,
         };
         let columns = extended(columns, bound.columns.len(), &bound.extractions, &queries);
         let sorts =
