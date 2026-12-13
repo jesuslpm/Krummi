@@ -101,3 +101,12 @@ from the proposal the user accepted on 2026-12-13 (L1).
   Gentle AI as `unverified_location`; its text was not returned (the capture only names it, and `status` has no
   findings), so it could not be assessed. The lineage asks for manual recovery (`recovery_target_unrepresentable`);
   the fix is reviewed again over `9564b487..` instead.
+- **L8** (2026-12-13) RDD review of `9564b487..a0946613` (reliability and resilience, lineage
+  `review-8493cd5cfaadb99c`): approved and acknowledged; four warnings and one suggestion, fixed in the next commit:
+
+  | ID | Severity | Finding | Resolution |
+  |---|---|---|---|
+  | R4-001, R3-001 | warning | After a timeout, draining the pipes (and `kill_tree`'s wait) had no deadline, so a descendant that left the group could hang the run | Fixed: both wait at most `DRAIN_SECONDS` (30 s); test with pipes that never close |
+  | R3-002 | warning | A `disk_free` error killed the sampler thread silently | Fixed: a failed sample counts as a full disk; tested |
+  | R3-003 | warning | The `kill_tree` test reads `/proc` but was skipped only off POSIX | Fixed: skipped where `/proc` is missing |
+  | R3-004 | suggestion | The sampling interval's blind spot was undocumented | Fixed: comment at `DISK_SAMPLE_SECONDS` |

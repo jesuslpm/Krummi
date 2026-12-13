@@ -63,7 +63,11 @@ MAX_ATTEMPTS = 3
 # reproducing a disk-full defect of the product prints the same message on a disk with room. Free space is sampled
 # during the review, because a failed build deletes its partial outputs and frees the disk again.
 DISK_LOW = 2 << 30
+# A fill-and-free cycle shorter than one interval between samples is missed: an accepted limit, since a failing cargo
+# build keeps the disk full for longer than that. A sample that fails counts as a full disk.
 DISK_SAMPLE_SECONDS = 2
+# How long to wait for the stopped wrapper's pipes and exit: a descendant that left its group can keep them open.
+DRAIN_SECONDS = 30
 # The wrapper stops Codex after 90 minutes (-TimeoutMinutes); this only catches a wrapper that hangs itself.
 WRAPPER_TIMEOUT = 100 * 60
 PWSH = "pwsh"
@@ -287,7 +291,11 @@ def review_case(experiment: Experiment, case: Case, case_dir: Path, codex_home: 
         stdout, stderr = process.communicate(timeout=WRAPPER_TIMEOUT)
     except subprocess.TimeoutExpired:
         kill_tree(process)
-        (logs / "wrapper.err").write_text(process.communicate()[1] or "", encoding="utf-8")
+        try:
+            stderr = process.communicate(timeout=DRAIN_SECONDS)[1] or ""
+        except subprocess.TimeoutExpired:
+            stderr = ""
+        (logs / "wrapper.err").write_text(stderr, encoding="utf-8")
         return {"status": "error", "message": f"the wrapper did not finish in {WRAPPER_TIMEOUT // 60} min"}
     except BaseException:
         kill_tree(process)
@@ -309,7 +317,8 @@ def kill_tree(process) -> None:
             os.killpg(process.pid, signal.SIGKILL)
     else:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
-    process.wait()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=DRAIN_SECONDS)
 
 
 def read_build(case_dir: Path) -> dict:
@@ -361,20 +370,26 @@ class FreeSpaceWatch:
     def __init__(self, path: Path):
         self.path, self.stop = path, threading.Event()
 
+    def free(self) -> int:
+        try:
+            return disk_free(self.path)
+        except OSError:
+            return 0
+
     def __enter__(self):
-        self.lowest = disk_free(self.path)
+        self.lowest = self.free()
         self.thread = threading.Thread(target=self.sample, daemon=True)
         self.thread.start()
         return self
 
     def sample(self):
         while not self.stop.wait(DISK_SAMPLE_SECONDS):
-            self.lowest = min(self.lowest, disk_free(self.path))
+            self.lowest = min(self.lowest, self.free())
 
     def __exit__(self, *exc):
         self.stop.set()
         self.thread.join()
-        self.lowest = min(self.lowest, disk_free(self.path))
+        self.lowest = min(self.lowest, self.free())
 
 
 def real_failures(failures: list, lowest_free: int) -> list:

@@ -169,7 +169,7 @@ class ReviewCaseTests(Fixture):
         (self.work / "cases/abc123.build.json").write_text(json.dumps({"base": "b", "head": "h"}), encoding="utf-8")
         self.case = self.experiment().cases["P1"]
 
-    def review(self, outcome, start_error=None):
+    def review(self, outcome, start_error=None, drain_hangs=False):
         """Reviews with a fake wrapper process whose communicate returns outcome as stdout, or raises it."""
         calls, killed = [], []
 
@@ -186,6 +186,9 @@ class ReviewCaseTests(Fixture):
 
             def communicate(self, timeout=None):
                 if self.ended:
+                    if drain_hangs:
+                        # A descendant that left the group still holds the pipes: draining them would block.
+                        raise rx.subprocess.TimeoutExpired("pwsh", timeout)
                     return "", "partial stderr"
                 if isinstance(outcome, BaseException):
                     raise outcome
@@ -232,6 +235,11 @@ class ReviewCaseTests(Fixture):
         self.assertIn("did not finish", result["message"])
         self.assertEqual((self.logs / "wrapper.err").read_text(encoding="utf-8"), "partial stderr")
 
+    def test_a_hung_wrapper_whose_pipes_stay_open_still_ends_the_attempt(self):
+        result, _, killed = self.review(rx.subprocess.TimeoutExpired("pwsh", 1), drain_hangs=True)
+        self.assertEqual((killed, result["status"]), ([4242], "error"))
+        self.assertEqual((self.logs / "wrapper.err").read_text(encoding="utf-8"), "")
+
     def test_an_interrupted_review_stops_the_wrapper_tree(self):
         result, _, killed = self.review(KeyboardInterrupt())
         self.assertIsInstance(result, KeyboardInterrupt)
@@ -239,7 +247,7 @@ class ReviewCaseTests(Fixture):
 
 
 class KillTreeTests(unittest.TestCase):
-    @unittest.skipUnless(rx.os.name == "posix", "process groups are POSIX")
+    @unittest.skipUnless(Path("/proc/self/stat").is_file(), "needs POSIX process groups and /proc to see the process")
     def test_the_wrapper_and_the_processes_it_started_are_stopped(self):
         # The grandchild keeps none of this process's pipes, so a kill_tree that misses it fails here instead of
         # hanging whoever reads the test output; the cleanup stops it either way.
@@ -384,6 +392,20 @@ class RunTests(Fixture):
         plan = table(self.work / rx.PLAN)
         self.assertEqual([row["status"] for row in plan], ["invalid", "valid"])
         self.assertIn("No space left on device", plan[0]["reason"])
+
+    def test_a_free_space_sample_that_fails_counts_as_a_full_disk(self):
+        calls = []
+
+        def disk_free(path):
+            calls.append(path)
+            if len(calls) > 1:
+                raise OSError("stat failed")
+            return rx.DISK_LOW
+
+        with mock.patch.object(rx, "disk_free", disk_free), mock.patch.object(rx, "DISK_SAMPLE_SECONDS", 0.001):
+            with rx.FreeSpaceWatch(self.work) as watch:
+                pass
+        self.assertEqual(watch.lowest, 0)
 
     def test_a_reviewer_session_failure_written_during_the_run_counts(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
