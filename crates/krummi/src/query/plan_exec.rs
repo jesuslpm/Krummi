@@ -102,35 +102,6 @@ impl Route {
     }
 }
 
-/// The query vectors of the distances of a tree whose root is `root`, with the values `args`, for the stages of `bound`:
-/// counted in the memory of a `nearest` that orders by them (VQ17), at the path of the first in document order; none
-/// when the root's rows come, through operators of one input, from a `nearest` of `k` 0, which gives no row (VQ5).
-fn queries(
-    root: &BoundOp,
-    bound: &BoundQuery,
-    args: &[Arg],
-    control: &mut Control,
-) -> Result<Queries> {
-    fn first(op: &BoundOp) -> Option<&str> {
-        match &op.node {
-            BoundNode::Nearest { .. } => Some(&op.path),
-            _ => inputs(op).iter().find_map(first),
-        }
-    }
-    fn gives(op: &BoundOp) -> Option<usize> {
-        match (&op.node, inputs(op)) {
-            (BoundNode::Nearest { k, .. }, _) => Some(*k),
-            (_, [input]) => gives(input),
-            _ => None,
-        }
-    }
-    let none = gives(root).is_some_and(|k| matches!(args.get(k), Some(Arg::Scalar(Value::U64(0)))));
-    match first(root) {
-        _ if none => Ok(Queries::default()),
-        path => Queries::new(&bound.extractions, args, control, path),
-    }
-}
-
 /// What admitting an execution checks against `max_lookup_points` (PE8), in the order of the document.
 #[derive(Debug)]
 enum Check {
@@ -442,7 +413,22 @@ impl CompiledPlan {
             rows: Arc::clone(&self.rows),
             kinds: Arc::clone(&bound.kinds),
             extractions: Arc::clone(&bound.extractions),
-            queries: queries(&self.bound.root, bound, &kept, &mut control)?,
+            // Prepared before the first row that holds their distances, for the `nearest` above it (VQ17); none for
+            // stages that give no row, as with a `k` or a `count` of 0 (VQ5).
+            queries: match &bound.output {
+                BoundOutput::Rows { count: Some(c), .. }
+                    if matches!(kept.get(*c), Some(Arg::Scalar(Value::U64(0)))) =>
+                {
+                    Queries::default()
+                }
+                _ => Queries::copied(&bound.extractions, &kept)?,
+            },
+            nearest: match &bound.output {
+                BoundOutput::Rows {
+                    nearest: Some(_), ..
+                } => bound.paths.nearest.as_deref().map(Arc::from),
+                _ => None,
+            },
             values: Rc::new(Values { args: kept, lists }),
             budgets,
             spill: spill.clone(),

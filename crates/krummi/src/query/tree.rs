@@ -66,11 +66,15 @@ enum Node {
         /// The entry position of each of the table's positions, for an index's entries.
         entries: Option<Vec<usize>>,
         backward: bool,
+        /// The path of the `nearest` above it, whose memory the query vectors of its rows' distances count in.
+        nearest: Option<Arc<str>>,
     },
     KeyLookup {
         path: Arc<str>,
         key: Vec<usize>,
         input: Box<Node>,
+        /// As a scan's.
+        nearest: Option<Arc<str>>,
     },
     Filter {
         path: Arc<str>,
@@ -115,6 +119,8 @@ enum Node {
         kept: KeptColumns,
         inputs: Vec<Node>,
         laid_out: bool,
+        /// As a scan's.
+        nearest: Option<Arc<str>>,
     },
 }
 
@@ -152,6 +158,8 @@ struct Builder<'a> {
     extractions: &'a [Extraction],
     primary: Vec<(usize, KeyColumn)>,
     slots: Vec<Slot>,
+    /// The path of the `nearest` above the node being built, if any.
+    nearest: Option<Arc<str>>,
 }
 
 /// A node built, with the position of each of its columns in its rows and the kinds of those positions.
@@ -179,6 +187,7 @@ impl Template {
             extractions: &plan.extractions,
             primary: key_columns(&plan.columns, schema, None),
             slots: filter_slots(plan),
+            nearest: None,
         };
         let built = builder.build(op);
         Template {
@@ -281,6 +290,7 @@ impl Builder<'_> {
                     order,
                     entries,
                     backward: scan.backward,
+                    nearest: self.nearest.clone(),
                 };
                 table(&self.kinds, node, scan.cols.clone())
             }
@@ -296,6 +306,7 @@ impl Builder<'_> {
                     path,
                     key,
                     input: Box::new(built.node),
+                    nearest: self.nearest.clone(),
                 };
                 table(&self.kinds, node, layout)
             }
@@ -438,7 +449,10 @@ impl Builder<'_> {
                 index,
                 input,
             } => {
+                // Its input's rows hold the distance it orders by, whose query vector counts in its memory (VQ17).
+                let above = self.nearest.replace(Arc::clone(&path));
                 let built = self.build(input);
+                self.nearest = above;
                 let distance = self.with_extractions(&built.layout)[*distance];
                 // The rows' vector column and primary key, which the search through the index reads (VQ6).
                 let through = index.as_ref().map(|index| ThroughIndex {
@@ -496,6 +510,7 @@ impl Builder<'_> {
                     kept: KeptColumns::keys(self.primary.clone(), self.columns.len()),
                     inputs,
                     laid_out,
+                    nearest: self.nearest.clone(),
                 };
                 let layout = self.primary.iter().map(|(at, _)| *at).collect();
                 table(&self.kinds, node, layout)
@@ -524,14 +539,59 @@ pub(crate) struct Context<'t> {
     pub kinds: Arc<[ColumnKind]>,
     /// The plan's extractions, which the rows of the table hold past its columns.
     pub extractions: Arc<[Extraction]>,
-    /// The query vectors of its distances, for the execution's values.
+    /// The query vectors of its distances, for the execution's values, prepared before the first row that holds them.
     pub queries: Queries,
+    /// The path of the `nearest` of the stages above the tree, if any, for the rows of a node without one above it.
+    pub nearest: Option<Arc<str>>,
     pub values: Rc<Values>,
     pub budgets: ExecutionBudgets,
     pub spill: Option<SpillPlace>,
     pub folder: Option<PathBuf>,
     /// The most points a path builds ([`max_points`](super::plan::max_points)).
     pub max_points: usize,
+}
+
+/// `source`, whose rows hold the execution's distances, preparing their query vectors before it gives its first row
+/// ([`Queries::prepare`]): counted in the memory of `nearest`, the `nearest` above it, else of the stages' (VQ17). A
+/// node that is never read, below a `nearest` of `k` 0, prepares none (VQ5).
+fn preparing<'t>(
+    source: Box<dyn Source<'t> + 't>,
+    context: &Context<'t>,
+    nearest: &Option<Arc<str>>,
+) -> Box<dyn Source<'t> + 't> {
+    if !context.queries.pending() {
+        return source;
+    }
+    Box::new(Preparing {
+        source,
+        queries: context.queries.clone(),
+        nearest: nearest.clone().or_else(|| context.nearest.clone()),
+    })
+}
+
+/// See [`preparing`].
+struct Preparing<'t> {
+    source: Box<dyn Source<'t> + 't>,
+    queries: Queries,
+    nearest: Option<Arc<str>>,
+}
+
+impl<'t> Source<'t> for Preparing<'t> {
+    fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
+        let row = self.source.next(control)?;
+        if row.is_some() {
+            self.queries.prepare(control, self.nearest.as_deref())?;
+        }
+        Ok(row)
+    }
+
+    fn next_into(&mut self, control: &mut Control, slot: &mut RawRow<'t>) -> Result<bool> {
+        let got = self.source.next_into(control, slot)?;
+        if got {
+            self.queries.prepare(control, self.nearest.as_deref())?;
+        }
+        Ok(got)
+    }
 }
 
 /// The value of the `count` or `offset` of a `limit`, or the `k` or `offset` of a `top_k`, at `param` of `values`;
@@ -612,6 +672,7 @@ impl Node {
                 order,
                 entries,
                 backward,
+                nearest,
             } => {
                 let columns = rows(match entries {
                     Some(map) => Columns::Entry(map.clone()),
@@ -654,9 +715,15 @@ impl Node {
                     values: Rc::clone(values),
                     kinds: Arc::clone(&context.kinds),
                 });
+                let source = preparing(source, context, nearest);
                 Ok((source, columns))
             }
-            Node::KeyLookup { path, key, input } => {
+            Node::KeyLookup {
+                path,
+                key,
+                input,
+                nearest,
+            } => {
                 let (input, input_columns) = input.open(context, control)?;
                 let source = Lookup {
                     input,
@@ -666,7 +733,8 @@ impl Node {
                     path: Arc::clone(path),
                     folder: context.folder.clone(),
                 };
-                Ok((Box::new(source), rows(table_columns())))
+                let source = preparing(Box::new(source), context, nearest);
+                Ok((source, rows(table_columns())))
             }
             Node::Filter {
                 path,
@@ -817,6 +885,7 @@ impl Node {
                 kept,
                 inputs,
                 laid_out,
+                nearest,
             } => {
                 if !laid_out {
                     return Err(broken(
@@ -847,7 +916,8 @@ impl Node {
                     set: Some(set),
                     rows: None,
                 };
-                Ok((Box::new(source), rows(table_columns())))
+                let source = preparing(Box::new(source), context, nearest);
+                Ok((source, rows(table_columns())))
             }
         }
     }

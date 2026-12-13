@@ -1481,3 +1481,69 @@ fn vq5_a_nearest_of_k_0_leaves_the_other_nearest_of_its_plan_its_rows() {
         assert_eq!(ids, expected, "k {first} and {second}");
     }
 }
+
+/// VQ5, VQ8, VQ17: in a plan, only a `nearest` that searches prepares its query vector, counted at its own path: a
+/// branch of `k` 0, or a `nearest` over one, prepares none and gives no row whatever the budget.
+#[test]
+fn vq17_a_plan_prepares_the_query_vectors_of_the_branches_that_search() {
+    let store = wide();
+    let vector = format!(r#"{{"type":"vector","element":"f32","dim":{WIDE}}}"#);
+    let params = format!(r#"{vector},{vector},{{"type":"u64"}},{{"type":"u64"}}"#);
+    let scan = table_scan(r#"["id","v"]"#);
+    let near = |q: usize, k: usize, input: &str| {
+        format!(
+            r#"{{"op":"nearest","col":"v","distance":{{"metric":"l2","to":{{"param":{q}}}}},"k":{{"param":{k}}},"input":{input}}}"#
+        )
+    };
+    let union = format!(
+        r#"{{"op":"key_union","inputs":[{},{}]}}"#,
+        near(0, 2, &scan),
+        near(1, 3, &scan)
+    );
+    let nested = near(1, 3, &near(0, 2, &scan));
+    let execute = |root: &str, q0: Value<'static>, k0: u64, k1: u64, memory: u64| {
+        let doc = plan(&store, &["id", "v"], &[], &params, root);
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut a = statement.args();
+        a.set(0, q0).unwrap();
+        a.set(1, f32s(&[0.0; WIDE])).unwrap();
+        a.set(2, Value::U64(k0)).unwrap();
+        a.set(3, Value::U64(k1)).unwrap();
+        let options = ExecuteOptions {
+            limits: ExecutionLimits {
+                memory_bytes: Some(memory),
+                ..ExecutionLimits::default()
+            },
+            ..ExecuteOptions::default()
+        };
+        let mut cursor = statement.execute(&read, &a, &options)?;
+        rows_or_error(&mut cursor)
+    };
+    let zeros = || f32s(&[0.0; WIDE]);
+    let none = Vec::<Vec<Value>>::new();
+    assert_eq!(
+        execute(&union, zeros(), 0, 0, 0).unwrap(),
+        none,
+        "both of k 0"
+    );
+    assert_eq!(
+        execute(&nested, zeros(), 0, 1, 0).unwrap(),
+        none,
+        "over one of k 0"
+    );
+    // Only the second branch searches, with a query vector.
+    let e = execute(&union, Value::Null, 0, 1, 8 * WIDE as u64 - 1)
+        .err()
+        .unwrap();
+    assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+    assert_eq!(
+        e.query().unwrap().path.as_deref(),
+        Some("/root/inputs/1"),
+        "{e}"
+    );
+    assert_eq!(
+        execute(&union, Value::Null, 0, 1, 100_000).unwrap().len(),
+        1
+    );
+}
