@@ -156,3 +156,6 @@ from the proposal the user accepted on 2026-12-13 (L1).
   [resolutions](../../docs/reviews/harness-contrast/2026-12-13-code-resolutions.md)): `findings`, R1-R3 major and R4
   minor, all fixed: R1 `3062eeda` (string telemetry), R2 `288858ea` (inputs bound at `prepare`), R3 `f978fc2d`
   (bounded sampler shutdown), R4 `2be9a784` (Spanish CLI messages), wrapping `b44ad5cb`.
+- **L16** (2026-12-13) Codex follow-up R2 ([report](../../docs/reviews/harness-contrast/2026-12-13-code-02.md)):
+  R1 and R3 verified closed; R2 (each build reread the editable patch), R4 (`--help` in English) and the new R5 (a late
+  sample overwrote the incomplete watch, introduced by the R3 fix) fixed in `639ee54a`.

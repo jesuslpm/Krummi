@@ -52,3 +52,43 @@ after the translation).
 
 Checks before the follow-up: `python3 -I -m unittest discover -s scripts/harness`: 57 tests, OK. No Rust file changed
 in the branch (`git diff --name-only 47d9ca5a..HEAD | grep -c '\.rs$'` is 0).
+
+## 2026-12-13 (verification)
+
+Follow-up report: [2026-12-13-code-02.md](2026-12-13-code-02.md), wrapper status `findings`, `threadId`
+`01a26f01-7e76-72f0-b8b9-ba457ebb858b`. Telemetry: coordinator `gpt-6.1-sol` / `high`; reviewer
+`krummi-review-critical` `gpt-6-astra` / `xhigh`. The report verifies R1 and R3 as closed; R2 and R4 stay open, and
+R5 is new.
+
+## 2026-12-13
+
+Fix commit: `639ee54a` (one commit for the three findings, whose changes share `run_experiment.py` and its tests).
+
+### R2 — Major: candidate checks do not bind the bytes consumed by each build
+
+- Disposition: fixed.
+- Fix: `prepare` copies the candidate to the work folder (`candidate.patch`), and `check_inputs` returns the
+  experiment pointing at that copy after checking it still matches `inputs.json`; every build in `run` reads the copy,
+  never the editable original. Test `test_every_build_uses_the_candidate_frozen_at_prepare` edits the original during
+  the reviews and checks both B builds read the frozen bytes from the work folder (RED before the fix).
+- Status: claimed, unverified until a follow-up review.
+
+### R5 — Major: a late sample erases the timeout sentinel and validates a failed run
+
+- Disposition: fixed.
+- Fix: `FreeSpaceWatch` guards `lowest` and `complete` with a lock, and a sample that returns after the end gave up
+  (`complete` false) is dropped; `attempt_once` also classifies with 0 free bytes whenever the watch is incomplete.
+  Tests: `test_a_stalled_free_space_sample_does_not_block_the_end_of_a_review` now releases the stalled sample and
+  checks it does not restore a value (the first version of this assertion passed for the wrong reason: the fixture's
+  `disk_free` mock, back in place after the patch ended, reported 0; the patch now stays active); and
+  `test_an_incomplete_free_space_watch_keeps_a_disk_full_failure` (RED before the fix).
+- Status: claimed, unverified until a follow-up review.
+
+### R4 — Minor: authored help descriptions remain English
+
+- Disposition: fixed.
+- Fix: both scripts pass a Spanish `description` to argparse (the module docstrings stay English, as technical
+  documentation). Test `test_the_help_is_in_spanish` runs `--help` on both (RED before the fix).
+- Status: claimed, unverified until a follow-up review.
+
+Checks before the follow-up: `python3 -I -m unittest discover -s scripts/harness`: 60 tests, OK.
