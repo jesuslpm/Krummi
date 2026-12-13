@@ -503,6 +503,59 @@ fn a_filter_on_an_included_column_reads_the_covering_index_whole() {
     );
 }
 
+/// Under a limit, two paths that read the same entries and filter them pay the same predicate: the one that fetches each
+/// row as well does not pay less of it for costing more to read, so the covering index still wins.
+#[test]
+fn under_a_limit_a_path_that_fetches_rows_pays_the_same_predicate() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("a", ColumnType::I32),
+            Column::new("t", ColumnType::I32),
+        ],
+        &["id"],
+    );
+    let mut write = store.write().unwrap();
+    let table = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    for id in 0..2_000i64 {
+        let row = [
+            ("id", Value::I64(id)),
+            ("a", Value::I32((id % 100) as i32)),
+            ("t", Value::I32((id % 3) as i32)),
+        ];
+        write.insert_row(&table, &row).unwrap();
+    }
+    let ix_a = IndexDefinition::new("ix_a", vec![IndexKey::new("a")]);
+    write
+        .create_index(&table, &ix_a, IndexMode::CreateNew)
+        .unwrap();
+    let cover = IndexDefinition::new("ix_a_cover", vec![IndexKey::new("a"), IndexKey::new("id")])
+        .with_included(&["t"]);
+    write
+        .create_index(&table, &cover, IndexMode::CreateNew)
+        .unwrap();
+    write.commit().unwrap();
+    let doc = query(
+        r#"{"type":"i32"},{"type":"i32"},{"type":"u64"}"#,
+        r#"{"op":"project","columns":["id","t"],"input":{"op":"limit","count":{"param":2},"input":{"op":"filter","predicate":{"op":"and","args":[{"op":"eq","col":"a","value":{"param":0}},{"op":"eq","col":"t","value":{"param":1}}]},"input":{"op":"scan"}}}}"#,
+    );
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, &doc).unwrap();
+    drop(read);
+    for limit in [1, 5, 100] {
+        let mut args = statement.args();
+        args.set(0, Value::I32(1)).unwrap();
+        args.set(1, Value::I32(1)).unwrap();
+        args.set(2, Value::U64(limit)).unwrap();
+        let (names, chosen) = considered(&store, &statement, &args);
+        assert!(names.contains(&"index ix_a".to_owned()), "{names:?}");
+        assert_eq!(chosen, "index ix_a_cover entries", "limit {limit}");
+    }
+}
+
 /// A store with the table `q (a i64, b i64 key, n i32, m i64)`, `a` 0 to 39 by `b` 0 to 39, `n` null for every 4th row
 /// and `(a + b) % 10` otherwise, `m` their product, and four indexes on `n`, none holding `m`: `ix_n` ascending with
 /// its nulls first, `ix_n_last` with them last, `ix_n_desc` descending and `ix_n_desc_last` descending with them last.

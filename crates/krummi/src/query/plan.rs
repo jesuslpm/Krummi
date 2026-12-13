@@ -380,7 +380,8 @@ impl Candidates {
         let rows = table.row_count()? as f64;
         let scan = filtered_total(
             rows * ROW,
-            rows * FILTER,
+            FILTER,
+            rows,
             limit,
             sorted,
             self.list[0].ordered,
@@ -484,14 +485,22 @@ fn limited(read: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
     }
 }
 
-/// [`total_cost`] of a path that costs `read` and evaluates the predicate at a cost of `filter` over the rows it reads:
-/// of the predicate, as much as of the reading when a limit stops it early; apart from the sort's surcharge.
-fn filtered_total(read: f64, filter: f64, limit: Option<u64>, sorted: bool, ordered: bool) -> f64 {
-    let total = total_cost(read, limit, sorted, ordered);
-    if filter == 0.0 || read <= 0.0 {
-        return total;
-    }
-    total + filter * limited(read, limit, sorted, ordered) / read
+/// [`total_cost`] of a path that costs `read` and evaluates the predicate at a cost of `filter` for each of the `rows` it
+/// reads, apart from the sort's surcharge: over no more rows than a limit that can stop it asks for, whatever reading
+/// them costs, so that two paths that filter the same rows pay the same predicate.
+fn filtered_total(
+    read: f64,
+    filter: f64,
+    rows: f64,
+    limit: Option<u64>,
+    sorted: bool,
+    ordered: bool,
+) -> f64 {
+    let rows = match limit {
+        Some(l) if ordered || !sorted => rows.min(l as f64),
+        _ => rows,
+    };
+    total_cost(read, limit, sorted, ordered) + filter * rows
 }
 
 /// The leaves of the top-level conjunction of a predicate.
@@ -1850,7 +1859,7 @@ pub(crate) fn choose(
                                     0.0
                                 };
                             let total = |read, input: f64| {
-                                filtered_total(read, filter * input, limit, sorted, c.ordered)
+                                filtered_total(read, filter, input, limit, sorted, c.ordered)
                             };
                             let mut cost =
                                 |k, r| keyed_cost(k, r, table, columns, rows, &mut *planning);
