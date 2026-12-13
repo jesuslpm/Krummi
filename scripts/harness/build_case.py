@@ -73,7 +73,7 @@ def git_bytes(repo: Path, *args: str, ok=(0,)) -> bytes:
     run = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
                          env={**os.environ, **IDENTITY})
     if run.returncode not in ok:
-        raise BuildError(f"git {' '.join(args)} failed: {run.stderr.decode(errors='replace').strip()}")
+        raise BuildError(f"git {' '.join(args)} falló: {run.stderr.decode(errors='replace').strip()}")
     return run.stdout
 
 
@@ -139,7 +139,7 @@ def build(args, repo: Path, out: Path) -> int:
             leaks += git(out, "grep", "-n", "-i", "-E", "-e", term, case_base, case_head, ok=(0, 1)).splitlines()
             hits = git(Path(scratch), "grep", "--no-index", "-n", "-i", "-E", "-e", term, "--", "message", ok=(0, 1))
             # Each hit reads "message:<line>:<text>"; the scratch file's name is replaced with what it holds.
-            leaks += [f"head commit message:{line.split(':', 1)[1]}" for line in hits.splitlines()]
+            leaks += [f"mensaje del commit de cabeza:{line.split(':', 1)[1]}" for line in hits.splitlines()]
 
     print(json.dumps({
         "source_base": base, "source_head": head, "harness": harness,
@@ -149,9 +149,9 @@ def build(args, repo: Path, out: Path) -> int:
         "forbidden_hits": len(leaks),
     }, indent=2))
     if not diff_matches:
-        print("The rebuilt diff differs from the historical one.", file=sys.stderr)
+        print("El diff reconstruido difiere del histórico.", file=sys.stderr)
     for line in leaks:
-        print(f"Forbidden term readable: {line}", file=sys.stderr)
+        print(f"Término prohibido legible: {line}", file=sys.stderr)
     return 0 if diff_matches and not leaks else 1
 
 
@@ -169,7 +169,7 @@ def main() -> int:
 
     repo, out = args.repo.resolve(), args.out.resolve()
     if out.exists() and any(out.iterdir()):
-        print(f"The output folder is not empty: {out}", file=sys.stderr)
+        print(f"La carpeta de salida no está vacía: {out}", file=sys.stderr)
         return 2
     created = not out.exists()
     try:

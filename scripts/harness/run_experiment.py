@@ -94,7 +94,7 @@ PLAN_FIELDS = ("attempt", "case", "variant", "run", "status", "reason", "start",
 KEY_FIELDS = ("report", "case", "variant", "run", "attempt", "start", "seconds", "wrapper_status", "open_findings",
               "model", "effort", "input_tokens", "cached_input_tokens", "output_tokens")
 ADJUDICATION_FIELDS = ("report", "expected", "other_valid", "false_positives", "pending", "evidence")
-DISCARDED = "discarded after packaging: its report betrays its run"
+DISCARDED = "descartada tras empaquetar: su informe delata su ejecución"
 
 # The outcome of the expected finding, by case kind (design, "Tipos de caso"); a clean case has none.
 DETECTION = ("detected", "partial", "missed")
@@ -171,32 +171,32 @@ def load_experiment(repo: Path, folder: Path) -> Experiment:
     try:
         spec = json.loads((folder / "experiment.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        raise ExperimentError(f"Cannot read {folder / 'experiment.json'}: {error}") from error
+        raise ExperimentError(f"No se puede leer {folder / 'experiment.json'}: {error}") from error
     if not isinstance(spec.get("harness"), str) or not spec["harness"]:
-        raise ExperimentError("experiment.json needs the frozen harness commit in 'harness'.")
+        raise ExperimentError("experiment.json necesita en 'harness' el commit congelado del harness.")
     if not re.fullmatch(r"[0-9a-f]{40}", spec["harness"]):
-        raise ExperimentError("'harness' must be a full commit hash, so the experiment stays frozen: "
+        raise ExperimentError("'harness' debe ser el hash completo de un commit, para que el experimento quede congelado: "
                               f"{spec['harness']}")
     runs = spec.get("runs", 1)
     if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
-        raise ExperimentError("experiment.json needs 'runs' to be a whole number of at least 1.")
+        raise ExperimentError("experiment.json necesita que 'runs' sea un número entero de al menos 1.")
     candidate = None
     if spec.get("candidate"):
         candidate = (repo / spec["candidate"]).resolve()
         if not candidate.is_file():
-            raise ExperimentError(f"The candidate patch does not exist: {spec['candidate']}")
+            raise ExperimentError(f"El parche candidato no existe: {spec['candidate']}")
     wanted = spec.get("cases")
     if not isinstance(wanted, list) or not wanted:
-        raise ExperimentError("experiment.json needs a non-empty list of bench case IDs in 'cases'.")
+        raise ExperimentError("experiment.json necesita en 'cases' una lista no vacía de casos del banco.")
     bench = {row["case_id"]: row for row in read_table(repo / BENCH)}
     unknown = [c for c in wanted if c not in bench]
     if unknown:
-        raise ExperimentError(f"Unknown bench cases: {', '.join(map(str, unknown))}")
+        raise ExperimentError(f"Casos del banco desconocidos: {', '.join(map(str, unknown))}")
     cases = {}
     for cid in wanted:
         row = bench[cid]
         if row["kind"] not in OUTCOMES:
-            raise ExperimentError(f"Case {cid} has an unknown kind: {row['kind']}")
+            raise ExperimentError(f"El caso {cid} tiene un tipo desconocido: {row['kind']}")
         cases[cid] = Case(cid, row["kind"], row["feature"], row["base"], row["head"], row["paths"],
                           [t.strip() for t in row["forbid"].split(" ; ") if t.strip()])
     return Experiment(folder.name, repo, folder, spec["harness"], candidate, cases, runs)
@@ -232,14 +232,14 @@ def check_workdir(path: Path, min_free: int, mounts=None, forbidden=FORBIDDEN_RO
     path = path.resolve()
     for root in forbidden:
         if path == root or root in path.parents:
-            raise ExperimentError(f"The work folder is under {root}, which is not for cases: {path}")
+            raise ExperimentError(f"La carpeta de trabajo está dentro de {root}, que no sirve para los casos: {path}")
     if mount_type(path, proc_mounts() if mounts is None else mounts) == "tmpfs":
-        raise ExperimentError(f"The work folder is on tmpfs, in memory: {path}")
+        raise ExperimentError(f"La carpeta de trabajo está en tmpfs, en memoria: {path}")
     existing = next(p for p in (path, *path.parents) if p.exists())
     free = shutil.disk_usage(existing).free
     if free < min_free:
-        raise ExperimentError(f"The work folder has {free / (1 << 30):.1f} GiB free; it needs "
-                              f"{min_free / (1 << 30):.0f} GiB free: {path}")
+        raise ExperimentError(f"La carpeta de trabajo tiene {free / (1 << 30):.1f} GiB libres y necesita "
+                              f"{min_free / (1 << 30):.0f} GiB libres: {path}")
 
 
 def toml_value(value) -> str:
@@ -257,15 +257,15 @@ def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
     check_workdir(work, MIN_FREE)
     home = work / "codex-home"
     if home.exists():
-        raise ExperimentError(f"The experiment is already prepared: {home}")
+        raise ExperimentError(f"El experimento ya está preparado: {home}")
     if not (codex_source / "auth.json").is_file():
-        raise ExperimentError(f"There is no Codex login to link: {codex_source / 'auth.json'}")
+        raise ExperimentError(f"No hay un inicio de sesión de Codex que enlazar: {codex_source / 'auth.json'}")
     agents = {}
     if (codex_source / "config.toml").is_file():
         try:
             agents = tomllib.loads((codex_source / "config.toml").read_text(encoding="utf-8")).get("agents", {})
         except tomllib.TOMLDecodeError as error:
-            raise ExperimentError(f"Cannot read {codex_source / 'config.toml'}: {error}") from error
+            raise ExperimentError(f"No se puede leer {codex_source / 'config.toml'}: {error}") from error
     home.mkdir(parents=True)
     try:
         if (codex_source / "AGENTS.md").is_file():
@@ -282,7 +282,7 @@ def prepare(experiment: Experiment, work: Path, codex_source: Path) -> None:
         remove(home)
         remove(work / PLAN)
         raise
-    print(f"Prepared {len(slots(experiment))} slots in {work}")
+    print(f"Preparadas {len(slots(experiment))} combinaciones en {work}")
 
 
 def build_case(experiment: Experiment, case: Case, variant: str, out: Path) -> dict:
@@ -296,7 +296,7 @@ def build_case(experiment: Experiment, case: Case, variant: str, out: Path) -> d
         command += ["--forbid", term]
     done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
     if done.returncode != 0:
-        raise ExperimentError(f"Building a case of {case.id} failed (exit {done.returncode}): {done.stderr.strip()}")
+        raise ExperimentError(f"Falló la construcción de un caso de {case.id} (salida {done.returncode}): {done.stderr.strip()}")
     return json.loads(done.stdout)
 
 
@@ -312,7 +312,7 @@ def review_case(experiment: Experiment, case: Case, case_dir: Path, codex_home: 
                                    encoding="utf-8", env={**os.environ, "CODEX_HOME": str(codex_home)},
                                    start_new_session=os.name == "posix")
     except OSError as error:
-        return {"status": "error", "message": f"cannot run the wrapper: {error}"}
+        return {"status": "error", "message": f"no se puede ejecutar el wrapper: {error}"}
     try:
         stdout, stderr = process.communicate(timeout=WRAPPER_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -322,7 +322,7 @@ def review_case(experiment: Experiment, case: Case, case_dir: Path, codex_home: 
         except subprocess.TimeoutExpired:
             stderr = ""
         (logs / "wrapper.err").write_text(stderr, encoding="utf-8")
-        return {"status": "error", "message": f"the wrapper did not finish in {WRAPPER_TIMEOUT // 60} min"}
+        return {"status": "error", "message": f"el wrapper no terminó en {WRAPPER_TIMEOUT // 60} min"}
     except BaseException:
         kill_tree(process)
         raise
@@ -330,7 +330,7 @@ def review_case(experiment: Experiment, case: Case, case_dir: Path, codex_home: 
     try:
         result = json.loads(stdout)
     except ValueError:
-        return {"status": "error", "message": f"no JSON result (exit {process.returncode})"}
+        return {"status": "error", "message": f"sin resultado JSON (salida {process.returncode})"}
     if result.get("logDir") and Path(result["logDir"]).is_dir():
         shutil.copytree(result["logDir"], logs, dirs_exist_ok=True)
     return result
@@ -493,9 +493,9 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
         # Runs are sequential, so the reviewer sessions this review created or changed are its own.
         sessions = [p for p, stamp in session_files(home).items() if before.get(p) != stamp]
         if result.get("status") not in ("approved", "findings"):
-            reason = f"wrapper {result.get('status', 'error')}: {result.get('message', '')}".strip()
+            reason = f"el wrapper devolvió {result.get('status', 'error')}: {result.get('message', '')}".strip()
         elif failures := real_failures(environment_failures([*logs.glob("*.jsonl"), *sessions]), watch.lowest):
-            reason = f"environment failure: {failures[0]}"
+            reason = f"fallo del entorno: {failures[0]}"
         else:
             reason = ""
     except BaseException:
@@ -515,13 +515,13 @@ def attempt_once(experiment, work, plan, slot, build, review) -> dict:
 def check_inputs(experiment: Experiment, work: Path) -> None:
     """Refuses to mix runs of different inputs under the same slot labels."""
     if not (work / INPUTS).is_file():
-        raise ExperimentError(f"The experiment is not prepared: run prepare first ({work})")
+        raise ExperimentError(f"El experimento no está preparado: ejecute prepare primero ({work})")
     stored = json.loads((work / INPUTS).read_text(encoding="utf-8"))
     current = experiment.inputs()
     if stored != current:
         changed = [k for k in current if stored.get(k) != current[k]]
-        raise ExperimentError(f"The experiment's inputs changed since prepare ({', '.join(changed)}): its runs "
-                              f"would not be comparable. Describe the change as a new experiment.")
+        raise ExperimentError(f"Las entradas del experimento cambiaron desde prepare ({', '.join(changed)}): sus "
+                              f"ejecuciones no serían comparables. Describa el cambio como un experimento nuevo.")
 
 
 def run(experiment: Experiment, work: Path, build=build_case, review=review_case) -> int:
@@ -541,18 +541,18 @@ def run(experiment: Experiment, work: Path, build=build_case, review=review_case
             plan.append(row)
             write_table(plan_path, PLAN_FIELDS, plan)
             valid, tries, ran = row["status"] == "valid", tries + 1, ran + 1
-            print(f"attempt {row['attempt']}: {'valid' if valid else 'invalid: ' + row['reason']} "
+            print(f"intento {row['attempt']}: {'válido' if valid else 'inválido: ' + row['reason']} "
                   f"({row['seconds']} s)")
         left += not valid
-    print(f"ran {ran} attempts; {left} slots left")
+    print(f"{ran} intentos ejecutados; quedan {left} combinaciones")
     return 1 if left else 0
 
 
 def status(experiment: Experiment, work: Path) -> None:
     plan = read_table(work / PLAN) if (work / PLAN).is_file() else []
     valid = {(r["case"], r["variant"], r["run"]) for r in plan if r["status"] == "valid"}
-    print(f"{len(valid)} of {len(slots(experiment))} slots have a valid run; "
-          f"{sum(r['status'] != 'valid' for r in plan)} invalid attempts")
+    print(f"{len(valid)} de {len(slots(experiment))} combinaciones tienen una ejecución válida; "
+          f"{sum(r['status'] != 'valid' for r in plan)} intentos inválidos")
 
 
 def tokens(logs: Path) -> dict:
@@ -576,7 +576,7 @@ def blind(text: str, row: dict, case_dir: Path) -> str:
 def package(experiment: Experiment, work: Path) -> None:
     check_inputs(experiment, work)
     if (work / KEY).exists() or any(re.fullmatch(r"R\d+\.md", p.name) for p in experiment.folder.iterdir()):
-        raise ExperimentError(f"The reports are already packaged in {experiment.folder}")
+        raise ExperimentError(f"Los informes ya están empaquetados en {experiment.folder}")
     plan = read_table(work / PLAN)
     chosen = {}
     for row in plan:
@@ -584,7 +584,7 @@ def package(experiment: Experiment, work: Path) -> None:
             chosen.setdefault((row["case"], row["variant"], row["run"]), row)
     missing = [s for s in slots(experiment) if s not in chosen]
     if missing:
-        raise ExperimentError(f"{len(missing)} slots have no valid run: run the experiment first")
+        raise ExperimentError(f"{len(missing)} combinaciones no tienen una ejecución válida: ejecute antes el experimento")
     rng, key, number = random.SystemRandom(), [], 1
     blinded = []
     for cid in experiment.cases:
@@ -594,7 +594,7 @@ def package(experiment: Experiment, work: Path) -> None:
             case_dir = work / "cases" / row["attempt"]
             found = sorted(case_dir.glob("docs/reviews/*/*-code.md"))
             if len(found) != 1:
-                raise ExperimentError(f"Attempt {row['attempt']} has {len(found)} review reports, not one")
+                raise ExperimentError(f"El intento {row['attempt']} tiene {len(found)} informes de revisión, no uno")
             name = f"R{number}"
             text = blind(found[0].read_text(encoding="utf-8"), row, case_dir)
             blinded.append((name, f"<!-- Blind report {name} of case {cid}; the variant is withheld until "
@@ -604,22 +604,22 @@ def package(experiment: Experiment, work: Path) -> None:
     for name, text in blinded:
         (experiment.folder / f"{name}.md").write_text(text, encoding="utf-8")
     write_table(work / KEY, KEY_FIELDS, key)
-    print(f"Packaged {len(blinded)} blind reports in {experiment.folder}")
+    print(f"Empaquetados {len(blinded)} informes ciegos en {experiment.folder}")
 
 
 def discard_reports(experiment: Experiment, work: Path, reports: list) -> None:
     check_inputs(experiment, work)
     if not reports:
-        raise ExperimentError("Name the reports to discard, such as R3")
+        raise ExperimentError("Indique los informes que hay que descartar, por ejemplo R3")
     if (experiment.folder / RESULTS).exists():
-        raise ExperimentError(f"The experiment is already revealed: {experiment.folder / RESULTS}")
+        raise ExperimentError(f"El experimento ya está revelado: {experiment.folder / RESULTS}")
     if not (work / KEY).is_file():
-        raise ExperimentError(f"The reports are not packaged yet: {work / KEY} is missing")
+        raise ExperimentError(f"Los informes aún no están empaquetados: falta {work / KEY}")
     key = read_table(work / KEY)
     attempts = {k["report"]: k["attempt"] for k in key}
     unknown = [r for r in reports if r not in attempts]
     if unknown:
-        raise ExperimentError(f"Unknown reports: {', '.join(unknown)}")
+        raise ExperimentError(f"Informes desconocidos: {', '.join(unknown)}")
     chosen = {attempts[r] for r in reports}
     plan = read_table(work / PLAN)
     for row in plan:
@@ -631,31 +631,31 @@ def discard_reports(experiment: Experiment, work: Path, reports: list) -> None:
         if re.fullmatch(r"R\d+\.md", path.name) or path.name in (ADJUDICATION, ADJUDICATION_NOTES):
             path.unlink()
     (work / KEY).unlink()
-    print(f"Discarded {len(chosen)} reports; run, package and adjudicate again")
+    print(f"Descartados {len(chosen)} informes; vuelva a ejecutar run y package y a adjudicar")
 
 
 def read_adjudication(experiment: Experiment, key: list) -> dict:
     path = experiment.folder / ADJUDICATION
     if not path.is_file():
-        raise ExperimentError(f"There is no adjudication yet: {path}")
+        raise ExperimentError(f"Todavía no hay adjudicación: {path}")
     kinds = {k["report"]: experiment.cases[k["case"]].kind for k in key}
     rows = {}
     for row in read_table(path):
         report = row.get("report", "")
         if report not in kinds or report in rows:
-            raise ExperimentError(f"Adjudication row for an unknown or repeated report: {report!r}")
+            raise ExperimentError(f"Fila de adjudicación de un informe desconocido o repetido: {report!r}")
         if row.get("expected") not in OUTCOMES[kinds[report]]:
-            raise ExperimentError(f"{report}: expected must be one of {', '.join(OUTCOMES[kinds[report]])}, "
-                                  f"not {row.get('expected')!r}")
+            raise ExperimentError(f"{report}: expected debe ser uno de {', '.join(OUTCOMES[kinds[report]])}, "
+                                  f"no {row.get('expected')!r}")
         for field in ("other_valid", "false_positives", "pending"):
             if not (row.get(field) or "").isdigit():
-                raise ExperimentError(f"{report}: {field} must be a whole number of at least 0")
+                raise ExperimentError(f"{report}: {field} debe ser un número entero de al menos 0")
         if not (row.get("evidence") or "").strip():
-            raise ExperimentError(f"{report}: evidence is empty")
+            raise ExperimentError(f"{report}: evidence está vacía")
         rows[report] = row
     missing = [r for r in kinds if r not in rows]
     if missing:
-        raise ExperimentError(f"Reports not adjudicated yet: {', '.join(missing)}")
+        raise ExperimentError(f"Informes aún sin adjudicar: {', '.join(missing)}")
     return rows
 
 
@@ -663,8 +663,8 @@ def reveal(experiment: Experiment, work: Path) -> None:
     check_inputs(experiment, work)
     key = read_table(work / KEY)
     adjudication = read_adjudication(experiment, key)
-    lines = ["| Case | Variant | Runs | Expected finding | Other valid | False positives | Pending | Mean time | "
-             "Input tokens (cached) | Output tokens |", "|---|---|---|---|---|---|---|---|---|---|"]
+    lines = ["| Caso | Variante | Ejecuciones | Hallazgo esperado | Otros válidos | Falsos positivos | Pendientes | "
+             "Tiempo medio | Tokens de entrada (en caché) | Tokens de salida |", "|---|---|---|---|---|---|---|---|---|---|"]
     for cid in experiment.cases:
         for variant in experiment.variants:
             group = [k for k in key if k["case"] == cid and k["variant"] == variant]
@@ -679,7 +679,7 @@ def reveal(experiment: Experiment, work: Path) -> None:
                          f"{used['input_tokens']} ({used['cached_input_tokens']}) | {used['output_tokens']} |")
     table = "\n".join(lines) + "\n"
     write_table(experiment.folder / KEY, KEY_FIELDS, key)
-    (experiment.folder / RESULTS).write_text(f"# {experiment.name}: results\n\n{table}", encoding="utf-8")
+    (experiment.folder / RESULTS).write_text(f"# {experiment.name}: resultados\n\n{table}", encoding="utf-8")
     print(table, end="")
 
 
@@ -687,11 +687,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("prepare", "run", "status", "package", "reveal", "discard"))
     parser.add_argument("experiment")
-    parser.add_argument("reports", nargs="*", help="discard: the blind reports, such as R3")
+    parser.add_argument("reports", nargs="*", help="discard: los informes ciegos, por ejemplo R3")
     parser.add_argument("--workdir", type=Path)
     args = parser.parse_args()
     if args.reports and args.command != "discard":
-        parser.error("only discard takes report names")
+        parser.error("solo discard admite nombres de informes")
     try:
         experiment = load_experiment(REPO, REPO / "docs/methodology/harness-experiments" / args.experiment)
         work = (args.workdir or WORK_ROOT / args.experiment).resolve()

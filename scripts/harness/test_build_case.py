@@ -132,7 +132,7 @@ class BuildCaseTests(unittest.TestCase):
     def test_fails_when_a_forbidden_term_is_in_the_head_commit_message(self) -> None:
         run = self.run_script("--forbid", "body of the change")
         self.assertEqual(run.returncode, 1)
-        self.assertIn("commit message", run.stderr)
+        self.assertIn("mensaje del commit de cabeza", run.stderr)
 
     def range_with_a_file_the_archive_drops(self) -> tuple:
         write(self.src, ".gitattributes", "src/lost.txt export-ignore\n")
@@ -146,7 +146,7 @@ class BuildCaseTests(unittest.TestCase):
         run = self.run_script(base=base, head=head)
         self.assertEqual(run.returncode, 1)
         self.assertFalse(json.loads(run.stdout)["diff_matches"])
-        self.assertIn("differs from the historical one", run.stderr)
+        self.assertIn("difiere del histórico", run.stderr)
 
     def test_compares_only_the_requested_paths(self) -> None:
         base, head = self.range_with_a_file_the_archive_drops()

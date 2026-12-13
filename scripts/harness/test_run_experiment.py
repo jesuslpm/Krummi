@@ -93,7 +93,7 @@ class WorkFolderTests(unittest.TestCase):
 
     def test_a_folder_with_too_little_free_space_is_refused(self):
         with tempfile.TemporaryDirectory() as scratch:
-            with self.assertRaisesRegex(rx.ExperimentError, "GiB free"):
+            with self.assertRaisesRegex(rx.ExperimentError, "GiB libres"):
                 rx.check_workdir(Path(scratch) / "exp", 1 << 60, mounts="", forbidden=())
             rx.check_workdir(Path(scratch) / "exp", 0, mounts="", forbidden=())
 
@@ -114,7 +114,7 @@ class ExperimentTests(Fixture):
     def test_an_invalid_experiment_is_refused(self):
         for fields, message in (({"cases": ["P7"]}, "P7"), ({"runs": 0}, "runs"), ({"cases": []}, "cases"),
                                 ({"candidate": "missing.patch"}, "missing.patch"), ({"harness": ""}, "harness"),
-                                ({"harness": "main"}, "full commit hash")):
+                                ({"harness": "main"}, "hash completo")):
             with self.subTest(fields=fields), self.assertRaisesRegex(rx.ExperimentError, message):
                 self.experiment(**fields)
 
@@ -224,16 +224,16 @@ class ReviewCaseTests(Fixture):
 
     def test_a_wrapper_that_gives_no_review_is_an_error_result(self):
         result, _, _ = self.review("not json")
-        self.assertEqual((result["status"], result["message"]), ("error", "no JSON result (exit 3)"))
+        self.assertEqual((result["status"], result["message"]), ("error", "sin resultado JSON (salida 3)"))
         result, _, _ = self.review("", start_error=FileNotFoundError("pwsh"))
         self.assertEqual(result["status"], "error")
-        self.assertIn("cannot run the wrapper", result["message"])
+        self.assertIn("no se puede ejecutar el wrapper", result["message"])
 
     def test_a_hung_wrapper_is_stopped_with_everything_it_started(self):
         result, _, killed = self.review(rx.subprocess.TimeoutExpired("pwsh", rx.WRAPPER_TIMEOUT))
         self.assertEqual(killed, [4242])
         self.assertEqual(result["status"], "error")
-        self.assertIn("did not finish", result["message"])
+        self.assertIn("no terminó", result["message"])
         self.assertEqual((self.logs / "wrapper.err").read_text(encoding="utf-8"), "partial stderr")
 
     def test_a_hung_wrapper_whose_pipes_stay_open_still_ends_the_attempt(self):
@@ -296,7 +296,7 @@ class MainTests(unittest.TestCase):
         done = rx.subprocess.run([sys.executable, "-I", str(Path(rx.__file__)), "status", "E1", "R3"],
                                  capture_output=True, text=True)
         self.assertEqual(done.returncode, 2)
-        self.assertIn("only discard takes report names", done.stderr)
+        self.assertIn("solo discard admite nombres de informes", done.stderr)
 
     def test_an_unknown_experiment_exits_2_with_its_reason(self):
         done = rx.subprocess.run([sys.executable, "-I", str(Path(rx.__file__)), "status", "no-such-experiment"],
@@ -356,7 +356,7 @@ class RunTests(Fixture):
         builds = [c[3] for c in calls if c[0] == "build"]
         self.assertEqual(len(set(builds)), 8)
         for line in out.splitlines():
-            self.assertRegex(line, r"^(attempt [0-9a-f]{6}: valid \(\d+ s\)|ran 8 attempts; 0 slots left)$")
+            self.assertRegex(line, r"^(intento [0-9a-f]{6}: válido \(\d+ s\)|8 intentos ejecutados; quedan 0 combinaciones)$")
         config = (self.work / "codex-home/config.toml").read_text(encoding="utf-8")
         self.assertEqual(config.count('trust_level = "trusted"'), 8)
         out, code = quiet(rx.run, experiment, self.work, build=build, review=review)
@@ -371,7 +371,7 @@ class RunTests(Fixture):
         self.assertEqual([row["status"] for row in plan], ["invalid", "valid"])
         self.assertIn("os error 28", plan[0]["reason"])
         self.assertNotEqual(plan[0]["attempt"], plan[1]["attempt"])
-        self.assertIn("invalid: environment failure", out)
+        self.assertIn("inválido: fallo del entorno", out)
 
     def test_a_slot_that_keeps_failing_stops_the_run_and_a_later_run_retries_it(self):
         experiment = self.prepare(cases=["P1"], runs=1, candidate=None)
@@ -379,7 +379,7 @@ class RunTests(Fixture):
         out, code = quiet(rx.run, experiment, self.work, build=build, review=review)
         self.assertEqual(code, 1)
         self.assertEqual(len(table(self.work / rx.PLAN)), rx.MAX_ATTEMPTS)
-        self.assertIn("1 slots left", out)
+        self.assertIn("quedan 1 combinaciones", out)
         out, code = quiet(rx.run, experiment, self.work, build=build, review=review)
         self.assertEqual((code, len(table(self.work / rx.PLAN))), (1, 2 * rx.MAX_ATTEMPTS))
 
@@ -515,7 +515,7 @@ class RunTests(Fixture):
                 changed = rx.load_experiment(self.repo, self.exp)
                 for command in (lambda: rx.run(changed, self.work, build=build, review=review),
                                 lambda: rx.package(changed, self.work)):
-                    with self.assertRaisesRegex(rx.ExperimentError, "inputs changed"):
+                    with self.assertRaisesRegex(rx.ExperimentError, "entradas del experimento cambiaron"):
                         command()
                 bench.write_text(BENCH, encoding="utf-8")
                 self.experiment(cases=["P1"], runs=1, candidate=None)
@@ -541,7 +541,7 @@ class RunTests(Fixture):
         quiet(rx.run, experiment, self.work, build=build,
               review=lambda *args: {"status": "error", "message": "timed out"})
         row = table(self.work / rx.PLAN)[0]
-        self.assertEqual((row["status"], row["reason"]), ("invalid", "wrapper error: timed out"))
+        self.assertEqual((row["status"], row["reason"]), ("invalid", "el wrapper devolvió error: timed out"))
 
 
 class EnvironmentFailureTests(unittest.TestCase):
@@ -603,12 +603,12 @@ class PackageAndRevealTests(Fixture):
             self.assertIn("Short <base> and <head>.", text)
         self.assertRegex(reports[0].read_text(encoding="utf-8"), r"^<!-- Blind report R1 of case P1;")
         self.assertRegex(reports[2].read_text(encoding="utf-8"), r"^<!-- Blind report R3 of case P3;")
-        self.assertEqual(out.strip(), f"Packaged 4 blind reports in {self.exp}")
+        self.assertEqual(out.strip(), f"Empaquetados 4 informes ciegos en {self.exp}")
         key = table(self.work / rx.KEY)
         self.assertEqual(sorted((k["case"], k["variant"]) for k in key),
                          [("P1", "A"), ("P1", "B"), ("P3", "A"), ("P3", "B")])
         self.assertEqual(key[0]["input_tokens"], "10")
-        with self.assertRaisesRegex(rx.ExperimentError, "already"):
+        with self.assertRaisesRegex(rx.ExperimentError, "ya están empaquetados"):
             rx.package(self.experiment_, self.work)
 
     def test_package_ignores_other_files_of_the_experiment_folder(self):
@@ -621,7 +621,7 @@ class PackageAndRevealTests(Fixture):
         self.adjudicate([["R1", "missed", "0", "0", "0", "e"]])
         attempt = {k["report"]: k["attempt"] for k in table(self.work / rx.KEY)}["R2"]
         out, _ = quiet(rx.discard_reports, self.experiment_, self.work, ["R2"])
-        self.assertEqual(out.strip(), "Discarded 1 reports; run, package and adjudicate again")
+        self.assertEqual(out.strip(), "Descartados 1 informes; vuelva a ejecutar run y package y a adjudicar")
         self.assertNotIn(attempt, out)
         row = next(r for r in table(self.work / rx.PLAN) if r["attempt"] == attempt)
         self.assertEqual((row["status"], row["reason"]), ("invalid", rx.DISCARDED))
@@ -634,15 +634,15 @@ class PackageAndRevealTests(Fixture):
         self.assertNotIn(attempt, {k["attempt"] for k in table(self.work / rx.KEY)})
 
     def test_discard_refuses_bad_requests_and_changes_nothing(self):
-        with self.assertRaisesRegex(rx.ExperimentError, "not packaged"):
+        with self.assertRaisesRegex(rx.ExperimentError, "no están empaquetados"):
             rx.discard_reports(self.experiment_, self.work, ["R1"])
         quiet(rx.package, self.experiment_, self.work)
         self.adjudicate([["R1", "missed", "0", "0", "0", "e"]])
-        for reports, message in ((["R1", "R9"], "R9"), ([], "Name the reports")):
+        for reports, message in ((["R1", "R9"], "R9"), ([], "Indique los informes")):
             with self.subTest(reports=reports), self.assertRaisesRegex(rx.ExperimentError, message):
                 rx.discard_reports(self.experiment_, self.work, reports)
         (self.exp / rx.RESULTS).write_text("results", encoding="utf-8")
-        with self.assertRaisesRegex(rx.ExperimentError, "already revealed"):
+        with self.assertRaisesRegex(rx.ExperimentError, "ya está revelado"):
             rx.discard_reports(self.experiment_, self.work, ["R1"])
         self.assertTrue((self.work / rx.KEY).is_file())
         self.assertEqual(len(list(self.exp.glob("R[0-9]*.md"))), 4)
@@ -654,12 +654,12 @@ class PackageAndRevealTests(Fixture):
         rows = table(plan)
         rows[0]["status"] = "invalid"
         rx.write_table(plan, rx.PLAN_FIELDS, rows)
-        with self.assertRaisesRegex(rx.ExperimentError, "1 slots have no valid run"):
+        with self.assertRaisesRegex(rx.ExperimentError, "1 combinaciones no tienen una ejecución válida"):
             rx.package(self.experiment_, self.work)
 
     def test_reveal_refuses_an_incomplete_or_invalid_adjudication(self):
         quiet(rx.package, self.experiment_, self.work)
-        with self.assertRaisesRegex(rx.ExperimentError, "no adjudication"):
+        with self.assertRaisesRegex(rx.ExperimentError, "no hay adjudicación"):
             rx.reveal(self.experiment_, self.work)
         self.adjudicate([["R1", "detected", "0", "0", "0", "a.rs:1"]])
         with self.assertRaisesRegex(rx.ExperimentError, "R2, R3, R4"):
