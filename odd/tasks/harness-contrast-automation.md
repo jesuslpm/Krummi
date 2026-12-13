@@ -131,4 +131,15 @@ from the proposal the user accepted on 2026-12-13 (L1).
   | R3-001 | warning | The link to `E1/experiment.json` might be broken | Dismissed with evidence: the file was added by `5580759a` (`git show --stat 5580759a`), outside the reviewed slice |
 
   Adding `discard` exposed a name clash with the helper that removes an interrupted attempt (a test caught it); the
-  helper is now `remove_attempt` and the command `discard_reports`.
+  helper is now `remove_attempt`, and the function behind the `discard` command is `discard_reports`.
+- **L12** (2026-12-13) RDD review of `405bf840..02f361ab` (readability and reliability, lineage
+  `review-8fe8ae64df80622d`): approved and acknowledged; all fixed in the next commit:
+
+  | ID | Severity | Finding | Resolution |
+  |---|---|---|---|
+  | R2-001, R3-001 | warning | `discard` with no reports deleted every packaged report, the key and the adjudication | Fixed: refused; tested |
+  | R2-002, R3-002 | warning | Report names were accepted, and ignored, by every command | Fixed: only `discard` takes them, otherwise a usage error (exit 2); tested |
+  | R3-003 | warning | `discard` before `package`, or twice, ended in a traceback | Fixed: refused with the missing key named; tested |
+  | R3-004 | suggestion | `discard` after `reveal` left stale results | Fixed: refused once `results.md` exists; tested |
+  | R2-003 | suggestion | `adjudication.md` was a literal next to the `ADJUDICATION` constant | Fixed: `ADJUDICATION_NOTES` |
+  | R2-004 | suggestion | L11 called the command `discard_reports` | Fixed: L11 names the command and its function |

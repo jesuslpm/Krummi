@@ -291,6 +291,12 @@ def alive(pid: int) -> bool:
 
 
 class MainTests(unittest.TestCase):
+    def test_report_names_are_only_for_discard(self):
+        done = rx.subprocess.run([sys.executable, "-I", str(Path(rx.__file__)), "status", "E1", "R3"],
+                                 capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("only discard takes report names", done.stderr)
+
     def test_an_unknown_experiment_exits_2_with_its_reason(self):
         done = rx.subprocess.run([sys.executable, "-I", str(Path(rx.__file__)), "status", "no-such-experiment"],
                                  capture_output=True, text=True)
@@ -572,11 +578,20 @@ class PackageAndRevealTests(Fixture):
         quiet(rx.package, self.experiment_, self.work)
         self.assertNotIn(attempt, {k["attempt"] for k in table(self.work / rx.KEY)})
 
-    def test_discard_refuses_an_unknown_report_and_changes_nothing(self):
+    def test_discard_refuses_bad_requests_and_changes_nothing(self):
+        with self.assertRaisesRegex(rx.ExperimentError, "not packaged"):
+            rx.discard_reports(self.experiment_, self.work, ["R1"])
         quiet(rx.package, self.experiment_, self.work)
-        with self.assertRaisesRegex(rx.ExperimentError, "R9"):
-            rx.discard_reports(self.experiment_, self.work, ["R1", "R9"])
+        self.adjudicate([["R1", "missed", "0", "0", "0", "e"]])
+        for reports, message in ((["R1", "R9"], "R9"), ([], "Name the reports")):
+            with self.subTest(reports=reports), self.assertRaisesRegex(rx.ExperimentError, message):
+                rx.discard_reports(self.experiment_, self.work, reports)
+        (self.exp / rx.RESULTS).write_text("results", encoding="utf-8")
+        with self.assertRaisesRegex(rx.ExperimentError, "already revealed"):
+            rx.discard_reports(self.experiment_, self.work, ["R1"])
         self.assertTrue((self.work / rx.KEY).is_file())
+        self.assertEqual(len(list(self.exp.glob("R[0-9]*.md"))), 4)
+        self.assertTrue((self.exp / rx.ADJUDICATION).is_file())
         self.assertTrue(all(r["status"] == "valid" for r in table(self.work / rx.PLAN)))
 
     def test_package_refuses_a_slot_without_a_valid_run(self):

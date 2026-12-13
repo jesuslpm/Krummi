@@ -79,6 +79,7 @@ PWSH = "pwsh"
 PLAN = "plan.tsv"
 KEY = "key.tsv"
 ADJUDICATION = "adjudication.tsv"
+ADJUDICATION_NOTES = "adjudication.md"
 RESULTS = "results.md"
 PLAN_FIELDS = ("attempt", "case", "variant", "run", "status", "reason", "start", "seconds", "base", "head",
                "wrapper_status", "open_findings", "model", "effort")
@@ -561,6 +562,12 @@ def package(experiment: Experiment, work: Path) -> None:
 
 
 def discard_reports(experiment: Experiment, work: Path, reports: list) -> None:
+    if not reports:
+        raise ExperimentError("Name the reports to discard, such as R3")
+    if (experiment.folder / RESULTS).exists():
+        raise ExperimentError(f"The experiment is already revealed: {experiment.folder / RESULTS}")
+    if not (work / KEY).is_file():
+        raise ExperimentError(f"The reports are not packaged yet: {work / KEY} is missing")
     key = read_table(work / KEY)
     attempts = {k["report"]: k["attempt"] for k in key}
     unknown = [r for r in reports if r not in attempts]
@@ -574,7 +581,7 @@ def discard_reports(experiment: Experiment, work: Path, reports: list) -> None:
     write_table(work / PLAN, PLAN_FIELDS, plan)
     # Numbers are drawn again by the next package, so every report, the key and the adjudication go.
     for path in experiment.folder.iterdir():
-        if re.fullmatch(r"R\d+\.md", path.name) or path.name in (ADJUDICATION, "adjudication.md"):
+        if re.fullmatch(r"R\d+\.md", path.name) or path.name in (ADJUDICATION, ADJUDICATION_NOTES):
             path.unlink()
     (work / KEY).unlink()
     print(f"Discarded {len(chosen)} reports; run, package and adjudicate again")
@@ -635,6 +642,8 @@ def main() -> int:
     parser.add_argument("reports", nargs="*", help="discard: the blind reports, such as R3")
     parser.add_argument("--workdir", type=Path)
     args = parser.parse_args()
+    if args.reports and args.command != "discard":
+        parser.error("only discard takes report names")
     try:
         experiment = load_experiment(REPO, REPO / "docs/methodology/harness-experiments" / args.experiment)
         work = (args.workdir or WORK_ROOT / args.experiment).resolve()
