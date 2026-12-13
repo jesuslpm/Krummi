@@ -73,11 +73,19 @@ impl DistanceOf {
 
 /// The query vectors of an execution's distances, by the number of their extraction, each prepared once for all the
 /// rows (RR14): `None` for an extraction that is no distance, or whose query vector is null. Empty for an execution
-/// without distances, which allocates nothing. They are copied when the execution opens, and prepared before the first
-/// row whose distances are read ([`prepare`](Queries::prepare)), so that a branch of a plan that gives no row, as a
-/// `nearest` of `k` 0, prepares none (VQ5).
+/// without distances, which allocates nothing. A query prepares them when it opens ([`new`](Queries::new)); a plan
+/// copies them then ([`copied`](Queries::copied)) and prepares them before the first row whose distances are read
+/// ([`prepare`](Queries::prepare)), so that a branch that gives no row, as a `nearest` of `k` 0, prepares none (VQ5).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Queries(Option<Arc<Prepared>>);
+pub(crate) struct Queries(Option<Vectors>);
+
+#[derive(Debug, Clone)]
+enum Vectors {
+    /// Prepared.
+    Ready(Arc<[Option<Exact<'static>>]>),
+    /// Copied, to prepare.
+    Deferred(Arc<Prepared>),
+}
 
 /// The copies of an execution's query vectors with their distances, by the number of their extraction.
 type Copies = Vec<Option<(DistanceOf, Vec<u8>)>>;
@@ -91,7 +99,7 @@ struct Prepared {
 
 impl Prepared {
     /// The query vectors from `copies`, which it leaves empty.
-    fn build(copies: &mut Copies) -> Box<[Option<Exact<'static>>]> {
+    fn build(copies: &mut Copies) -> Vec<Option<Exact<'static>>> {
         (copies.drain(..))
             .map(|c| c.map(|(d, copy)| Exact::owned(d.vector, d.metric, copy)))
             .collect()
@@ -99,13 +107,14 @@ impl Prepared {
 
     /// The prepared query vectors. A read before [`Queries::prepare`] is a broken invariant: it prepares them without
     /// counting them, so that its distances are still right.
-    fn vectors(&self) -> &[Option<Exact<'static>>] {
+    #[cold]
+    fn unprepared(&self) -> &[Option<Exact<'static>>] {
         self.vectors.get_or_init(|| {
             debug_assert!(
                 false,
                 "a distance read before its query vector was prepared"
             );
-            Prepared::build(&mut self.copies.lock().unwrap_or_else(|e| e.into_inner()))
+            Prepared::build(&mut self.copies.lock().unwrap_or_else(|e| e.into_inner())).into()
         })
     }
 }
@@ -115,68 +124,50 @@ impl Queries {
     /// to [`prepare`](Queries::prepare). The admission of the values gave each a normalized vector of its parameter's
     /// type, or a null; a cosine distance's is never zero.
     pub(crate) fn copied(extractions: &[Extraction], args: &[Arg]) -> Result<Queries> {
-        if extractions.iter().all(|x| x.distance.is_none()) {
-            return Ok(Queries(None));
-        }
-        let mut copies = Vec::new();
-        krummi_tx::try_reserve(&mut copies, extractions.len())?;
-        for x in extractions {
-            let copy = match (
-                &x.distance,
-                args.get(x.distance.map_or(usize::MAX, |d| d.param)),
-            ) {
-                (Some(d), Some(Arg::Scalar(Value::Vector(bytes)))) => {
-                    let mut copy = Vec::new();
-                    krummi_tx::try_reserve(&mut copy, bytes.len())?;
-                    copy.extend_from_slice(bytes);
-                    Some((*d, copy))
-                }
-                _ => None,
-            };
-            copies.push(copy);
-        }
-        Ok(Queries(Some(Arc::new(Prepared {
-            copies: Mutex::new(copies),
-            vectors: OnceLock::new(),
-        }))))
+        Ok(Queries(copies(extractions, args)?.map(|copies| {
+            Vectors::Deferred(Arc::new(Prepared {
+                copies: Mutex::new(copies),
+                vectors: OnceLock::new(),
+            }))
+        })))
     }
 
-    /// The query vectors [`copied`](Queries::copied) and [`prepare`](Queries::prepare)d at once.
+    /// The query vectors [`copied`](Queries::copied) and prepared at once: what each holds past its copy counts in
+    /// `control`'s memory before it is prepared, for the node at `nearest`, the `nearest` that orders by it (VQ17), or
+    /// for the scan without one.
     pub(crate) fn new(
         extractions: &[Extraction],
         args: &[Arg],
         control: &mut Control,
         nearest: Option<&str>,
     ) -> Result<Queries> {
-        let queries = Queries::copied(extractions, args)?;
-        queries.prepare(control, nearest)?;
-        Ok(queries)
+        let Some(mut copies) = copies(extractions, args)? else {
+            return Ok(Queries(None));
+        };
+        reserve(&copies, control, nearest)?;
+        Ok(Queries(Some(Vectors::Ready(
+            Prepared::build(&mut copies).into(),
+        ))))
     }
 
     /// Whether its query vectors wait for [`prepare`](Queries::prepare).
     pub(crate) fn pending(&self) -> bool {
-        self.0.as_ref().is_some_and(|p| p.vectors.get().is_none())
+        matches!(&self.0, Some(Vectors::Deferred(p)) if p.vectors.get().is_none())
     }
 
     /// Prepares its query vectors, once. What each holds past its copy counts in `control`'s memory before they are
     /// prepared, for the node at `nearest`, the `nearest` that orders by it (VQ17), or for the scan without one.
     pub(crate) fn prepare(&self, control: &mut Control, nearest: Option<&str>) -> Result<()> {
-        let Some(prepared) = &self.0 else {
+        let Some(Vectors::Deferred(prepared)) = &self.0 else {
             return Ok(());
         };
         if prepared.vectors.get().is_some() {
             return Ok(());
         }
         let mut copies = prepared.copies.lock().unwrap_or_else(|e| e.into_inner());
-        for (d, _) in copies.iter().flatten() {
-            let bytes = Exact::prepared_bytes(&d.vector, d.metric) as u64;
-            match nearest {
-                Some(path) => control.reserve_at(bytes, path)?,
-                None => control.reserve(bytes)?,
-            }
-        }
+        reserve(&copies, control, nearest)?;
         let vectors = Prepared::build(&mut copies);
-        let _ = prepared.vectors.set(vectors);
+        let _ = prepared.vectors.set(vectors.into());
         Ok(())
     }
 
@@ -187,11 +178,55 @@ impl Queries {
         x: &DistanceOf,
         value: Value<'_>,
     ) -> Value<'static> {
-        let query = (self.0.as_ref())
-            .and_then(|p| p.vectors().get(number))
-            .and_then(Option::as_ref);
-        x.of(query, value)
+        let vectors = match &self.0 {
+            None => return x.of(None, value),
+            Some(Vectors::Ready(vectors)) => vectors,
+            Some(Vectors::Deferred(p)) => match p.vectors.get() {
+                Some(vectors) => vectors,
+                None => p.unprepared(),
+            },
+        };
+        x.of(vectors.get(number).and_then(Option::as_ref), value)
     }
+}
+
+/// The copies of the query vectors of the distances among `extractions`, from the values `args`; none without
+/// distances.
+fn copies(extractions: &[Extraction], args: &[Arg]) -> Result<Option<Copies>> {
+    if extractions.iter().all(|x| x.distance.is_none()) {
+        return Ok(None);
+    }
+    let mut copies = Vec::new();
+    krummi_tx::try_reserve(&mut copies, extractions.len())?;
+    for x in extractions {
+        let copy = match (
+            &x.distance,
+            args.get(x.distance.map_or(usize::MAX, |d| d.param)),
+        ) {
+            (Some(d), Some(Arg::Scalar(Value::Vector(bytes)))) => {
+                let mut copy = Vec::new();
+                krummi_tx::try_reserve(&mut copy, bytes.len())?;
+                copy.extend_from_slice(bytes);
+                Some((*d, copy))
+            }
+            _ => None,
+        };
+        copies.push(copy);
+    }
+    Ok(Some(copies))
+}
+
+/// Keeps in `control`'s memory what the query vectors of `copies` hold past their copies, for the node at `nearest` or
+/// for the scan (VQ17).
+fn reserve(copies: &Copies, control: &mut Control, nearest: Option<&str>) -> Result<()> {
+    for (d, _) in copies.iter().flatten() {
+        let bytes = Exact::prepared_bytes(&d.vector, d.metric) as u64;
+        match nearest {
+            Some(path) => control.reserve_at(bytes, path)?,
+            None => control.reserve(bytes)?,
+        }
+    }
+    Ok(())
 }
 
 impl Extraction {
