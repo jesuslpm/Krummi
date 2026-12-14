@@ -54,12 +54,12 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
-| T1 | S1–S5, S11 | inline (Risk: items 5 and 3) | done | this commit (`feat(table): ...instruction set at run time`) |
-| T2 | S6 | inline (Risk: item 3, shared kernels and cursor) | done | `feat(table): use the stored cosine norm...` |
-| T3 | S7, S8 (bench, example, pgvector script) | delegated writer, parallel with T1/T2 (writer trigger a: disjoint surface, several files) | done | `feat(bench): add the cosine loads...` |
-| T4 | S2 (AC-NV3 differential) | inline | done | `test(table): add the AC-NV3 differential check...` (Windows; the Linux run with AVX-512 in T5) |
-| T5 | S9, S10, S8 measurements | inline, runner in background | pending | |
-| T6 | S12, docs | inline | done | `docs: annotate the PRDs and design doc 5 with the vector kernels` |
+| T1 | S1–S5, S11 | inline (Risk: items 5 and 3) | done | `c0f7eb2a` |
+| T2 | S6 | inline (Risk: item 3, shared kernels and cursor) | done | `86c029ac`, advisories `70237909` |
+| T3 | S7, S8 (bench, example, pgvector script) | delegated writer, parallel with T1/T2 (writer trigger a: disjoint surface, several files) | done | `d0a4cee2` |
+| T4 | S2 (AC-NV3 differential) | inline | done | `f5d0c6a2` (Linux with AVX-512: L13) |
+| T5 | S9, S10, S8 measurements | inline, runner in background | done | `72193f58`, `401dcc4e`, fix `ac6ec5e1`, test `7084449b`; evidence L13-L25 |
+| T6 | S12, docs | inline | done | `33bed1b8` |
 
 ## Log
 
@@ -142,3 +142,86 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   README: the instruction choice, `krummi::distance_instructions()`, the cap features and the two maintainer scripts.
   Checked against the code: the report counts 41 thresholds (`report.rs` tests), W40/W41 share W38/W39's row counts
   (`vector_data.rs`).
+- **L13 (T4/T5, caps and AC-NV3 on Linux).** `work/runner/20261214T115218.310Z-f5d0c6a261df-run` (AMD Ryzen 7 8700G,
+  with AVX-512): the diagnostic test and the 12 `table::distance` tests with caps `sse2`, `avx2`, `avx512` and none, all
+  pass; the diagnostic says `sse2 (cap sse2, CPU avx512)`, `avx2 (cap avx2, CPU avx512)`, `avx512` with cap `avx512` and
+  with none. Differential `--caps sse2,avx2,avx512`: `base: 432 lines, sha256 1ce78d70...`, the three caps `identical`,
+  0 error lines. The base hash differs from Windows' (`a15950a7...`): each platform writes its own store; the outputs
+  are kept in the next run to find the lines that differ.
+- **L14 (T5, the A/B script).** `instruction_ab.py` reports every pair of caps (lower / higher). One-round smoke on
+  Windows (`work/ab-smoke-results/instruction-ab.md`) found two Windows decoding defects (cp1252 for the child's output
+  and for printing), fixed before the commit; its single round, L2 threshold sse2 / avx2 1.10, is not a measurement.
+- **L15 (T5, NV9 on Linux).** `work/runner/20261214T120356.199Z-72193f58e896-run` (`ab/instruction-ab.md`, 20 rounds,
+  caps chosen sse2/avx2/avx512 as asked): p50 median ms sse2 / avx2 / avx512 and ratios sse2/avx2, sse2/avx512,
+  avx2/avx512: L2 threshold 14.66 / 13.96 / 13.91, **1.05**, 1.05, 1.01; W40 7.27 / 6.92 / 7.00, 1.02, 1.02, 0.99; W38
+  1.01, 0.99, 0.99; W39 1.00, 1.00, 0.98; W41 1.03, 0.98, 0.95; cosine threshold 1.01, 0.99, 0.98. The L2 threshold
+  ratio is below NV9's 1.3: the PRD stays open for the user's decision (NV9). AVX-512 is not faster than AVX2 (W41
+  0.95, the rest 0.98-1.01): reported for the user's decision too.
+- **L16 (T5, the base hash across runs).** Same run, `nvd.log`: base and cap avx2 identical (`e98c70ad...`), a third
+  base hash after Windows `a15950a7...` and Linux `1ce78d70...`. Windows' `out-base.txt` against this one: every exact
+  line is identical (108 exact searches, 54 projections, 54 thresholds, 56 exact `nearest`); only approximate lines
+  differ (105 of 108 searches, 52 of 52 approximate `nearest`): each run writes its own store, and the index the worker
+  builds depends on its batches. The differential compares builds on the same store, as AC-NV3 asks.
+- **L17 (T5, NV10 on Linux).** Binaries in `~/krummi-runner/ab` built at `c61a3109` (`nvk-base`, sha256 `9b209170...`,
+  `work/runner/20261214T120322.542Z-c61a31094fc6-run`) and `72193f58` (`nvk-head`, `188f103a...`,
+  `work/runner/20261214T120334.522Z-72193f58e896-run`); measurements `work/runner/20261214T123338.527Z-72193f58e896-run`.
+  20 rounds (`ab-w38.md`, op/s head/base): W38 **1.074** (5.14 → 4.79 ms, 0 of 20 head rounds slower), W39 0.956 (9 of
+  20). One round of every load (`ab-all.md`): W40 7.08 ms and W41 0.93 ms after only (the base lacks them); slower by
+  more than 3 %: W5 0.956, W32 0.964, W33 0.918, W34 0.953, W35 0.953, W38 0.919, W39 0.892 (one round). W33-W35 run
+  the 17.4 cursor, whose rows now pass the damage check of NV6: ten rounds of them and W5, W32 follow (N11).
+- **L18 (T5, NV8 on Linux).** `work/runner/20261214T133319.505Z-72193f58e896-run` (`krummi.md`, `pgvector.md`;
+  PostgreSQL 17.12, pgvector 0.8.7, one thread, 100 lists, 4 probes, 100 measures; Krummi with `avx512`). p50 ms Krummi /
+  pgvector: W38 4.16 / 4.51; W39 0.25 / 0.91 (recall@10 0.159 / 0.152); L2 threshold 13.56 / 13.11 (135.8 rows); W40
+  7.01 / 20.20; W41 0.92 / 1.79 (recall@10 0.083 / 0.081); cosine threshold 44.88 / 157.04 (112.2 rows, 0.112 %).
+- **L19 (T5, NV10 on Windows, first pass).** Binaries `work/nvk-win/nvk-base.exe` (`c61a3109`, sha256 `7789c443...`)
+  and `nvk-head.exe` (`72193f58`, `62785721...`). The first launch failed before measuring (`CreateProcess` did not
+  resolve the relative paths with forward slashes); rerun with absolute Windows paths. 20 rounds (`ab-w38.md`): W38
+  1.001 (1 of 20 slower), W39 0.805 (6 of 20 slower). One round of every load (`ab-all.md`) is noise: W11 0.173, W12
+  0.416, W13 0.304, W36 3.959, among others. The machine was not idle: 28 % CPU load with none of this run's processes
+  (ChatGPT, Docker Desktop, VS Code, others' processes, not stopped). A second round of every load and ten more rounds
+  of W38/W39 follow.
+- **L20 (T5, NV9 with reduced data).** `work/runner/20261214T133527.465Z-401dcc4ee30b-run` (`ab-reduced`, 20 rounds,
+  `--reducida`, 10,000 rows, about 5 MB, in the 16 MB L3): every ratio 0.97-1.01 (L2 threshold sse2/avx2 1.00). The
+  hypothesis that the full queries were memory-bound is false: the kernels do not speed up even with the data in cache.
+  Cause found by comparing with the L3 scratch kernel (same body, 1.9x): there the closure handed to `vectorize` had
+  `#[inline(always)]`; in the library none of the nine closures handed to `run` had it, so the compiler may leave them
+  out of line, compiled for the baseline, with the same bits (the golden test cannot see it). Fix `ac6ec5e1`: the
+  attribute on every closure, and the rule in `run`'s doc. A first runner launch measured the commit before the fix
+  (`cargo fmt` had refused the first commit); stopped, relaunched at `ac6ec5e1`.
+- **L21 (T5, the fix measured).** Linux at `ac6ec5e1`, `work/runner/20261214T141525.169Z-ac6ec5e1aa27-run` (the 12
+  distance tests pass with each cap; 20 rounds each). Reduced (`--reducida`), sse2/avx2, sse2/avx512, avx2/avx512: L2
+  threshold 1.35, 1.30, 0.95; W40 1.28, 1.29, 1.02; W39 1.25, 1.22, 0.97; W41 1.52, 1.59, 1.05; cosine threshold 1.57,
+  1.67, 1.06; W38 1.03, 1.06, 1.02. Full: L2 threshold **1.24** (13.54 → 11.01 ms), 1.24, 1.01; W40 1.25, 1.24, 0.99;
+  W39 1.27, 1.26, 1.00; W41 1.27, 1.41, 1.12; cosine threshold 1.55, 1.66, 1.07; W38 1.03, 1.03, 1.01. Windows,
+  `ab_loads.py` base against `ac6ec5e1` (`work/nvk-win/ab-w38-fix.md`, `nvk-fix.exe` sha256 `13720430...`, 10 rounds):
+  W38 1.056 (0 of 10 slower), W39 **1.158** (0 of 10), against 0.970 and 0.804 (10 of 10 slower) before the fix
+  (`ab-w38-2.md`): the out-of-line closures also explained W39's regression. The second Windows all-load round
+  (`ab-all-2.md`) does not repeat the first (W10 0.933 then 0.184, W36 3.959 then 0.728): the machine's noise.
+- **L22 (T5, the regression test).** `7084449b`: `#[inline(always)]` on the two SQ8 `term` closures of `ivf.rs`, and
+  `every_dispatched_kernel_is_an_inlined_closure` (`tests/distance_instructions.rs`) scans the library's sources for
+  every closure handed to `run`. RED by mutation (the attribute removed from `vector_norm`'s closure: the test names
+  it), GREEN restored. `cargo clippy -p krummi --all-targets -D warnings` clean; `cargo test -p krummi --lib table::`
+  177 passed. The final evidence of NV8-NV10 and AC-NV3 is measured again at `7084449b` (`work/t5-final.log`, Windows
+  `blvpmpcq2`).
+- **L23 (T5, final head on Windows).** At `7084449b`: differential `--caps sse2,avx2` (`work/nv-differential-final.log`):
+  `base: 432 lines, sha256 9a73e67e...`, both caps `identical`, 0 error lines. `nvk-final.exe` sha256 `40b975c7...`.
+  20 rounds (`work/nvk-win/ab-w38-final.md`): W38 **1.058** (4.99 → 4.72 ms, 0 of 20 slower), W39 **1.143** (0 of 20).
+  One round of every load (`ab-all-final.md`): W40 7.32 ms, W41 0.80 ms after only; more than 3 % slower: W1 0.876, W5
+  0.921, W6 0.961, W7 0.962, W9 0.937, W10 0.965, W16 0.834, W17 0.845, W19 0.964, W21 0.948, W23 0.949, W25 0.912, W27
+  0.945, W34 0.961. Of these, only W34 runs code this change touches (the 17.4 cursor); the three Windows all-load
+  rounds disagree with each other (W16 1.034, 1.483, 0.834), the machine under others' load.
+- **L24 (T5, final head on Linux, AC-NV3 and NV9).** `work/runner/20261214T144335.683Z-7084449b12b1-run`: differential
+  `--caps sse2,avx2,avx512`: `base: 432 lines, sha256 d985dbda...`, the three caps `identical`, 0 error lines. NV9, 20
+  rounds, sse2/avx2, sse2/avx512, avx2/avx512 (p50 ms sse2 / avx2 / avx512): L2 threshold **1.23**, 1.24, 1.00 (13.73 /
+  11.09 / 11.01); W40 1.25, 1.24, 0.99 (6.97 / 5.58 / 5.62); W39 1.26, 1.26, 1.00; W41 1.25, 1.45, 1.17; cosine
+  threshold 1.63, 1.66, 1.02; W38 1.03, 1.03, 1.00. The L2 threshold ratio stays below NV9's 1.3: open for the user.
+- **L25 (T5, final head on Linux, NV10 and NV8).** Binaries `nvk-base` (`9b209170...`) and `nvk-final` (`0025dd88...`, built at
+  `7084449b`, `work/runner/20261214T144320.756Z-7084449b12b1-run`); measurements
+  `work/runner/20261214T150701.879Z-7084449b12b1-run`: 20 rounds (`ab-w38.md`): W38 **1.035** (4.15 → 4.01 ms, 0 of 20
+  slower), W39 **1.225** (0 of 20). One round of every load (`ab-all.md`): W40 5.62 ms, W41 0.62 ms after only; more
+  than 3 % slower only W10 0.956, whose ten rounds (`ab-far.md`) give 0.979 with 0 of 10 slower: no regression (the
+  first-pass W33-W35 deviations of L17 did not repeat: W33 1.032). NV8,
+  `work/runner/20261214T160308.112Z-7084449b12b1-run` (Krummi with `avx512`; PostgreSQL 17.12, pgvector 0.8.7), p50 ms
+  Krummi / pgvector: W38 4.04 / 4.60; W39 0.20 / 0.88 (recall@10 0.191 / 0.181); L2 threshold **10.92 / 13.09**; W40
+  5.41 / 20.36; W41 0.62 / 1.74 (recall@10 0.084 / 0.071); cosine threshold 26.57 / 157.08.
+
