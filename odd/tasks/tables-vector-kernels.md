@@ -58,7 +58,7 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 | T2 | S6 | inline (Risk: item 3, shared kernels and cursor) | done | `86c029ac`, advisories `70237909`, Codex R1–R3 `f48083b3`, its RDD advisories `2c41371b` (L30) |
 | T3 | S7, S8 (bench, example, pgvector script) | delegated writer, parallel with T1/T2 (writer trigger a: disjoint surface, several files) | done | `d0a4cee2` |
 | T4 | S2 (AC-NV3 differential) | inline | done | `f5d0c6a2` (Linux with AVX-512: L13) |
-| T5 | S9, S10, S8 measurements | inline, runner in background | reopened by Codex R4–R5 (L30) | `72193f58`, `401dcc4e`, fix `ac6ec5e1`, test `7084449b`, A/B order `9e9876fe`; evidence L13-L25 |
+| T5 | S9, S10, S8 measurements | inline, runner in background | done (reopened by Codex R4–R5 in L30, measured again in L31) | `72193f58`, `401dcc4e`, fix `ac6ec5e1`, test `7084449b`, A/B order `9e9876fe`; evidence L13-L25, L31 |
 | T6 | S12, docs | inline | done | `33bed1b8` |
 
 ## Log
@@ -279,3 +279,35 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   fixed in `2c41371b`: `Sorter::measure` counts them (unit test `a_copied_row_costs_the_stored_bytes_it_keeps`, RED
   by mutation), and the union test fails with `LimitExceeded` on a temporary store under the same limit; a mutation
   that drops the spill's stored bytes fails both the union and the sort tests.
+  RDD of `9e9876fe..ca63af09` (`2c41371b`, `ca63af09`): assessed `high`, lenses resilience and reliability, lineage
+  `review-8267d1af9c9c9f18`, approved and acknowledged, no blocker. Advisory R3-001 (SUGGESTION: the union's key set
+  might not go through `Sorter::measure`): dismissed with evidence, `KeySet::push` calls `sorter.push`
+  (`keyset.rs:161`), which goes through `push_from` and `push_with` to `measure` (`sort.rs:249`).
+- **L31 (T5 again, Codex R5: the measurements at `ca63af09`).** Linux,
+  `work/runner/20261214T172943.609Z-ca63af092021-run` (binaries `nvk-base` `9b209170...` at `c61a3109`, `nvk-final`
+  `b2f5fc37...` at `ca63af09`). Differential `--caps sse2,avx2,avx512` (`nvd.log`): `base: 432 lines, sha256
+  01b5797f...`, the three caps `identical`, 0 error lines. NV9, 20 rounds in alternating order (`ab/instruction-ab.md`),
+  sse2/avx2, sse2/avx512, avx2/avx512 (p50 ms sse2 / avx2 / avx512): L2 threshold **1.24**, 1.22, 0.99 (13.43 / 10.82
+  / 10.93); W38 1.04, 1.03, 0.99; W39 1.26, 1.28, 1.06; W40 1.22, 1.24, 1.02; W41 1.26, 1.37, 1.09; cosine threshold
+  1.55, 1.62, 1.05. The L2 threshold ratio stays below NV9's 1.3 with the fixed order (L24 gave 1.23): open for the
+  user. N11, 20 rounds (`ab-w38-w39.md`): W38 **1.039** (4.13 → 3.97 ms, 0 of 20 slower), W39 **1.219** (0 of 20).
+  One round of every load (`ab-all.md`): W40 5.51 ms, W41 0.61 ms after only; more than 3 % away: W10 0.963, W15
+  0.969, W18 0.884, W25 1.032, W33 1.068, W36 1.110, W37 1.110. Their ten rounds (`ab-far.md`): W10 0.984 (2 of 10
+  slower), W15 1.007, W18 1.028, W25 1.031, W33 1.009 (1 of 10), W36 1.069, W37 1.061 (0 of 10): no regression. NV8
+  (`pgvector.md`, `krummi-side.txt`; Krummi with `avx512`, PostgreSQL 17.12, pgvector 0.8.7), p50 ms Krummi /
+  pgvector: W38 3.96 / 4.26; W39 0.18 / 0.92 (recall@10 0.147 / 0.176); L2 threshold **10.44 / 13.03**; W40 5.60 /
+  20.18; W41 0.63 / 1.76 (recall@10 0.072 / 0.079); cosine threshold 25.87 / 153.69. Krummi's W39 recall varies
+  between builds of the index with the same code (0.152 at `4e412506`, 0.159 at `72193f58`, 0.191 at `7084449b`,
+  0.147 now), as pgvector's does (0.181, 0.176).
+  Windows (`work/windows-final.log`; `nvk-base.exe` `7789c443...`, `nvk-final.exe` `cee8e59b...`,
+  `work/nvk-win/binaries-r1.txt`). Differential `--caps sse2,avx2` (`work/nvk-win/nvd-r1.log`): `base: 432 lines,
+  sha256 3014d095...`, both caps `identical`, 0 error lines. 20 rounds (`ab-w38-w39-r1.md`): W38 **1.053** (4.93 →
+  4.68 ms, 0 of 20 slower), W39 **1.123** (0 of 20). One round of every load (`ab-all-r1.md`): W40 7.54 ms, W41 0.85 ms
+  after only; 19 loads more than 3 % away (W36 0.248 among them, the machine under others' load). Their ten rounds
+  (`ab-far-r1.md`): within 3 % or faster, except W22 0.970 (0 of 10 slower), W31 0.965 (1 of 10), W36 0.845 (1 of 10)
+  and W37 0.940 (2 of 10). W36 and W37 again in 20 rounds (`ab-w36-w37-r1.md`): W36 0.339 (724 → 2,138 ns, 5 of 20
+  slower), W37 **1.004** (1 of 20). No regression of the change: W36 is bimodal in both builds (5 branch rounds above
+  the slowest base round, yet a branch median of 2,138 ns over the base's 724, so base rounds reached it too), and it is
+  the first query of its process, right after the load writes its 1,000,000 documents (`consulta-ruta-json-temprana`,
+  `workload.rs:285`); W37 runs the same JSON path query in the same process after it (the last property instead of
+  the first) and holds at 1.004, and on the quiet Linux runner W36 gives 1.069 with 0 of 10 slower. T5 done.

@@ -91,3 +91,23 @@ and a blank line at the end of the feature document, now removed.
 Review record: [2026-12-14-code.md](2026-12-14-code.md), wrapper status `findings`, threadId
 `01a27555-ef7b-7872-98f7-446f96525e6d`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer role
 `krummi-review-critical` `gpt-6-astra` / `xhigh`.
+
+## 2026-12-14 (measurements and checks before the follow-up)
+
+Artifact versions: code at `2c41371b` (unchanged since); measurements at `ca63af09`, recorded in L31 of the feature
+document.
+
+### R5 — correction of the round's text
+
+The text above says W34 was repeated on Windows. At `ca63af09` its one-round pass gave 1.014, within 3 %, so it was
+not among the repeated loads. The loads more than 3 % away were repeated in 10 rounds: on Linux W10, W15, W18, W25,
+W33, W36 and W37 (`work/runner/20261214T172943.609Z-ca63af092021-run/ab-far.md`), on Windows 19 loads
+(`work/nvk-win/ab-far-r1.md`); on Windows W36 and W37 once more in 20 rounds (`work/nvk-win/ab-w36-w37-r1.md`). The
+outcome and why W36's Windows figure is no regression are in L31.
+
+### Checks before the follow-up
+
+At `ca63af09` on Windows: `cargo fmt --all --check` ok; `cargo clippy --workspace --all-targets -- -D warnings` ok;
+`cargo test --workspace --no-fail-fast`: 114 suites, 1,989 passed, 0 failed, 38 ignored (`work/r2-suite.log`).
+The reproductions of R1–R3: `cargo test -p krummi-query --features krummi/test-hooks --test stored_norm`, 6 passed.
+R4: the differential runs at `ca63af09` gave every cap `identical`, and NV9 was measured with the new order (L31).

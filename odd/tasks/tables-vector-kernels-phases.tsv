@@ -55,3 +55,20 @@
 2026-12-14T16:04:38+00:00	bg-end	acceptance	T5 final NV8 pgvector Linux
 2026-12-14T16:05:36+00:00	mark	review	RDD last slice
 2026-12-14T16:06:17+00:00	bg-end	checks	final checks
+2026-12-14T16:14:48+00:00	bg-start	review	codex-R1
+2026-12-14T16:41:07+00:00	bg-end	review	codex-R1
+2026-12-14T16:43:48+00:00	mark	fix	codex-R1
+2026-12-14T16:59:00+00:00	bg-start	checks	codex-R1 fixes suite
+2026-12-14T17:22:44+00:00	bg-end	checks	codex-R1 fixes suite
+2026-12-14T17:23:02+00:00	mark	review	RDD codex-R1 fixes
+2026-12-14T17:23:48+00:00	bg-start	review	RDD codex-R1 fixes lenses
+2026-12-14T17:24:31+00:00	bg-end	review	RDD codex-R1 fixes lenses
+2026-12-14T17:28:53+00:00	bg-start	review	RDD advisory fix lenses
+2026-12-14T17:29:16+00:00	bg-end	review	RDD advisory fix lenses
+2026-12-14T17:29:41+00:00	bg-start	acceptance	codex-R1 Linux final measurements
+2026-12-14T17:30:01+00:00	bg-start	acceptance	codex-R1 Windows final measurements
+2026-12-14T19:32:32+00:00	bg-end	acceptance	codex-R1 Linux final measurements
+2026-12-14T20:13:39+00:00	bg-end	acceptance	codex-R1 Windows final measurements
+2026-12-14T20:14:10+00:00	bg-start	acceptance	W36-W37 Windows 20 rounds
+2026-12-14T21:50:49+00:00	bg-end	acceptance	W36-W37 Windows 20 rounds
+2026-12-14T21:51:33+00:00	mark	checks	codex-R2 pre-checks
