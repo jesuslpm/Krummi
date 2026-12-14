@@ -233,3 +233,6 @@ measurements taken one at a time (the runner is serial), so no writer trigger fi
   (`work/final-checks.log`). Closing report: [vector-query-performance-report.md](vector-query-performance-report.md).
   The untracked `w38_paths.rs`, identical to the one in `wip/r3-probe`, was deleted; the probe branches are left for
   the user (report, *Manual cleanup*).
+- **L27 (2026-12-14, user).** "Acepto el hallazgo como está." Codex R3 (cold residency) is accepted without the
+  cold-cache validation; recorded in the
+  [resolutions](../../../docs/reviews/vector-query-performance/2026-12-13-code-resolutions.md).

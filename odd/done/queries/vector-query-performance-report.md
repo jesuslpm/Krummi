@@ -30,7 +30,7 @@ ni se subió nada.
 - **Revisiones y verificación:**
   - Tres revisiones RDD, todas aprobadas (tabla de abajo).
   - Seis rondas de Codex sobre todo el rango. R1, R2, R4, R5 y R6 quedaron verificados como resueltos. R3 sigue
-    abierto y pendiente de tu decisión: [informe](../../../docs/reviews/vector-query-performance/2026-12-13-code.md),
+    abierto y el usuario lo aceptó tal como está (2026-12-14): [informe](../../../docs/reviews/vector-query-performance/2026-12-13-code.md),
     [seguimientos 02](../../../docs/reviews/vector-query-performance/2026-12-13-code-02.md) a
     [06](../../../docs/reviews/vector-query-performance/2026-12-13-code-06.md) y
     [resoluciones](../../../docs/reviews/vector-query-performance/2026-12-13-code-resolutions.md).
@@ -197,8 +197,8 @@ con reservas falibles.
 
 ## Pending (non-blocking)
 
-- **Codex R3 (minor), necesita tu decisión.** Falta validar el modelo de costes con los datos fuera de la caché de
-  páginas. Vaciar esa caché en Kubuntu requiere permisos de administrador y no se hizo. Los cruces en frío se conservan
+- **Codex R3 (minor), aceptado tal como está por el usuario (2026-12-14).** Falta validar el modelo de costes con los
+  datos fuera de la caché de páginas. Vaciar esa caché en Kubuntu requiere permisos de administrador y no se hizo. Los cruces en frío se conservan
   por construcción (escala 1 + FILTER), pero no se midieron de nuevo.
 - `R4-preparing-per-row-check` (RDD, SUGGESTION): `Preparing` sigue consultando un `OnceLock` por distancia en cada
   fila después de preparar. Coste sin medir; solo afecta a planes.

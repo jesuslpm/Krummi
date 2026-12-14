@@ -290,3 +290,11 @@ Follow-up [2026-12-13-code-06.md](2026-12-13-code-06.md) over `fbdb52a7..1f22d21
 - R3: still open (minor), "Validación con datos fuera de caché aún pendiente".
 
 The loop ends after six rounds: the only open finding, R3, is pending the user's decision.
+
+## 2026-12-14
+
+### R3 — minor: cold-residency acceptance remains unverified
+
+Disposition: accepted as is by the user ("Acepto el hallazgo como está.", 2026-12-14). The cold-residency validation
+is not run: evicting the page cache on the Kubuntu runner needs administrator rights. The finding stays open in the
+reviewer's report; Codex's verdict is unchanged.
