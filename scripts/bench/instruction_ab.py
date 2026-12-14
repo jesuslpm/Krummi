@@ -1,12 +1,13 @@
 """The A/B of NV9 (vector kernels PRD): the comparison example `vector_queries` built with each instruction cap, run in
 alternating rounds on the same machine, and the median over the rounds of each round's ratio of p50s.
 
-Usage: python3 scripts/bench/instruction_ab.py <work folder> <results folder> [rounds] [caps]
+Usage: python3 scripts/bench/instruction_ab.py <work folder> <results folder> [rounds] [caps] [example arguments]
 
 `caps` is a comma-separated list, `sse2,avx2,avx512` by default, from the lowest cap to the highest. Every pair of
 caps gives a ratio: p50 with the lower cap over p50 with the higher, so above 1 means the higher cap is faster; the
 first pair is the one NV9 sets a target for. Each cap builds in its own
-target folder (`target/cap-<cap>`). In round r the caps run in an order rotated by r, each in a fresh folder of the
+target folder (`target/cap-<cap>`). Any further arguments go to the example after its folder, such as
+`--reducida` for its reduced data. In round r the caps run in an order rotated by r, each in a fresh folder of the
 work folder that is deleted after it, and its standard output is kept as `<results>/r<r>-<cap>.txt`. The summary,
 `<results>/instruction-ab.md` and standard output, gives per query each cap's median p50 and, per pair, the median
 over the rounds of that round's ratio. The example's own lines say which instruction set each build used.
@@ -48,6 +49,7 @@ def main():
     work, results = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 20
     caps = (sys.argv[4] if len(sys.argv) > 4 else "sse2,avx2,avx512").split(",")
+    extra = sys.argv[5:]
     work.mkdir(parents=True, exist_ok=True)
     results.mkdir(parents=True, exist_ok=True)
     binaries = {cap: build(cap) for cap in caps}
@@ -58,7 +60,7 @@ def main():
         for cap in order:
             folder = work / f"r{r}-{cap}"
             shutil.rmtree(folder, ignore_errors=True)
-            out = subprocess.run([str(binaries[cap]), str(folder)], check=True, capture_output=True, text=True, encoding="utf-8")
+            out = subprocess.run([str(binaries[cap]), str(folder), *extra], check=True, capture_output=True, text=True, encoding="utf-8")
             (results / f"r{r}-{cap}.txt").write_text(out.stdout, encoding="utf-8", newline="\n")
             p50, chosen[cap] = parse(out.stdout)
             measured[cap].append(p50)
@@ -67,7 +69,7 @@ def main():
     pairs = [(a, b) for i, a in enumerate(caps) for b in caps[i + 1:]]
     queries = list(measured[caps[0]][0])
     lines = [
-        f"## A/B de los topes de instrucciones ({rounds} rondas)",
+        f"## A/B de los topes de instrucciones ({rounds} rondas" + (f", {' '.join(extra)}" if extra else "") + ")",
         "",
         "- Conjunto elegido por cada compilación: " + ", ".join(f"tope {c} → {chosen[c]}" for c in caps),
         "- Razón a / b: mediana, sobre las rondas, de p50 con el tope a / p50 con el tope b en la misma ronda"
