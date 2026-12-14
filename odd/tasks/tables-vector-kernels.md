@@ -316,3 +316,8 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   questions (NV9 at 1.24, the default cap) stay for the user. Its excluded pre-existing observation, a plan whose sort
   over a `nearest` spills giving null distances, reproduced at `c61a3109` (resolutions, verification of this date):
   outside this PRD, listed for the user in the closing report.
+- **L33 (RDD, the last slice).** `review assess` on `ca63af09..cfa66fe2` (documentation only): risk medium,
+  `review_due` false (`under_budget`); reviewed as the last slice (CLAUDE.md, Closing). Lens readability, consent
+  granted, lineage `review-4153846d52d80f2b`, approved and acknowledged. Advisory R2-001 (WARNING, resolutions
+  `:123-124`): the verification quoted the wrapper's Spanish `openQuestions` as if they were the report's text;
+  accepted, a correction quoting the report is appended to the resolutions.

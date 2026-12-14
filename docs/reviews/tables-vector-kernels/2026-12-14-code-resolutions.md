@@ -134,3 +134,9 @@ separate fix, listed in the closing report.
 Review record: [2026-12-14-code-02.md](2026-12-14-code-02.md), wrapper status `approved`, threadId
 `01a276a1-8bfa-76b1-9ce3-bccfd76d5877`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer role
 `krummi-review-critical` `gpt-6-astra` / `xhigh`.
+
+Correction to the verification above (RDD `review-4153846d52d80f2b`, R2-001): the two Spanish questions it quotes are
+the wrapper's `openQuestions`, not text of the report. The report's "Open product questions" read: "Whether to close
+NV9 with the corrected L2 SSE2/AVX2 speedup of **1.24**, below the required **1.3**." and "Whether to retain the
+default AVX-512 cap given the mixed comparison with AVX2. The corrected A/B has AVX2/AVX-512 **0.99** for W38 and L2
+threshold, versus **1.02** for W40 and **1.09** for W41."
