@@ -257,4 +257,6 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   `num-complex`, `num-traits`, `autocfg`, `paste`, `pulp-wasm-simd-flag`, `raw-cpuid`, `bitflags`, `reborrow`,
   `version_check`); `cargo tree -p krummi -e normal,build -i cc` finds no `cc`: none compiles C. `unsafe_policy` passes
   in the workspace run.
+- **L29 (R3-001 of L27).** Differential at `2192f381` on Windows (`work/nv-differential-advisories.log`): `base: 432
+  lines, sha256 ac922965...`, caps sse2 and avx2 `identical`, 0 error lines, exit 0: a clean run has no error line.
 
