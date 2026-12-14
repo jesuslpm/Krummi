@@ -295,8 +295,9 @@ impl<'t> Sorter<'t> {
         Ok(())
     }
 
-    /// The length of `row`'s sort key, and what the row costs kept: [`ROW_OVERHEAD`], [`SCRATCH_SLOT`], its key and
-    /// its projected values as if they were copies; measured without allocating for them. Only a `ci` or `ci_ai` text
+    /// The length of `row`'s sort key, and what the row costs kept: [`ROW_OVERHEAD`], [`SCRATCH_SLOT`], its key, its
+    /// projected values as if they were copies, and the stored bytes a copied row keeps ([`StoredBytes`]); measured
+    /// without allocating for them. Only a `ci` or `ci_ai` text
     /// key is folded to measure it, and one longer than the memory budget fails first, since its folded copy would
     /// take more.
     fn measure(
@@ -330,7 +331,16 @@ impl<'t> Sorter<'t> {
             .iter()
             .map(|&at| value_bytes(&columns.held(row, at)))
             .sum();
-        Ok((key_len, ROW_OVERHEAD + SCRATCH_SLOT + key_len + values))
+        let stored: usize = match row {
+            RawRow::Owned(_, stored) => (stored.iter())
+                .map(|(_, bytes)| std::mem::size_of::<(usize, Box<[u8]>)>() + bytes.len())
+                .sum(),
+            _ => 0,
+        };
+        Ok((
+            key_len,
+            ROW_OVERHEAD + SCRATCH_SLOT + key_len + values + stored,
+        ))
     }
 
     /// Sorts the rows and keeps the first `keep`, one of each key when it is distinct, giving back the memory of those it
@@ -978,5 +988,41 @@ impl Iterator for MergedRows {
             self.left = 0;
         }
         Some(row.map_err(|e| at(&self.path, e)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::query::exec::OWNED;
+
+    /// Codex `2026-12-14-code` R2 and its RDD review: a copied row that keeps the stored bytes of a cosine vector, with
+    /// its stored norm, costs them in the sort's memory, besides its values.
+    #[test]
+    fn a_copied_row_costs_the_stored_bytes_it_keeps() {
+        let budgets = ExecutionBudgets {
+            memory_bytes: u64::MAX,
+            spill_bytes: 0,
+            rows_examined: None,
+            deadline_ms: None,
+            max_lookup_points: u64::MAX,
+        };
+        let control = Control::new(None, budgets, None, Arc::from("/root"));
+        let sorter = Sorter::new(
+            Vec::new(),
+            Arc::from([0]),
+            u64::MAX,
+            budgets,
+            None,
+            "/root".into(),
+        );
+        let vector = Value::Vector(Cow::Owned(vec![1; 8]));
+        let bare = RawRow::Owned(vec![vector.clone()], Vec::new());
+        let kept = RawRow::Owned(vec![vector], vec![(0, vec![1; 16].into_boxed_slice())]);
+        let (_, bare) = sorter.measure(&OWNED, &bare, None, &control).unwrap();
+        let (_, kept) = sorter.measure(&OWNED, &kept, None, &control).unwrap();
+        assert_eq!(kept - bare, std::mem::size_of::<(usize, Box<[u8]>)>() + 16);
     }
 }

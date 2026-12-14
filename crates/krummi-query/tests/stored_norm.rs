@@ -323,6 +323,8 @@ fn ac_nv4_a_damaged_stored_norm_is_damage_where_its_distance_is_computed() {
 const SMALL_ROWS: i64 = 2_000;
 /// The memory limit under which a sort of `s` spills.
 const SMALL: u64 = 64 << 10;
+/// The memory limit under which the union of `nv6_a_union_past_its_memory_keeps_the_stored_norm` spills.
+const SPILLED_UNION: u64 = 4 << 10;
 
 /// The table `s` with `SMALL_ROWS` rows, `cat` the `id` modulo 100, `tag` the `id`, the cosine column `v`, and the
 /// indexes `ix` on `cat` and `iy` on `tag` that include `v`; in a store on disk at `folder`, or a temporary one. With `damaged`, the row 0 stores the norm 0 with its vector,
@@ -552,6 +554,11 @@ fn nv6_a_union_past_its_memory_keeps_the_stored_norm() {
         )
     );
     let values = [query_vector(), Value::I64(0), Value::I64(1_900)];
+    // Past the limit the union keeps its rows in a key set that spills: without a folder to spill to, it fails.
+    let temporary = small_store(None, false);
+    let error =
+        small_rows_with(&temporary, &union, &values, &spilling_at(SPILLED_UNION)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
     for damaged in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let store = small_store(Some(tmp.path()), damaged);
@@ -561,7 +568,7 @@ fn nv6_a_union_past_its_memory_keeps_the_stored_norm() {
             query_vector(),
             &ExecuteOptions::default(),
         );
-        for options in [ExecuteOptions::default(), spilling_at(4 << 10)] {
+        for options in [ExecuteOptions::default(), spilling_at(SPILLED_UNION)] {
             let before = row_norms();
             let rows = small_rows_with(&store, &union, &values, &options);
             match damaged {
