@@ -311,3 +311,8 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   the first query of its process, right after the load writes its 1,000,000 documents (`consulta-ruta-json-temprana`,
   `workload.rs:285`); W37 runs the same JSON path query in the same process after it (the last property instead of
   the first) and holds at 1.004, and on the quiet Linux runner W36 gives 1.069 with 0 of 10 slower. T5 done.
+- **L32 (Codex code review, round 2).** [Report](../../docs/reviews/tables-vector-kernels/2026-12-14-code-02.md),
+  follow-up of `24d52987..7edd6b67`, status `approved`: R1–R5 verified resolved, no finding open; the two product
+  questions (NV9 at 1.24, the default cap) stay for the user. Its excluded pre-existing observation, a plan whose sort
+  over a `nearest` spills giving null distances, reproduced at `c61a3109` (resolutions, verification of this date):
+  outside this PRD, listed for the user in the closing report.

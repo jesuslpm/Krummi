@@ -111,3 +111,26 @@ At `ca63af09` on Windows: `cargo fmt --all --check` ok; `cargo clippy --workspac
 `cargo test --workspace --no-fail-fast`: 114 suites, 1,989 passed, 0 failed, 38 ignored (`work/r2-suite.log`).
 The reproductions of R1–R3: `cargo test -p krummi-query --features krummi/test-hooks --test stored_norm`, 6 passed.
 R4: the differential runs at `ca63af09` gave every cap `identical`, and NV9 was measured with the new order (L31).
+
+## 2026-12-14 (verification)
+
+Report: [2026-12-14-code-02.md](2026-12-14-code-02.md), wrapper status `approved`, verdict "Approved for the requested
+follow-up scope. R1–R5 are verified resolved; product decisions remain open." Per ID: R1 "verified resolved", R2
+"verified resolved", R3 "verified resolved", R4 "verified resolved", R5 "verified resolved". On W36 the report says
+"The aggregate reports do not independently prove the resolution's causal explanation for W36 or establish an absence
+of all performance regressions. This limitation does not reinstate R5's demonstrated missing-measurement defect."
+
+Open product questions, quoted: "Decidir si cerrar NV9 con una mejora L2 de 1,24× frente al objetivo de 1,3×." and
+"Decidir el tope predeterminado ante los resultados mixtos de AVX-512 frente a AVX2." Both go to the user after the
+loop.
+
+Excluded pre-existing observation of the report (a plan `project(cosine distance) -> sort(id descending) ->
+nearest(k = 2000) -> table_scan` gives null distances when its sort spills): reproduced at the feature base
+`c61a3109`, which the report did not run. A scratch test of that plan over 2,000 rows of a cosine column, in a copy of
+`c61a3109` (`git archive`), gives `[I64(1999), F64(0.164...)]` as the first row in memory and `[I64(1999), Null]`
+with a 64 KiB memory limit. The defect predates this change and lies outside its PRD: it is left for the user as a
+separate fix, listed in the closing report.
+
+Review record: [2026-12-14-code-02.md](2026-12-14-code-02.md), wrapper status `approved`, threadId
+`01a276a1-8bfa-76b1-9ce3-bccfd76d5877`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer role
+`krummi-review-critical` `gpt-6-astra` / `xhigh`.
