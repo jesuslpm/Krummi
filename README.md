@@ -230,6 +230,19 @@ cargo run --release -p krummi-bench --example vector_queries -- work/vq16 [--red
 scripts/bench/pgvector_compare.sh work/vq16 work/vq16/pgvector.md --consultas
 ```
 
+The distance kernels choose once per process, on x86-64, the widest instruction set the processor has (SSE2, AVX2 or
+AVX-512), and give the same bits with any of them ([PRD](docs/prd/krummi/tables/tables-vector-kernels.prd.md));
+`krummi::distance_instructions()` names the one in use. The build features `krummi/distance-cap-sse2`,
+`distance-cap-avx2` and `distance-cap-avx512` cap it, for tests and measurements; with several, the lowest wins.
+Two maintainer scripts use them: [`instruction_ab.py`](scripts/bench/instruction_ab.py) measures the example
+`vector_queries` with each cap in alternating rounds, and [`nv_differential.py`](scripts/bench/nv_differential.py)
+checks that each cap reads a store written by an earlier commit with the same rows and distance bits as that commit:
+
+```bash
+python3 scripts/bench/instruction_ab.py work/ab work/ab-results 20 sse2,avx2,avx512
+python3 scripts/bench/nv_differential.py --base <commit> --work work/nv-differential --caps sse2,avx2,avx512
+```
+
 ## Checks of the engine
 
 ```powershell

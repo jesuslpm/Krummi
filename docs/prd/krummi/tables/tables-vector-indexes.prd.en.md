@@ -114,6 +114,12 @@ admits a `k` of 0 and a null query vector, which give an empty result and are no
 conditions are applied by 17.4 before searching: the whole filter of a query with `nearest`, whatever its conditions,
 is applied before searching (VQ7). Out of scope, filtering by a distance threshold: 17.4 covers it with the
 comparisons of a distance, which never use a vector index (VQ4).*
+*Annotation of 2026-12-14 from the distance kernels ([tables-vector-kernels.prd.md](tables-vector-kernels.prd.md)): VI2: the same rows and
+distances also hold with any instruction set the kernels choose (SSE2, AVX2 or AVX-512), with the same bits (NV2).
+VI15: the 17.4 comparison with pgvector adds three cosine queries over the data of W40 and W41, which follow VQ16 and
+not the recall@10 rule of VI15 (NV8). AC-VI10 and the annotation of 2026-11-25: Windows is a criterion for the
+kernels again; their tests run on Windows x64 and on Linux x86-64 with every instruction cap the CPU has (NV11).*
+
 
 ### Starting state
 

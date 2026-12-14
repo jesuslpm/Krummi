@@ -150,6 +150,10 @@ Krummi writes exceeds that ceiling (PE27).*
   if it has not spilled to disk, because `nearest` keeps its candidates while it searches. The columns read on top
   with `key_lookup`, and the vector column of a query without `nearest`, are still returned without a copy ("Output"
   of 17.4).*
+*Annotation of 2026-12-14 to CS14 from the distance kernels ([tables-vector-kernels.prd.md](../tables/tables-vector-kernels.prd.md)): the overhead loads add
+W40 `consulta-vecinos-coseno-exactos` and W41 `consulta-vecinos-coseno-aproximados`, like W38 and W39 with a
+`vector(f32, 768)` column with the cosine metric and normalized vectors (NV7).*
+
 
 ### Starting state
 

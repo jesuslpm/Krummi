@@ -183,6 +183,14 @@ no contiene un almacén de Krummi (D10, decisión R6).*
 copia propia de la aplicación, como lo desbordado, aunque no haya desbordado a disco, porque `nearest` guarda sus
 candidatas mientras busca. Las columnas que se leen encima con `key_lookup`, y la columna vector de una consulta sin
 `nearest`, siguen sin copia («Salida» de 17.4).*
+*Anotación del 2026-12-14 a D12 y AC19 desde los núcleos de distancia ([tables-vector-kernels.prd.md](tables/tables-vector-kernels.prd.md)): D12: la
+biblioteca depende de `pulp`, una dependencia de solo Rust, muy usada y mantenida, que encapsula detrás de una interfaz
+segura el código no seguro de llamar a un núcleo de distancia compilado para el conjunto de instrucciones elegido en
+tiempo de ejecución (SSE2, AVX2 o AVX-512). No hay una alternativa segura razonable: Rust seguro solo vectoriza para el
+conjunto fijado al compilar, y compilar la biblioteca para AVX2 o AVX-512 la haría fallar en las CPU que no lo tienen.
+El código propio de la biblioteca sigue sin código no seguro fuera del Pager y de la interfaz C, y la comprobación
+automática de D12 lo cubre como hasta ahora (NV3). AC19: las cargas del banco incluyen W40 y W41 (NV7).*
+
 
 ### Estado de partida
 

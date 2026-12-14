@@ -147,6 +147,10 @@ techo de anidación JSON, así que ninguna explicación que Krummi escribe pasa 
 - *«Salida» y AC-CS10: la columna vector que da `nearest` se devuelve en una copia propia de la aplicación, aunque no
   haya desbordado a disco, porque `nearest` guarda sus candidatas mientras busca. Las columnas que se leen encima con
   `key_lookup`, y la columna vector de una consulta sin `nearest`, siguen sin copia («Salida» de 17.4).*
+*Anotación del 2026-12-14 a CS14 desde los núcleos de distancia ([tables-vector-kernels.prd.md](../tables/tables-vector-kernels.prd.md)): las cargas de
+sobrecoste suman W40 `consulta-vecinos-coseno-exactos` y W41 `consulta-vecinos-coseno-aproximados`, como W38 y W39
+con una columna `vector(f32, 768)` de métrica coseno y vectores normalizados (NV7).*
+
 
 ### Estado de partida
 

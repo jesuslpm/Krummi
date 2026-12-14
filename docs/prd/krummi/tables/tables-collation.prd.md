@@ -63,6 +63,10 @@ una columna cuando sus formas plegadas son iguales byte a byte.
 *Anotación del 2026-12-08 desde las condiciones sobre texto y JSON de las consultas
 ([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3): Fuera de alcance: el prefijo de texto y `LIKE`
 los cubre 17.3 (TJ2–TJ4).*
+*Anotación del 2026-12-14 a IC11 y AC-IC12 desde los núcleos de distancia ([tables-vector-kernels.prd.md](tables-vector-kernels.prd.md)): no ganar
+dependencias nuevas vale para plegar el texto; la biblioteca gana `pulp`, la dependencia de los núcleos de distancia
+(NV3), que no interviene en lo que se guarda en las claves.*
+
 
 ### Estado de partida
 

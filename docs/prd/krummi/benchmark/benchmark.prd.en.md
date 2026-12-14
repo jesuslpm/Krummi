@@ -146,6 +146,12 @@ projection, but obtain them outside the measured time, with the statement.*
 ([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE25; Spanish original): K13: in 17.2, a
 regression of more than 5 % in any of W23 to W35 against `main`, with 20 alternated rounds on Linux, blocks closing;
 K13 still applies to the thresholds against Voron and of 0.80.*
+*Annotation of 2026-12-14 from the distance kernels ([tables-vector-kernels.prd.md](../tables/tables-vector-kernels.prd.md)): K7 and *Output*: the report
+counts 41 thresholds, with W40 and W41, and its header carries the line `- Instrucciones de las distancias: <set>`,
+with the set the distance kernels use (`sse2`, `avx2` or `avx512`, NV5). K11: the loads table adds W40 and W41, with
+their reduced quantities like W38 and W39 (NV7). AC-K2: the report's expected texts change for the same reason, with
+the set line fixed by the test.*
+
 
 ### Starting state
 

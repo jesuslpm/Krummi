@@ -112,6 +112,13 @@ de 0 y un vector consulta nulo, que dan un resultado vacío y no son un error (V
 aplica 17.4 antes de buscar: todo el filtro de una consulta con `nearest`, sean cuales sean sus condiciones, se aplica
 antes de buscar (VQ7). Fuera de alcance, «Filtrar por un umbral de distancia»: lo cubre 17.4 con las comparaciones de
 una distancia, que nunca usan un índice vectorial (VQ4).*
+*Anotación del 2026-12-14 desde los núcleos de distancia ([tables-vector-kernels.prd.md](tables-vector-kernels.prd.md)): VI2: las mismas filas y
+distancias valen también con cualquier conjunto de instrucciones que elijan los núcleos (SSE2, AVX2 o AVX-512), con los
+mismos bits (NV2). VI15: la comparación de 17.4 con pgvector suma tres consultas de coseno sobre los datos de W40 y
+W41, que siguen VQ16 y no la regla de recall@10 de VI15 (NV8). AC-VI10 y la anotación del 2026-11-25: Windows vuelve a
+ser criterio para los núcleos; sus pruebas se ejecutan en Windows x64 y en Linux x86-64 con cada tope de instrucciones
+que la CPU tiene (NV11).*
+
 
 ### Estado de partida
 

@@ -59,7 +59,7 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 | T3 | S7, S8 (bench, example, pgvector script) | delegated writer, parallel with T1/T2 (writer trigger a: disjoint surface, several files) | done | `feat(bench): add the cosine loads...` |
 | T4 | S2 (AC-NV3 differential) | inline | done | `test(table): add the AC-NV3 differential check...` (Windows; the Linux run with AVX-512 in T5) |
 | T5 | S9, S10, S8 measurements | inline, runner in background | pending | |
-| T6 | S12, docs | inline | pending | |
+| T6 | S12, docs | inline | done | `docs: annotate the PRDs and design doc 5 with the vector kernels` |
 
 ## Log
 
@@ -136,3 +136,9 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   builds each read their own copy (exact searches with and without a filter, approximate with 1 and 4 probes, 17.4
   projection, nearest and threshold queries). Result: `base: 432 lines, sha256 a15950a7...`; `cap-sse2 ... identical`;
   `cap-avx2 ... identical`; 0 error lines. The machine has no AVX-512; that cap runs on the Linux runner in T5.
+- **L12 (T6).** Annotations dated 2026-12-14, in Spanish and in the translations: root D12 (`pulp` and its reason) and
+  AC19; benchmark K7, *Salida*, K11 and AC-K2; 7.6 VI2, VI15, AC-VI10; collation IC11 and AC-IC12; queries CS14; 17.4
+  VQ3 and VQ16; design doc 5 (summary, R3, approaches and costs tables, decided design; *Determinism* still holds).
+  README: the instruction choice, `krummi::distance_instructions()`, the cap features and the two maintainer scripts.
+  Checked against the code: the report counts 41 thresholds (`report.rs` tests), W40/W41 share W38/W39's row counts
+  (`vector_data.rs`).

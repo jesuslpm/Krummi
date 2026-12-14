@@ -67,6 +67,10 @@ queries.*
 *Annotation of 2026-12-08 from the text and JSON conditions of the queries
 ([queries-text-json.prd.md](../queries/queries-text-json.prd.md), 17.3; Spanish original): Out of scope: the text prefix
 and `LIKE` are covered by 17.3 (TJ2–TJ4).*
+*Annotation of 2026-12-14 to IC11 and AC-IC12 from the distance kernels ([tables-vector-kernels.prd.md](tables-vector-kernels.prd.md)): gaining no
+new dependencies holds for folding text; the library gains `pulp`, the dependency of the distance kernels (NV3), which
+plays no part in what is stored in the keys.*
+
 
 ### Starting state
 

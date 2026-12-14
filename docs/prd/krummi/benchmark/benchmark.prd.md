@@ -143,6 +143,12 @@ del tiempo medido, con la sentencia.*
 ([queries-plans-explain.prd.md](../queries/queries-plans-explain.prd.md), PE25): K13: en 17.2, un empeoramiento de más
 de un 5 % de cualquiera de W23 a W35 frente a `main`, con 20 rondas alternadas en Linux, impide cerrar; K13 sigue
 valiendo para los umbrales frente a Voron y de 0,80.*
+*Anotación del 2026-12-14 desde los núcleos de distancia ([tables-vector-kernels.prd.md](../tables/tables-vector-kernels.prd.md)): K7 y *Salida*: el informe
+cuenta 41 umbrales, con W40 y W41, y su cabecera lleva la línea `- Instrucciones de las distancias: <conjunto>`, con
+el conjunto que usan los núcleos de distancia (`sse2`, `avx2` o `avx512`, NV5). K11: la tabla de cargas suma W40 y W41,
+con sus cantidades reducidas como W38 y W39 (NV7). AC-K2: los textos esperados del informe cambian por lo mismo, con la
+línea del conjunto fijada por la prueba.*
+
 
 ### Estado de partida
 

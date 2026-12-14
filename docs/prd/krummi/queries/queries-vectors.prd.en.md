@@ -81,6 +81,11 @@ of the plans, and the precedence, CU19.
 | `type_mismatch` | Types | An operation that an `f64` does not admit over a distance (`prefix`, `like`, `exists`), or with a parameter that is neither `f32` nor `f64`; a `k` that is not `u64` | The expression, or `k` | The operation or the type it admits / the operation or the type found |
 | `type_mismatch` | Types | An `index` of a `nearest` of a plan that is not a vector index of the table over its `col` with its metric | `index` | «un índice vectorial sobre la columna con la métrica» / the column and the metric of the index, or «índice secundario» |
 | `duplicate_name` | Types | Two order keys or two aggregates of the same `fn` with the same distance operand | The second | As in CU19 |
+*Annotation of 2026-12-14 from the distance kernels ([tables-vector-kernels.prd.md](../tables/tables-vector-kernels.prd.md)): VQ3: the value of a distance is
+also bit-for-bit identical with any instruction set the kernels choose (NV2). VQ16: W40 and W41 are added, like W38
+and W39 with a 768-dimension cosine column and normalized vectors (NV7), and the comparison with pgvector adds three
+cosine queries: W40, W41 and a cosine distance threshold without a filter (NV8).*
+
 
 ### Starting state
 

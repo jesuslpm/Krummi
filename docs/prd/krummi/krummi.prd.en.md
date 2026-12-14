@@ -190,6 +190,14 @@ authoritative):*
 gives is returned in a copy owned by the application, like what has spilled, even if it has not spilled to disk,
 because `nearest` keeps its candidates while it searches. The columns read on top with `key_lookup`, and the vector
 column of a query without `nearest`, are still returned without a copy ("Output" of 17.4).*
+*Annotation of 2026-12-14 to D12 and AC19 from the distance kernels ([tables-vector-kernels.prd.md](tables/tables-vector-kernels.prd.md)): D12: the
+library depends on `pulp`, a pure-Rust dependency, widely used and maintained, that encapsulates behind a safe
+interface the unsafe code of calling a distance kernel compiled for the instruction set chosen at run time (SSE2, AVX2
+or AVX-512). There is no reasonable safe alternative: safe Rust only vectorizes for the set fixed at compile time, and
+compiling the library for AVX2 or AVX-512 would make it fail on CPUs that lack it. The library's own code still has
+no unsafe code outside the Pager and the C interface, and the automatic D12 check covers it as before (NV3). AC19: the
+benchmark loads include W40 and W41 (NV7).*
+
 
 ### Starting state
 

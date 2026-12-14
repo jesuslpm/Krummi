@@ -77,6 +77,11 @@ y la de los planes, y la precedencia, CU19.
 | `type_mismatch` | Tipos | Una operación que un `f64` no admite sobre una distancia (`prefix`, `like`, `exists`), o con un parámetro que no es `f32` ni `f64`; un `k` que no es `u64` | La expresión, o `k` | La operación o el tipo que admite / la operación o el tipo encontrado |
 | `type_mismatch` | Tipos | Un `index` de un `nearest` de un plan que no es un índice vectorial de la tabla sobre su `col` con su métrica | `index` | «un índice vectorial sobre la columna con la métrica» / la columna y la métrica del índice, o «índice secundario» |
 | `duplicate_name` | Tipos | Dos claves de orden o dos agregados del mismo `fn` con el mismo operando de distancia | El segundo | Como en CU19 |
+*Anotación del 2026-12-14 desde los núcleos de distancia ([tables-vector-kernels.prd.md](../tables/tables-vector-kernels.prd.md)): VQ3: el valor de una
+distancia es idéntico bit a bit también con cualquier conjunto de instrucciones que elijan los núcleos (NV2). VQ16: se
+suman W40 y W41, como W38 y W39 con una columna coseno de 768 dimensiones y vectores normalizados (NV7), y la
+comparación con pgvector suma tres consultas de coseno: W40, W41 y un umbral de distancia coseno sin filtro (NV8).*
+
 
 ### Estado de partida
 

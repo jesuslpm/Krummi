@@ -344,6 +344,16 @@ node of its own, `nearest`, with `k` from 0 to 10,000 and ties broken by primary
 the `approximate` permission of `nearest`: with it, and a vector index on the same column and metric, the plan always
 uses the index and each execution chooses as VI6 between the exact distance of the rows that pass and probing the
 index (VQ6). The whole filter of the query is applied before searching (VQ7).
+*Annotation of 2026-12-14 from the vector kernels PRD
+([tables-vector-kernels.prd.md](../../prd/krummi/tables/tables-vector-kernels.prd.md), NV1-NV3):* the kernels are
+still safe Rust in the library, but they gain a dependency. `pulp` chooses at run time, once per process, the widest
+instruction set the CPU has (SSE2, AVX2 or AVX-512, under a build cap) and runs the same 16-lane kernels compiled for
+it, keeping the `unsafe` of that call behind its safe interface. This corrects the summary («Kernels are safe Rust»,
+«No new dependency in v1»), R3, the approaches table of *Fast distance in safe Rust* (it now chooses at run time with a
+dependency), the costs table (the SSE2 baseline and the dependency policy) and the decided design («no `unsafe` and no
+dependency»). *Determinism* still holds: it forbids choosing at run time between kernels with a different number of
+lanes, and every set runs the same lanes in the same order, without FMA, so the bits do not change (NV2).
+
 
 ## Costs and risks
 
