@@ -206,12 +206,25 @@ impl Prepared {
     /// The approximate distance to `code`; smaller is nearer. It only chooses candidates.
     pub(crate) fn distance(&self, code: &[u8]) -> f32 {
         match self {
-            Prepared::L2 { shifted, step } => code_pass(code, shifted, step, |c, q, s| {
-                let d = q - c * s;
-                d * d
-            }),
+            Prepared::L2 { shifted, step } => code_pass(
+                code,
+                shifted,
+                step,
+                #[inline(always)]
+                |c, q, s| {
+                    let d = q - c * s;
+                    d * d
+                },
+            ),
             Prepared::Dot { weight, constant } => {
-                -(constant + code_pass(code, weight, weight, |c, w, _| w * c))
+                -(constant
+                    + code_pass(
+                        code,
+                        weight,
+                        weight,
+                        #[inline(always)]
+                        |c, w, _| w * c,
+                    ))
             }
         }
     }

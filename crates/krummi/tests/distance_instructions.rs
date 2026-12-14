@@ -73,3 +73,47 @@ fn the_diagnostic_names_the_widest_set_within_the_cap_for_the_whole_process() {
         assert_eq!(thread.join().expect("a thread"), before);
     }
 }
+
+/// Every kernel handed to the dispatch, `run(...)` in the library's sources, is a closure marked `#[inline(always)]`:
+/// without it the compiler may leave the closure out of line, compiled for the baseline set, which gives the same bits
+/// and so passes every other test, but runs no faster with AVX2 or AVX-512 (NV1, NV9; it happened, measured).
+#[test]
+fn every_dispatched_kernel_is_an_inlined_closure() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut calls = 0;
+    let mut stack = vec![src];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a source folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            for (at, _) in text.match_indices("run(") {
+                let before = text[..at].chars().next_back();
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    || text[..at].ends_with("fn ")
+                {
+                    continue;
+                }
+                let after = text[at + "run(".len()..].trim_start();
+                if !(after.starts_with("||") || after.starts_with('#') || after.starts_with("move"))
+                {
+                    continue;
+                }
+                calls += 1;
+                assert!(
+                    after.starts_with("#[inline(always)]"),
+                    "a kernel handed to `run` without `#[inline(always)]` in {}: {}",
+                    path.display(),
+                    &after[..after.len().min(60)]
+                );
+            }
+        }
+    }
+    assert!(calls >= 9, "the dispatched kernels were not found: {calls}");
+}
