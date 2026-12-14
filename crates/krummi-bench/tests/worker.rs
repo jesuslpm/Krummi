@@ -6,7 +6,8 @@
 //! refuse them (K6), and only Krummi runs the table loads W23–W32 (E21, IX15) and the query loads W33–W35 (CU22), with
 //! the data and the checksums of `table_data`, a query load with those of its reference, the JSON path loads W36
 //! and W37 (TJ20), with their direct operation and floor beside them, and the nearest neighbour loads W38 and W39
-//! (VQ16), with their direct operation beside them; and every simulated failure ends the worker with its code (AC-K10).
+//! (VQ16) and W40 and W41 (NV7), with their direct operation beside them; and every simulated failure ends the worker
+//! with its code (AC-K10).
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -284,7 +285,9 @@ fn krummi_runs_the_json_path_loads_with_their_direct_operation_and_floor() {
             Load::W37,
             Load::W37,
             Load::W38,
-            Load::W39
+            Load::W39,
+            Load::W40,
+            Load::W41
         ]
     );
 }
@@ -299,7 +302,7 @@ fn krummi_runs_the_nearest_loads_with_their_direct_operation() {
     let p = workload::params(Load::W38, Scale::Reduced);
     assert_eq!((p.entries, p.searches), (10_000, 100));
     for load in [Load::W38, Load::W39] {
-        let expected = vector_data::digest(load.number(), p.entries, p.searches);
+        let expected = vector_data::L2.digest(load.number(), p.entries, p.searches);
         assert_eq!(results.digests[&load], expected.value(), "{load:?}");
         assert_eq!(results.repetitions[&load][0].operations, p.searches);
         let reps = &results.sides[&(load, Side::Direct)];
@@ -319,6 +322,45 @@ fn krummi_runs_the_nearest_loads_with_their_direct_operation() {
         store.as_os_str(),
     ];
     let (code, stderr) = fails(&args, Some("krummi:W39:checksum"));
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        ["la suma de comprobación es 1 y se esperaba 0"],
+        "{stderr:?}"
+    );
+}
+
+// NV7: W40's process builds the table of normalized vectors of 768 elements with its cosine column and its ready cosine
+// vector index, and measures W40 and W41 as W38's measures W38 and W39, with the same quantities; its exit code says
+// the statement's checksums of keys and distances, and its path, were those of the direct operation (W41's exact in
+// the reduced run, as W39's).
+#[test]
+fn krummi_runs_the_cosine_nearest_loads_with_their_direct_operation() {
+    let results = krummi();
+    let p = workload::params(Load::W40, Scale::Reduced);
+    assert_eq!(p, workload::params(Load::W38, Scale::Reduced));
+    for load in [Load::W40, Load::W41] {
+        let expected = vector_data::COSINE.digest(load.number(), p.entries, p.searches);
+        assert_eq!(results.digests[&load], expected.value(), "{load:?}");
+        assert_eq!(results.repetitions[&load][0].operations, p.searches);
+        let reps = &results.sides[&(load, Side::Direct)];
+        assert_eq!(reps.len(), 1, "{load:?}");
+        assert_eq!((reps[0].index, reps[0].operations), (0, p.searches));
+        assert!(reps[0].nanos > 0, "{load:?}");
+        assert!(!results.sides.contains_key(&(load, Side::Floor)));
+    }
+    assert_ne!(results.digests[&Load::W40], results.digests[&Load::W38]);
+    // A checksum that differs fails the load, through W40's process.
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("W40");
+    let args: Vec<&OsStr> = vec![
+        "run".as_ref(),
+        "krummi".as_ref(),
+        "W40".as_ref(),
+        "reduced".as_ref(),
+        store.as_os_str(),
+    ];
+    let (code, stderr) = fails(&args, Some("krummi:W41:checksum"));
     assert_eq!(code, Some(1));
     assert_eq!(
         stderr,
@@ -471,6 +513,7 @@ fn bad_arguments_fail_with_one_line() {
         &["run", "krummi", "W13", "reduced", "x"],
         &["run", "krummi", "W37", "reduced", "x"],
         &["run", "krummi", "W39", "reduced", "x"],
+        &["run", "krummi", "W41", "reduced", "x"],
         &["run", "krummi", "W7", "reduced", "x"],
         &["run", "krummi", "W1", "big", "x"],
         &["prepare", "krummi", "reduced"],

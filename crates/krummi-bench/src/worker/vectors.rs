@@ -1,12 +1,13 @@
-//! The nearest neighbour loads W38 and W39, which only Krummi runs (VQ16 of queries-vectors.prd.md), and their direct
-//! operation, which their process measures beside them.
+//! The nearest neighbour loads W38 and W39, which only Krummi runs (VQ16 of queries-vectors.prd.md), their cosine twins
+//! W40 and W41 (NV7 of tables-vector-kernels.prd.md), and their direct operation, which their process measures beside
+//! them.
 //!
 //! W38's process builds, before its first repetition and outside every measured time, the table [`TABLE`] of
 //! [`crate::vector_data`] (a `u64` key `id`, a `u8` column `cat` with the 7.2 index [`IX_CAT`] on it, and a column
 //! `v` of type `vector(f32, 128)`), in writes of 1,000 rows; then it creates the `l2` vector index [`IX_V`] and waits
 //! until it is ready, with no row pending. In each repetition, with the statements prepared once when the store is
-//! ready ([`EXACT`] and [`APPROXIMATE`]), and each measure in a read of its own, every search with its own query
-//! vector and `k` of 10:
+//! ready ([`exact_statement`] and [`approximate_statement`]), and each measure in a read of its own, every search with
+//! its own query vector and `k` of 10:
 //!
 //! 1. W38: the statement with an exact `nearest` and the filter `cat = v`, `v` being search `i`'s category
 //!    `i mod 10`, projecting the key and the distance, reading every row of each cursor; then its direct operation:
@@ -14,6 +15,10 @@
 //! 2. W39: the statement with an approximate `nearest` and no filter, so every row passes; then its direct operation:
 //!    the 7.6 search through [`IX_V`]. With 100,000 rows, more than VI6's threshold, both take the approximate path;
 //!    in the reduced run, with 10,000, both take the exact path.
+//!
+//! W40's process does the same for W40 and W41 on [`vector_data::COSINE`]: the column `v` is `vector(f32, 768)` with
+//! the cosine metric, its vector index and every distance of the statements and the direct operations are cosine, and
+//! its vectors are normalized ([`Data`]).
 //!
 //! Each measure counts its searches as its operations. The statement and the direct operation must give the
 //! [`Checksum`] the direct operation gave before the first repetition: the rows, the sum of their keys, the sum of the
@@ -26,13 +31,13 @@ use krummi::table::EXACT_THRESHOLD;
 use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
     Column, FilterCondition, IndexDefinition, IndexKey, IndexMode, Nearest, Neighbours, Schema,
-    TableMode, VectorIndexDefinition, VectorIndexState, VectorMetric,
+    TableMode, VectorIndexDefinition, VectorIndexState,
 };
 use krummi_query::{PreparedColumn, Statement};
 
 use super::{Context, Measured, check_count, check_sum, timed};
 use crate::engines::{self, Result, Tree, cause};
-use crate::vector_data::{self, DIM, K};
+use crate::vector_data::{self, Data, K};
 use crate::workload::{BATCH, Load, Scale, Side, params};
 
 type Krummi = engines::krummi::Store;
@@ -41,31 +46,69 @@ type Krummi = engines::krummi::Store;
 pub const TABLE: &str = "vectors";
 /// The 7.2 index on `cat`.
 pub const IX_CAT: &str = "ix_cat";
-/// The `l2` vector index on `v`.
+/// The vector index on `v`: `l2` in W38's table, cosine in W40's.
 pub const IX_V: &str = "ix_v";
 
-/// W38's statement: the `id` and the distance `dist` of the `k` (parameter 1) rows nearest to the query vector
-/// (parameter 0) among those whose `cat` is the parameter 2, exactly.
-pub const EXACT: &str = r#"{"krummi":"query/1.2","table":"vectors","params":[{"type":"vector","element":"f32","dim":128},{"type":"u64"},{"type":"u8"}],"root":{"op":"project","columns":["id",{"col":"v","distance":{"metric":"l2","to":{"param":0}},"as":"dist"}],"input":{"op":"nearest","col":"v","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"approximate":false,"input":{"op":"filter","predicate":{"op":"eq","col":"cat","value":{"param":2}},"input":{"op":"scan"}}}}}"#;
+/// The query vector parameter of a statement on `data`'s column.
+fn vector_param(data: Data) -> String {
+    format!(r#"{{"type":"vector","element":"f32","dim":{}}}"#, data.dim)
+}
 
-/// W39's statement: as [`EXACT`] without the filter and with the approximate path allowed.
-pub const APPROXIMATE: &str = r#"{"krummi":"query/1.2","table":"vectors","params":[{"type":"vector","element":"f32","dim":128},{"type":"u64"}],"root":{"op":"project","columns":["id",{"col":"v","distance":{"metric":"l2","to":{"param":0}},"as":"dist"}],"input":{"op":"nearest","col":"v","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"approximate":true,"input":{"op":"scan"}}}}"#;
+/// The distance of `data`'s metric to the query vector, parameter 0.
+fn distance(data: Data) -> String {
+    format!(r#"{{"metric":"{}","to":{{"param":0}}}}"#, data.metric())
+}
 
-/// The distance threshold of the pgvector comparison (VQ16, no load of the benchmark): the `id` and the distance
-/// `dist` of the rows whose distance to the query vector (parameter 0) is below the parameter 1.
-pub const WITHIN: &str = r#"{"krummi":"query/1.2","table":"vectors","params":[{"type":"vector","element":"f32","dim":128},{"type":"f64"}],"root":{"op":"project","columns":["id",{"col":"v","distance":{"metric":"l2","to":{"param":0}},"as":"dist"}],"input":{"op":"filter","predicate":{"op":"lt","col":"v","distance":{"metric":"l2","to":{"param":0}},"value":{"param":1}},"input":{"op":"scan"}}}}"#;
+/// W38's statement on [`vector_data::L2`], W40's on [`vector_data::COSINE`]: the `id` and the distance `dist` of the
+/// `k` (parameter 1) rows nearest to the query vector (parameter 0) among those whose `cat` is the parameter 2,
+/// exactly.
+pub fn exact_statement(data: Data) -> String {
+    let (vector, distance) = (vector_param(data), distance(data));
+    format!(
+        r#"{{"krummi":"query/1.2","table":"vectors","params":[{vector},{{"type":"u64"}},{{"type":"u8"}}],"root":{{"op":"project","columns":["id",{{"col":"v","distance":{distance},"as":"dist"}}],"input":{{"op":"nearest","col":"v","distance":{distance},"k":{{"param":1}},"approximate":false,"input":{{"op":"filter","predicate":{{"op":"eq","col":"cat","value":{{"param":2}}}},"input":{{"op":"scan"}}}}}}}}}}"#
+    )
+}
+
+/// W39's statement on [`vector_data::L2`], W41's on [`vector_data::COSINE`]: as [`exact_statement`] without the
+/// filter and with the approximate path allowed.
+pub fn approximate_statement(data: Data) -> String {
+    let (vector, distance) = (vector_param(data), distance(data));
+    format!(
+        r#"{{"krummi":"query/1.2","table":"vectors","params":[{vector},{{"type":"u64"}}],"root":{{"op":"project","columns":["id",{{"col":"v","distance":{distance},"as":"dist"}}],"input":{{"op":"nearest","col":"v","distance":{distance},"k":{{"param":1}},"approximate":true,"input":{{"op":"scan"}}}}}}}}"#
+    )
+}
+
+/// The distance threshold of the pgvector comparison (VQ16 and NV8, no load of the benchmark), on `data`: the `id` and
+/// the distance `dist` of the rows whose distance to the query vector (parameter 0) is below the parameter 1.
+pub fn within_statement(data: Data) -> String {
+    let (vector, distance) = (vector_param(data), distance(data));
+    format!(
+        r#"{{"krummi":"query/1.2","table":"vectors","params":[{vector},{{"type":"f64"}}],"root":{{"op":"project","columns":["id",{{"col":"v","distance":{distance},"as":"dist"}}],"input":{{"op":"filter","predicate":{{"op":"lt","col":"v","distance":{distance},"value":{{"param":1}}}},"input":{{"op":"scan"}}}}}}}}"#
+    )
+}
 
 /// The longest wait for the vector index to be ready: far more than training and building 100,000 rows take.
 const READY_LIMIT: Duration = Duration::from_secs(1_800);
 /// How long to wait before asking again whether the vector index is ready.
 const READY_POLL: Duration = Duration::from_millis(100);
 
-/// The statement of a nearest neighbour load.
-pub fn statement_of(load: Load) -> &'static str {
+/// Whether `load` is an exact nearest neighbour load with the filter `cat = v` (W38 and W40) and not one that allows
+/// the approximate path without a filter (W39 and W41).
+fn filtered(load: Load) -> bool {
     match load {
-        Load::W38 => EXACT,
-        Load::W39 => APPROXIMATE,
+        Load::W38 | Load::W40 => true,
+        Load::W39 | Load::W41 => false,
         _ => panic!("{load:?} is not a nearest neighbour load"),
+    }
+}
+
+/// The statement of a nearest neighbour load.
+pub fn statement_of(load: Load) -> String {
+    let data = Data::of(load);
+    if filtered(load) {
+        exact_statement(data)
+    } else {
+        approximate_statement(data)
     }
 }
 
@@ -131,21 +174,26 @@ impl Checksum {
     }
 }
 
-/// The searches of a repetition: the bytes of each query vector and the category W38 filters by.
+/// The searches of a repetition: the data they search, the bytes of each query vector and the category W38 and W40
+/// filter by.
 pub struct Searches {
+    data: Data,
     vectors: Vec<Vec<u8>>,
 }
 
 impl Searches {
-    /// The first `count` searches of [`vector_data`].
-    pub fn new(count: u64) -> Searches {
-        let vectors = vector_data::query_vectors(count)
-            .as_chunks::<DIM>()
-            .0
-            .iter()
-            .map(|v| vector_data::vector_bytes(v))
+    /// The first `count` searches of `data`.
+    pub fn new(data: Data, count: u64) -> Searches {
+        let vectors = data
+            .queries(count)
+            .map(|v| vector_data::vector_bytes(&v))
             .collect();
-        Searches { vectors }
+        Searches { data, vectors }
+    }
+
+    /// The data they search.
+    pub fn data(&self) -> Data {
+        self.data
     }
 
     pub fn len(&self) -> usize {
@@ -161,7 +209,7 @@ impl Searches {
         Value::Vector(Cow::Borrowed(&self.vectors[i]))
     }
 
-    /// The category search `i` of W38 filters by.
+    /// The category search `i` of W38 and W40 filters by.
     pub fn category(&self, i: usize) -> u8 {
         vector_data::search_category(i as u64)
     }
@@ -220,7 +268,7 @@ pub fn execute(
 }
 
 /// Runs every search of `searches` with `statement`, in a read of its own: `k` is its parameter 1, and the search's
-/// category its parameter 2 when it has one, as [`EXACT`].
+/// category its parameter 2 when it has one, as [`exact_statement`].
 pub fn query(
     store: &krummi::Store,
     statement: &NeighbourStatement,
@@ -249,23 +297,24 @@ pub fn query(
 }
 
 /// The direct operation of `load`, in a read of its own: for each search, the exact search of 7.6 with the filter
-/// `cat = v` in W38, and the 7.6 search through [`IX_V`] without a filter in W39.
+/// `cat = v` and the metric of `searches`' data in W38 and W40, and the 7.6 search through [`IX_V`] without a filter in
+/// W39 and W41.
 pub fn direct(store: &krummi::Store, load: Load, searches: &Searches) -> Result<Checksum> {
     let tx = store.read().map_err(cause)?;
     let table = tx.open_table(TABLE).map_err(cause)?;
+    let metric = searches.data().metric();
+    let filtered = filtered(load);
     let mut checksum = Checksum::new();
     for i in 0..searches.len() {
         let query = Nearest::new(searches.vector(i), K as usize);
-        let found = match load {
-            Load::W38 => {
-                let filter = vec![FilterCondition::Equal {
-                    column: "cat",
-                    value: Value::U8(searches.category(i)),
-                }];
-                tx.nearest_exact(&table, "v", VectorMetric::L2, &query.with_filter(filter))
-            }
-            Load::W39 => tx.nearest(&table, IX_V, &query),
-            _ => panic!("{load:?} is not a nearest neighbour load"),
+        let found = if filtered {
+            let filter = vec![FilterCondition::Equal {
+                column: "cat",
+                value: Value::U8(searches.category(i)),
+            }];
+            tx.nearest_exact(&table, "v", metric, &query.with_filter(filter))
+        } else {
+            tx.nearest(&table, IX_V, &query)
         }
         .map_err(cause)?;
         checksum.add_neighbours(&found)?;
@@ -282,7 +331,7 @@ pub fn exact_truth(store: &krummi::Store, searches: &Searches) -> Result<Vec<Vec
         .map(|i| {
             let query = Nearest::new(searches.vector(i), K as usize);
             let found = tx
-                .nearest_exact(&table, "v", VectorMetric::L2, &query)
+                .nearest_exact(&table, "v", searches.data().metric(), &query)
                 .map_err(cause)?;
             found
                 .rows
@@ -296,12 +345,13 @@ pub fn exact_truth(store: &krummi::Store, searches: &Searches) -> Result<Vec<Vec
         .collect()
 }
 
-/// The schema of [`TABLE`]: the key `id`, the category `cat` and the vector `v`, none nullable.
-fn schema() -> Schema {
+/// The schema of [`TABLE`] for `data`: the key `id`, the category `cat` and the vector `v`, none nullable; `v` declares
+/// the cosine metric in W40's table.
+fn schema(data: Data) -> Schema {
     let vector = VectorType {
         element: VectorElement::F32,
-        dimension: DIM as u16,
-        cosine: false,
+        dimension: data.dim as u16,
+        cosine: data.cosine,
     };
     Schema::new(
         vec![
@@ -313,36 +363,36 @@ fn schema() -> Schema {
     )
 }
 
-/// Fills an empty `store` with the `rows` rows of [`vector_data`] in [`TABLE`], with its index on `cat`, in writes of
-/// 1,000 rows; then creates the vector index [`IX_V`] and waits until it is ready ([`wait_ready`]). Returns the lists of
-/// the index's generation.
-pub fn load(store: &krummi::Store, rows: u64) -> Result<u64> {
-    create(store, rows)?;
+/// Fills an empty `store` with the `rows` rows of `data` in [`TABLE`], with its index on `cat`, in writes of 1,000
+/// rows; then creates the vector index [`IX_V`] with `data`'s metric and waits until it is ready ([`wait_ready`]).
+/// Returns the lists of the index's generation.
+pub fn load(store: &krummi::Store, data: Data, rows: u64) -> Result<u64> {
+    create(store, data, rows)?;
     wait_ready(store)
 }
 
 /// What [`load`] does before it waits: the rows, the index on `cat` and the vector index [`IX_V`].
-fn create(store: &krummi::Store, rows: u64) -> Result<()> {
+fn create(store: &krummi::Store, data: Data, rows: u64) -> Result<()> {
     let mut tx = store.write().map_err(cause)?;
     let table = tx
-        .open_table_with(TABLE, TableMode::CreateNew(&schema()))
+        .open_table_with(TABLE, TableMode::CreateNew(&schema(data)))
         .map_err(cause)?;
     let index = IndexDefinition::new(IX_CAT, vec![IndexKey::new("cat")]);
     tx.create_index(&table, &index, IndexMode::CreateNew)
         .map_err(cause)?;
     tx.commit().map_err(cause)?;
-    let vectors = vector_data::row_vectors(rows);
+    let mut vectors = data.rows(rows).peekable();
     let mut next = 0u64;
-    for chunk in vectors.chunks(BATCH as usize * DIM) {
+    while vectors.peek().is_some() {
         let mut tx = store.write().map_err(cause)?;
         let table = tx.open_table(TABLE).map_err(cause)?;
-        for vector in chunk.as_chunks::<DIM>().0 {
+        for vector in vectors.by_ref().take(BATCH as usize) {
             let row = [
                 ("id", Value::U64(next)),
                 ("cat", Value::U8(vector_data::category(next))),
                 (
                     "v",
-                    Value::Vector(Cow::Owned(vector_data::vector_bytes(vector))),
+                    Value::Vector(Cow::Owned(vector_data::vector_bytes(&vector))),
                 ),
             ];
             tx.insert_row(&table, &row).map_err(cause)?;
@@ -352,7 +402,7 @@ fn create(store: &krummi::Store, rows: u64) -> Result<()> {
     }
     let mut tx = store.write().map_err(cause)?;
     let table = tx.open_table(TABLE).map_err(cause)?;
-    let definition = VectorIndexDefinition::new(IX_V, "v", VectorMetric::L2);
+    let definition = VectorIndexDefinition::new(IX_V, "v", data.metric());
     tx.create_vector_index(&table, &definition, IndexMode::CreateNew)
         .map_err(cause)?;
     tx.commit().map_err(cause)
@@ -398,36 +448,34 @@ fn wait_ready_within(store: &krummi::Store, limit: Duration) -> Result<u64> {
     }
 }
 
-/// Whether `load`'s statement and direct operation take the approximate path at `scale` (VQ16): W38 is always exact,
-/// and W39 takes it only when more rows pass than VI6's threshold, as in the full run.
+/// Whether `load`'s statement and direct operation take the approximate path at `scale` (VQ16, NV7): W38 and W40 are
+/// always exact, and W39 and W41 take it only when more rows pass than VI6's threshold, as in the full run.
 pub fn approximate(load: Load, scale: Scale) -> bool {
-    load == Load::W39 && params(load, scale).entries > EXACT_THRESHOLD
+    !filtered(load) && params(load, scale).entries > EXACT_THRESHOLD
 }
 
-/// What W38's process prepares when its store opens: the statement of each load and the checksum its direct operation
-/// gave, which every later measure must give.
+/// What W38's or W40's process prepares when its store opens: the statement of each load and the checksum its direct
+/// operation gave, which every later measure must give.
 struct Prepared {
     statements: Vec<NeighbourStatement>,
     expected: Vec<Checksum>,
 }
 
-/// Runs W38's process: W38 and W39, each with its direct operation.
+/// Runs W38's process, W38 and W39, or W40's, W40 and W41, each with its direct operation.
 pub(super) fn run(cx: &Context) -> Result<()> {
     let p = params(cx.load, cx.scale);
+    let data = Data::of(cx.load);
     let loads = cx.load.printed();
     for &load in loads {
-        cx.data(
-            load,
-            vector_data::digest(load.number(), p.entries, p.searches),
-        )?;
+        cx.data(load, data.digest(load.number(), p.entries, p.searches))?;
     }
-    let searches = Searches::new(p.searches);
+    let searches = Searches::new(data, p.searches);
     let mut repetition = 0;
     cx.read_only_prepared::<Krummi, _>(
         Tree::Normal,
         |store| {
             let store = store.inner();
-            load(store, p.entries)?;
+            load(store, data, p.entries)?;
             let mut prepared = Prepared {
                 statements: Vec::new(),
                 expected: Vec::new(),
@@ -435,7 +483,7 @@ pub(super) fn run(cx: &Context) -> Result<()> {
             for &load in loads {
                 prepared
                     .statements
-                    .push(prepare(store, statement_of(load))?);
+                    .push(prepare(store, &statement_of(load))?);
                 let expected = direct(store, load, &searches)?;
                 check_count(p.searches * K, expected.rows)?;
                 if expected.exact == approximate(load, cx.scale) {
@@ -489,6 +537,35 @@ mod tests {
 
     use super::*;
 
+    // W38's and W39's statements and the L2 threshold keep their text byte for byte (taken before the cosine loads W40
+    // and W41 were added); W40's and W41's, and the cosine threshold, differ only in the dimension and the metric (NV7,
+    // NV8).
+    #[test]
+    fn the_statements_keep_the_l2_text_and_change_only_dimension_and_metric() {
+        let l2 = [
+            r#"{"krummi":"query/1.2","table":"vectors","params":[{"type":"vector","element":"f32","dim":128},{"type":"u64"},{"type":"u8"}],"root":{"op":"project","columns":["id",{"col":"v","distance":{"metric":"l2","to":{"param":0}},"as":"dist"}],"input":{"op":"nearest","col":"v","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"approximate":false,"input":{"op":"filter","predicate":{"op":"eq","col":"cat","value":{"param":2}},"input":{"op":"scan"}}}}}"#,
+            r#"{"krummi":"query/1.2","table":"vectors","params":[{"type":"vector","element":"f32","dim":128},{"type":"u64"}],"root":{"op":"project","columns":["id",{"col":"v","distance":{"metric":"l2","to":{"param":0}},"as":"dist"}],"input":{"op":"nearest","col":"v","distance":{"metric":"l2","to":{"param":0}},"k":{"param":1},"approximate":true,"input":{"op":"scan"}}}}"#,
+            r#"{"krummi":"query/1.2","table":"vectors","params":[{"type":"vector","element":"f32","dim":128},{"type":"f64"}],"root":{"op":"project","columns":["id",{"col":"v","distance":{"metric":"l2","to":{"param":0}},"as":"dist"}],"input":{"op":"filter","predicate":{"op":"lt","col":"v","distance":{"metric":"l2","to":{"param":0}},"value":{"param":1}},"input":{"op":"scan"}}}}"#,
+        ];
+        let built = |data| {
+            [
+                exact_statement(data),
+                approximate_statement(data),
+                within_statement(data),
+            ]
+        };
+        assert_eq!(built(vector_data::L2), l2);
+        let cosine = l2.map(|s| {
+            s.replace(r#""dim":128"#, r#""dim":768"#)
+                .replace(r#""metric":"l2""#, r#""metric":"cosine""#)
+        });
+        assert_eq!(built(vector_data::COSINE), cosine);
+        assert_eq!(statement_of(Load::W38), l2[0]);
+        assert_eq!(statement_of(Load::W39), l2[1]);
+        assert_eq!(statement_of(Load::W40), cosine[0]);
+        assert_eq!(statement_of(Load::W41), cosine[1]);
+    }
+
     /// Codex code review R5: the wait for the vector index fails at its limit also while the index's worker stays
     /// busy, as one that retries a full disk does, instead of waiting for it without end.
     #[test]
@@ -496,7 +573,7 @@ mod tests {
         let store = Arc::new(krummi::Store::open_temporary(&StoreOptions::default()).unwrap());
         store.set_vector_training_rows(Some(10_000));
         store.hold_vector_work(VectorPoint::Sampled, true);
-        create(&store, 2_000).unwrap();
+        create(&store, vector_data::L2, 2_000).unwrap();
         assert!(store.wait_vector_held(VectorPoint::Sampled));
         let (send, receive) = mpsc::channel();
         let waiting = Arc::clone(&store);

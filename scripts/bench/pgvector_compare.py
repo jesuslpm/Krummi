@@ -20,6 +20,11 @@ key `k` and category `k mod 10`), each run once to warm up and then timed, one p
 
 Each query projects the key and the distance, as the statements do.
 
+Then, always, the three cosine queries of NV8 of the vector kernels PRD on the data of W40 and W41 that the example
+writes beside them (`coseno-base.fvecs`, `coseno-consultas.fvecs` and `coseno.json`: normalized vectors of 768
+dimensions), in a table of their own, with pgvector's cosine distance operator `<=>` and, for W41's query, an IVFFlat
+index `vector_cosine_ops` with Krummi's lists and probes; the threshold has no filter. They print their own section.
+
 Run it through `pgvector_compare.sh`, which starts PostgreSQL and this client in containers on the same machine. Its
 messages are in Spanish (repository rule).
 
@@ -182,71 +187,105 @@ def timed_queries(conn, sql, params_of, count, truth=None, k=None):
     return rows / count, recall, percentile(times, 50), percentile(times, 95)
 
 
-def queries_main(args):
-    """The comparison of VQ16 (17.4): W38's, W39's and a distance threshold's queries on the data of `vector_queries`."""
-    with open(f"{args.data}/vecinos.json", encoding="utf-8") as f:
+def compare_queries(conn, data, prefix, operator, opclass):
+    """W38's, W39's and a distance threshold's queries, or W40's, W41's and the cosine threshold's, on the files of
+    `vector_queries` whose names start with `prefix`, with the distance `operator` and an IVFFlat index of `opclass`:
+    the parameters, the versions, the times to load and to build the index, whether the approximate query uses the
+    index, and each query's rows per query, recall, p50 and p95."""
+    with open(f"{data}/{prefix}.json", encoding="utf-8") as f:
         params = json.load(f)
     rows, dim, k = params["filas"], params["dimension"], params["k"]
     count, radius = params["consultas"], params["radio"]
     lists, probes, categories = params["listas"], params["sondeos"], params["categorias"]
-    queries = [literal(q) for q in records(f"{args.data}/vecinos-consultas.fvecs", count)]
+    queries = [literal(q) for q in records(f"{data}/{prefix}-consultas.fvecs", count)]
+    table = prefix
+    nearest = (f"SELECT id, v {operator} %(q)s::vector AS dist FROM {table} {{}} "
+               f"ORDER BY v {operator} %(q)s::vector LIMIT {k}")
+    with conn.cursor() as cur:
+        cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        cur.execute(f"DROP TABLE IF EXISTS {table}")
+        cur.execute(f"CREATE TABLE {table} (id bigint PRIMARY KEY, cat bigint NOT NULL, v vector({dim}) NOT NULL)")
+        cur.execute("SELECT version(), (SELECT extversion FROM pg_extension WHERE extname = 'vector')")
+        version, extension = cur.fetchone()
+    start = time.perf_counter()
+    copy_rows(conn, f"{data}/{prefix}-base.fvecs", rows, table, categories)
+    with conn.cursor() as cur:
+        cur.execute(f"CREATE INDEX {table}_cat ON {table} (cat)")
+        cur.execute(f"VACUUM ANALYZE {table}")
+        cur.execute("SET max_parallel_workers_per_gather = 0")
+        cur.execute("RESET ivfflat.probes")
+        cur.execute("RESET ivfflat.iterative_scan")
+    load = time.perf_counter() - start
+    # Without the vector index, the exact query and the threshold can only be answered exactly; the truth of the
+    # approximate query's recall, too.
+    exact = timed_queries(conn, nearest.format("WHERE cat = %(cat)s"),
+                          lambda i: {"q": queries[i], "cat": i % categories}, count)
+    threshold = timed_queries(
+        conn, f"SELECT id, v {operator} %(q)s::vector AS dist FROM {table} WHERE v {operator} %(q)s::vector < %(r)s",
+        lambda i: {"q": queries[i], "r": radius}, count)
+    with conn.cursor() as cur:
+        truth = []
+        for q in queries:
+            cur.execute(nearest.format(""), {"q": q})
+            truth.append([r[0] for r in cur.fetchall()])
+        cur.execute("SET maintenance_work_mem = '2GB'")
+        start = time.perf_counter()
+        cur.execute(f"CREATE INDEX {table}_v ON {table} USING ivfflat (v {opclass}) WITH (lists = {lists})")
+        build = time.perf_counter() - start
+        cur.execute(f"VACUUM ANALYZE {table}")
+        cur.execute(f"SET ivfflat.probes = {probes}")
+        cur.execute("SET ivfflat.iterative_scan = relaxed_order")
+    approximate = timed_queries(conn, nearest.format(""), lambda i: {"q": queries[i]}, count, truth, k)
+    with conn.cursor() as cur:
+        cur.execute(f"EXPLAIN (COSTS OFF) {nearest.format('')}", {"q": queries[0]})
+        uses_index = any(f"{table}_v" in r[0] for r in cur.fetchall())
+    return {
+        "rows": rows, "dim": dim, "k": k, "count": count, "radius": radius, "lists": lists, "probes": probes,
+        "version": version, "extension": extension, "load": load, "build": build, "uses_index": uses_index,
+        "exact": exact, "approximate": approximate, "threshold": threshold,
+    }
+
+
+def queries_main(args):
+    """The comparison of VQ16 (17.4): W38's, W39's and a distance threshold's queries on the data of `vector_queries`;
+    then that of NV8: W40's, W41's and a cosine distance threshold's on its cosine data."""
     lines = []
 
     def say(text):
         print(text, flush=True)
         lines.append(text)
 
-    nearest = f"SELECT id, v <-> %(q)s::vector AS dist FROM vecinos {{}} ORDER BY v <-> %(q)s::vector LIMIT {k}"
+    def section(title, approximate_name, r, names):
+        k = r["k"]
+        say(f"## PostgreSQL con pgvector, {title} ({r['rows']} filas de {r['dim']} dimensiones)\n")
+        say(f"- PostgreSQL: {r['version'].split(',')[0]}; pgvector {r['extension']}.")
+        say(f"- Un hilo (`max_parallel_workers_per_gather = 0`); una pasada previa y {r['count']} medidas por consulta.")
+        say(f"- Carga (COPY binario, índice de `cat`): {r['load']:.1f} s; IVFFlat de {r['lists']} listas: "
+            f"{r['build']:.1f} s; {r['probes']} sondeos, `ivfflat.iterative_scan = relaxed_order`; "
+            f"{approximate_name} usa el índice: {'sí' if r['uses_index'] else 'no'}.\n")
+        say(f"| Consulta | Filas por consulta | recall@{k} | p50 ms | p95 ms |\n|---|---|---|---|---|")
+        for name, key in zip(names, ["exact", "approximate", "threshold"]):
+            per_query, recall, p50, p95 = r[key]
+            shown = "exacto" if recall is None else f"{recall:.4f}"
+            say(f"| {name} | {per_query:.1f} | {shown} | {p50:.2f} | {p95:.2f} |")
+
+    # No prepared statements, as in the comparison of VI15.
     with psycopg.connect(args.dsn, autocommit=True, prepare_threshold=None) as conn:
-        with conn.cursor() as cur:
-            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            cur.execute("DROP TABLE IF EXISTS vecinos")
-            cur.execute(f"CREATE TABLE vecinos (id bigint PRIMARY KEY, cat bigint NOT NULL, v vector({dim}) NOT NULL)")
-            cur.execute("SELECT version(), (SELECT extversion FROM pg_extension WHERE extname = 'vector')")
-            version, extension = cur.fetchone()
-        start = time.perf_counter()
-        copy_rows(conn, f"{args.data}/vecinos-base.fvecs", rows, "vecinos", categories)
-        with conn.cursor() as cur:
-            cur.execute("CREATE INDEX vecinos_cat ON vecinos (cat)")
-            cur.execute("VACUUM ANALYZE vecinos")
-            cur.execute("SET max_parallel_workers_per_gather = 0")
-        load = time.perf_counter() - start
-        # Without the vector index, W38's query and the threshold can only be answered exactly; the truth of W39's
-        # recall, too.
-        w38 = timed_queries(conn, nearest.format("WHERE cat = %(cat)s"),
-                            lambda i: {"q": queries[i], "cat": i % categories}, count)
-        threshold = timed_queries(
-            conn, "SELECT id, v <-> %(q)s::vector AS dist FROM vecinos WHERE v <-> %(q)s::vector < %(r)s",
-            lambda i: {"q": queries[i], "r": radius}, count)
-        with conn.cursor() as cur:
-            truth = []
-            for q in queries:
-                cur.execute(nearest.format(""), {"q": q})
-                truth.append([r[0] for r in cur.fetchall()])
-            cur.execute("SET maintenance_work_mem = '2GB'")
-            start = time.perf_counter()
-            cur.execute(f"CREATE INDEX vecinos_v ON vecinos USING ivfflat (v vector_l2_ops) WITH (lists = {lists})")
-            build = time.perf_counter() - start
-            cur.execute("VACUUM ANALYZE vecinos")
-            cur.execute(f"SET ivfflat.probes = {probes}")
-            cur.execute("SET ivfflat.iterative_scan = relaxed_order")
-        w39 = timed_queries(conn, nearest.format(""), lambda i: {"q": queries[i]}, count, truth, k)
-        with conn.cursor() as cur:
-            cur.execute(f"EXPLAIN (COSTS OFF) {nearest.format('')}", {"q": queries[0]})
-            uses_index = any("vecinos_v" in r[0] for r in cur.fetchall())
-    say(f"## PostgreSQL con pgvector, consultas de 17.4 ({rows} filas de {dim} dimensiones)\n")
-    say(f"- PostgreSQL: {version.split(',')[0]}; pgvector {extension}.")
-    say(f"- Un hilo (`max_parallel_workers_per_gather = 0`); una pasada previa y {count} medidas por consulta.")
-    say(f"- Carga (COPY binario, índice de `cat`): {load:.1f} s; IVFFlat de {lists} listas: {build:.1f} s; "
-        f"{probes} sondeos, `ivfflat.iterative_scan = relaxed_order`; W39 usa el índice: {'sí' if uses_index else 'no'}.\n")
-    say(f"| Consulta | Filas por consulta | recall@{k} | p50 ms | p95 ms |\n|---|---|---|---|---|")
-    for name, (per_query, recall, p50, p95) in [
-        (f"W38: exacta, k = {k}, `cat = v`", w38),
-        (f"W39: IVFFlat, k = {k}, sin filtro", w39),
-        (f"Umbral: distancia `l2` < {radius}", threshold),
-    ]:
-        shown = "exacto" if recall is None else f"{recall:.4f}"
-        say(f"| {name} | {per_query:.1f} | {shown} | {p50:.2f} | {p95:.2f} |")
+        l2 = compare_queries(conn, args.data, "vecinos", "<->", "vector_l2_ops")
+        cosine = compare_queries(conn, args.data, "coseno", "<=>", "vector_cosine_ops")
+    k = l2["k"]
+    section("consultas de 17.4", "W39", l2, [
+        f"W38: exacta, k = {k}, `cat = v`",
+        f"W39: IVFFlat, k = {k}, sin filtro",
+        f"Umbral: distancia `l2` < {l2['radius']}",
+    ])
+    say("")
+    k = cosine["k"]
+    section("consultas de coseno", "W41", cosine, [
+        f"W40: exacta con coseno, k = {k}, `cat = v`",
+        f"W41: IVFFlat con coseno, k = {k}, sin filtro",
+        f"Umbral: distancia `cosine` < {cosine['radius']}",
+    ])
     with open(args.report, "a", encoding="utf-8") as out:
         out.write("\n".join(lines) + "\n\n")
 

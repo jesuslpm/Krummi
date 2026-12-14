@@ -407,39 +407,44 @@ mod tests {
     }
 
     // VQ16: W38's process prints W38 and W39, each with its direct operation and no floor, every one with its searches
-    // as its operations.
+    // as its operations; NV7: W40's prints W40 and W41 likewise.
     #[test]
     fn a_nearest_process_prints_its_direct_operation_beside_each_load() {
-        let mut ok = String::new();
-        for load in ["W38", "W39"] {
-            ok.push_str(&format!(
-                "data {load} 0a\nrep 0 {load} 100 30\nside 0 {load} direct 100 20\n"
-            ));
-        }
-        let results = read_output(&ok, Load::W38, Scale::Reduced).unwrap();
-        assert_eq!(
-            results.keys().copied().collect::<Vec<_>>(),
-            [Load::W38, Load::W39]
-        );
-        let w39 = &results[&Load::W39];
-        assert_eq!(w39.repetitions[0].nanos, 30);
-        assert_eq!(w39.sides[&Side::Direct][0].nanos, 20);
-        assert!(!w39.sides.contains_key(&Side::Floor));
+        for (first, second, name) in [
+            (Load::W38, Load::W39, "consulta-vecinos-aproximados"),
+            (Load::W40, Load::W41, "consulta-vecinos-coseno-aproximados"),
+        ] {
+            let (a, b) = (first.id(), second.id());
+            let mut ok = String::new();
+            for load in [&a, &b] {
+                ok.push_str(&format!(
+                    "data {load} 0a\nrep 0 {load} 100 30\nside 0 {load} direct 100 20\n"
+                ));
+            }
+            let results = read_output(&ok, first, Scale::Reduced).unwrap();
+            assert_eq!(results.keys().copied().collect::<Vec<_>>(), [first, second]);
+            let printed = &results[&second];
+            assert_eq!(printed.repetitions[0].nanos, 30);
+            assert_eq!(printed.sides[&Side::Direct][0].nanos, 20);
+            assert!(!printed.sides.contains_key(&Side::Floor));
 
-        let with_floor = format!("{ok}side 0 W39 floor 100 10\n");
-        assert_eq!(
-            read_output(&with_floor, Load::W38, Scale::Reduced).unwrap_err(),
-            "el proceso escribió una línea no válida: side 0 W39 floor 100 10"
-        );
-        let without_direct = ok.replace("side 0 W39 direct 100 20\n", "");
-        assert_eq!(
-            read_output(&without_direct, Load::W38, Scale::Reduced).unwrap_err(),
-            "el proceso no dio las repeticiones esperadas de la operación directa de la carga consulta-vecinos-aproximados"
-        );
-        let short = ok.replace("rep 0 W38 100", "rep 0 W38 10000");
-        assert_eq!(
-            read_output(&short, Load::W38, Scale::Reduced).unwrap_err(),
-            "el número de operaciones es 10000 y se esperaba 100"
-        );
+            let with_floor = format!("{ok}side 0 {b} floor 100 10\n");
+            assert_eq!(
+                read_output(&with_floor, first, Scale::Reduced).unwrap_err(),
+                format!("el proceso escribió una línea no válida: side 0 {b} floor 100 10")
+            );
+            let without_direct = ok.replace(&format!("side 0 {b} direct 100 20\n"), "");
+            assert_eq!(
+                read_output(&without_direct, first, Scale::Reduced).unwrap_err(),
+                format!(
+                    "el proceso no dio las repeticiones esperadas de la operación directa de la carga {name}"
+                )
+            );
+            let short = ok.replace(&format!("rep 0 {a} 100"), &format!("rep 0 {a} 10000"));
+            assert_eq!(
+                read_output(&short, first, Scale::Reduced).unwrap_err(),
+                "el número de operaciones es 10000 y se esperaba 100"
+            );
+        }
     }
 }

@@ -193,6 +193,10 @@ fn execute(
         sizes: measured.sizes,
         sides: measured.sides,
         changed_options: report::changed_options(engines),
+        // The processes that measure Krummi are this same program (`workers.rust` is its own executable) on this same
+        // machine, so they link the same library build, with the same cap (NV4), and its choice (NV1) depends only on
+        // the CPU and the operating system, the same for every core: asking here gives what each of them uses.
+        distance_instructions: krummi::distance_instructions(),
     };
     write_report(report, &run.render()).map_err(|e| {
         Failure::new(

@@ -1,8 +1,9 @@
-//! The engines and the 39 loads of the benchmark (decisions K1, K5, K6 and K11 and the workload table of the PRD; the
+//! The engines and the 41 loads of the benchmark (decisions K1, K5, K6 and K11 and the workload table of the PRD; the
 //! table loads W23–W29 come from E21 and *Cargas del banco* of tables-schema.prd.md, W30–W32 from IX15 and *Cargas
 //! del banco* of tables-indexes.prd.md, the query loads W33–W35 from CU22 of queries-single-table.prd.md, the JSON
-//! path loads W36 and W37 from TJ20 of queries-text-json.prd.md, and the nearest neighbour loads W38 and W39 from VQ16
-//! of queries-vectors.prd.md).
+//! path loads W36 and W37 from TJ20 of queries-text-json.prd.md, the nearest neighbour loads W38 and W39 from VQ16
+//! of queries-vectors.prd.md, and the cosine nearest neighbour loads W40 and W41 from NV7 of
+//! tables-vector-kernels.prd.md).
 
 /// The six engines, in the order of K3: the order of the runs, of the report's columns and of the options list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,7 +85,7 @@ impl Engine {
     }
 }
 
-/// The 39 loads, in the order of the workload table.
+/// The 41 loads, in the order of the workload table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Load {
     W1,
@@ -126,12 +127,14 @@ pub enum Load {
     W37,
     W38,
     W39,
+    W40,
+    W41,
 }
 
 /// A measurement the process of a JSON path load W36 or W37 takes besides the load itself, in the same repetitions and
 /// with the same rows (TJ20): its direct operation, the reference of its threshold, and the floor, a scan of the same
-/// rows reading the same text from a `string` column, shown without threshold. A nearest neighbour load W38 or W39
-/// takes only its direct operation, the 7.6 search (VQ16).
+/// rows reading the same text from a `string` column, shown without threshold. A nearest neighbour load W38–W41
+/// takes only its direct operation, the 7.6 search (VQ16, NV7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Side {
     Direct,
@@ -166,7 +169,7 @@ pub enum Start {
 }
 
 impl Load {
-    pub const ALL: [Load; 39] = [
+    pub const ALL: [Load; 41] = [
         Load::W1,
         Load::W2,
         Load::W3,
@@ -206,6 +209,8 @@ impl Load {
         Load::W37,
         Load::W38,
         Load::W39,
+        Load::W40,
+        Load::W41,
     ];
 
     /// The loads of K9, whose store size the report gives (W23, W24, W25 and W29 by E21; W30 by IX15).
@@ -281,6 +286,8 @@ impl Load {
             Load::W37 => "consulta-ruta-json-tardia",
             Load::W38 => "consulta-vecinos-exactos",
             Load::W39 => "consulta-vecinos-aproximados",
+            Load::W40 => "consulta-vecinos-coseno-exactos",
+            Load::W41 => "consulta-vecinos-coseno-aproximados",
         }
     }
 
@@ -299,7 +306,9 @@ impl Load {
             | Load::W36
             | Load::W37
             | Load::W38
-            | Load::W39 => Start::Empty,
+            | Load::W39
+            | Load::W40
+            | Load::W41 => Start::Empty,
             Load::W18 => Start::After(Load::W17),
             Load::W20 => Start::After(Load::W19),
             Load::W22 => Start::After(Load::W21),
@@ -337,6 +346,8 @@ impl Load {
                 | Load::W37
                 | Load::W38
                 | Load::W39
+                | Load::W40
+                | Load::W41
         )
     }
 
@@ -345,7 +356,7 @@ impl Load {
         matches!(self, Load::W19 | Load::W20 | Load::W21 | Load::W22)
     }
 
-    /// The table loads W23–W39 (E21, IX15, CU22, TJ20, VQ16): their Krummi side runs on Krummi's table API.
+    /// The table loads W23–W41 (E21, IX15, CU22, TJ20, VQ16, NV7): their Krummi side runs on Krummi's table API.
     pub fn is_table(self) -> bool {
         matches!(
             self,
@@ -366,6 +377,8 @@ impl Load {
                 | Load::W37
                 | Load::W38
                 | Load::W39
+                | Load::W40
+                | Load::W41
         )
     }
 
@@ -380,7 +393,7 @@ impl Load {
         }
     }
 
-    /// The query loads W33–W39 (CU22, TJ20, VQ16): only Krummi runs them.
+    /// The query loads W33–W41 (CU22, TJ20, VQ16, NV7): only Krummi runs them.
     pub fn is_query(self) -> bool {
         self.reference().is_some() || self.is_json_path() || self.is_nearest()
     }
@@ -391,10 +404,11 @@ impl Load {
         matches!(self, Load::W36 | Load::W37)
     }
 
-    /// The nearest neighbour loads W38 and W39 (VQ16): their direct operation, the 7.6 search, is no load of the
-    /// benchmark either, so their process measures it beside them ([`Load::sides`]).
+    /// The nearest neighbour loads W38 and W39 (VQ16) and their cosine twins W40 and W41 (NV7): their direct
+    /// operation, the 7.6 search, is no load of the benchmark either, so their process measures it beside them
+    /// ([`Load::sides`]).
     pub fn is_nearest(self) -> bool {
-        matches!(self, Load::W38 | Load::W39)
+        matches!(self, Load::W38 | Load::W39 | Load::W40 | Load::W41)
     }
 
     /// What the process of this load measures besides it: the direct operation and the floor of a JSON path load
@@ -420,13 +434,14 @@ impl Load {
     }
 
     /// The load whose worker process measures this one: W13 is measured in W12's (K3), W37 in W36's, which builds the
-    /// table both scan (TJ20), and W39 in W38's, which builds the table and the vector index both search (VQ16); every
-    /// other load in its own.
+    /// table both scan (TJ20), W39 in W38's, which builds the table and the vector index both search (VQ16), and W41
+    /// in W40's likewise (NV7); every other load in its own.
     pub fn process(self) -> Load {
         match self {
             Load::W13 => Load::W12,
             Load::W37 => Load::W36,
             Load::W39 => Load::W38,
+            Load::W41 => Load::W40,
             load => load,
         }
     }
@@ -437,7 +452,8 @@ impl Load {
             Load::W12 => &[Load::W12, Load::W13],
             Load::W36 => &[Load::W36, Load::W37],
             Load::W38 => &[Load::W38, Load::W39],
-            Load::W13 | Load::W37 | Load::W39 => &[],
+            Load::W40 => &[Load::W40, Load::W41],
+            Load::W13 | Load::W37 | Load::W39 | Load::W41 => &[],
             load => {
                 // `Load::ALL` lists the loads in declaration order, so a load's discriminant is its position.
                 static LOADS: [Load; Load::ALL.len()] = Load::ALL;
@@ -446,7 +462,7 @@ impl Load {
         }
     }
 
-    /// Whether a worker process runs this load: not W13, W37 nor W39 ([`Load::process`]).
+    /// Whether a worker process runs this load: not W13, W37, W39 nor W41 ([`Load::process`]).
     pub fn has_process(self) -> bool {
         self.process() == self
     }
@@ -533,11 +549,11 @@ pub const VALUE_LEN: usize = 100;
 /// Entries per write of the batched loads.
 pub const BATCH: u64 = 1_000;
 
-/// The rows of the table of the nearest neighbour loads W38 and W39 (VQ16), and in the reduced run, where W39's
-/// searches take the exact path because no more than VI6's threshold of 20,000 rows pass.
+/// The rows of the table of the nearest neighbour loads W38–W41 (VQ16, NV7), and in the reduced run, where W39's and
+/// W41's searches take the exact path because no more than VI6's threshold of 20,000 rows pass.
 pub const NEAREST_ROWS: u64 = 100_000;
 pub const NEAREST_ROWS_REDUCED: u64 = 10_000;
-/// The searches of a repetition of W38 or W39: enough for a repetition of W38, whose statement and direct operation
+/// The searches of a repetition of W38–W41: enough for a repetition of W38, whose statement and direct operation
 /// compute 10,000 distances in each, to last long enough to time, and a tenth in the reduced run.
 pub const NEAREST_SEARCHES: u64 = 1_000;
 pub const NEAREST_SEARCHES_REDUCED: u64 = 100;
@@ -562,7 +578,7 @@ pub struct Params {
     pub reads_per_transaction: u64,
     /// W16: opens.
     pub opens: u64,
-    /// W38, W39: searches per repetition, each of the 10 nearest neighbours of its own query vector.
+    /// W38–W41: searches per repetition, each of the 10 nearest neighbours of its own query vector.
     pub searches: u64,
     /// W19, W20: keys and values per key.
     pub keys: u64,
@@ -677,8 +693,8 @@ pub fn params(load: Load, scale: Scale) -> Params {
         Load::W33 | Load::W34 | Load::W35 => params(load.reference().expect("a query load"), scale),
         // The JSON path loads scan every row of their table once per repetition (TJ20).
         Load::W36 | Load::W37 => Params { entries: n, ..NONE },
-        // The nearest neighbour loads search a table of 100,000 rows, 10,000 in the reduced run (VQ16).
-        Load::W38 | Load::W39 => Params {
+        // The nearest neighbour loads search a table of 100,000 rows, 10,000 in the reduced run (VQ16, NV7).
+        Load::W38 | Load::W39 | Load::W40 | Load::W41 => Params {
             entries: pick(NEAREST_ROWS, NEAREST_ROWS_REDUCED),
             searches: pick(NEAREST_SEARCHES, NEAREST_SEARCHES_REDUCED),
             ..NONE
@@ -701,7 +717,7 @@ pub fn expected_operations(load: Load, scale: Scale) -> Option<u64> {
         Load::W13 => Some(p.writes * p.batch),
         Load::W16 => Some(p.opens),
         Load::W19 | Load::W20 => Some(p.keys * p.values_per_key),
-        Load::W38 | Load::W39 => Some(p.searches),
+        Load::W38 | Load::W39 | Load::W40 | Load::W41 => Some(p.searches),
         _ => Some(p.entries),
     }
 }
@@ -714,7 +730,7 @@ mod tests {
 
     #[test]
     fn names_and_ids_follow_the_workload_table() {
-        assert_eq!(Load::ALL.len(), 39);
+        assert_eq!(Load::ALL.len(), 41);
         assert_eq!(Load::W1.id(), "W1");
         assert_eq!(Load::W22.id(), "W22");
         assert_eq!(Load::from_id("W13"), Some(Load::W13));
@@ -792,6 +808,8 @@ mod tests {
                 None,
                 m,
                 m,
+                Some(1_000),
+                Some(1_000),
                 Some(1_000),
                 Some(1_000)
             ]
@@ -917,7 +935,7 @@ mod tests {
         let ids: Vec<_> = indexes.iter().map(|l| l.id()).collect();
         assert_eq!(ids, ["W30", "W31", "W32"]);
         assert_eq!(Load::from_id("W32"), Some(Load::W32));
-        assert_eq!(Load::from_id("W40"), None);
+        assert_eq!(Load::from_id("W42"), None);
         let names: Vec<_> = indexes.iter().map(|l| l.name()).collect();
         assert_eq!(
             names,
@@ -1059,7 +1077,14 @@ mod tests {
         for load in Load::ALL {
             if !matches!(
                 load,
-                Load::W12 | Load::W13 | Load::W36 | Load::W37 | Load::W38 | Load::W39
+                Load::W12
+                    | Load::W13
+                    | Load::W36
+                    | Load::W37
+                    | Load::W38
+                    | Load::W39
+                    | Load::W40
+                    | Load::W41
             ) {
                 assert_eq!(load.printed(), [load], "{load:?}");
             }
@@ -1083,7 +1108,7 @@ mod tests {
         for load in &Load::ALL[..35] {
             assert!(!load.is_json_path() && load.sides().is_empty(), "{load:?}");
         }
-        assert!(!Load::W38.is_json_path() && !Load::W39.is_json_path());
+        assert!(Load::ALL[37..].iter().all(|l| !l.is_json_path()));
         assert_eq!(
             Side::ALL.map(Side::id),
             ["direct", "floor"],
@@ -1093,27 +1118,38 @@ mod tests {
         assert_eq!(Side::from_id("suelo"), None);
     }
 
-    // VQ16 of queries-vectors.prd.md: the nearest neighbour loads W38 and W39, last, with their direct operation
-    // measured beside them, on a table of 100,000 rows (10,000 in the reduced run).
+    // VQ16 of queries-vectors.prd.md: the nearest neighbour loads W38 and W39, after W37, with their direct operation
+    // measured beside them, on a table of 100,000 rows (10,000 in the reduced run); NV7 of
+    // tables-vector-kernels.prd.md: their cosine twins W40 and W41, last, likewise.
     #[test]
     fn nearest_loads_follow_vq16() {
-        let nearest = [Load::W38, Load::W39];
-        assert_eq!(Load::ALL.len(), 39);
+        let nearest = [Load::W38, Load::W39, Load::W40, Load::W41];
+        assert_eq!(Load::ALL.len(), 41);
         assert_eq!(Load::ALL[37..], nearest);
         let ids: Vec<_> = nearest.iter().map(|l| l.id()).collect();
-        assert_eq!(ids, ["W38", "W39"]);
+        assert_eq!(ids, ["W38", "W39", "W40", "W41"]);
         assert_eq!(Load::from_id("W39"), Some(Load::W39));
-        assert_eq!(Load::from_id("W40"), None);
+        assert_eq!(Load::from_id("W41"), Some(Load::W41));
+        assert_eq!(Load::from_id("W42"), None);
         let names: Vec<_> = nearest.iter().map(|l| l.name()).collect();
         assert_eq!(
             names,
-            ["consulta-vecinos-exactos", "consulta-vecinos-aproximados"]
+            [
+                "consulta-vecinos-exactos",
+                "consulta-vecinos-aproximados",
+                "consulta-vecinos-coseno-exactos",
+                "consulta-vecinos-coseno-aproximados"
+            ]
         );
-        // One process, W38's, builds the table and its indexes and measures both.
+        // One process, W38's, builds the table and its indexes and measures both; W40's likewise for W40 and W41.
         assert_eq!(Load::W38.printed(), [Load::W38, Load::W39]);
         assert_eq!(Load::W39.process(), Load::W38);
         assert!(Load::W38.has_process() && !Load::W39.has_process());
         assert!(Load::W39.printed().is_empty());
+        assert_eq!(Load::W40.printed(), [Load::W40, Load::W41]);
+        assert_eq!(Load::W41.process(), Load::W40);
+        assert!(Load::W40.has_process() && !Load::W41.has_process());
+        assert!(Load::W41.printed().is_empty());
         for load in nearest {
             assert_eq!(load.start(), Start::Empty, "{load:?}");
             assert!(load.read_only() && load.is_query() && load.is_nearest());
@@ -1143,6 +1179,10 @@ mod tests {
         assert!(approximate(Load::W39, Scale::Full));
         assert!(!approximate(Load::W39, Scale::Reduced));
         assert!(!approximate(Load::W38, Scale::Full) && !approximate(Load::W38, Scale::Reduced));
+        // W40 and W41 likewise (NV7).
+        assert!(approximate(Load::W41, Scale::Full));
+        assert!(!approximate(Load::W41, Scale::Reduced));
+        assert!(!approximate(Load::W40, Scale::Full) && !approximate(Load::W40, Scale::Reduced));
         for load in &Load::ALL[..37] {
             assert!(!load.is_nearest(), "{load:?}");
             assert_eq!(params(*load, Scale::Full).searches, 0, "{load:?}");
@@ -1204,9 +1244,10 @@ mod tests {
         assert_eq!(after(Load::W31), [Load::W31]);
         assert_eq!(after(Load::W32), [Load::W32]);
         assert_eq!(after(Load::W35), [Load::W35, Load::W30]);
-        // W36 and W38 build their own stores, which nothing else starts from.
+        // W36, W38 and W40 build their own stores, which nothing else starts from.
         assert_eq!(after(Load::W36), [Load::W36]);
         assert_eq!(after(Load::W38), [Load::W38]);
+        assert_eq!(after(Load::W40), [Load::W40]);
         // Every store is released exactly once.
         let mut all: Vec<Load> = (0..krummi.len())
             .flat_map(|i| released(&krummi, i))

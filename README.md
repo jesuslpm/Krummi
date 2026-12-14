@@ -196,8 +196,8 @@ values, which its catalog entry keeps.
 ## Comparative benchmark
 
 The benchmark ([PRD](docs/prd/krummi/benchmark/benchmark.prd.md)) measures Krummi against Voron, LMDB (through heed), redb,
-canopydb and fjall in 39 loads, every commit durable, and writes a Markdown report in Spanish. In each load Krummi
-must reach at least 80% of Voron's operations per second, or, in the query loads W33–W39, which only Krummi runs, 80%
+canopydb and fjall in 41 loads, every commit durable, and writes a Markdown report in Spanish. In each load Krummi
+must reach at least 80% of Voron's operations per second, or, in the query loads W33–W41, which only Krummi runs, 80%
 of the same work done with the table API directly; the command ends with code `1` when it misses one. It needs the .NET 10 SDK and a folder with the RavenDB 7.2.7 source code, from which it builds Voron:
 
 ```powershell
@@ -209,7 +209,9 @@ cargo run --release -p krummi-bench -- --ravendb work/ravendb-7.2.7 [--carpeta <
 file (`banco-<fecha>-<hora>.md` in the current folder by default). In a complete run the JSON path loads W36 and W37
 write two tables of 1,000,000 documents of about 4 KiB each, about 8 GB of documents, before they measure: leave that
 much free space in `--carpeta`. The nearest neighbour loads W38 and W39 build a table of 100,000 vectors of 128
-dimensions and wait until its vector index is ready before they measure. `--reducido` divides the quantities by about 100,
+dimensions, and W40 and W41 one of 100,000 normalized vectors of 768 dimensions with the cosine metric, and wait until
+its vector index is ready before they measure. The report's header says which instruction set (`sse2`, `avx2` or
+`avx512`) the distance kernels use. `--reducido` divides the quantities by about 100,
 measures once and evaluates no threshold: it checks that the benchmark works, and CI runs it on both systems. A
 complete run is meant for the maintainer's machine before a release, with the machine otherwise idle.
 `--solo-krummi-voron` measures only Krummi and Voron, which is enough for the thresholds and takes about half an hour
@@ -218,7 +220,8 @@ performance cores from efficiency cores (Windows on a hybrid Intel processor, fo
 engine processes to the performance cores, and the report's *Núcleos* line says where they were measured.
 
 SQLite has no vectors without extensions, so the vector queries of 17.4 are compared, without threshold, with
-PostgreSQL and pgvector instead: W38's query, W39's and a distance threshold, on the same data. The example
+PostgreSQL and pgvector instead: W38's query, W39's and a distance threshold, on the same data, and W40's, W41's and a
+cosine distance threshold on the data of W40 and W41. The example
 `vector_queries` writes the data and measures the Krummi side; the script runs PostgreSQL and its client in Docker
 containers on the same machine and measures the same queries ([`pgvector_compare.sh`](scripts/bench/pgvector_compare.sh)):
 

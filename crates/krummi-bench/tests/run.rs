@@ -156,12 +156,37 @@ fn check_json_paths(report: &str) {
     check_nearest(report);
 }
 
-/// AC-VQ15: the section of the nearest neighbour loads has W38 and W39, each with its rate, its direct operation's
-/// and its ratio to it.
+/// AC-NV6 and *Salida* of tables-vector-kernels.prd.md: right after the *Krummi* line, the instruction set of the
+/// distance kernels, the one this test's process, which links the same library on the same machine, uses (NV5).
+fn check_instructions(report: &str) {
+    let lines: Vec<&str> = report.lines().collect();
+    let krummi = lines
+        .iter()
+        .position(|l| l.starts_with("- Krummi: "))
+        .expect("the Krummi line");
+    assert_eq!(
+        lines[krummi + 1],
+        format!(
+            "- Instrucciones de las distancias: {}",
+            krummi::distance_instructions()
+        )
+    );
+}
+
+/// AC-VQ15 and AC-NV6: the section of the nearest neighbour loads has W38, W39, W40 and W41, each with its rate, its
+/// direct operation's and its ratio to it.
 fn check_nearest(report: &str) {
     let rows = table(report, "Consultas de vecinos más cercanos");
     let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
-    assert_eq!(names, [Load::W38.name(), Load::W39.name()]);
+    assert_eq!(
+        names,
+        [
+            Load::W38.name(),
+            Load::W39.name(),
+            Load::W40.name(),
+            Load::W41.name()
+        ]
+    );
     for row in &rows {
         assert_eq!(row.len(), 4, "{row:?}");
         assert!(row[1..3].iter().all(|c| grouped(c)), "{row:?}");
@@ -198,9 +223,9 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
     assert_eq!(names(bench.cwd.path()), [name]);
     assert_eq!(names(bench.work.path()), Vec::<String>::new(), "work");
 
-    // AC-K1's structure: the 39 loads and the 13 sizes, `no aplica` only for canopydb and fjall in W19–W22, for
+    // AC-K1's structure: the 41 loads and the 13 sizes, `no aplica` only for canopydb and fjall in W19–W22, for
     // every engine but Krummi and Voron in the table loads W23–W32 (AC16, AC-IX16) and for every engine but Krummi in
-    // the query loads W33–W39 (AC-CU16, AC-TJ15, AC-VQ15).
+    // the query loads W33–W41 (AC-CU16, AC-TJ15, AC-VQ15, AC-NV6).
     let report = fs::read_to_string(bench.cwd.path().join(name)).unwrap();
     assert!(report.starts_with("# Banco comparativo de Krummi\n"));
     assert!(report.contains("\n- Ejecución: reducida\n"));
@@ -215,6 +240,7 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
         "{engines}"
     );
     assert!(!engines.contains("desconocido"), "{engines}");
+    check_instructions(&report);
     let rates = table(&report, "Operaciones por segundo");
     check_engine_cells(&rates, &Load::ALL);
     for row in &rates {
@@ -228,7 +254,7 @@ fn a_reduced_run_writes_its_report_and_leaves_no_store() {
     check_engine_cells(&sizes, &Load::SIZED);
     assert_eq!(
         report.matches("no aplica").count(),
-        4 * 2 + 2 * 2 + 10 * 4 + 7 * 5 + 5 * 4
+        4 * 2 + 2 * 2 + 10 * 4 + 9 * 5 + 5 * 4
     );
     check_json_paths(&report);
 
@@ -421,6 +447,7 @@ fn a_krummi_and_voron_only_run_measures_only_those_two() {
             || cores == "- Núcleos: desconocido",
         "{cores}"
     );
+    check_instructions(&report);
     let engines = lines.iter().find(|l| l.starts_with("- Motores: ")).unwrap();
     assert!(
         engines.starts_with("- Motores: Voron 7.2.7 (.NET 10."),
@@ -433,8 +460,8 @@ fn a_krummi_and_voron_only_run_measures_only_those_two() {
     let sizes = table(&report, "Tamaño del almacén (bytes)");
     check_cells_of(&sizes, &Load::SIZED, &Engine::KRUMMI_VORON);
     assert!(sizes.iter().all(|r| r.len() == 3));
-    // Only Voron in the query loads W33–W39 (AC-CU16, AC-TJ15, AC-VQ15).
-    assert_eq!(report.matches("no aplica").count(), 7);
+    // Only Voron in the query loads W33–W41 (AC-CU16, AC-TJ15, AC-VQ15, AC-NV6).
+    assert_eq!(report.matches("no aplica").count(), 9);
     check_json_paths(&report);
     assert!(report.ends_with(
         "

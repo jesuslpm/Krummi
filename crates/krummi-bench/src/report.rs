@@ -1,8 +1,10 @@
 //! The Markdown report and the summary line (PRD, *Salida*; K7, K13). The column *Krummi / Voron* of a query load
-//! W33–W39 holds the ratio to Krummi's direct operation, its threshold (CU22, TJ20, VQ16); the section *Consultas por
-//! rutas JSON* shows W36 and W37 with their direct operation and their floor, a scan of the same text in a `string`
-//! column, without threshold (TJ20 of queries-text-json.prd.md); and the section *Consultas de vecinos más cercanos*
-//! shows W38 and W39 with their direct operation, the 7.6 search (VQ16 of queries-vectors.prd.md).
+//! W33–W41 holds the ratio to Krummi's direct operation, its threshold (CU22, TJ20, VQ16, NV7); the section *Consultas
+//! por rutas JSON* shows W36 and W37 with their direct operation and their floor, a scan of the same text in a `string`
+//! column, without threshold (TJ20 of queries-text-json.prd.md); the section *Consultas de vecinos más cercanos* shows
+//! W38–W41 with their direct operation, the 7.6 search (VQ16 of queries-vectors.prd.md, NV7 of
+//! tables-vector-kernels.prd.md); and the header says, after the *Krummi* line, the instruction set of the distance
+//! kernels (NV5).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -71,6 +73,9 @@ pub struct Run {
     pub sides: BTreeMap<(Load, Side), f64>,
     /// The options the benchmark changed, per engine with any, in the order of K3 (*Opciones cambiadas*).
     pub changed_options: Vec<(Engine, Vec<String>)>,
+    /// The instruction set of the distance kernels in the processes that measure Krummi (NV5 of
+    /// tables-vector-kernels.prd.md): `sse2`, `avx2` or `avx512`, the line after *Krummi*.
+    pub distance_instructions: &'static str,
 }
 
 /// The options the `engines` of a run run with (`Engine::changed_options`), for `Run::changed_options`.
@@ -94,8 +99,8 @@ const QUERY_RATIO_NOTE: &str = "En las cargas de consulta, *Krummi / Voron* es l
 /// The note under the table of the JSON path loads: what its columns measure (TJ20).
 const JSON_PATH_NOTE: &str = "Filas recorridas por segundo en Krummi. La operación directa recorre la tabla y lee la propiedad navegando el documento; el suelo recorre las mismas filas leyendo el mismo texto de una columna `string`, sin umbral.";
 
-/// The note under the table of the nearest neighbour loads: what its columns measure (VQ16).
-const NEAREST_NOTE: &str = "Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación directa es la búsqueda de 7.6: exacta con el filtro `cat` en `consulta-vecinos-exactos` y por el índice vectorial en `consulta-vecinos-aproximados`.";
+/// The note under the table of the nearest neighbour loads: what its columns measure (VQ16, NV7).
+const NEAREST_NOTE: &str = "Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación directa es la búsqueda de 7.6: exacta con el filtro `cat` en `consulta-vecinos-exactos` y `consulta-vecinos-coseno-exactos`, y por el índice vectorial en `consulta-vecinos-aproximados` y `consulta-vecinos-coseno-aproximados`.";
 
 const UNKNOWN: &str = "desconocido";
 const NOT_APPLICABLE: &str = "no aplica";
@@ -229,6 +234,11 @@ impl Run {
         let _ = writeln!(out, "- Memoria: {memory}");
         let _ = writeln!(out, "- Disco: {disk}");
         let _ = writeln!(out, "- Krummi: {krummi}");
+        let _ = writeln!(
+            out,
+            "- Instrucciones de las distancias: {}",
+            self.distance_instructions
+        );
         let _ = writeln!(out, "- Motores: {engines_line}");
         let _ = writeln!(out, "- Rust: {}", or_unknown(&v.rust));
         let _ = writeln!(out, "- Repeticiones: {repetitions}");
@@ -445,6 +455,7 @@ mod tests {
             sizes,
             sides,
             changed_options: changed_options(&Engine::ALL),
+            distance_instructions: "avx512",
         }
     }
 
@@ -465,6 +476,7 @@ mod tests {
 - Memoria: 64 GiB
 - Disco: Disk Y, NTFS
 - Krummi: 0123456789ab
+- Instrucciones de las distancias: avx512
 - Motores: Voron 7.2.7 (.NET 10.0.5), LMDB 0.9.70 (heed 0.23.1), redb 4.4.0, canopydb 0.2.5, fjall 3.1.13
 - Rust: 1.89.0
 - Repeticiones: 1 previa y 3 medidas, mediana
@@ -480,7 +492,7 @@ mod tests {
         let text = r.render();
         assert!(text.starts_with(HEADER), "{text}");
         let rest = &text[HEADER.len()..];
-        let expected_start = "Krummi cumple 39 de 39 umbrales.
+        let expected_start = "Krummi cumple 41 de 41 umbrales.
 
 ## Operaciones por segundo
 
@@ -528,10 +540,18 @@ mod tests {
             row(&text, Load::W37),
             "| consulta-ruta-json-tardia | 37.740 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,02 | cumple |"
         );
-        // VQ16: the nearest neighbour loads, last, likewise.
+        // VQ16: the nearest neighbour loads, after W37, likewise; and NV7: the cosine ones, last.
         assert_eq!(
             row(&text, Load::W39),
             "| consulta-vecinos-aproximados | 39.780 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,02 | cumple |"
+        );
+        assert_eq!(
+            row(&text, Load::W40),
+            "| consulta-vecinos-coseno-exactos | 40.800 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,02 | cumple |"
+        );
+        assert_eq!(
+            row(&text, Load::W41),
+            "| consulta-vecinos-coseno-aproximados | 41.820 | no aplica | no aplica | no aplica | no aplica | no aplica | 1,02 | cumple |"
         );
         let rates: Vec<&str> = text
             .lines()
@@ -560,8 +580,10 @@ Filas recorridas por segundo en Krummi. La operación directa recorre la tabla y
 |---|---|---|---|
 | consulta-vecinos-exactos | 38.760 | 38.000 | 1,02 |
 | consulta-vecinos-aproximados | 39.780 | 39.000 | 1,02 |
+| consulta-vecinos-coseno-exactos | 40.800 | 40.000 | 1,02 |
+| consulta-vecinos-coseno-aproximados | 41.820 | 41.000 | 1,02 |
 
-Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación directa es la búsqueda de 7.6: exacta con el filtro `cat` en `consulta-vecinos-exactos` y por el índice vectorial en `consulta-vecinos-aproximados`.
+Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación directa es la búsqueda de 7.6: exacta con el filtro `cat` en `consulta-vecinos-exactos` y `consulta-vecinos-coseno-exactos`, y por el índice vectorial en `consulta-vecinos-aproximados` y `consulta-vecinos-coseno-aproximados`.
 
 ## Tamaño del almacén (bytes)
 
@@ -590,12 +612,12 @@ Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación 
         assert!(text.ends_with(tail), "{text}");
         assert_eq!(
             text.lines().filter(|l| l.starts_with("| ")).count(),
-            1 + 39 + 1 + 2 + 1 + 2 + 1 + 13
+            1 + 41 + 1 + 2 + 1 + 4 + 1 + 13
         );
         assert_eq!(r.exit_code(), 0);
         assert_eq!(
             r.summary_line("banco-20261103-101500.md"),
-            "Krummi cumple 39 de 39 umbrales. Informe: banco-20261103-101500.md"
+            "Krummi cumple 41 de 41 umbrales. Informe: banco-20261103-101500.md"
         );
     }
 
@@ -627,7 +649,7 @@ Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación 
                 "",
             );
         let mut expected = header
-            + "Krummi cumple 39 de 39 umbrales.
+            + "Krummi cumple 41 de 41 umbrales.
 
 ## Operaciones por segundo
 
@@ -668,8 +690,10 @@ Filas recorridas por segundo en Krummi. La operación directa recorre la tabla y
 |---|---|---|---|
 | consulta-vecinos-exactos | 38.760 | 38.000 | 1,02 |
 | consulta-vecinos-aproximados | 39.780 | 39.000 | 1,02 |
+| consulta-vecinos-coseno-exactos | 40.800 | 40.000 | 1,02 |
+| consulta-vecinos-coseno-aproximados | 41.820 | 41.000 | 1,02 |
 
-Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación directa es la búsqueda de 7.6: exacta con el filtro `cat` en `consulta-vecinos-exactos` y por el índice vectorial en `consulta-vecinos-aproximados`.
+Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación directa es la búsqueda de 7.6: exacta con el filtro `cat` en `consulta-vecinos-exactos` y `consulta-vecinos-coseno-exactos`, y por el índice vectorial en `consulta-vecinos-aproximados` y `consulta-vecinos-coseno-aproximados`.
 
 ## Tamaño del almacén (bytes)
 
@@ -692,11 +716,11 @@ Búsquedas de los 10 vecinos más cercanos por segundo en Krummi. La operación 
 Ninguna.
 ";
         assert_eq!(text, expected);
-        assert_eq!(text.matches(NOT_APPLICABLE).count(), 7);
+        assert_eq!(text.matches(NOT_APPLICABLE).count(), 9);
         assert_eq!(r.exit_code(), 0);
         assert_eq!(
             r.summary_line("x.md"),
-            "Krummi cumple 39 de 39 umbrales. Informe: x.md"
+            "Krummi cumple 41 de 41 umbrales. Informe: x.md"
         );
     }
 
@@ -709,7 +733,7 @@ Ninguna.
             "
 ## Resultado
 
-Krummi cumple 38 de 39 umbrales. Incumple: `tabla-actualizacion`.
+Krummi cumple 40 de 41 umbrales. Incumple: `tabla-actualizacion`.
 "
         ));
         assert_eq!(
@@ -719,7 +743,7 @@ Krummi cumple 38 de 39 umbrales. Incumple: `tabla-actualizacion`.
         assert_eq!(missed.exit_code(), 1);
         assert_eq!(
             missed.summary_line("x.md"),
-            "Krummi cumple 38 de 39 umbrales. Informe: x.md"
+            "Krummi cumple 40 de 41 umbrales. Informe: x.md"
         );
 
         let reduced = only_krummi_voron(Scale::Reduced, |_| 0.1);
@@ -756,7 +780,7 @@ Ejecución reducida, sin umbrales.
         let one = run(Scale::Full, |l| if l == Load::W6 { 0.7996 } else { 0.8 });
         let text = one.render();
         assert!(text.contains(
-            "\n## Resultado\n\nKrummi cumple 38 de 39 umbrales. Incumple: `escrituras-concurrentes-16`.\n"
+            "\n## Resultado\n\nKrummi cumple 40 de 41 umbrales. Incumple: `escrituras-concurrentes-16`.\n"
         ));
         assert!(
             row(&text, Load::W6).ends_with("| 0,79 | incumple |"),
@@ -771,7 +795,7 @@ Ejecución reducida, sin umbrales.
         assert_eq!(one.exit_code(), 1);
         assert_eq!(
             one.summary_line("x.md"),
-            "Krummi cumple 38 de 39 umbrales. Informe: x.md"
+            "Krummi cumple 40 de 41 umbrales. Informe: x.md"
         );
 
         let several = run(Scale::Full, |l| match l {
@@ -779,7 +803,7 @@ Ejecución reducida, sin umbrales.
             _ => 1.0,
         });
         assert!(several.render().contains(
-            "Krummi cumple 36 de 39 umbrales. Incumple: `carga-en-orden`, `escritor-con-lectores`, `tamano-fijo-lectura`.\n"
+            "Krummi cumple 38 de 41 umbrales. Incumple: `carga-en-orden`, `escritor-con-lectores`, `tamano-fijo-lectura`.\n"
         ));
         assert_eq!(several.missed(), [Load::W1, Load::W13, Load::W22]);
 
@@ -787,7 +811,7 @@ Ejecución reducida, sin umbrales.
         let table = run(Scale::Full, |l| if l == Load::W28 { 0.79 } else { 1.0 });
         let text = table.render();
         assert!(text.contains(
-            "\n## Resultado\n\nKrummi cumple 38 de 39 umbrales. Incumple: `tabla-actualizacion`.\n"
+            "\n## Resultado\n\nKrummi cumple 40 de 41 umbrales. Incumple: `tabla-actualizacion`.\n"
         ));
         assert_eq!(
             row(&text, Load::W28),
@@ -801,7 +825,7 @@ Ejecución reducida, sin umbrales.
             "
 ## Resultado
 
-Krummi cumple 38 de 39 umbrales. Incumple: `tabla-busqueda-por-indice`.
+Krummi cumple 40 de 41 umbrales. Incumple: `tabla-busqueda-por-indice`.
 "
         ));
         assert_eq!(index.missed(), [Load::W31]);
@@ -816,7 +840,7 @@ Krummi cumple 38 de 39 umbrales. Incumple: `tabla-busqueda-por-indice`.
         });
         let text = query.render();
         assert!(text.contains(
-            "\n## Resultado\n\nKrummi cumple 37 de 39 umbrales. Incumple: `tabla-intervalos-de-indice`, `consulta-intervalos`.\n"
+            "\n## Resultado\n\nKrummi cumple 39 de 41 umbrales. Incumple: `tabla-intervalos-de-indice`, `consulta-intervalos`.\n"
         ));
         assert_eq!(
             row(&text, Load::W34),
@@ -836,7 +860,7 @@ Krummi cumple 38 de 39 umbrales. Incumple: `tabla-busqueda-por-indice`.
             "
 ## Resultado
 
-Krummi cumple 38 de 39 umbrales. Incumple: `consulta-ruta-json-tardia`.
+Krummi cumple 40 de 41 umbrales. Incumple: `consulta-ruta-json-tardia`.
 "
         ));
         assert_eq!(
@@ -857,7 +881,7 @@ Krummi cumple 38 de 39 umbrales. Incumple: `consulta-ruta-json-tardia`.
             "
 ## Resultado
 
-Krummi cumple 38 de 39 umbrales. Incumple: `consulta-vecinos-exactos`.
+Krummi cumple 40 de 41 umbrales. Incumple: `consulta-vecinos-exactos`.
 "
         ));
         assert_eq!(
@@ -871,6 +895,61 @@ Krummi cumple 38 de 39 umbrales. Incumple: `consulta-vecinos-exactos`.
         ));
         assert_eq!(nearest.missed(), [Load::W38]);
         assert_eq!(nearest.exit_code(), 1);
+
+        // And a cosine nearest neighbour load's, likewise (NV7).
+        let cosine = run(Scale::Full, |l| if l == Load::W41 { 0.79 } else { 1.0 });
+        let text = cosine.render();
+        assert!(text.contains(
+            "
+## Resultado
+
+Krummi cumple 40 de 41 umbrales. Incumple: `consulta-vecinos-coseno-aproximados`.
+"
+        ));
+        assert_eq!(
+            row(&text, Load::W41),
+            "| consulta-vecinos-coseno-aproximados | 32.390 | no aplica | no aplica | no aplica | no aplica | no aplica | 0,79 | incumple |"
+        );
+        assert!(text.contains(
+            "
+| consulta-vecinos-coseno-aproximados | 32.390 | 41.000 | 0,79 |
+"
+        ));
+        assert_eq!(cosine.missed(), [Load::W41]);
+        assert_eq!(cosine.exit_code(), 1);
+    }
+
+    // NV5 and *Salida* of tables-vector-kernels.prd.md (AC-NV6): the line of the instruction set the processes that
+    // measure Krummi use goes right after the *Krummi* line, in every run (complete, reduced, with and without
+    // `--solo-krummi-voron`), with the value the run gives it; the test fixes it instead of asking the CPU.
+    #[test]
+    fn the_instructions_line_follows_the_krummi_line_in_every_run() {
+        for only in [false, true] {
+            for scale in [Scale::Full, Scale::Reduced] {
+                for name in ["sse2", "avx2", "avx512"] {
+                    let mut r = if only {
+                        only_krummi_voron(scale, |_| 1.0)
+                    } else {
+                        run(scale, |_| 1.0)
+                    };
+                    r.distance_instructions = name;
+                    let text = r.render();
+                    assert!(
+                        text.contains(&format!(
+                            "
+- Krummi: 0123456789ab
+- Instrucciones de las distancias: {name}
+- Motores: "
+                        )),
+                        "{text}"
+                    );
+                    assert_eq!(
+                        text.matches("- Instrucciones de las distancias: ").count(),
+                        1
+                    );
+                }
+            }
+        }
     }
 
     // AC-K2 and AC-K3: a Voron metric of 0 (W12 with no Voron read finished) shows `∞` when Krummi's is positive
@@ -892,11 +971,11 @@ Krummi cumple 38 de 39 umbrales. Incumple: `consulta-vecinos-exactos`.
             r.metrics.insert((Load::W12, Engine::Krummi), krummi);
             let text = r.render();
             assert_eq!(row(&text, Load::W12), expected_row);
-            assert!(text.contains("\n## Resultado\n\nKrummi cumple 39 de 39 umbrales.\n"));
+            assert!(text.contains("\n## Resultado\n\nKrummi cumple 41 de 41 umbrales.\n"));
             assert_eq!(r.exit_code(), 0);
             assert_eq!(
                 r.summary_line("x.md"),
-                "Krummi cumple 39 de 39 umbrales. Informe: x.md"
+                "Krummi cumple 41 de 41 umbrales. Informe: x.md"
             );
         }
     }
@@ -943,7 +1022,7 @@ Krummi cumple 38 de 39 umbrales. Incumple: `consulta-vecinos-exactos`.
         assert!(text.starts_with(HEADER), "{text}");
         assert_eq!(
             r.summary_line("x.md"),
-            "Krummi cumple 38 de 39 umbrales. Informe: x.md"
+            "Krummi cumple 40 de 41 umbrales. Informe: x.md"
         );
     }
 

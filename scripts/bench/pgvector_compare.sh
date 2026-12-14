@@ -6,8 +6,9 @@
 #
 # Usage: scripts/bench/pgvector_compare.sh <data folder> <report> [arguments of pgvector_compare.py]
 #
-# The comparison of VQ16 (vectors in queries PRD, 17.4) uses the same container approach with `--consultas`, on the data
-# that the example `vector_queries` of `krummi-bench` writes while it measures the Krummi side:
+# The comparison of VQ16 (vectors in queries PRD, 17.4), with the cosine queries of NV8 (vector kernels PRD), uses the
+# same container approach with `--consultas`, on the data that the example `vector_queries` of `krummi-bench` writes
+# while it measures the Krummi side:
 #
 #   cargo run --release -p krummi-bench --example vector_queries -- work/vq16
 #   scripts/bench/pgvector_compare.sh work/vq16 work/vq16/pgvector.md --consultas

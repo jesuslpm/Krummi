@@ -6,8 +6,8 @@ store, from nothing, or from the last store of the load it follows (`Load::start
 median ns/op of the measured repetitions 1 to 3; the report gives, per load, the median over the rounds of each version
 and their ratio in op/s (above 1, the second version is faster).
 
-A process measures more than its own load in three cases (`Load::process`): W12's measures W13, W36's W37 and W38's
-W39, so asking for any of them runs the first and reports both. A build that does not have a load (a base before the
+A process measures more than its own load in four cases (`Load::process`): W12's measures W13, W36's W37, W38's W39
+and W40's W41, so asking for any of them runs the first and reports both. A build that does not have a load (a base before the
 loads it adds, such as W38 and W39 before 17.4) refuses it with `carga no válida`: that version's column says so for
 that load, and the other loads go on.
 
@@ -22,13 +22,13 @@ import sys
 import time
 
 # The loads measured in another load's process (`Load::process` in `workload.rs`), by that process's load.
-MEASURED_IN = {"W13": "W12", "W37": "W36", "W39": "W38"}
-LOADS = [f"W{i}" for i in range(1, 40) if f"W{i}" not in MEASURED_IN]
+MEASURED_IN = {"W13": "W12", "W37": "W36", "W39": "W38", "W41": "W40"}
+LOADS = [f"W{i}" for i in range(1, 42) if f"W{i}" not in MEASURED_IN]
 # The load each one starts from (`Load::start` in `workload.rs`): W33 and W34 in W23's store, W35 in W30's (CU22).
 AFTER = {"W18": "W17", "W20": "W19", "W22": "W21", "W26": "W23", "W27": "W23", "W28": "W23", "W29": "W23",
          "W31": "W30", "W32": "W30", "W33": "W23", "W34": "W23", "W35": "W30"}
 # The JSON path loads (TJ20) and the nearest neighbour loads (VQ16) build their own tables from nothing.
-EMPTY = {"W1", "W2", "W3", "W17", "W19", "W21", "W23", "W24", "W25", "W30", "W36", "W38"}
+EMPTY = {"W1", "W2", "W3", "W17", "W19", "W21", "W23", "W24", "W25", "W30", "W36", "W38", "W40"}
 # What a build says of a load it does not have (`worker.rs`).
 UNKNOWN_LOAD = "carga no válida"
 

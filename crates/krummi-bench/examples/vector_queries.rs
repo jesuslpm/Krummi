@@ -1,6 +1,7 @@
-//! The Krummi side of the comparison of 17.4 with PostgreSQL and pgvector (VQ16 of the vectors in queries PRD), outside
-//! the benchmark and without threshold: the same three queries on the same data, measured here as statements and in
-//! PostgreSQL by `scripts/bench/pgvector_compare.py --consultas`, whose report the closing report sets beside this one.
+//! The Krummi side of the comparison of 17.4 with PostgreSQL and pgvector (VQ16 of the vectors in queries PRD, NV8 of
+//! the vector kernels PRD), outside the benchmark and without threshold: the same three queries on the same data, and
+//! three cosine queries on the data of W40 and W41, measured here as statements and in PostgreSQL by
+//! `scripts/bench/pgvector_compare.py --consultas`, whose report the closing report sets beside this one.
 //!
 //! `cargo run --release -p krummi-bench --example vector_queries -- <new folder> [--reducida]`
 //!
@@ -16,8 +17,14 @@
 //!    search of 7.6.
 //! 3. A distance threshold: the rows whose `l2` distance is below [`vector_data::RADIUS`] (no index serves it).
 //!
-//! The Markdown section goes to `krummi.md` in the folder and to standard output. Its messages are in Spanish
-//! (repository rule).
+//! Then, always, the same on the data of W40 and W41 ([`vector_data::COSINE`]: normalized vectors of 768 elements, a
+//! cosine column and a cosine vector index), in `coseno-base.fvecs`, `coseno-consultas.fvecs`, `coseno.json` and the
+//! store `krummi-coseno/`: W40's statement, W41's, and a cosine distance threshold without a filter below
+//! [`vector_data::COSINE_RADIUS`].
+//!
+//! The Markdown sections go to `krummi.md` in the folder and to standard output; the first says, after its line of the
+//! vector index, the instruction set of the distance kernels ([`krummi::distance_instructions`], NV5). Its messages are
+//! in Spanish (repository rule).
 
 use std::fs;
 use std::io::Write as _;
@@ -27,7 +34,7 @@ use std::time::{Duration, Instant};
 use krummi::table::DEFAULT_PROBE_SHARE;
 use krummi::table::value::Value;
 use krummi::{Store, StoreOptions};
-use krummi_bench::vector_data::{self, CATEGORIES, DIM, K, RADIUS};
+use krummi_bench::vector_data::{self, CATEGORIES, Data, K};
 use krummi_bench::worker::vectors::{self, Checksum, NeighbourStatement, Searches};
 use krummi_bench::workload::{NEAREST_ROWS, NEAREST_ROWS_REDUCED};
 
@@ -36,19 +43,41 @@ type Result<T> = std::result::Result<T, String>;
 /// The executions of each query that are timed, after one warm-up pass, as the PostgreSQL side does.
 const QUERIES: u64 = 100;
 
-/// The files of the data, as the PostgreSQL side reads them.
-const BASE_FILE: &str = "vecinos-base.fvecs";
-const QUERY_FILE: &str = "vecinos-consultas.fvecs";
-const PARAMS_FILE: &str = "vecinos.json";
+/// The file the Markdown sections are appended to.
 const REPORT_FILE: &str = "krummi.md";
+
+/// The files of one data set, as the PostgreSQL side reads them (`<prefix>-base.fvecs`, `<prefix>-consultas.fvecs`
+/// and `<prefix>.json`), and the folder of its store.
+struct Files {
+    base: &'static str,
+    queries: &'static str,
+    params: &'static str,
+    store: &'static str,
+}
+
+/// The files of the data of W38 and W39.
+const L2_FILES: Files = Files {
+    base: "vecinos-base.fvecs",
+    queries: "vecinos-consultas.fvecs",
+    params: "vecinos.json",
+    store: "krummi",
+};
+
+/// The files of the data of W40 and W41 (NV8).
+const COSINE_FILES: Files = Files {
+    base: "coseno-base.fvecs",
+    queries: "coseno-consultas.fvecs",
+    params: "coseno.json",
+    store: "krummi-coseno",
+};
 
 /// Writes `vectors` in the `fvecs` format: each vector as its dimension, a little-endian `i32`, and its elements,
 /// little-endian `f32`s.
-fn write_fvecs(path: &Path, vectors: &[f32]) -> Result<()> {
-    let mut bytes = Vec::with_capacity(vectors.len() / DIM * (4 + 4 * DIM));
-    for vector in vectors.as_chunks::<DIM>().0 {
-        bytes.extend_from_slice(&(DIM as i32).to_le_bytes());
-        bytes.extend_from_slice(&vector_data::vector_bytes(vector));
+fn write_fvecs(path: &Path, vectors: impl Iterator<Item = Vec<f32>>) -> Result<()> {
+    let mut bytes = Vec::new();
+    for vector in vectors {
+        bytes.extend_from_slice(&(vector.len() as i32).to_le_bytes());
+        bytes.extend_from_slice(&vector_data::vector_bytes(&vector));
     }
     fs::write(path, bytes).map_err(|e| format!("no se puede escribir {}: {e}", path.display()))
 }
@@ -116,6 +145,94 @@ fn measure(
     })
 }
 
+/// What the three queries on one data set gave, with the lists and probes of its vector index and the time to load the
+/// rows and have the index ready.
+struct Comparison {
+    lists: u64,
+    probes: u64,
+    load_time: Duration,
+    exact: Measure,
+    approximate: Measure,
+    threshold: Measure,
+}
+
+/// Writes the files of `data` with `rows` rows for the PostgreSQL side, builds its store and measures its three
+/// queries: the exact `nearest` with the filter `cat = i mod 10`, the one with the approximate path allowed without a
+/// filter (with its recall@10 against the exact search of 7.6), and the distance threshold below `data`'s radius.
+fn compare(folder: &Path, data: Data, rows: u64, files: &Files) -> Result<Comparison> {
+    write_fvecs(&folder.join(files.base), data.rows(rows))?;
+    write_fvecs(&folder.join(files.queries), data.queries(QUERIES))?;
+
+    let store = Store::open(folder.join(files.store), &StoreOptions::default())
+        .map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let lists = vectors::load(&store, data, rows)?;
+    let load_time = started.elapsed();
+    let probes = ((lists as f64 * DEFAULT_PROBE_SHARE).ceil() as u64).max(1);
+    let (dim, radius) = (data.dim, data.radius());
+    let params = format!(
+        "{{\"filas\":{rows},\"dimension\":{dim},\"categorias\":{CATEGORIES},\"k\":{K},\"radio\":{radius},\"consultas\":{QUERIES},\"listas\":{lists},\"sondeos\":{probes}}}\n"
+    );
+    fs::write(folder.join(files.params), params).map_err(|e| e.to_string())?;
+
+    let searches = Searches::new(data, QUERIES);
+    let exact = vectors::prepare(&store, &vectors::exact_statement(data))?;
+    let approximate = vectors::prepare(&store, &vectors::approximate_statement(data))?;
+    let within = vectors::prepare(&store, &vectors::within_statement(data))?;
+    let truth = vectors::exact_truth(&store, &searches)?;
+    let k = |args: &mut krummi_query::Args| args.set(1, Value::U64(K)).map_err(|e| e.to_string());
+    let exact_measure = measure(
+        &store,
+        &exact,
+        &searches,
+        |args, i| {
+            k(args)?;
+            args.set(2, Value::U8(searches.category(i)))
+                .map_err(|e| e.to_string())
+        },
+        None,
+    )?;
+    let approximate_measure = measure(
+        &store,
+        &approximate,
+        &searches,
+        |args, _| k(args),
+        Some(&truth),
+    )?;
+    let threshold = measure(
+        &store,
+        &within,
+        &searches,
+        |args, _| args.set(1, Value::F64(radius)).map_err(|e| e.to_string()),
+        None,
+    )?;
+    drop((exact, approximate, within));
+    store.close().map_err(|e| e.to_string())?;
+    Ok(Comparison {
+        lists,
+        probes,
+        load_time,
+        exact: exact_measure,
+        approximate: approximate_measure,
+        threshold,
+    })
+}
+
+/// The header and the rows of a table of queries.
+const TABLE_HEAD: &str =
+    "| Consulta | Filas por consulta | recall@10 | p50 ms | p95 ms |\n|---|---|---|---|---|\n";
+
+/// A row of a table of queries.
+fn row(name: &str, m: &Measure) -> String {
+    let recall = m.recall.map_or("exacto".to_string(), |r| format!("{r:.4}"));
+    format!(
+        "| {name} | {:.1} | {recall} | {:.2} | {:.2} |\n",
+        m.rows as f64 / QUERIES as f64,
+        m.p50,
+        m.p95
+    )
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let folder = PathBuf::from(args.next().ok_or("falta la carpeta")?);
@@ -130,79 +247,46 @@ fn main() -> Result<()> {
         return Err(format!("la carpeta {} ya existe", folder.display()));
     }
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    write_fvecs(&folder.join(BASE_FILE), &vector_data::row_vectors(rows))?;
-    write_fvecs(
-        &folder.join(QUERY_FILE),
-        &vector_data::query_vectors(QUERIES),
-    )?;
+    let l2 = compare(&folder, vector_data::L2, rows, &L2_FILES)?;
+    let cosine = compare(&folder, vector_data::COSINE, rows, &COSINE_FILES)?;
 
-    let store =
-        Store::open(folder.join("krummi"), &StoreOptions::default()).map_err(|e| e.to_string())?;
-    let started = Instant::now();
-    let lists = vectors::load(&store, rows)?;
-    let load_time = started.elapsed();
-    let probes = ((lists as f64 * DEFAULT_PROBE_SHARE).ceil() as u64).max(1);
-    let params = format!(
-        "{{\"filas\":{rows},\"dimension\":{DIM},\"categorias\":{CATEGORIES},\"k\":{K},\"radio\":{RADIUS},\"consultas\":{QUERIES},\"listas\":{lists},\"sondeos\":{probes}}}\n"
-    );
-    fs::write(folder.join(PARAMS_FILE), params).map_err(|e| e.to_string())?;
-
-    let searches = Searches::new(QUERIES);
-    let exact = vectors::prepare(&store, vectors::EXACT)?;
-    let approximate = vectors::prepare(&store, vectors::APPROXIMATE)?;
-    let within = vectors::prepare(&store, vectors::WITHIN)?;
-    let truth = vectors::exact_truth(&store, &searches)?;
-    let k = |args: &mut krummi_query::Args| args.set(1, Value::U64(K)).map_err(|e| e.to_string());
-    let w38 = measure(
-        &store,
-        &exact,
-        &searches,
-        |args, i| {
-            k(args)?;
-            args.set(2, Value::U8(searches.category(i)))
-                .map_err(|e| e.to_string())
-        },
-        None,
-    )?;
-    let w39 = measure(
-        &store,
-        &approximate,
-        &searches,
-        |args, _| k(args),
-        Some(&truth),
-    )?;
-    let threshold = measure(
-        &store,
-        &within,
-        &searches,
-        |args, _| args.set(1, Value::F64(RADIUS)).map_err(|e| e.to_string()),
-        None,
-    )?;
-    drop((exact, approximate, within));
-    store.close().map_err(|e| e.to_string())?;
-
-    let row = |name: &str, m: &Measure| {
-        let recall = m.recall.map_or("exacto".to_string(), |r| format!("{r:.4}"));
-        format!(
-            "| {name} | {:.1} | {recall} | {:.2} | {:.2} |\n",
-            m.rows as f64 / QUERIES as f64,
-            m.p50,
-            m.p95
-        )
-    };
-    let mut text = format!("## Krummi, consultas de 17.4 ({rows} filas de {DIM} dimensiones)\n\n");
+    let (dim, radius) = (vector_data::L2.dim, vector_data::L2.radius());
+    let mut text = format!("## Krummi, consultas de 17.4 ({rows} filas de {dim} dimensiones)\n\n");
     text += &format!(
         "- Sentencias preparadas una vez; cada ejecución en una lectura propia, un hilo, una pasada previa y {QUERIES} medidas por consulta.\n"
     );
     text += &format!(
-        "- Índice vectorial `l2` de {lists} listas, {probes} sondeos (los de 7.6); carga e índice listo en {:.1} s.\n\n",
-        load_time.as_secs_f64()
+        "- Índice vectorial `l2` de {} listas, {} sondeos (los de 7.6); carga e índice listo en {:.1} s.\n",
+        l2.lists,
+        l2.probes,
+        l2.load_time.as_secs_f64()
     );
-    text +=
-        "| Consulta | Filas por consulta | recall@10 | p50 ms | p95 ms |\n|---|---|---|---|---|\n";
-    text += &row("W38: `nearest` exacto, k = 10, `cat = v`", &w38);
-    text += &row("W39: `nearest` con permiso, k = 10, sin filtro", &w39);
-    text += &row(&format!("Umbral: distancia `l2` < {RADIUS}"), &threshold);
+    text += &format!(
+        "- Instrucciones de las distancias: {}\n\n",
+        krummi::distance_instructions()
+    );
+    text += TABLE_HEAD;
+    text += &row("W38: `nearest` exacto, k = 10, `cat = v`", &l2.exact);
+    text += &row(
+        "W39: `nearest` con permiso, k = 10, sin filtro",
+        &l2.approximate,
+    );
+    text += &row(&format!("Umbral: distancia `l2` < {radius}"), &l2.threshold);
+    let (dim, radius) = (vector_data::COSINE.dim, vector_data::COSINE.radius());
+    text += &format!("\n## Krummi, consultas de coseno ({rows} filas de {dim} dimensiones)\n\n");
+    text += TABLE_HEAD;
+    text += &row(
+        "W40: `nearest` exacto con coseno, k = 10, `cat = v`",
+        &cosine.exact,
+    );
+    text += &row(
+        "W41: `nearest` con permiso con coseno, k = 10, sin filtro",
+        &cosine.approximate,
+    );
+    text += &row(
+        &format!("Umbral: distancia `cosine` < {radius}"),
+        &cosine.threshold,
+    );
     text += "\n";
     print!("{text}");
     let mut report = fs::OpenOptions::new()

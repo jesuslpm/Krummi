@@ -2,8 +2,8 @@
 //! [`crate::protocol`]. The loads follow design D10 of the execution document; they are generic over
 //! [`engines::Store`], so the five engines run the same code. The table loads W23–W32, which of the Rust engines only
 //! Krummi runs (E21), and the query loads W33–W35, which only Krummi runs (CU22), are in [`tables`]; the JSON path loads
-//! W36 and W37, which only Krummi runs too (TJ20), in [`json_paths`]; and the nearest neighbour loads W38 and W39,
-//! which only Krummi runs as well (VQ16), in [`vectors`].
+//! W36 and W37, which only Krummi runs too (TJ20), in [`json_paths`]; and the nearest neighbour loads W38–W41, which
+//! only Krummi runs as well (VQ16, NV7), in [`vectors`].
 //!
 //! Every load generates its data, its random orders, its expected sums and its digest before the first repetition,
 //! so no timer covers them (K8). A timer covers the operations of a repetition, from the first to the last commit or
@@ -149,7 +149,7 @@ enum Job {
 fn dispatch(engine: Engine, job: Job) -> Result<()> {
     match engine {
         Engine::Krummi => match job {
-            // W36–W39 are table loads too: their guards go first.
+            // W36–W41 are table loads too: their guards go first.
             Job::Run(context) if context.load.is_json_path() => json_paths::run(&context),
             Job::Run(context) if context.load.is_nearest() => vectors::run(&context),
             Job::Run(context) if context.load.is_table() => tables::run(&context),
@@ -193,7 +193,8 @@ enum Fault {
 }
 
 impl Fault {
-    /// The failure `KRUMMI_BENCH_FAIL` asks of `engine` in `load`, if any; W13 is W12's process, W37 W36's, W39 W38's.
+    /// The failure `KRUMMI_BENCH_FAIL` asks of `engine` in `load`, if any; W13 is W12's process, W37 W36's, W39 W38's,
+    /// W41 W40's.
     fn from_environment(engine: Engine, load: Load) -> Result<Option<Fault>> {
         match std::env::var(FAIL_VARIABLE) {
             Ok(value) => Fault::parse(&value, engine, load),
@@ -706,7 +707,9 @@ fn run<E: Store>(cx: &Context) -> Result<()> {
         | Load::W34
         | Load::W35 => unreachable!("the table loads run in tables::run"),
         Load::W36 | Load::W37 => unreachable!("the JSON path loads run in json_paths::run"),
-        Load::W38 | Load::W39 => unreachable!("the nearest neighbour loads run in vectors::run"),
+        Load::W38 | Load::W39 | Load::W40 | Load::W41 => {
+            unreachable!("the nearest neighbour loads run in vectors::run")
+        }
         Load::W14 => {
             let removed = keys(0..n);
             feed_keys(&mut digest, &removed);
