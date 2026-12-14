@@ -11,11 +11,12 @@
 //! vector, which the execution prepares once ([`Queries`]).
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Result;
 use crate::table::VectorMetric;
-use crate::table::distance::Exact;
+use crate::table::distance::{Exact, stored_norm};
 use crate::table::json::{Json, JsonKind, JsonRead, JsonStep, JsonValue};
 use crate::table::value::{ColumnType, Value, VectorType};
 
@@ -54,11 +55,18 @@ pub(crate) struct DistanceOf {
 
 impl DistanceOf {
     /// Its value for the row whose vector column is `value`, to the query vector `query`: null when either is null;
-    /// else the `f64` of the kernels, `-0` as `+0` (VQ3).
-    fn of(&self, query: Option<&Exact<'_>>, value: Value<'_>) -> Value<'static> {
-        match (query, value) {
+    /// else the `f64` of the kernels, `-0` as `+0` (VQ3). `stored` is the column's bytes in the stored row when the
+    /// caller has them, whose norm a cosine distance uses (NV6 of the vector kernels PRD); `None` when that norm is
+    /// damaged.
+    fn of(
+        &self,
+        query: Option<&Exact<'_>>,
+        value: Value<'_>,
+        stored: Option<&[u8]>,
+    ) -> Option<Value<'static>> {
+        Some(match (query, value) {
             (Some(query), Value::Vector(bytes)) => {
-                let key = query.key(&bytes);
+                let key = query.row_key(&bytes, stored)?;
                 let value = if self.key {
                     key
                 } else {
@@ -67,7 +75,13 @@ impl DistanceOf {
                 Value::F64(value + 0.0)
             }
             _ => Value::Null,
-        }
+        })
+    }
+
+    /// Whether the norm a cosine column stores after the vector in `stored`, the column's bytes in a stored row, is
+    /// damaged (NV6 of the vector kernels PRD); false for another metric.
+    pub(crate) fn damaged_norm(&self, stored: &[u8]) -> bool {
+        self.vector.cosine && stored_norm(&self.vector, stored).is_none()
     }
 }
 
@@ -76,9 +90,11 @@ impl DistanceOf {
 /// without distances, which allocates nothing. A query prepares them all when it opens ([`new`](Queries::new)); a plan
 /// copies them then ([`copied`](Queries::copied)), and each node that reads a distance prepares its query vector before
 /// it reads its first row ([`prepare`](Queries::prepare)), so that a branch that gives no row, as a `nearest` of `k` 0,
-/// prepares none (VQ5), and each is counted for the node that reads it (VQ17).
+/// prepares none (VQ5), and each is counted for the node that reads it (VQ17). With them, the mark that a distance met
+/// a damaged stored norm (NV6 of the vector kernels PRD), shared by its copies, which the execution's cursor turns into
+/// its failure ([`damaged`](Queries::damaged)).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Queries(Option<Vectors>);
+pub(crate) struct Queries(Option<Vectors>, Option<Arc<AtomicBool>>);
 
 #[derive(Debug, Clone)]
 enum Vectors {
@@ -124,7 +140,7 @@ impl Queries {
     /// type, or a null; a cosine distance's is never zero.
     pub(crate) fn copied(extractions: &[Extraction], args: &[Arg]) -> Result<Queries> {
         let Some(copies) = copies(extractions, args)? else {
-            return Ok(Queries(None));
+            return Ok(Queries(None, None));
         };
         let mut slots = Vec::new();
         krummi_tx::try_reserve(&mut slots, copies.len())?;
@@ -132,7 +148,10 @@ impl Queries {
             copy: Mutex::new(copy),
             vector: OnceLock::new(),
         }));
-        Ok(Queries(Some(Vectors::Deferred(slots.into()))))
+        Ok(Queries(
+            Some(Vectors::Deferred(slots.into())),
+            Some(Arc::default()),
+        ))
     }
 
     /// The query vectors [`copied`](Queries::copied) and prepared at once: what each holds past its copy counts in
@@ -145,7 +164,7 @@ impl Queries {
         nearest: Option<&str>,
     ) -> Result<Queries> {
         let Some(copies) = copies(extractions, args)? else {
-            return Ok(Queries(None));
+            return Ok(Queries(None, None));
         };
         for (d, _) in copies.iter().flatten() {
             reserve(d, control, nearest)?;
@@ -155,7 +174,10 @@ impl Queries {
         vectors.extend(
             (copies.into_iter()).map(|c| c.map(|(d, copy)| Exact::owned(d.vector, d.metric, copy))),
         );
-        Ok(Queries(Some(Vectors::Ready(vectors.into()))))
+        Ok(Queries(
+            Some(Vectors::Ready(vectors.into())),
+            Some(Arc::default()),
+        ))
     }
 
     /// Whether the query vector of a distance among the extractions `numbers` waits for
@@ -197,12 +219,15 @@ impl Queries {
         Ok(())
     }
 
-    /// The value of the distance `x`, the extraction at `number`, for the row whose vector column is `value`.
+    /// The value of the distance `x`, the extraction at `number`, for the row whose vector column is `value`, and
+    /// whose stored bytes for that column are `stored` when the caller has them: null, with the execution marked
+    /// [`damaged`](Self::damaged), when their norm is damaged (NV6 of the vector kernels PRD).
     pub(crate) fn distance(
         &self,
         number: usize,
         x: &DistanceOf,
         value: Value<'_>,
+        stored: Option<&[u8]>,
     ) -> Value<'static> {
         let query = match &self.0 {
             None => None,
@@ -214,7 +239,17 @@ impl Queries {
                 })
             }
         };
-        x.of(query, value)
+        x.of(query, value, stored).unwrap_or_else(|| {
+            if let Some(damaged) = &self.1 {
+                damaged.store(true, Ordering::Relaxed);
+            }
+            Value::Null
+        })
+    }
+
+    /// Whether a distance of the execution met a damaged stored norm, which fails it (NV6 of the vector kernels PRD).
+    pub(crate) fn damaged(&self) -> bool {
+        self.1.as_ref().is_some_and(|d| d.load(Ordering::Relaxed))
     }
 }
 

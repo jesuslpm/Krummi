@@ -17,6 +17,7 @@
 //! the thread (T12). A batch commits, then waits outside the turn until it is durable; a failure of that wait is a
 //! failed flush, which also makes the store refuse writes and ends the thread.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,10 +29,10 @@ use krummi_pager::{ErrorKind, Result, TreeKind};
 use krummi_tree::{Interval, PageSource};
 
 use super::catalog::{ReadTable, WriteTable};
-use super::distance::work_vector;
+use super::distance::{row_work_vector, stored_norm};
 use super::ivf::{Generation, MIN_TRAINING_ROWS, Rng, SAMPLE_PER_LIST, lists_for};
-use super::rows::{At, Reader, Versions};
-use super::value::{ColumnType, Value, VectorType};
+use super::rows::{At, Reader, TableRow, Versions, row_damage};
+use super::value::{ColumnType, Value, VectorType, vector_norm};
 use super::vector_index::{IndexState, Indicators, VectorRoots, read_state, tag};
 use crate::{ReadTransaction, Shared, WriteTransaction};
 
@@ -704,7 +705,8 @@ fn sample(
                 if let Some(vector) = vector {
                     seen += 1;
                     let mut work = Vec::new();
-                    work_vector(&target.vector, vector, &mut work);
+                    row_work_vector(&target.vector, vector, &mut work)
+                        .expect("a norm checked when the row was read");
                     if reservoir.len() < capacity {
                         reservoir.push(work);
                     } else {
@@ -716,6 +718,7 @@ fn sample(
                 }
             },
             place_of(&table.schema, target.column),
+            &target.vector,
         )?;
         if taken < SAMPLE_CHUNK {
             return Ok(Some((reservoir, seen)));
@@ -736,7 +739,7 @@ fn find<'r>(read: &'r ReadTransaction<'_>, target: &Target) -> Result<Option<Rea
 }
 
 /// Calls `visit` with the key and the vector (none when null) of up to `limit` rows of `table` after `after`, in key
-/// order; the vector is the live column at `place`.
+/// order; the vector is the live column at `place`, of type `ty`, as [`stored_vector`] gives it.
 fn scan_rows<'t>(
     read: &'t ReadTransaction<'_>,
     table: &'t ReadTable<'_>,
@@ -744,6 +747,7 @@ fn scan_rows<'t>(
     limit: usize,
     mut visit: impl FnMut(&[u8], Option<&[u8]>),
     place: usize,
+    ty: &VectorType,
 ) -> Result<()> {
     let interval = Interval {
         prefix: &[],
@@ -762,12 +766,39 @@ fn scan_rows<'t>(
             bytes,
             false,
         )?;
-        match row.value(place) {
-            Some(Value::Vector(vector)) => visit(key, Some(&vector)),
-            _ => visit(key, None),
-        }
+        let vector = stored_vector(&read.inner, table.rows_root, key, &row, place, ty)?;
+        visit(key, vector.as_deref());
     }
     Ok(())
+}
+
+/// The vector at `place` of `row`, the row of `key` in the rows tree at `rows_root`, a value of `ty` as its column
+/// stores it: on a cosine column, followed by its norm, which is checked (NV6 of the vector kernels PRD, VI13); a
+/// vector the row does not store, the default of a column added after it, gets its norm computed. `None` for a null;
+/// the damage of the row's page when its stored norm is not finite and positive.
+fn stored_vector<'r, S: PageSource + ?Sized>(
+    tx: &S,
+    rows_root: u64,
+    key: &[u8],
+    row: &TableRow<'r>,
+    place: usize,
+    ty: &VectorType,
+) -> Result<Option<Cow<'r, [u8]>>> {
+    let Some(Value::Vector(value)) = row.value(place) else {
+        return Ok(None);
+    };
+    let Some(stored) = row.stored_bytes(place) else {
+        let mut value = value.into_owned();
+        if ty.cosine {
+            let norm = vector_norm(ty, &value);
+            value.extend_from_slice(&norm.to_le_bytes());
+        }
+        return Ok(Some(Cow::Owned(value)));
+    };
+    if ty.cosine && stored_norm(ty, stored).is_none() {
+        return Err(row_damage(tx, rows_root, key));
+    }
+    Ok(Some(Cow::Borrowed(stored)))
 }
 
 // ---- Batches ----------------------------------------------------------------------------------------------------
@@ -786,7 +817,7 @@ struct Item {
     building: Entry,
 }
 
-/// The entry of `vector` (a value of `ty`) in `generation`.
+/// The entry of `vector` (a value of `ty` as [`stored_vector`] gives it) in `generation`.
 fn entry_of(
     generation: &Generation,
     ty: &VectorType,
@@ -794,7 +825,7 @@ fn entry_of(
     work: &mut Vec<f32>,
 ) -> Entry {
     let vector = vector?;
-    work_vector(ty, vector, work);
+    row_work_vector(ty, vector, work).expect("a norm checked when the row was read");
     let list = generation.assign(work);
     let mut code = Vec::with_capacity(work.len());
     let saturated = generation.encode(work, &mut code);
@@ -854,6 +885,7 @@ fn batch(shared: &Shared, target: &Target, state: &IndexState) -> Result<bool> {
                         }
                     },
                     place_of(&table.schema, target.column),
+                    &target.vector,
                 )?;
             }
             end = backfill.len() < want;
@@ -869,9 +901,9 @@ fn batch(shared: &Shared, target: &Target, state: &IndexState) -> Result<bool> {
                 &table.reader,
                 at,
                 &mut versions,
-                table.rows_root,
-                &key,
+                (table.rows_root, &key),
                 place_of(&table.schema, target.column),
+                Some(&target.vector),
             )?;
             let active_entry = match &active {
                 Some(g) if !backfill => {
@@ -925,9 +957,9 @@ fn batch(shared: &Shared, target: &Target, state: &IndexState) -> Result<bool> {
                 &reader,
                 at,
                 &mut versions,
-                rows_root,
-                &item.key,
+                (rows_root, &item.key),
                 place,
+                Some(&target.vector),
             )?
         };
         // The entries computed in the read hold when the row's vector is the same; otherwise they are computed again.
@@ -1049,22 +1081,23 @@ fn rows_with_vector<'t, S: PageSource + ?Sized>(
             None => false,
         };
         rows -= u64::from(held).min(rows);
-        let vector = row_vector(tx, reader, at, &mut versions, rows_root, key, place)?;
+        let vector = row_vector(tx, reader, at, &mut versions, (rows_root, key), place, None)?;
         rows += u64::from(vector.is_some());
     }
     Ok(rows)
 }
 
 /// The vector of the row `key` of the rows tree at `rows_root` (the live column at `place`), none when the row is gone
-/// or its vector is null.
+/// or its vector is null: with `ty`, the column's type, as [`stored_vector`] gives it, its norm checked; without, the
+/// value alone, for a count.
 fn row_vector<'t, S: PageSource + ?Sized>(
     tx: &'t S,
     reader: &'t Arc<Reader>,
     at: At<'_>,
     versions: &mut Versions<'t>,
-    rows_root: u64,
-    key: &[u8],
+    (rows_root, key): (u64, &[u8]),
     place: usize,
+    ty: Option<&VectorType>,
 ) -> Result<Option<Vec<u8>>> {
     let Some(bytes) = krummi_tree::get(tx, rows_root, key)? else {
         return Ok(None);
@@ -1077,9 +1110,12 @@ fn row_vector<'t, S: PageSource + ?Sized>(
         bytes,
         false,
     )?;
-    Ok(match row.value(place) {
-        Some(Value::Vector(vector)) => Some(vector.into_owned()),
-        _ => None,
+    Ok(match ty {
+        Some(ty) => stored_vector(tx, rows_root, key, &row, place, ty)?.map(Cow::into_owned),
+        None => match row.value(place) {
+            Some(Value::Vector(vector)) => Some(vector.into_owned()),
+            _ => None,
+        },
     })
 }
 

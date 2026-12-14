@@ -1000,7 +1000,7 @@ pub(super) struct OldVersion {
 
 /// The damage error of the page that holds the row of `key` in the rows tree at `rows_root`: the first page of its value
 /// run, or its leaf.
-fn row_damage<S: PageSource + ?Sized>(tx: &S, rows_root: u64, key: &[u8]) -> Error {
+pub(super) fn row_damage<S: PageSource + ?Sized>(tx: &S, rows_root: u64, key: &[u8]) -> Error {
     let page = krummi_tree::run_of(tx, rows_root, key).and_then(|run| match run {
         Some((first, _)) => Ok(first),
         None => krummi_tree::leaf_of(tx, rows_root, key),
@@ -1094,6 +1094,20 @@ impl<'t> TableRow<'t> {
             ),
             Stored::Owned(values) => values[position].clone(),
         })
+    }
+
+    /// The bytes of the live column at `position` in the stored row, a vector with the norm a cosine column stores
+    /// after it (NV6 of the vector kernels PRD): `None` for a null, a column the row does not store (a key column, or
+    /// one added after it, which reads its default) and a row made by [`into_owned`](Self::into_owned).
+    pub(crate) fn stored_bytes(&self, position: usize) -> Option<&'t [u8]> {
+        match &self.stored {
+            Stored::Row { bytes, old, .. } if position < self.len() => (self
+                .reader
+                .stored_slice(bytes, old.as_deref(), position)
+                .ok())
+            .flatten(),
+            _ => None,
+        }
     }
 
     /// The bytes the live column at `position` takes in the stored row, without reading them, when it is stored there

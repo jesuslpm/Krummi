@@ -555,7 +555,10 @@ fn write_variable(ty: &ColumnType, value: &Value<'_>, index: Option<&[u8]>, row:
         (ColumnType::Vector(vector), Value::Vector(bytes)) => {
             row.extend_from_slice(bytes);
             if vector.cosine {
-                row.extend_from_slice(&vector_norm(vector, bytes).to_le_bytes());
+                let norm = vector_norm(vector, bytes);
+                #[cfg(feature = "test-hooks")]
+                let norm = super::distance::testing::stored_norm_override().unwrap_or(norm);
+                row.extend_from_slice(&norm.to_le_bytes());
             }
         }
         (_, Value::Json(json)) => {

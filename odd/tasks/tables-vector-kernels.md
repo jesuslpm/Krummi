@@ -55,8 +55,8 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
 | T1 | S1–S5, S11 | inline (Risk: items 5 and 3) | done | this commit (`feat(table): ...instruction set at run time`) |
-| T2 | S6 | inline | pending | |
-| T3 | S7, S8 (bench, example, pgvector script) | delegated writer, parallel with T1/T2 (writer trigger a: disjoint surface, several files) | pending | |
+| T2 | S6 | inline (Risk: item 3, shared kernels and cursor) | done | `feat(table): use the stored cosine norm...` |
+| T3 | S7, S8 (bench, example, pgvector script) | delegated writer, parallel with T1/T2 (writer trigger a: disjoint surface, several files) | done | `feat(bench): add the cosine loads...` |
 | T4 | S2 (AC-NV3 differential) | inline | pending | |
 | T5 | S9, S10, S8 measurements | inline, runner in background | pending | |
 | T6 | S12, docs | inline | pending | |
@@ -82,3 +82,36 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   `navigation_with_a_damaged_index_terminates` once (a 5 s timing bound, run under the T3 writer's parallel builds),
   which passed alone; the workspace-wide checks run after T3 is integrated, since the bench crate is mid-change. Two
   files had picked up CRLF endings (caught by `unsafe_policy`), converted back to LF.
+- **L5 (RDD, T1).** `review assess` on `c0f7eb2a`: risk high, `review_due` true (`high_risk`, evidence: shell in
+  `ci.yml`). Lenses risk, readability, reliability; consent granted (project rule); lineage `review-b33877d50c44a28d`,
+  base `dece1a2a`. Result: approved, acknowledged (authority burned). Advisory findings, non-blocking: R2-001 and
+  R3-001 (WARNING) `distance_instructions()` says `sse2` on non-x86_64 targets; R2-002 (SUGGESTION) the
+  `#[inline(always)]` invariant of `run` is not stated where the helpers are; R2-003 (SUGGESTION) the CI comment reads as
+  if a hosted runner checked AVX-512. Resolution: all four fixed in the docs of the next commit (T2), no product change
+  (NV5 keeps the three names; on other architectures the baseline is reported as `sse2`, documented).
+- **L6 (T2).** Stored norm (NV6): `Exact::row_key(value, stored)` reads the norm after the vector in the stored row
+  (`TableRow::stored_bytes`) and returns `None` when it is not finite and positive; the table searches turn that into
+  the damage of the row's page (`row_damage`), the index worker checks it when it reads a row (`stored_vector`), so its
+  batch fails and retries (VI13), and the queries' distances (`Queries::distance`) give null and mark the execution,
+  whose cursor fails with the damage class at the scan's path; the cursor also checks the norms of the projected cosine
+  distances before lending a row, since a row computes them only when read. Defaults recorded here: a row with no
+  stored norm (a copied row after a sort spilled, or the default of a vector column added after the row) computes the
+  norm again, with the same bits; the damage error of a query carries no page (`Damaged { folder: None, page: None }`
+  at the scan's path), as the queries' other damage errors without one. Test hooks `table::testing::row_norms()` (every
+  thread) and `store_norm(Some(x))` (this thread's writes store `x`). Tests `crates/krummi-query/tests/stored_norm.rs`:
+  no row norm computed by the exact search, five query shapes (projection, threshold, sort key, exact and approximate
+  `nearest`, with and without a `cat` filter), training and searching through the index; and with a stored norm of 0,
+  NaN and infinity, damage for the exact and approximate searches and every query, none with a filter that discards the
+  row, and the worker's batch failing with the index as before and the row pending. RED by mutation: with `row_key`
+  ignoring the stored bytes both tests fail (count changed; exact search returned rows); restored.
+- **L7 (T3).** Writer report (agent `a0830cacbc8657c8b`): W40/W41 appended (41 loads), `vector_data::Data` with the
+  `L2` (128 dims, old seeds) and `COSINE` (768 dims, normalized, new seeds) sets, statement builders per set, report
+  header line `- Instrucciones de las distancias: <name>` from `krummi::distance_instructions()`, example with the
+  cosine section, pgvector script with `<=>`/`vector_cosine_ops`. Cosine radius 0.89, measured over 100 queries x
+  100,000 rows: 0.112 % (0.885 → 0.070 %, 0.895 → 0.178 %). Pins prove W38/W39 data and statements unchanged. RED seen
+  for the report rules, not for the `workload.rs` enum (tests written after). Writer checks: fmt, clippy, `cargo test
+  -p krummi-bench` all pass (`tests/worker.rs` 785 s in debug); pgvector script only compiled; reduced example run
+  printed both sections. Parent check: diff within the declared surface.
+- **L8 (checks, T2+T3).** `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -D warnings` clean
+  after one fix (`useless_format` in the new test); `cargo test --workspace --no-fail-fast`: 114 suites, 1,982 passed,
+  0 failed, 38 ignored.

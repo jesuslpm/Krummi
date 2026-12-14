@@ -32,7 +32,8 @@ const CAP: Level = if cfg!(feature = "distance-cap-sse2") {
     Level::Avx512
 };
 
-/// The chosen set, with the proof of its availability that `pulp` asks for.
+/// The chosen set, with the proof of its availability that `pulp` asks for. `Sse2` is the baseline the library is
+/// compiled for: SSE2 on x86-64, the only architecture the PRD targets, and the target's own baseline elsewhere.
 #[derive(Clone, Copy)]
 enum Chosen {
     Sse2,
@@ -67,7 +68,9 @@ fn chosen() -> Chosen {
 }
 
 /// Runs `kernel` compiled for the chosen set. `kernel` and everything it calls must be inlined into it
-/// (`#[inline(always)]`), or that code keeps the baseline instructions.
+/// (`#[inline(always)]`), or that code keeps the baseline instructions: hence the attribute on every helper of the
+/// kernels in `distance` and `value`. A helper without it still gives the same bits, so no test notices; only the
+/// measurements do.
 #[inline(always)]
 pub(crate) fn run<R>(kernel: impl FnOnce() -> R) -> R {
     match chosen() {
@@ -82,7 +85,8 @@ pub(crate) fn run<R>(kernel: impl FnOnce() -> R) -> R {
 /// The instruction set the distance kernels use in this process (NV5 of the vector kernels PRD): `"sse2"`, `"avx2"`
 /// or `"avx512"`. It is the widest the CPU has and the operating system enables, at most the cap the library was
 /// built with; it never fails, needs no open store, and is the same for the whole life of the process, whichever
-/// thread asks and whether or not a distance was computed before.
+/// thread asks and whether or not a distance was computed before. On an architecture other than x86-64, which the
+/// kernels do not widen, it says `"sse2"` for the target's baseline.
 pub fn distance_instructions() -> &'static str {
     match chosen() {
         Chosen::Sse2 => "sse2",

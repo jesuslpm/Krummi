@@ -11,6 +11,12 @@
 //! A distance has two forms: the **key** a search compares (Σ(aᵢ - bᵢ)² for L2, -Σaᵢbᵢ for the dot product,
 //! 1 - cos for the cosine and the count of differing bits for Hamming), and the **distance** it reports (VI8): the key
 //! itself, except for L2, whose distance is the square root of its key, the Euclidean distance.
+//!
+//! Each kernel runs through [`run`], compiled for the widest instruction set of the process (NV1 of the vector kernels
+//! PRD), so every helper it calls is `#[inline(always)]`: one that is not keeps the baseline instructions, with the
+//! same bits. A cosine column stores each vector's norm after it; a distance or the index reads it from the stored row
+//! ([`Exact::row_key`], [`row_work_vector`]) instead of computing it again, and a norm that is not finite and positive
+//! is damage (NV6).
 
 use std::borrow::Cow;
 
@@ -159,25 +165,94 @@ impl<'q> Exact<'q> {
         }
     }
 
-    /// The compared key from the query to `value`, a vector value of the column as a row gives it (without the norm
-    /// a cosine column stores, which is the same [`vector_norm`] computes here).
+    /// The compared key from the query to `value`, a vector value of the column as a row gives it, without the norm
+    /// a cosine column stores: for the cosine, the row's norm is computed again, with the same bits as the stored one;
+    /// what [`row_key`](Self::row_key) gives without stored bytes.
+    #[cfg(test)]
     pub(crate) fn key(&self, value: &[u8]) -> f64 {
-        run(|| self.key_inline(value))
+        run(|| self.key_inline(value, None))
     }
 
-    /// [`key`](Self::key) compiled into the caller, for [`run`].
+    /// The compared key from the query to `value`, a vector value of the column as a row gives it, where `stored` is the
+    /// column's bytes in the stored row when the caller has them: on a cosine column, the vector followed by the norm
+    /// the write stored, which is used instead of computing it again (NV6 of the vector kernels PRD). Without them, as
+    /// for a copied row or the default of a column added after the row, the row's norm is computed again, with the same
+    /// bits. `None` when the stored norm is not finite and positive, as the write leaves it: damage, with which no
+    /// distance is computed.
+    pub(crate) fn row_key(&self, value: &[u8], stored: Option<&[u8]>) -> Option<f64> {
+        let norm = match stored {
+            Some(stored) if self.vector.cosine => Some(stored_norm(&self.vector, stored)?),
+            _ => None,
+        };
+        Some(run(|| self.key_inline(value, norm)))
+    }
+
+    /// [`key`](Self::key) compiled into the caller, for [`run`], with the row's norm when it is known.
     #[inline(always)]
-    fn key_inline(&self, value: &[u8]) -> f64 {
+    fn key_inline(&self, value: &[u8], norm: Option<f64>) -> f64 {
         match self.metric {
             VectorMetric::L2 if !self.l2_f32.is_empty() => l2_squared_f32(&self.l2_f32, value),
             VectorMetric::L2 => l2_squared_inline(&self.vector, &self.query, value),
             VectorMetric::Dot => -dot_inline(&self.vector, &self.query, value),
             VectorMetric::Cosine => {
-                let norm = vector_norm_inline(&self.vector, value);
+                let norm = norm.unwrap_or_else(|| row_norm(&self.vector, value));
                 1.0 - dot_inline(&self.vector, &self.query, value) / (self.norm * norm)
             }
             VectorMetric::Hamming => f64::from(hamming_inline(&self.query, value)),
         }
+    }
+}
+
+/// The norm a cosine column of type `vector` stores after the vector in `stored`, the column's bytes in a stored row,
+/// when it is finite and positive, as the write leaves it (NV6 of the vector kernels PRD); `None` otherwise, damage.
+pub(crate) fn stored_norm(vector: &VectorType, stored: &[u8]) -> Option<f64> {
+    let bytes = stored.get(vector.value_len()..)?;
+    let norm = f64::from_le_bytes(bytes.try_into().ok()?);
+    (norm.is_finite() && norm > 0.0).then_some(norm)
+}
+
+/// The norm of a row's vector computed again, for a row that holds no stored norm; counted by the test hooks.
+#[inline(always)]
+fn row_norm(vector: &VectorType, value: &[u8]) -> f64 {
+    #[cfg(feature = "test-hooks")]
+    testing::row_norm_computed();
+    vector_norm_inline(vector, value)
+}
+
+/// Test hooks, not part of the interface (AC-NV4 of the vector kernels PRD): the norms of rows computed again, and a
+/// norm the writes of this thread store instead of the vector's.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod testing {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Every thread's, the index worker's included.
+    static ROW_NORMS: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static STORED_NORM: Cell<Option<f64>> = const { Cell::new(None) };
+    }
+
+    /// The norms of the vectors of rows read that a distance or the index computed again, in every thread since the
+    /// process started: those of the query vectors and of the writes are not counted.
+    pub fn row_norms() -> u64 {
+        ROW_NORMS.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn row_norm_computed() {
+        ROW_NORMS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Makes the writes of this thread store `norm` with each vector of a cosine column instead of the vector's norm,
+    /// until it is set back to `None`: the damage of a stored norm whose page still holds its integrity code.
+    pub fn store_norm(norm: Option<f64>) {
+        STORED_NORM.set(norm);
+    }
+
+    /// The norm the writes of this thread store instead of the vector's, if a test set one.
+    pub(crate) fn stored_norm_override() -> Option<f64> {
+        STORED_NORM.get()
     }
 }
 
@@ -365,10 +440,28 @@ fn hamming_inline(a: &[u8], b: &[u8]) -> u32 {
             .sum::<u32>()
 }
 
+/// The `f32` work vector of a row's vector of `vector` (not `bit`) into `out`, from `stored`, the column's bytes in the
+/// stored row: for the cosine, with the norm stored after the vector (NV6 of the vector kernels PRD). `None` when that
+/// norm is not finite and positive: damage, and `out` holds nothing to use.
+pub(crate) fn row_work_vector(
+    vector: &VectorType,
+    stored: &[u8],
+    out: &mut Vec<f32>,
+) -> Option<()> {
+    let norm = if vector.cosine {
+        stored_norm(vector, stored)?
+    } else {
+        0.0
+    };
+    work_vector(vector, stored, norm, out);
+    Some(())
+}
+
 /// The `f32` work vector of a value of `vector` (not `bit`), as an index trains, assigns and quantizes it: `f32`
-/// elements as they are, `f16` ones exactly, `i8` ones times the scale in `f32`; for the cosine, divided by the norm
-/// (in `f64`, then rounded), so that the order of 1 - cos is the order of the negated dot product of unit vectors.
-pub(crate) fn work_vector(vector: &VectorType, value: &[u8], out: &mut Vec<f32>) {
+/// elements as they are, `f16` ones exactly, `i8` ones times the scale in `f32`; for the cosine, divided by `norm`, the
+/// value's norm (in `f64`, then rounded), so that the order of 1 - cos is the order of the negated dot product of unit
+/// vectors. Bytes past the value are not read.
+pub(crate) fn work_vector(vector: &VectorType, value: &[u8], norm: f64, out: &mut Vec<f32>) {
     out.clear();
     let dim = usize::from(vector.dimension);
     match vector.element {
@@ -386,7 +479,6 @@ pub(crate) fn work_vector(vector: &VectorType, value: &[u8], out: &mut Vec<f32>)
         VectorElement::Bit => unreachable!("no index over a bit column"),
     }
     if vector.cosine {
-        let norm = vector_norm(vector, &value[..vector.value_len()]);
         for x in out.iter_mut() {
             *x = (f64::from(*x) / norm) as f32;
         }

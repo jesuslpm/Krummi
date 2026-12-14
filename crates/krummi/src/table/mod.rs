@@ -102,6 +102,8 @@ pub(crate) use worker::Work;
 #[doc(hidden)]
 pub mod testing {
     pub use super::catalog::TableTrees;
+    #[cfg(feature = "test-hooks")]
+    pub use super::distance::testing::{row_norms, store_norm};
     pub use super::identity::testing::with_identity_source;
     pub use super::index::StoredIndexEntry;
     pub use super::sort::testing::{with_sort_memory, with_sort_pause};

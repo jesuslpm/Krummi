@@ -391,6 +391,20 @@ impl Searched<'_> {
         }
     }
 
+    /// The compared key of `exact` to `value`, the vector at `place` of `row`, the row of `primary`: with the norm the
+    /// row stores after it on a cosine column (NV6 of the vector kernels PRD); the damage of the row's page when that
+    /// norm is not finite and positive, without a distance.
+    fn row_key<S: PageSource + ?Sized>(
+        &self,
+        tx: &S,
+        exact: &Exact<'_>,
+        (row, place, value): (&TableRow<'_>, usize, &[u8]),
+        primary: &[u8],
+    ) -> Result<f64> {
+        (exact.row_key(value, row.stored_bytes(place)))
+            .ok_or_else(|| super::rows::row_damage(tx, self.rows_root, primary))
+    }
+
     /// The values of the primary key of `row`, in key order, in copies of their own.
     pub(crate) fn key_values(&self, row: &TableRow<'_>) -> Vec<Value<'static>> {
         (self.schema.key_ids().iter())
@@ -422,7 +436,8 @@ impl Searched<'_> {
         let exact = Exact::new(vector, metric, &bytes);
         let mut top = TopK::new(query.k);
         self.passing(tx, place, &filter, |primary, row, value| {
-            top.push(exact.key(value), primary, || self.key_values(row));
+            let key = self.row_key(tx, &exact, (row, place, value), primary)?;
+            top.push(key, primary, || self.key_values(row));
             Ok(true)
         })?;
         Ok(Neighbours {
@@ -909,7 +924,10 @@ impl Searched<'_> {
              on_step: &mut dyn FnMut(Step) -> Result<()>| match passing {
                 Passing::Filter(filter) => {
                     self.passing(tx, place, filter, |primary, row, value| {
-                        let key = (exact.key(value), primary);
+                        let key = (
+                            self.row_key(tx, &exact, (row, place, value), primary)?,
+                            primary,
+                        );
                         footprint.push(top, key, || self.key_values(row), on_step)?;
                         Ok(true)
                     })
@@ -930,8 +948,13 @@ impl Searched<'_> {
                         if let Some(row) = row
                             && let Some(Value::Vector(value)) = row.value(place)
                         {
-                            let key = (exact.key(&value), primary);
-                            footprint.push(top, key, || self.key_values(&row), on_step)?;
+                            let key = self.row_key(tx, &exact, (&row, place, &value), primary)?;
+                            footprint.push(
+                                top,
+                                (key, primary),
+                                || self.key_values(&row),
+                                on_step,
+                            )?;
                         }
                         Ok(())
                     })
@@ -961,7 +984,10 @@ impl Searched<'_> {
                 let mut count = 0u64;
                 self.passing(tx, place, filter, |primary, row, value| {
                     count += 1;
-                    let key = (exact.key(value), primary);
+                    let key = (
+                        self.row_key(tx, &exact, (row, place, value), primary)?,
+                        primary,
+                    );
                     footprint.push(&mut top, key, || self.key_values(row), on_step)?;
                     Ok(count <= threshold)
                 })?;
@@ -988,7 +1014,13 @@ impl Searched<'_> {
         let dimension = usize::from(vector.dimension);
         footprint.add(QUERY_VECTORS * dimension * size_of::<f32>(), on_step)?;
         let mut work = Vec::new();
-        super::distance::work_vector(&vector, bytes, &mut work);
+        // The query vector's norm, which no row stores.
+        let norm = if vector.cosine {
+            super::value::vector_norm(&vector, bytes)
+        } else {
+            0.0
+        };
+        super::distance::work_vector(&vector, bytes, norm, &mut work);
         let space = match metric {
             VectorMetric::L2 => super::ivf::Space::L2,
             _ => super::ivf::Space::Dot,
@@ -1124,7 +1156,10 @@ impl Searched<'_> {
                     }
                     if let Some(Value::Vector(value)) = row.value(place) {
                         passed += 1;
-                        let key = (exact.key(&value), primary);
+                        let key = (
+                            self.row_key(tx, &exact, (&row, place, &value), primary)?,
+                            primary,
+                        );
                         footprint.push(&mut kept, key, || self.key_values(&row), on_step)?;
                     }
                 }
@@ -1202,7 +1237,7 @@ impl Searched<'_> {
             }
             if let Some(Value::Vector(value)) = row.value(place) {
                 count += 1;
-                let compared = (exact.key(&value), key);
+                let compared = (self.row_key(tx, exact, (&row, place, &value), key)?, key);
                 footprint.push(&mut top, compared, || self.key_values(&row), on_step)?;
             }
         }

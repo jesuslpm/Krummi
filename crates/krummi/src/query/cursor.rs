@@ -434,7 +434,7 @@ impl<'t> Cursor<'t> {
             Stage::Done => return Ok(None),
             _ => {}
         }
-        match self.advance() {
+        match self.advance().and_then(|more| self.undamaged(more)) {
             Ok(true) => Ok(Some(Row {
                 result: &self.result,
                 raw: &self.current,
@@ -457,6 +457,21 @@ impl<'t> Cursor<'t> {
                 Err(error)
             }
         }
+    }
+
+    /// `more`, what [`advance`](Self::advance) gave, unless a distance of the execution met a damaged stored norm, or
+    /// one of the result's distances, which the row computes when it is read, would: then the damage error at the
+    /// scan's path, before the row is lent (NV6 of the vector kernels PRD).
+    fn undamaged(&self, more: bool) -> Result<bool> {
+        let read: &[usize] = if more { &self.map } else { &[] };
+        if self.columns.damaged(&self.current, read) {
+            let damaged = Error::Damaged {
+                folder: None,
+                page: None,
+            };
+            return Err(self.control.store_error(damaged));
+        }
+        Ok(more)
     }
 
     /// Reads the next row into `current`: `false` at the end, with the stage done.

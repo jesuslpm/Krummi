@@ -397,7 +397,12 @@ impl Extended {
         let x = &self.extractions[number];
         match (x.col, &x.distance) {
             (Some(col), Some(distance)) => {
-                (self.queries).distance(number, distance, self.value(row, col))
+                // A table row's stored bytes, whose norm a cosine distance uses (NV6 of the vector kernels PRD).
+                let stored = match row {
+                    RawRow::Table(row) if distance.vector.cosine => row.stored_bytes(col),
+                    _ => None,
+                };
+                (self.queries).distance(number, distance, self.value(row, col), stored)
             }
             (Some(col), None) if x.copy.is_some() => self.value(row, col).into_owned(),
             (Some(col), None) => x.apply(self.value(row, col)),
@@ -432,6 +437,30 @@ pub(crate) fn extended(
 pub(crate) const OWNED: Columns = Columns::Entry(Vec::new());
 
 impl Columns {
+    /// Whether a distance of the execution met a damaged stored norm (NV6 of the vector kernels PRD), or one of the
+    /// cosine distances at the positions `read` of `row`, which the caller reads after it, has one: the execution fails.
+    pub(crate) fn damaged(&self, row: &RawRow<'_>, read: &[usize]) -> bool {
+        let Columns::Extended(extended) = self else {
+            return false;
+        };
+        if extended.queries.damaged() {
+            return true;
+        }
+        let RawRow::Table(table_row) = row else {
+            return false;
+        };
+        (read.iter()).any(|&at| {
+            let x = at
+                .checked_sub(extended.width)
+                .and_then(|n| extended.extractions.get(n));
+            match x.and_then(|x| Some((x.col?, x.distance.as_ref()?))) {
+                Some((col, distance)) => (table_row.stored_bytes(col))
+                    .is_some_and(|stored| distance.damaged_norm(stored)),
+                None => false,
+            }
+        })
+    }
+
     #[inline]
     pub(crate) fn value<'r, 't>(&self, row: &'r RawRow<'t>, at: usize) -> Value<'r> {
         match (self, row) {

@@ -300,10 +300,10 @@ fn work_vectors_and_kernels() {
     let mut value = vec![2u8, 0xFE, 0];
     value.extend(0.5f32.to_le_bytes());
     let mut out = Vec::new();
-    work_vector(&ty, &value, &mut out);
+    work_vector(&ty, &value, 0.0, &mut out);
     assert_eq!(out, [1.0, -1.0, 0.0]);
     let ty = f32_type(2, true);
-    work_vector(&ty, &bytes_of(&[3.0, 4.0]), &mut out);
+    work_vector(&ty, &bytes_of(&[3.0, 4.0]), 5.0, &mut out);
     assert_eq!(out, [0.6, 0.8]);
     let a: Vec<f32> = (0..35).map(|i| i as f32 * 0.5).collect();
     let b: Vec<f32> = (0..35).map(|i| 3.0 - i as f32).collect();
@@ -457,7 +457,7 @@ fn every_dispatched_kernel_keeps_its_pinned_bits() {
                     if ty.cosine && a.iter().all(|&x| x == 0.0) {
                         continue;
                     }
-                    work_vector(&ty, value, &mut work);
+                    work_vector(&ty, value, vector_norm(&ty, value), &mut work);
                     for x in &work {
                         digest.add(u64::from(x.to_bits()));
                     }
