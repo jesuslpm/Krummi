@@ -321,3 +321,7 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   granted, lineage `review-4153846d52d80f2b`, approved and acknowledged. Advisory R2-001 (WARNING, resolutions
   `:123-124`): the verification quoted the wrapper's Spanish `openQuestions` as if they were the report's text;
   accepted, a correction quoting the report is appended to the resolutions.
+- **L34 (closing).** Coverage gate again: "Cobertura completa (criterios: 8, specs: 12, tareas: 6)". 28 review findings
+  of the run appended to `docs/methodology/review-findings.tsv` (`review_patterns.py check`: valid, 1,624 findings;
+  every repeated pattern has a rule). Closing report: [tables-vector-kernels-report.md](tables-vector-kernels-report.md).
+  Pending for the user: NV9 at 1.24, the default cap, and the pre-existing spilled `nearest` sort defect (L32).
