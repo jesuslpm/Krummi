@@ -207,5 +207,8 @@ The background is in `docs/methodology/`:
 - `parallel-developing.md` and `docs/worktrees.md` cover parallel work in worktrees.
 - `review-rules.md` holds the rules drawn from repeated review findings, and `review-findings.tsv` the catalog of
   findings they come from.
+- `scripts/docs/coverage_gate.py` checks an ODD execution document against its PRD before the first code commit:
+  every criterion reaches a spec and every spec a task, and nothing cites what does not exist. Criteria left out on
+  purpose carry a `Not covered: AC-X — <reason>` line in the document.
 - RDD (receipt-driven development, through `gentle-ai review`) is the outside review Claude runs on each commit.
   Your review adds to it and does not replace it.

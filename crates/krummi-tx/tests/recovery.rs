@@ -601,6 +601,9 @@ fn ac_j9_a_failed_transfer_refuses_writes_and_recovery_brings_everything_back() 
     let taken = Arc::new(Barrier::new(2));
     let (r, t) = (Arc::clone(&released), Arc::clone(&taken));
     let once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    // The hook runs in every pass: a periodic one before the commit would take the failure and refuse the committer's
+    // writes. The committer resumes the passes when its commit ends, so the first one to reach the hook transfers "b".
+    engine.set_transfer_paused(true);
     engine.set_transfer_hook(Some(Arc::new(move || {
         if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
             r.wait(); // the committer released the turn
@@ -616,7 +619,18 @@ fn ac_j9_a_failed_transfer_refuses_writes_and_recovery_brings_everything_back() 
         }
     })));
     std::thread::scope(|s| {
-        let committer = s.spawn(|| commit_all(&engine, &pages, "b", true));
+        let committer = s.spawn(|| {
+            // Resumes the passes even when the commit panics. A pass then reaches the hook if there is a version to
+            // transfer ("a", or "b" once published), and the join reports the panic instead of the test hanging.
+            struct Resume<'e>(&'e Engine);
+            impl Drop for Resume<'_> {
+                fn drop(&mut self) {
+                    self.0.set_transfer_paused(false);
+                }
+            }
+            let _resume = Resume(&engine);
+            commit_all(&engine, &pages, "b", true)
+        });
         released.wait();
         let empty = engine.write(None).unwrap();
         taken.wait();

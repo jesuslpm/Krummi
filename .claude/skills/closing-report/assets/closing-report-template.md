@@ -17,6 +17,9 @@ Product source: \<link to the PRD>. Execution document: \<link, or "none">.
 
 \<Required for vibe coding; optional when the execution document already traces criteria to evidence.>
 
+\<In an ODD run from a PRD: the output of `coverage_gate.py` (step 1), with each criterion excluded by
+`Not covered` and its reason.>
+
 | Criterion | Test or check | Result |
 |---|---|---|
 | \<AC id> | \<test name or command> | \<PASS / FAIL / not run, with the figure when there is one> |
