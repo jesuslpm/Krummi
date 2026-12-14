@@ -7,8 +7,9 @@ Usage: python3 scripts/bench/instruction_ab.py <work folder> <results folder> [r
 caps gives a ratio: p50 with the lower cap over p50 with the higher, so above 1 means the higher cap is faster; the
 first pair is the one NV9 sets a target for. Each cap builds in its own
 target folder (`target/cap-<cap>`). Any further arguments go to the example after its folder, such as
-`--reducida` for its reduced data. In round r the caps run in an order rotated by r, each in a fresh folder of the
-work folder that is deleted after it, and its standard output is kept as `<results>/r<r>-<cap>.txt`. The summary,
+`--reducida` for its reduced data. The caps run in their order in the odd rounds and in the reverse order in the even
+ones, so that each pair runs in alternating order, as NV9 asks; each in a fresh folder of the work folder that is
+deleted after it, and its standard output is kept as `<results>/r<r>-<cap>.txt`. The summary,
 `<results>/instruction-ab.md` and standard output, gives per query each cap's median p50 and, per pair, the median
 over the rounds of that round's ratio. The example's own lines say which instruction set each build used.
 """
@@ -32,6 +33,11 @@ def build(cap):
         check=True,
     )
     return target / "release" / "examples" / "vector_queries"
+
+
+def order(caps, r):
+    """The order of the caps in round `r`, from 1: theirs in the odd rounds, the reverse in the even ones."""
+    return list(caps) if r % 2 == 1 else list(reversed(caps))
 
 
 def parse(text):
@@ -58,8 +64,7 @@ def main():
     measured = {cap: [] for cap in caps}
     chosen = {}
     for r in range(1, rounds + 1):
-        order = caps[(r - 1) % len(caps):] + caps[:(r - 1) % len(caps)]
-        for cap in order:
+        for cap in order(caps, r):
             folder = work / f"r{r}-{cap}"
             shutil.rmtree(folder, ignore_errors=True)
             out = subprocess.run([str(binaries[cap]), str(folder), *extra], capture_output=True, text=True, encoding="utf-8")
@@ -102,4 +107,5 @@ def main():
     print(text)
 
 
-main()
+if __name__ == "__main__":
+    main()
