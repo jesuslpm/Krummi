@@ -55,10 +55,10 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
 | T1 | S1–S5, S11 | inline (Risk: items 5 and 3) | done | `c0f7eb2a` |
-| T2 | S6 | inline (Risk: item 3, shared kernels and cursor) | done | `86c029ac`, advisories `70237909` |
+| T2 | S6 | inline (Risk: item 3, shared kernels and cursor) | done | `86c029ac`, advisories `70237909`, Codex R1–R3 `f48083b3`, its RDD advisories `2c41371b` (L30) |
 | T3 | S7, S8 (bench, example, pgvector script) | delegated writer, parallel with T1/T2 (writer trigger a: disjoint surface, several files) | done | `d0a4cee2` |
 | T4 | S2 (AC-NV3 differential) | inline | done | `f5d0c6a2` (Linux with AVX-512: L13) |
-| T5 | S9, S10, S8 measurements | inline, runner in background | done | `72193f58`, `401dcc4e`, fix `ac6ec5e1`, test `7084449b`; evidence L13-L25 |
+| T5 | S9, S10, S8 measurements | inline, runner in background | reopened by Codex R4–R5 (L30) | `72193f58`, `401dcc4e`, fix `ac6ec5e1`, test `7084449b`, A/B order `9e9876fe`; evidence L13-L25 |
 | T6 | S12, docs | inline | done | `33bed1b8` |
 
 ## Log
@@ -259,4 +259,23 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   in the workspace run.
 - **L29 (R3-001 of L27).** Differential at `2192f381` on Windows (`work/nv-differential-advisories.log`): `base: 432
   lines, sha256 ac922965...`, caps sse2 and avx2 `identical`, 0 error lines, exit 0: a clean run has no error line.
-
+- **L30 (Codex code review, round 1).** [Report](../../docs/reviews/tables-vector-kernels/2026-12-14-code.md),
+  status `findings`, verdict "Changes requested": R1 and R2 blockers, R3–R5 major; resolutions in
+  [2026-12-14-code-resolutions.md](../../docs/reviews/tables-vector-kernels/2026-12-14-code-resolutions.md). R1 (an
+  aggregate of a plan swallowed the damage), R2 (a covering index entry, a spilled sort and a union's key set lost the
+  stored norm) and R3 (a null query vector checked the norm) reproduced by new tests in `stored_norm.rs` and fixed in
+  `f48083b3`; while testing R2, a pre-existing defect of `f102db4e` showed up and is fixed in the same commit: a union
+  past its memory gave its key set's input and arrival numbers as extraction values. R4 (the A/B rotation did not
+  alternate each pair) fixed in `9e9876fe`. R5 (the N11 repetitions of the loads more than 3 % away were missing):
+  T5 reopened, to measure again at the head with every fix (L31). Checks at `f48083b3` on Windows: fmt and clippy
+  ok, `cargo test --workspace --no-fail-fast` 114 suites, 1,988 passed, 0 failed, 38 ignored (`work/r1-suite.log`);
+  `stored_norm` with `krummi/test-hooks` 6 passed. The phase log's trailing empty fields are its format; the blank
+  line at the end of this document is removed.
+  RDD of `24d52987..9e9876fe` (`f48083b3`, `9e9876fe`): assessed `high` (escalated, item 3: the sort's spill format
+  and the key set's rows are shared by every query), lenses risk, resilience and reliability, lineage
+  `review-63edb9511ee326a6`, approved and acknowledged, no blocker. Advisories: `R4-kept-bytes-unbudgeted`
+  (resilience, WARNING: a copied row's stored bytes did not count in the sort's memory) and
+  `R3-union-spill-unproved` (reliability, WARNING: nothing proved the union's key set spilled), both accepted and
+  fixed in `2c41371b`: `Sorter::measure` counts them (unit test `a_copied_row_costs_the_stored_bytes_it_keeps`, RED
+  by mutation), and the union test fails with `LimitExceeded` on a temporary store under the same limit; a mutation
+  that drops the spill's stored bytes fails both the union and the sort tests.
