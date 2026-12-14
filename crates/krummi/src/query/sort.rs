@@ -24,7 +24,7 @@ use crate::table::nearest::{PassingKeys, Step};
 use crate::table::value::Value;
 
 use super::cursor::SortedRows;
-use super::exec::{Columns, Control, Held, RawRow, value_bytes};
+use super::exec::{Columns, Control, Held, RawRow, StoredBytes, value_bytes};
 use super::limits::{ExecutionBudgets, exceeded, names};
 use super::spill::{decode_row, encode_row};
 
@@ -69,7 +69,7 @@ impl Default for Kept<'_> {
     fn default() -> Self {
         Kept {
             key: Vec::new(),
-            row: RawRow::Owned(Vec::new()),
+            row: RawRow::Owned(Vec::new(), Vec::new()),
             cost: 0,
         }
     }
@@ -399,7 +399,8 @@ impl<'t> Sorter<'t> {
                 .map(|&at| columns.value(&kept.row, at))
                 .collect();
             payload.clear();
-            encode_row(&values, &mut payload);
+            let stored = |i: usize| columns.stored_bytes(&kept.row, self.project[i]);
+            encode_row(&values, stored, &mut payload);
             let written = write_record(&mut writer, &kept.key, &payload)?;
             self.count_spilled(written, control)?;
         }
@@ -464,7 +465,10 @@ impl<'t> Sorter<'t> {
             project: Arc::clone(&self.project),
             width,
         };
-        Ok((Box::new(rows.map(|row| row.map(RawRow::Owned))), 0))
+        Ok((
+            Box::new(rows.map(|row| row.map(|(values, kept)| RawRow::Owned(values, kept)))),
+            0,
+        ))
     }
 }
 
@@ -677,7 +681,7 @@ impl SortedKeys {
         let mut files = SortFiles::for_query(&spill.folder);
         let mut writer = files.create()?;
         let mut payload = Vec::new();
-        encode_row(&[], &mut payload);
+        encode_row(&[], |_| None, &mut payload);
         for key in keys {
             let written = write_record(&mut writer, key, &payload)?;
             count_spilled(
@@ -943,7 +947,7 @@ struct MergedRows {
 }
 
 impl Iterator for MergedRows {
-    type Item = Result<Vec<Value<'static>>>;
+    type Item = Result<(Vec<Value<'static>>, StoredBytes)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.left == 0 {
@@ -952,13 +956,16 @@ impl Iterator for MergedRows {
         self.left -= 1;
         let row = match self.merge.next_record() {
             Ok(Some((_, payload, run))) => decode_row(&payload)
-                .filter(|values| values.len() == self.project.len())
-                .map(|values| {
+                .filter(|(values, _)| values.len() == self.project.len())
+                .map(|(values, mut kept)| {
                     let mut row = vec![Value::Null; self.width];
                     for (&at, value) in self.project.iter().zip(values) {
                         row[at] = value;
                     }
-                    row
+                    for (at, _) in &mut kept {
+                        *at = self.project[*at];
+                    }
+                    (row, kept)
                 })
                 .ok_or_else(|| self.merge.readers[run].malformed()),
             Ok(None) => {

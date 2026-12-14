@@ -989,6 +989,7 @@ impl Stages<'_> {
             lists,
             rows,
             columns,
+            queries,
             ordered,
             filter,
             row_count,

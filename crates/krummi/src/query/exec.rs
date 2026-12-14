@@ -344,12 +344,27 @@ pub(crate) enum RawRow<'t> {
     Table(TableRow<'t>),
     Entry(IndexEntry<'t>),
     /// Owned values at the schema positions of the table's columns, null at those the row does not hold: a union's
-    /// row of an index entry, or a row read back from a sort's spill.
-    Owned(Vec<Value<'static>>),
+    /// row of an index entry, or a row read back from a sort's spill; with the stored bytes it kept of the row it
+    /// copies.
+    Owned(Vec<Value<'static>>, StoredBytes),
     /// The one row of the aggregates, in the order of the result's columns.
     Aggregate(Vec<Value<'static>>),
     /// A slot that holds no row yet: what a source reads a row into. It is never read.
     Vacant,
+}
+
+/// The stored bytes a copied row ([`RawRow::Owned`]) keeps of the row or entry it copies, by the schema position of
+/// their column: those of a cosine vector column, which hold its stored norm after the vector, so that its distance
+/// uses that norm and checks it (NV6 of the vector kernels PRD). Empty, allocating nothing, for any other copy.
+pub(crate) type StoredBytes = Vec<(usize, Box<[u8]>)>;
+
+/// `stored`, the stored bytes of the column whose value is `value`, when a copy of the value keeps them
+/// ([`StoredBytes`]): those of a vector followed by more, a cosine column's stored norm.
+pub(crate) fn kept_bytes<'s>(value: &Value<'_>, stored: Option<&'s [u8]>) -> Option<&'s [u8]> {
+    match value {
+        Value::Vector(b) => stored.filter(|s| s.len() > b.len() && s.starts_with(b)),
+        _ => None,
+    }
 }
 
 /// How the execution finds the value of a column of the table, by its position in the schema, in a raw row; in the
@@ -388,7 +403,7 @@ impl Extended {
         }
         // A sort that spilled kept the extractions its projection reads; it kept null where it had none to keep, and
         // a null extraction is null computed again.
-        if let RawRow::Owned(values) = row
+        if let RawRow::Owned(values, _) = row
             && let Some(value) = values.get(at).filter(|v| **v != Value::Null)
         {
             return value.reborrow();
@@ -397,10 +412,10 @@ impl Extended {
         let x = &self.extractions[number];
         match (x.col, &x.distance) {
             (Some(col), Some(distance)) => {
-                // A table row's stored bytes, whose norm a cosine distance uses (NV6 of the vector kernels PRD).
-                let stored = match row {
-                    RawRow::Table(row) if distance.vector.cosine => row.stored_bytes(col),
-                    _ => None,
+                // The column's stored bytes, whose norm a cosine distance uses (NV6 of the vector kernels PRD).
+                let stored = match distance.vector.cosine {
+                    true => self.base.stored_bytes(row, col),
+                    false => None,
                 };
                 (self.queries).distance(number, distance, self.value(row, col), stored)
             }
@@ -437,28 +452,49 @@ pub(crate) fn extended(
 pub(crate) const OWNED: Columns = Columns::Entry(Vec::new());
 
 impl Columns {
-    /// Whether a distance of the execution met a damaged stored norm (NV6 of the vector kernels PRD), or one of the
-    /// cosine distances at the positions `read` of `row`, which the caller reads after it, has one: the execution fails.
+    /// Whether one of the cosine distances at the positions `read` of `row`, which the caller reads after it and which
+    /// a row computes only then, would meet a damaged stored norm (NV6 of the vector kernels PRD): the execution fails.
+    /// A distance to a null query vector computes nothing, so it checks nothing (VQ3 of the vectors in queries PRD).
     pub(crate) fn damaged(&self, row: &RawRow<'_>, read: &[usize]) -> bool {
         let Columns::Extended(extended) = self else {
             return false;
         };
-        if extended.queries.damaged() {
-            return true;
-        }
-        let RawRow::Table(table_row) = row else {
+        if matches!(row, RawRow::Aggregate(_)) {
             return false;
-        };
+        }
         (read.iter()).any(|&at| {
-            let x = at
-                .checked_sub(extended.width)
-                .and_then(|n| extended.extractions.get(n));
+            let Some(number) = at.checked_sub(extended.width) else {
+                return false;
+            };
+            let x = extended.extractions.get(number);
             match x.and_then(|x| Some((x.col?, x.distance.as_ref()?))) {
-                Some((col, distance)) => (table_row.stored_bytes(col))
-                    .is_some_and(|stored| distance.damaged_norm(stored)),
-                None => false,
+                Some((col, distance)) if distance.vector.cosine => {
+                    // A spilled row that kept the distance computed it before the spill.
+                    let kept = matches!(row, RawRow::Owned(values, _)
+                        if values.get(at).is_some_and(|v| *v != Value::Null));
+                    !kept
+                        && extended.queries.computes(number)
+                        && (extended.base.stored_bytes(row, col))
+                            .is_some_and(|stored| distance.damaged_norm(stored))
+                }
+                _ => false,
             }
         })
+    }
+
+    /// The bytes the column at `at` of `row` takes where the row is stored, when the row has them: a table row's, an
+    /// index entry's included column's, and those a copied row kept ([`StoredBytes`]).
+    pub(crate) fn stored_bytes<'r>(&self, row: &'r RawRow<'_>, at: usize) -> Option<&'r [u8]> {
+        match (self.unextended(), row) {
+            (_, RawRow::Table(row)) => row.stored_bytes(at),
+            (Columns::Entry(map), RawRow::Entry(entry)) => {
+                entry.stored_bytes(*map.get(at).filter(|&&p| p != usize::MAX)?)
+            }
+            (_, RawRow::Owned(_, kept)) => {
+                (kept.iter()).find_map(|(position, bytes)| (*position == at).then_some(&**bytes))
+            }
+            _ => None,
+        }
     }
 
     #[inline]
@@ -470,7 +506,7 @@ impl Columns {
             (Columns::Entry(map), RawRow::Entry(entry)) => {
                 entry.value(map[at]).expect("a column of the entry")
             }
-            (_, RawRow::Owned(values) | RawRow::Aggregate(values)) => values[at].reborrow(),
+            (_, RawRow::Owned(values, _) | RawRow::Aggregate(values)) => values[at].reborrow(),
             (Columns::Table(_), RawRow::Entry(_)) => unreachable!("entries come with their map"),
             (_, RawRow::Vacant) => unreachable!("a vacant slot holds no row"),
         }

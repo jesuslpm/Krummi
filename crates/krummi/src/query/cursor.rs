@@ -17,6 +17,7 @@ use super::access::TableAccess;
 use super::bind::{Bound, BoundKey, BoundOutput, ResultColumn};
 use super::compare::ColumnKind;
 use super::exec::{Accumulator, Arg, Columns, Control, Patterns, Predicate, RawRow};
+use super::extract::Queries;
 use super::nearest::{Members, NearestSearch, QueryRows, Sorting, Start, query_vector};
 use super::plan::{LookupKeys, Source};
 use super::record::{Ended, Outcome, Recorder};
@@ -120,6 +121,8 @@ pub struct Cursor<'t> {
     kinds: Arc<[ColumnKind]>,
     /// How the source's rows hold the table's columns.
     columns: Columns,
+    /// The query vectors of the execution's distances, with the mark that one met a damaged stored norm.
+    queries: Queries,
     /// Whether the source's rows are filtered with the predicate.
     filter: bool,
     /// The row the cursor lends, read in place of the previous one; vacant before the first.
@@ -161,6 +164,9 @@ pub(crate) struct Execution<'t> {
     pub rows: RowsFrom<'t>,
     /// How the source's rows hold their columns.
     pub columns: Columns,
+    /// The query vectors of the execution's distances, whatever the operators that compute them (NV6 of the vector
+    /// kernels PRD).
+    pub queries: Queries,
     /// Whether the source gives the rows in the order of the sort keys, so that no sort is needed.
     pub ordered: bool,
     /// Whether the rows are filtered with the predicate: not when the source's ranges hold exactly its rows.
@@ -310,6 +316,7 @@ impl<'t> Cursor<'t> {
             patterns: Patterns::default(),
             kinds,
             columns: exec.columns,
+            queries: exec.queries,
             filter: exec.filter,
             current: RawRow::Vacant,
             map,
@@ -464,7 +471,7 @@ impl<'t> Cursor<'t> {
     /// scan's path, before the row is lent (NV6 of the vector kernels PRD).
     fn undamaged(&self, more: bool) -> Result<bool> {
         let read: &[usize] = if more { &self.map } else { &[] };
-        if self.columns.damaged(&self.current, read) {
+        if self.queries.damaged() || self.columns.damaged(&self.current, read) {
             let damaged = Error::Damaged {
                 folder: None,
                 page: None,

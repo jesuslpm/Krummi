@@ -268,6 +268,16 @@ impl<'t> IndexEntry<'t> {
         })
     }
 
+    /// The bytes its included column at `position` takes in the entry's value, as a stored row holds them: for a cosine
+    /// vector column, the vector followed by the norm the write stored (NV6 of the vector kernels PRD). `None` for a key
+    /// or primary key column, a null, or a position past its columns.
+    pub(crate) fn stored_bytes(&self, position: usize) -> Option<&'t [u8]> {
+        match *self.columns.places.get(position)? {
+            Place::Included(i) => self.included_row().column_bytes(i).ok().flatten(),
+            _ => None,
+        }
+    }
+
     /// Its included columns, as a row.
     fn included_row(&self) -> Row<'_, 't> {
         (self.columns.layout.included.as_ref())

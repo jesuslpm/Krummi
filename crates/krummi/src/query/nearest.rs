@@ -363,7 +363,7 @@ impl<'t> NearestSearch<'t> {
                     }
                     // Its two sorts make room for each other, where only the other can give memory back (CS8).
                     let beside = self.exact.as_mut().map(|exact| (exact, columns));
-                    keys.push_beside(&OWNED, RawRow::Owned(key), beside, control)?;
+                    keys.push_beside(&OWNED, RawRow::Owned(key, Vec::new()), beside, control)?;
                     *pushed += 1;
                     // Past the threshold of pushes, the distinct keys are counted, at least: a repeated key counts once.
                     // While they are not past it, the next count waits until the pushes double, so the counts take time

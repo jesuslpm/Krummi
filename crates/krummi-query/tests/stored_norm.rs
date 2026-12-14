@@ -6,16 +6,21 @@
 //!
 //! The count of norms computed again is every thread's, so the tests of this file run one at a time.
 
+mod support;
+
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use krummi::query::ExecutionLimits;
 use krummi::table::testing::{row_norms, store_norm};
 use krummi::table::value::{ColumnType, Value, VectorElement, VectorType};
 use krummi::{
-    Column, ErrorKind, FilterCondition, IndexMode, Nearest, Schema, Store, StoreOptions, TableMode,
-    VectorIndexDefinition, VectorIndexState, VectorMetric,
+    Column, ErrorKind, FilterCondition, IndexDefinition, IndexKey, IndexMode, Nearest, Schema,
+    Store, StoreOptions, TableMode, VectorIndexDefinition, VectorIndexState, VectorMetric,
 };
 use krummi_query::ExecuteOptions;
+use support::documents::plan_refs_of;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -310,6 +315,271 @@ fn ac_nv4_a_damaged_stored_norm_is_damage_where_its_distance_is_computed() {
         }
         for (doc, values) in queries(Some(0)) {
             assert!(run(&store, &doc, &values).unwrap() > 0, "{norm}: {doc}");
+        }
+    }
+}
+
+/// The rows of the table `s`: enough that a sort of them spills past [`SMALL`].
+const SMALL_ROWS: i64 = 2_000;
+/// The memory limit under which a sort of `s` spills.
+const SMALL: u64 = 64 << 10;
+
+/// The table `s` with `SMALL_ROWS` rows, `cat` the `id` modulo 100, `tag` the `id`, the cosine column `v`, and the
+/// indexes `ix` on `cat` and `iy` on `tag` that include `v`; in a store on disk at `folder`, or a temporary one. With `damaged`, the row 0 stores the norm 0 with its vector,
+/// in the row and in its entry of `ix`.
+fn small_store(folder: Option<&Path>, damaged: bool) -> Store {
+    let store = match folder {
+        Some(folder) => Store::open(folder, &StoreOptions::default()).unwrap(),
+        None => Store::open_temporary(&StoreOptions::default()).unwrap(),
+    };
+    let ty = VectorType {
+        element: VectorElement::F32,
+        dimension: DIM,
+        cosine: true,
+    };
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("cat", ColumnType::I64),
+            Column::new("tag", ColumnType::I64),
+            Column::new("v", ColumnType::Vector(ty)),
+        ],
+        &["id"],
+    );
+    let mut write = store.write().unwrap();
+    let s = write
+        .open_table_with("s", TableMode::CreateNew(&schema))
+        .unwrap();
+    let ix = IndexDefinition::new("ix", vec![IndexKey::new("cat")]).with_included(&["tag", "v"]);
+    write.create_index(&s, &ix, IndexMode::CreateNew).unwrap();
+    let iy = IndexDefinition::new("iy", vec![IndexKey::new("tag")]).with_included(&["cat", "v"]);
+    write.create_index(&s, &iy, IndexMode::CreateNew).unwrap();
+    for id in 0..SMALL_ROWS {
+        let row = [
+            ("id", Value::I64(id)),
+            ("cat", Value::I64(id % 100)),
+            ("tag", Value::I64(id)),
+            ("v", point(id)),
+        ];
+        store_norm((damaged && id == 0).then_some(0.0));
+        let inserted = write.insert_row(&s, &row);
+        store_norm(None);
+        inserted.unwrap();
+    }
+    write.commit().unwrap();
+    store
+}
+
+/// A `plan/1.2` over `s` that reads `id` and `v`, through `indexes`, with the query vector at the parameter 0 and
+/// `root`.
+fn small_plan(store: &Store, indexes: &[&str], root: &str) -> String {
+    let columns: &[&str] = match indexes {
+        [] => &["id", "v"],
+        _ => &["cat", "id", "v"],
+    };
+    format!(
+        r#"{{"krummi":"plan/1.2","refs":{},"params":[{VECTOR}],"root":{root}}}"#,
+        plan_refs_of(store, "s", columns, indexes)
+    )
+}
+
+/// The projection of `id` and of the cosine distance of `v` as `d`, over `input`.
+fn project_distance(input: &str) -> String {
+    format!(
+        r#"{{"op":"project","columns":["id",{{"col":"v","distance":{DISTANCE},"as":"d"}}],"input":{input}}}"#
+    )
+}
+
+const TABLE_SCAN: &str =
+    r#"{"op":"table_scan","table":"s","ranges":[{}],"dir":"forward","cols":["id","v"]}"#;
+const INDEX_SCAN: &str =
+    r#"{"op":"index_scan","index":"ix","ranges":[{}],"dir":"forward","cols":["id","v"]}"#;
+/// [`TABLE_SCAN`] sorted by `id`, the greatest first.
+const SORTED: &str = r#"{"op":"sort","keys":[{"col":"id","desc":true}],"input":{"op":"table_scan","table":"s","ranges":[{}],"dir":"forward","cols":["id","v"]}}"#;
+
+/// The rows the plan or query `doc` gives with the query vector `query` under `options`, by `id`; or its error.
+fn small_rows(
+    store: &Store,
+    doc: &str,
+    query: Value<'static>,
+    options: &ExecuteOptions,
+) -> krummi::Result<Vec<Vec<Value<'static>>>> {
+    small_rows_with(store, doc, &[query], options)
+}
+
+/// The rows the plan or query `doc` gives with the values `values` under `options`, by `id`; or its error.
+fn small_rows_with(
+    store: &Store,
+    doc: &str,
+    values: &[Value<'static>],
+    options: &ExecuteOptions,
+) -> krummi::Result<Vec<Vec<Value<'static>>>> {
+    let read = store.read().unwrap();
+    let statement = krummi_query::prepare(&read, doc).unwrap_or_else(|e| panic!("{e}: {doc}"));
+    let mut args = statement.args();
+    for (at, value) in values.iter().enumerate() {
+        args.set(at, value.clone()).unwrap();
+    }
+    let mut cursor = statement.execute(&read, &args, options)?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next()? {
+        rows.push(row.values().into_iter().map(Value::into_owned).collect());
+    }
+    rows.sort_by_key(|r: &Vec<Value<'static>>| match r.first() {
+        Some(Value::I64(id)) => *id,
+        _ => i64::MIN,
+    });
+    Ok(rows)
+}
+
+fn spilling() -> ExecuteOptions {
+    spilling_at(SMALL)
+}
+
+/// The options of an execution whose memory limit is `bytes`.
+fn spilling_at(bytes: u64) -> ExecuteOptions {
+    ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(bytes),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    }
+}
+
+/// NV6: an aggregate of a plan over a cosine distance fails with the class of damage on a row whose stored norm is
+/// damaged, as the same aggregate of a query does, instead of aggregating a null in its place.
+#[test]
+fn nv6_an_aggregate_of_a_plan_fails_on_a_damaged_stored_norm() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let store = small_store(None, true);
+    let aggregate = format!(
+        r#"{{"op":"aggregate","aggregates":[{{"fn":"sum","col":"v","distance":{DISTANCE},"as":"s"}}],"input":{TABLE_SCAN}}}"#
+    );
+    let plan = small_plan(&store, &[], &aggregate);
+    let query = format!(
+        r#"{{"krummi":"query/1.2","table":"s","params":[{VECTOR}],"root":{{"op":"aggregate","aggregates":[{{"fn":"sum","col":"v","distance":{DISTANCE},"as":"s"}}],"input":{{"op":"scan"}}}}}}"#
+    );
+    for doc in [plan, query] {
+        let error = small_rows(&store, &doc, query_vector(), &ExecuteOptions::default());
+        assert_eq!(
+            error.map_err(|e| e.kind()).unwrap_err(),
+            ErrorKind::Damaged,
+            "{doc}"
+        );
+    }
+}
+
+/// NV6: a plan that reads the cosine column from an index that includes it, or from a sort that spilled it, uses the
+/// norm the column stores, computing none again and giving the distances a table scan gives; and fails with the class
+/// of damage on a row whose stored norm is damaged.
+#[test]
+fn nv6_an_index_entry_and_a_spilled_sort_keep_the_stored_norm() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // The sort needs more memory than the limit: without a folder to spill to, it fails.
+    let temporary = small_store(None, false);
+    let doc = small_plan(&temporary, &[], &project_distance(SORTED));
+    let error = small_rows(&temporary, &doc, query_vector(), &spilling()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
+    for damaged in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = small_store(Some(tmp.path()), damaged);
+        let scanned = small_rows(
+            &store,
+            &small_plan(&store, &[], &project_distance(TABLE_SCAN)),
+            query_vector(),
+            &ExecuteOptions::default(),
+        );
+        for (indexes, input, options) in [
+            (&["ix"][..], INDEX_SCAN, ExecuteOptions::default()),
+            (&[][..], SORTED, spilling()),
+        ] {
+            let doc = small_plan(&store, indexes, &project_distance(input));
+            let before = row_norms();
+            let rows = small_rows(&store, &doc, query_vector(), &options);
+            match damaged {
+                false => {
+                    let rows = rows.unwrap_or_else(|e| panic!("{e}: {doc}"));
+                    assert_eq!(rows.len(), SMALL_ROWS as usize, "{doc}");
+                    assert_eq!(&rows, scanned.as_ref().unwrap(), "{doc}");
+                    assert_eq!(row_norms(), before, "a norm computed again: {doc}");
+                }
+                true => {
+                    let error = rows.map_err(|e| e.kind()).unwrap_err();
+                    assert_eq!(error, ErrorKind::Damaged, "{doc}");
+                }
+            }
+        }
+        if damaged {
+            assert_eq!(
+                scanned.map_err(|e| e.kind()).unwrap_err(),
+                ErrorKind::Damaged
+            );
+        }
+    }
+}
+
+/// VQ3, NV6: a cosine distance to a null query vector is null on every row, also on one whose stored norm is damaged,
+/// since no distance is computed: neither a query nor a plan fails.
+#[test]
+fn nv6_a_null_query_vector_computes_no_distance_and_checks_no_norm() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let store = small_store(None, true);
+    let query = format!(
+        r#"{{"krummi":"query/1.2","table":"s","params":[{VECTOR}],"root":{}}}"#,
+        project_distance(r#"{"op":"scan"}"#)
+    );
+    let plan = small_plan(&store, &[], &project_distance(TABLE_SCAN));
+    for doc in [query, plan] {
+        let rows = small_rows(&store, &doc, Value::Null, &ExecuteOptions::default())
+            .unwrap_or_else(|e| panic!("{e}: {doc}"));
+        assert_eq!(rows.len(), SMALL_ROWS as usize, "{doc}");
+        assert!(rows.iter().all(|r| r[1] == Value::Null), "{doc}");
+    }
+}
+
+/// NV6: a query whose predicate is a union of two indexes gives its rows with the distances a table scan gives,
+/// computing no norm again, also past its memory, where it keeps its rows in a key set, which holds each cosine
+/// vector with the norm the column stores; and fails with the class of damage on a row whose stored norm is damaged.
+/// The key set gives its rows without the values it keeps for itself, which are not the query's distances.
+#[test]
+fn nv6_a_union_past_its_memory_keeps_the_stored_norm() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let union = format!(
+        r#"{{"krummi":"query/1.2","table":"s","params":[{VECTOR},{{"type":"i64"}},{{"type":"i64"}}],"root":{}}}"#,
+        project_distance(
+            r#"{"op":"filter","predicate":{"op":"or","args":[{"op":"eq","col":"cat","value":{"param":1}},{"op":"ge","col":"tag","value":{"param":2}}]},"input":{"op":"scan"}}"#
+        )
+    );
+    let values = [query_vector(), Value::I64(0), Value::I64(1_900)];
+    for damaged in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = small_store(Some(tmp.path()), damaged);
+        let scanned = small_rows(
+            &store,
+            &small_plan(&store, &[], &project_distance(TABLE_SCAN)),
+            query_vector(),
+            &ExecuteOptions::default(),
+        );
+        for options in [ExecuteOptions::default(), spilling_at(4 << 10)] {
+            let before = row_norms();
+            let rows = small_rows_with(&store, &union, &values, &options);
+            match damaged {
+                false => {
+                    let rows = rows.unwrap_or_else(|e| panic!("{e}"));
+                    let want: Vec<_> = (scanned.as_ref().unwrap().iter())
+                        .filter(|r| matches!(r[0], Value::I64(id) if id % 100 == 0 || id >= 1_900))
+                        .cloned()
+                        .collect();
+                    assert_eq!(rows.len(), 119);
+                    assert_eq!(rows, want);
+                    assert_eq!(row_norms(), before, "a norm computed again");
+                }
+                true => {
+                    let error = rows.map_err(|e| e.kind()).unwrap_err();
+                    assert_eq!(error, ErrorKind::Damaged);
+                }
+            }
         }
     }
 }

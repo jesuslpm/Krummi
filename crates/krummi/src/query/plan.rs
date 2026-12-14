@@ -31,7 +31,7 @@ use crate::table::{Condition, Direction, EntryCondition, Look, Nulls, Order, Tab
 use super::access::{Entries, Rows, TableAccess};
 use super::bind::{Bound as BoundQuery, BoundColumn, BoundOutput, Pred, TextTest};
 use super::compare::{ColumnKind, compare, integer};
-use super::exec::{Arg, Columns, Control, RawRow};
+use super::exec::{Arg, Columns, Control, RawRow, kept_bytes};
 use super::keyset::{Combine, GIVEN, KeptColumns, KeyOrder, KeyRows, KeySet};
 use super::metrics::measured_input;
 use super::model::{AggregateFn, CmpOp, ParamType, Quantifier, ScalarType};
@@ -2266,21 +2266,25 @@ impl<'t> Source<'t> for Union<'t> {
 }
 
 /// A row of a union as table rows or owned values in the order of the schema, so that every row of a union reads the
-/// same way.
+/// same way; an entry's copy keeps the stored bytes of its included cosine vectors, with their stored norms
+/// ([`kept_bytes`], NV6 of the vector kernels PRD).
 fn owned_row<'t>(row: RawRow<'t>, columns: &Columns) -> RawRow<'t> {
     match (row, columns) {
         (RawRow::Entry(entry), Columns::Entry(map)) => {
-            let values = map
-                .iter()
-                .map(|&at| {
+            let mut kept = Vec::new();
+            let values = (map.iter().enumerate())
+                .map(|(position, &at)| {
                     if at == usize::MAX {
-                        Value::Null
-                    } else {
-                        entry.value(at).expect("a column of the entry").into_owned()
+                        return Value::Null;
                     }
+                    let value = entry.value(at).expect("a column of the entry").into_owned();
+                    if let Some(stored) = kept_bytes(&value, entry.stored_bytes(at)) {
+                        kept.push((position, stored.into()));
+                    }
+                    value
                 })
                 .collect();
-            RawRow::Owned(values)
+            RawRow::Owned(values, kept)
         }
         (row, _) => row,
     }

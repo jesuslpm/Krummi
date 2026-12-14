@@ -250,6 +250,21 @@ impl Queries {
         })
     }
 
+    /// Whether the distance, the extraction at `number`, has a query vector, so that it computes a distance for a row
+    /// with a vector: not with a null one, which gives null (VQ3 of the vectors in queries PRD).
+    pub(crate) fn computes(&self, number: usize) -> bool {
+        match &self.vectors {
+            None => false,
+            Some(Vectors::Ready(vectors)) => vectors.get(number).is_some_and(Option::is_some),
+            Some(Vectors::Deferred(slots)) => {
+                slots.get(number).is_some_and(|s| match s.vector.get() {
+                    Some(vector) => vector.is_some(),
+                    None => s.copy.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+                })
+            }
+        }
+    }
+
     /// Whether a distance of the execution met a damaged stored norm, which fails it (NV6 of the vector kernels PRD).
     pub(crate) fn damaged(&self) -> bool {
         self.damaged

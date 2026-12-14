@@ -1466,7 +1466,10 @@ mod tests {
                 }
                 return Ok(None);
             }
-            Ok(Some(RawRow::Owned(vec![Value::I64(self.values.remove(0))])))
+            Ok(Some(RawRow::Owned(
+                vec![Value::I64(self.values.remove(0))],
+                Vec::new(),
+            )))
         }
     }
 

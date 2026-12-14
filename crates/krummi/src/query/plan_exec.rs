@@ -508,6 +508,7 @@ impl CompiledPlan {
             lists: stage_lists,
             rows: RowsFrom::Source(root),
             columns,
+            queries: context.queries.clone(),
             ordered: stages.ordered,
             filter: stages.filter,
             row_count: None,

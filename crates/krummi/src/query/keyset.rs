@@ -13,7 +13,7 @@ use crate::table::key::KeyColumn;
 use crate::table::value::{ColumnType, Value};
 
 use super::cursor::SortedRows;
-use super::exec::{Columns, Control, OWNED, RawRow};
+use super::exec::{Columns, Control, OWNED, RawRow, kept_bytes};
 use super::limits::ExecutionBudgets;
 use super::plan::Source;
 use super::sort::{Sorter, SpillPlace};
@@ -139,6 +139,7 @@ impl<'t> KeySet<'t> {
     ) -> Result<()> {
         let width = self.kept.width;
         let mut values = vec![Value::Null; width + 2];
+        let mut stored = Vec::new();
         let keys_only = matches!(self.combine, Combine::Intersect { inputs } if input + 1 < inputs);
         if keys_only {
             for (at, _) in &self.kept.primary {
@@ -147,12 +148,17 @@ impl<'t> KeySet<'t> {
         } else {
             for &at in self.kept.positions.iter() {
                 values[at] = owned(columns, row, at);
+                // A cosine vector keeps its stored norm (NV6 of the vector kernels PRD).
+                if let Some(bytes) = kept_bytes(&values[at], columns.stored_bytes(row, at)) {
+                    stored.push((at, bytes.into()));
+                }
             }
         }
         self.next += 1;
         values[width] = Value::U64(input as u64);
         values[width + 1] = Value::U64(self.next);
-        self.sorter.push(&OWNED, RawRow::Owned(values), control)
+        self.sorter
+            .push(&OWNED, RawRow::Owned(values, stored), control)
     }
 
     /// Adds the encoded primary `key` as a row of `input` that comes before every row pushed: a key that a union
@@ -168,7 +174,8 @@ impl<'t> KeySet<'t> {
         }
         values[width] = Value::U64(input);
         values[width + 1] = Value::U64(0);
-        self.sorter.push(&OWNED, RawRow::Owned(values), control)
+        self.sorter
+            .push(&OWNED, RawRow::Owned(values, Vec::new()), control)
     }
 
     /// The rows it gives, read as [`OWNED`] values; for those in the order they came, sorted again by that order.
@@ -194,10 +201,13 @@ impl<'t> KeySet<'t> {
                 group: None,
                 inputs: Vec::new(),
             }),
+            width,
         };
         if self.order == KeyOrder::Keys {
             return Ok(selected);
         }
+        // The second sort orders the rows by the arrival each holds past the table's columns.
+        selected.width = usize::MAX;
         let mut by_input = Sorter::new(
             vec![(width + 1, sequence())],
             self.project,
@@ -213,6 +223,7 @@ impl<'t> KeySet<'t> {
         Ok(KeyRows {
             rows: by_input.finish(&OWNED, control)?,
             select: None,
+            width,
         })
     }
 }
@@ -311,29 +322,39 @@ pub(crate) struct KeyRows<'t> {
     rows: SortedRows<'t>,
     /// How they are chosen, for rows still in the order of their keys.
     select: Option<Select<'t>>,
+    /// The table's columns, which the rows it gives hold: the input and the arrival each holds past them are its own,
+    /// and those positions are the statement's extractions.
+    width: usize,
 }
 
 impl<'t> Source<'t> for KeyRows<'t> {
     fn next(&mut self, control: &mut Control) -> Result<Option<RawRow<'t>>> {
-        loop {
+        let row = loop {
             let next = self.rows.next_row(control).transpose()?;
             if next.is_some() {
                 control.tick()?;
             }
             let Some(select) = &mut self.select else {
-                return Ok(next);
+                break next;
             };
             match next {
                 Some(row) => {
                     if let Some(row) = select.add(row) {
-                        return Ok(Some(row));
+                        break Some(row);
                     }
                 }
                 None => {
                     let last = select.group.take();
-                    return Ok(last.and_then(|g| select.close(g)));
+                    break last.and_then(|g| select.close(g));
                 }
             }
-        }
+        };
+        Ok(row.map(|row| match row {
+            RawRow::Owned(mut values, stored) => {
+                values.truncate(self.width);
+                RawRow::Owned(values, stored)
+            }
+            row => row,
+        }))
     }
 }
