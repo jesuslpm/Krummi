@@ -73,6 +73,22 @@ jobs:
               || { echo "$test did not run with $variant"; exit 1; }
           done
 
+      # The distance kernels pick SSE2, AVX2 or AVX-512 at run time (NV1). The Tests step above runs them with no
+      # cap, which takes the widest set the runner has; this step runs the pinned bits and the diagnostic again with
+      # each cap feature, so every path the hosted runners can take is checked against the same values (NV11,
+      # AC-NV2). The diagnostic test prints the set it chose. AVX-512 is checked on the Linux runner machine, since
+      # hosted runners do not guarantee it. Each cap builds in its own target folder, so the other steps keep their
+      # build.
+      - name: Distance kernels with each instruction cap
+        shell: bash
+        run: |
+          for cap in sse2 avx2; do
+            CARGO_TARGET_DIR="target/cap-$cap" cargo test -p krummi --features "distance-cap-$cap" \
+              --test distance_instructions -- --nocapture
+            CARGO_TARGET_DIR="target/cap-$cap" cargo test -p krummi --features "distance-cap-$cap" --lib \
+              table::distance
+          done
+
   # The acceptance sweeps, apart from the checks so each has its own runner and time budget: on hosted runners the
   # AC10 step alone has taken from 9 to over 30 minutes for the same code (its time is the file writes and reopens of
   # 65,536 cases per store), which left the 30-minute step limit and the checks job's 60 minutes without margin.

@@ -619,7 +619,9 @@ fn the_examples_of_the_prd_fold_as_its_table_says() {
     assert_eq!(fold(Collation::CiAi, "Año"), fold(Collation::CiAi, "AÑO"));
 }
 
-/// AC-IC12 (IC11): the library's dependencies, without the tests', are the same as before the collation.
+/// AC-IC12 (IC11): the library's dependencies, without the tests', are the same as before the collation, plus the one
+/// that runs the distance kernels for the instruction set chosen at run time, its only new dependency since (NV3 and
+/// AC-NV5 of the vector kernels PRD).
 #[test]
 fn the_library_gains_no_dependency() {
     let manifest =
@@ -638,5 +640,8 @@ fn the_library_gains_no_dependency() {
             dependencies.push(name.trim().to_string());
         }
     }
-    assert_eq!(dependencies, ["krummi-pager", "krummi-tree", "krummi-tx"]);
+    assert_eq!(
+        dependencies,
+        ["krummi-pager", "krummi-tree", "krummi-tx", "pulp"]
+    );
 }

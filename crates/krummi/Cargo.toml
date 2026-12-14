@@ -10,11 +10,19 @@ publish.workspace = true
 [features]
 # The statistics thread shares the fault injection of the thread that starts it, for the tests (ST9).
 test-hooks = ["krummi-pager/test-hooks"]
+# The highest instruction set the distance kernels may use (NV4 of the vector kernels PRD), for the tests and the
+# measurements; the lowest of these wins, and with none the cap is AVX-512.
+distance-cap-sse2 = []
+distance-cap-avx2 = []
+distance-cap-avx512 = []
 
 [dependencies]
 krummi-pager = { version = "0.1.0", path = "../krummi-pager" }
 krummi-tree = { version = "0.1.0", path = "../krummi-tree" }
 krummi-tx = { version = "0.1.0", path = "../krummi-tx" }
+# Runs the distance kernels compiled for the instruction set detected at run time; the `unsafe` that needs stays inside
+# it (NV3 of the vector kernels PRD, D12 of the root).
+pulp = { version = "0.22.3", default-features = false, features = ["std", "x86-v3", "x86-v4"] }
 
 [lints]
 workspace = true

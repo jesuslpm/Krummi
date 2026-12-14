@@ -582,6 +582,12 @@ const LANES: usize = 16;
 /// added in a fixed tree (8, 4, 2, 1); then the tail in order; then one square root. An `i8` vector's norm is that of
 /// the dequantized vector: the exact integer sum of squares times the scale squared, then the square root.
 pub fn vector_norm(vector: &VectorType, bytes: &[u8]) -> f64 {
+    super::instructions::run(|| vector_norm_inline(vector, bytes))
+}
+
+/// [`vector_norm`] compiled into the caller, for the distance kernels' choice of instruction set.
+#[inline(always)]
+pub(crate) fn vector_norm_inline(vector: &VectorType, bytes: &[u8]) -> f64 {
     let dim = usize::from(vector.dimension);
     match vector.element {
         VectorElement::F32 => fixed_order_norm(
@@ -614,6 +620,7 @@ pub fn vector_norm(vector: &VectorType, bytes: &[u8]) -> f64 {
 
 /// Lane `j` accumulates elements `j, j + LANES, ...`; the lanes are reduced with a fixed tree, then each tail
 /// square is added on its own, in order (document 5).
+#[inline(always)]
 fn fixed_order_norm(elements: impl ExactSizeIterator<Item = f64>) -> f64 {
     let len = elements.len();
     let full = len - len % LANES;
@@ -633,6 +640,7 @@ fn fixed_order_norm(elements: impl ExactSizeIterator<Item = f64>) -> f64 {
 }
 
 /// An IEEE binary16 as a `f64`, exactly.
+#[inline(always)]
 pub fn f16_to_f64(bits: u16) -> f64 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exponent = i32::from((bits >> 10) & 0x1F);

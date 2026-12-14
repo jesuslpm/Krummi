@@ -351,3 +351,125 @@ fn prepared_f32_l2_keeps_the_bits_of_the_kernel() {
         assert_eq!(owned.key(&shifted[3..]).to_bits(), kernel);
     }
 }
+
+/// FNV-1a over the bits of a sequence of results: one number that pins them all.
+struct Digest {
+    hash: u64,
+    count: usize,
+}
+
+impl Digest {
+    fn new() -> Digest {
+        Digest {
+            hash: 0xcbf2_9ce4_8422_2325,
+            count: 0,
+        }
+    }
+
+    fn add(&mut self, bits: u64) {
+        for byte in bits.to_le_bytes() {
+            self.hash ^= u64::from(byte);
+            self.hash = self.hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.count += 1;
+    }
+}
+
+/// NV2 of the vector kernels PRD: every kernel that chooses the instruction set at run time gives the bits it gave
+/// before that choice existed, with any cap of NV4 (AC-NV1). The digest pins, for many lengths (tails included) and for
+/// ordinary and extreme values, the exact kernels of every element (`f32`, `f16`, `i8`, `bit`), the prepared `f32` L2,
+/// the cosine key, the norms, and the `f32` kernels of the index (assignment, sums, both SQ8 passes, work vectors). The
+/// index kernels get no extreme values: in `f32` those overflow, which only the `f64` kernels exclude.
+#[test]
+fn every_dispatched_kernel_keeps_its_pinned_bits() {
+    let lengths = (1usize..=70).chain([127, 128, 129, 255, 256, 768, 1536, 4096]);
+    let mut digest = Digest::new();
+    for len in lengths {
+        let dim = len as u16;
+        for extremes in [false, true] {
+            let seed = len as u32 * 2 + u32::from(extremes);
+            let (a, b) = (
+                varied(len, seed, extremes),
+                varied(len, seed + 5_000, extremes),
+            );
+            let (ba, bb) = (bytes_of(&a), bytes_of(&b));
+            let plain = f32_type(dim, false);
+            let cosine = f32_type(dim, true);
+            digest.add(l2_squared(&plain, &ba, &bb).to_bits());
+            digest.add(dot(&plain, &ba, &bb).to_bits());
+            digest.add(Exact::new(plain, VectorMetric::L2, &ba).key(&bb).to_bits());
+            digest.add(Exact::new(plain, VectorMetric::Dot, &ba).key(&bb).to_bits());
+            if a.iter().any(|&x| x != 0.0) && b.iter().any(|&x| x != 0.0) {
+                digest.add(
+                    Exact::new(cosine, VectorMetric::Cosine, &ba)
+                        .key(&bb)
+                        .to_bits(),
+                );
+            }
+            digest.add(vector_norm(&plain, &ba).to_bits());
+
+            let half = VectorType {
+                element: VectorElement::F16,
+                dimension: dim,
+                cosine: false,
+            };
+            let to_bytes =
+                |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            let (ha, hb) = (
+                to_bytes(&halves(len, seed)),
+                to_bytes(&halves(len, seed + 1)),
+            );
+            digest.add(l2_squared(&half, &ha, &hb).to_bits());
+            digest.add(dot(&half, &ha, &hb).to_bits());
+            digest.add(vector_norm(&half, &ha).to_bits());
+
+            let int = VectorType {
+                element: VectorElement::I8,
+                dimension: dim,
+                cosine: false,
+            };
+            let with_scale = |v: &[f32], scale: f32| -> Vec<u8> {
+                let mut out: Vec<u8> = v.iter().map(|x| ((x * 31.0) as i8) as u8).collect();
+                out.extend(scale.to_le_bytes());
+                out
+            };
+            let (ia, ib) = (with_scale(&a, 0.25), with_scale(&b, 3.0e-3));
+            digest.add(l2_squared(&int, &ia, &ib).to_bits());
+            digest.add(dot(&int, &ia, &ib).to_bits());
+            digest.add(vector_norm(&int, &ia).to_bits());
+
+            digest.add(u64::from(hamming(&ba, &bb)));
+
+            if !extremes {
+                digest.add(u64::from(work_l2(&a, &b).to_bits()));
+                digest.add(u64::from(work_sum(&a).to_bits()));
+                let code: Vec<u8> = ba.iter().take(len).copied().collect();
+                let l2_pass = code_pass(&code, &a, &b, |c, q, s| {
+                    let d = q - c * s;
+                    d * d
+                });
+                digest.add(u64::from(l2_pass.to_bits()));
+                digest.add(u64::from(
+                    code_pass(&code, &a, &a, |c, w, _| w * c).to_bits(),
+                ));
+                let mut work = Vec::new();
+                for (ty, value) in [(cosine, &ba), (half, &ha), (int, &ia)] {
+                    if ty.cosine && a.iter().all(|&x| x == 0.0) {
+                        continue;
+                    }
+                    work_vector(&ty, value, &mut work);
+                    for x in &work {
+                        digest.add(u64::from(x.to_bits()));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        (digest.count, digest.hash),
+        (31_680, 0xbe50_6cf7_1264_a201),
+        "pinned digest: ({}, {:#018x})",
+        digest.count,
+        digest.hash
+    );
+}

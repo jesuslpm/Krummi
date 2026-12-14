@@ -19,6 +19,7 @@ mod index_key_tests;
 mod index_scan;
 #[cfg(test)]
 mod index_tests;
+mod instructions;
 mod ivf;
 pub mod json;
 pub mod key;
@@ -68,6 +69,7 @@ pub use index::{
 pub use index_scan::Look;
 pub(crate) use index_scan::Order;
 pub use index_scan::{IndexEntry, ReadIndexEntries, WriteIndexEntries};
+pub use instructions::distance_instructions;
 pub use key::{Direction, Nulls};
 #[doc(hidden)]
 pub use nearest::{DEFAULT_PROBE_SHARE, EXACT_THRESHOLD, reranked};

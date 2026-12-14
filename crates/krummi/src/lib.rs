@@ -96,7 +96,7 @@ pub use table::{
     SchemaIndex, SchemaIndexColumn, SchemaIndexKey, SchemaVectorIndex, SequenceMode, TableMode,
     TableRow, TableSchema, TableUsage, TreeUsage, Upserted, UsageCounters, VectorIndexDefinition,
     VectorIndexInfo, VectorIndexState, VectorMetric, VectorPoint, VectorWorkStop,
-    WriteIndexEntries, WriteIndexRows, WriteRows, WriteSequence, WriteTable,
+    WriteIndexEntries, WriteIndexRows, WriteRows, WriteSequence, WriteTable, distance_instructions,
 };
 
 /// Maximum bytes of a tree name in UTF-8 (B4).

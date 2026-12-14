@@ -14,7 +14,8 @@
 
 use std::borrow::Cow;
 
-use super::value::{VectorElement, VectorType, vector_norm};
+use super::instructions::run;
+use super::value::{VectorElement, VectorType, vector_norm, vector_norm_inline};
 
 /// The lanes of the fixed-order kernels (document 5, *Determinism*).
 pub(crate) const LANES: usize = 16;
@@ -161,20 +162,27 @@ impl<'q> Exact<'q> {
     /// The compared key from the query to `value`, a vector value of the column as a row gives it (without the norm
     /// a cosine column stores, which is the same [`vector_norm`] computes here).
     pub(crate) fn key(&self, value: &[u8]) -> f64 {
+        run(|| self.key_inline(value))
+    }
+
+    /// [`key`](Self::key) compiled into the caller, for [`run`].
+    #[inline(always)]
+    fn key_inline(&self, value: &[u8]) -> f64 {
         match self.metric {
             VectorMetric::L2 if !self.l2_f32.is_empty() => l2_squared_f32(&self.l2_f32, value),
-            VectorMetric::L2 => l2_squared(&self.vector, &self.query, value),
-            VectorMetric::Dot => -dot(&self.vector, &self.query, value),
+            VectorMetric::L2 => l2_squared_inline(&self.vector, &self.query, value),
+            VectorMetric::Dot => -dot_inline(&self.vector, &self.query, value),
             VectorMetric::Cosine => {
-                let norm = vector_norm(&self.vector, value);
-                1.0 - dot(&self.vector, &self.query, value) / (self.norm * norm)
+                let norm = vector_norm_inline(&self.vector, value);
+                1.0 - dot_inline(&self.vector, &self.query, value) / (self.norm * norm)
             }
-            VectorMetric::Hamming => f64::from(hamming(&self.query, value)),
+            VectorMetric::Hamming => f64::from(hamming_inline(&self.query, value)),
         }
     }
 }
 
 /// Adds the lanes in the fixed tree: lane j += lane j + 8, then j + 4, j + 2, j + 1. Lane 0 holds the sum.
+#[inline(always)]
 fn reduce<T: Copy + std::ops::AddAssign>(mut lanes: [T; LANES]) -> T {
     let mut width = LANES / 2;
     while width > 0 {
@@ -189,7 +197,7 @@ fn reduce<T: Copy + std::ops::AddAssign>(mut lanes: [T; LANES]) -> T {
 
 /// An IEEE binary16, finite, as a `f32`, exactly: a subnormal is its fraction times 2⁻²⁴, a normal number gets its
 /// exponent rebased and its fraction widened.
-#[inline]
+#[inline(always)]
 pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exponent = u32::from((bits >> 10) & 0x1F);
@@ -237,15 +245,18 @@ macro_rules! fixed_pass {
     }};
 }
 
+#[inline(always)]
 fn f32_at(bytes: [u8; 4]) -> f64 {
     f64::from(f32::from_le_bytes(bytes))
 }
 
+#[inline(always)]
 fn f16_at(bytes: [u8; 2]) -> f64 {
     f64::from(f16_to_f32(u16::from_le_bytes(bytes)))
 }
 
 /// The `f32` scale of an `i8` value, after its elements.
+#[inline(always)]
 fn scale(vector: &VectorType, value: &[u8]) -> f64 {
     let dim = usize::from(vector.dimension);
     f64::from(f32::from_le_bytes(
@@ -255,6 +266,7 @@ fn scale(vector: &VectorType, value: &[u8]) -> f64 {
 
 /// Σ(aᵢ - bᵢ)² of a query whose `f32` elements are already in `f64` and a value of its `f32` column: the bits of
 /// [`l2_squared`], in the same lanes, tree and tail.
+#[inline(always)]
 fn l2_squared_f32(a: &[f64], b: &[u8]) -> f64 {
     let (a_chunks, a_tail) = a.as_chunks::<LANES>();
     let (b_chunks, b_tail) = b.as_chunks::<{ 4 * LANES }>();
@@ -273,7 +285,13 @@ fn l2_squared_f32(a: &[f64], b: &[u8]) -> f64 {
 }
 
 /// Σaᵢbᵢ of two values of `vector`.
+#[cfg(test)]
 pub(crate) fn dot(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
+    run(|| dot_inline(vector, a, b))
+}
+
+#[inline(always)]
+fn dot_inline(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
     match vector.element {
         VectorElement::F32 => fixed_pass!(a, b, 4, f32_at, |x: f64, y: f64| x * y),
         VectorElement::F16 => fixed_pass!(a, b, 2, f16_at, |x: f64, y: f64| x * y),
@@ -293,7 +311,13 @@ pub(crate) fn dot(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
 }
 
 /// Σ(aᵢ - bᵢ)² of two values of `vector`; an `i8` element is its byte times its vector's scale, in `f64`.
+#[cfg(test)]
 pub(crate) fn l2_squared(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
+    run(|| l2_squared_inline(vector, a, b))
+}
+
+#[inline(always)]
+fn l2_squared_inline(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
     let square = |x: f64, y: f64| {
         let d = x - y;
         d * d
@@ -318,12 +342,18 @@ pub(crate) fn l2_squared(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
                 sum + square(convert_a([*x]), convert_b([*y]))
             })
         }
-        VectorElement::Bit => f64::from(hamming(a, b)),
+        VectorElement::Bit => f64::from(hamming_inline(a, b)),
     }
 }
 
 /// The number of bits that differ between two `bit` values.
+#[cfg(test)]
 pub(crate) fn hamming(a: &[u8], b: &[u8]) -> u32 {
+    run(|| hamming_inline(a, b))
+}
+
+#[inline(always)]
+fn hamming_inline(a: &[u8], b: &[u8]) -> u32 {
     let (a_words, a_tail) = a.as_chunks::<8>();
     let (b_words, b_tail) = b.as_chunks::<8>();
     let words: u32 = (a_words.iter().zip(b_words))
@@ -365,6 +395,11 @@ pub(crate) fn work_vector(vector: &VectorType, value: &[u8], out: &mut Vec<f32>)
 
 /// Σ(aᵢ - bᵢ)² of two `f32` work vectors in `f32`, in the fixed order: the assignment's distance to a centroid.
 pub(crate) fn work_l2(a: &[f32], b: &[f32]) -> f32 {
+    run(|| work_l2_inline(a, b))
+}
+
+#[inline(always)]
+fn work_l2_inline(a: &[f32], b: &[f32]) -> f32 {
     let (a_chunks, a_tail) = a.as_chunks::<LANES>();
     let (b_chunks, b_tail) = b.as_chunks::<LANES>();
     let mut lanes = [0f32; LANES];
@@ -382,6 +417,11 @@ pub(crate) fn work_l2(a: &[f32], b: &[f32]) -> f32 {
 
 /// Σ terms in `f32` in the fixed order: 16 lanes, the tree, then the tail in order.
 pub(crate) fn work_sum(terms: &[f32]) -> f32 {
+    run(|| work_sum_inline(terms))
+}
+
+#[inline(always)]
+fn work_sum_inline(terms: &[f32]) -> f32 {
     let (chunks, tail) = terms.as_chunks::<LANES>();
     let mut lanes = [0f32; LANES];
     for x in chunks {
@@ -392,14 +432,18 @@ pub(crate) fn work_sum(terms: &[f32]) -> f32 {
     tail.iter().fold(reduce(lanes), |sum, x| sum + x)
 }
 
-/// One pass of `term(codeᵢ, aᵢ, bᵢ)` over an SQ8 code in `f32`, in the fixed order.
-#[inline]
+/// One pass of `term(codeᵢ, aᵢ, bᵢ)` over an SQ8 code in `f32`, in the fixed order. `term` must be inlined into it.
 pub(crate) fn code_pass(
     code: &[u8],
     a: &[f32],
     b: &[f32],
     term: impl Fn(f32, f32, f32) -> f32,
 ) -> f32 {
+    run(|| code_pass_inline(code, a, b, term))
+}
+
+#[inline(always)]
+fn code_pass_inline(code: &[u8], a: &[f32], b: &[f32], term: impl Fn(f32, f32, f32) -> f32) -> f32 {
     let (code_chunks, code_tail) = code.as_chunks::<LANES>();
     let (a_chunks, a_tail) = a.as_chunks::<LANES>();
     let (b_chunks, b_tail) = b.as_chunks::<LANES>();
