@@ -8,7 +8,7 @@ ones. A claimed fix stays unverified until a follow-up review confirms it.
 Artifact versions: reviewed range `c61a3109..24d52987`; fixes `f48083b3` (R1, R2, R3), `2c41371b` (the RDD
 advisories of the R1–R3 fix: a copied row's stored bytes count in the sort's memory, and the union test proves its
 key set spills) and `9e9876fe` (R4); the measurements of R4 and R5 at the head that holds every fix, recorded in L31
-of [tables-vector-kernels.md](../../../odd/tasks/tables-vector-kernels.md).
+of [tables-vector-kernels.md](../../../odd/done/tables/tables-vector-kernels.md).
 
 ### R1 — blocker: Explicit-plan aggregates swallow detected norm damage
 

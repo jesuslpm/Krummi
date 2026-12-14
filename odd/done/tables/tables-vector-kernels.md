@@ -1,6 +1,6 @@
 # tables-vector-kernels
 
-Objective: implement the PRD [tables-vector-kernels.prd.md](../../docs/prd/krummi/tables/tables-vector-kernels.prd.md)
+Objective: implement the PRD [tables-vector-kernels.prd.md](../../../docs/prd/krummi/tables/tables-vector-kernels.prd.md)
 (run-time instruction set for the distance kernels, stored cosine norm, cosine loads W40/W41). Branch
 `feat/queries-vectors`, base `c61a3109`, delivery `ask-on-risk`, runner `cargo test --workspace`; Linux measurements on
 Kubuntu through `scripts/runner/Invoke-Linux.ps1`. Estimate 10 to 16 h; start 2026-12-14 08:54:04 (`date`).
@@ -259,9 +259,9 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   in the workspace run.
 - **L29 (R3-001 of L27).** Differential at `2192f381` on Windows (`work/nv-differential-advisories.log`): `base: 432
   lines, sha256 ac922965...`, caps sse2 and avx2 `identical`, 0 error lines, exit 0: a clean run has no error line.
-- **L30 (Codex code review, round 1).** [Report](../../docs/reviews/tables-vector-kernels/2026-12-14-code.md),
+- **L30 (Codex code review, round 1).** [Report](../../../docs/reviews/tables-vector-kernels/2026-12-14-code.md),
   status `findings`, verdict "Changes requested": R1 and R2 blockers, R3–R5 major; resolutions in
-  [2026-12-14-code-resolutions.md](../../docs/reviews/tables-vector-kernels/2026-12-14-code-resolutions.md). R1 (an
+  [2026-12-14-code-resolutions.md](../../../docs/reviews/tables-vector-kernels/2026-12-14-code-resolutions.md). R1 (an
   aggregate of a plan swallowed the damage), R2 (a covering index entry, a spilled sort and a union's key set lost the
   stored norm) and R3 (a null query vector checked the norm) reproduced by new tests in `stored_norm.rs` and fixed in
   `f48083b3`; while testing R2, a pre-existing defect of `f102db4e` showed up and is fixed in the same commit: a union
@@ -311,7 +311,7 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   the first query of its process, right after the load writes its 1,000,000 documents (`consulta-ruta-json-temprana`,
   `workload.rs:285`); W37 runs the same JSON path query in the same process after it (the last property instead of
   the first) and holds at 1.004, and on the quiet Linux runner W36 gives 1.069 with 0 of 10 slower. T5 done.
-- **L32 (Codex code review, round 2).** [Report](../../docs/reviews/tables-vector-kernels/2026-12-14-code-02.md),
+- **L32 (Codex code review, round 2).** [Report](../../../docs/reviews/tables-vector-kernels/2026-12-14-code-02.md),
   follow-up of `24d52987..7edd6b67`, status `approved`: R1–R5 verified resolved, no finding open; the two product
   questions (NV9 at 1.24, the default cap) stay for the user. Its excluded pre-existing observation, a plan whose sort
   over a `nearest` spills giving null distances, reproduced at `c61a3109` (resolutions, verification of this date):

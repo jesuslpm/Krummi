@@ -1,7 +1,7 @@
 # Núcleos de distancia con el conjunto de instrucciones elegido al ejecutar: verificados, con NV9 abierto para el usuario
 
 Informe de cierre de `tables-vector-kernels` (2026-12-14). Enfoque de ejecución: ODD.
-Fuente de producto: [tables-vector-kernels.prd.md](../../docs/prd/krummi/tables/tables-vector-kernels.prd.md).
+Fuente de producto: [tables-vector-kernels.prd.md](../../../docs/prd/krummi/tables/tables-vector-kernels.prd.md).
 Documento de ejecución: [tables-vector-kernels.md](tables-vector-kernels.md).
 
 Rama `feat/queries-vectors`, de `c61a3109` (el commit del PRD) a `7f51d96c` más los commits de documentación de este
@@ -43,11 +43,11 @@ cierre. No se fusionó ni se subió nada.
   - Revisión cruzada de Codex:
     - **PRD:** un hallazgo menor, corregido y verificado.
     - **Código:** R1–R5 en la ronda 1, todos corregidos y verificados en la ronda 2, que dio `approved`.
-  - Informes: [código](../../docs/reviews/tables-vector-kernels/2026-12-14-code.md),
-    [seguimiento](../../docs/reviews/tables-vector-kernels/2026-12-14-code-02.md) y
-    [resoluciones](../../docs/reviews/tables-vector-kernels/2026-12-14-code-resolutions.md).
-  - Del PRD: [informe](../../docs/reviews/tables-vector-kernels/2026-12-14-prd.md) y
-    [resoluciones](../../docs/reviews/tables-vector-kernels/2026-12-14-prd-resolutions.md).
+  - Informes: [código](../../../docs/reviews/tables-vector-kernels/2026-12-14-code.md),
+    [seguimiento](../../../docs/reviews/tables-vector-kernels/2026-12-14-code-02.md) y
+    [resoluciones](../../../docs/reviews/tables-vector-kernels/2026-12-14-code-resolutions.md).
+  - Del PRD: [informe](../../../docs/reviews/tables-vector-kernels/2026-12-14-prd.md) y
+    [resoluciones](../../../docs/reviews/tables-vector-kernels/2026-12-14-prd-resolutions.md).
 - **Defectos corregidos en el camino:**
   - **Clausuras sin `#[inline(always)]` (L20):** las clausuras que se pasan a `run` no se expandían en línea, así que
     los núcleos corrían con la línea base. El test dorado no lo ve, porque los bits son los mismos. Corregido en
