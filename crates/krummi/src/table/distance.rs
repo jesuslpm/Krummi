@@ -170,7 +170,10 @@ impl<'q> Exact<'q> {
     /// what [`row_key`](Self::row_key) gives without stored bytes.
     #[cfg(test)]
     pub(crate) fn key(&self, value: &[u8]) -> f64 {
-        run(|| self.key_inline(value, None))
+        run(
+            #[inline(always)]
+            || self.key_inline(value, None),
+        )
     }
 
     /// The compared key from the query to `value`, a vector value of the column as a row gives it, where `stored` is the
@@ -184,7 +187,10 @@ impl<'q> Exact<'q> {
             Some(stored) if self.vector.cosine => Some(stored_norm(&self.vector, stored)?),
             _ => None,
         };
-        Some(run(|| self.key_inline(value, norm)))
+        Some(run(
+            #[inline(always)]
+            || self.key_inline(value, norm),
+        ))
     }
 
     /// [`key`](Self::key) compiled into the caller, for [`run`], with the row's norm when it is known.
@@ -362,7 +368,10 @@ fn l2_squared_f32(a: &[f64], b: &[u8]) -> f64 {
 /// Σaᵢbᵢ of two values of `vector`.
 #[cfg(test)]
 pub(crate) fn dot(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
-    run(|| dot_inline(vector, a, b))
+    run(
+        #[inline(always)]
+        || dot_inline(vector, a, b),
+    )
 }
 
 #[inline(always)]
@@ -388,7 +397,10 @@ fn dot_inline(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
 /// Σ(aᵢ - bᵢ)² of two values of `vector`; an `i8` element is its byte times its vector's scale, in `f64`.
 #[cfg(test)]
 pub(crate) fn l2_squared(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
-    run(|| l2_squared_inline(vector, a, b))
+    run(
+        #[inline(always)]
+        || l2_squared_inline(vector, a, b),
+    )
 }
 
 #[inline(always)]
@@ -424,7 +436,10 @@ fn l2_squared_inline(vector: &VectorType, a: &[u8], b: &[u8]) -> f64 {
 /// The number of bits that differ between two `bit` values.
 #[cfg(test)]
 pub(crate) fn hamming(a: &[u8], b: &[u8]) -> u32 {
-    run(|| hamming_inline(a, b))
+    run(
+        #[inline(always)]
+        || hamming_inline(a, b),
+    )
 }
 
 #[inline(always)]
@@ -492,7 +507,10 @@ pub(crate) fn work_vector(
 
 /// Σ(aᵢ - bᵢ)² of two `f32` work vectors in `f32`, in the fixed order: the assignment's distance to a centroid.
 pub(crate) fn work_l2(a: &[f32], b: &[f32]) -> f32 {
-    run(|| work_l2_inline(a, b))
+    run(
+        #[inline(always)]
+        || work_l2_inline(a, b),
+    )
 }
 
 #[inline(always)]
@@ -514,7 +532,10 @@ fn work_l2_inline(a: &[f32], b: &[f32]) -> f32 {
 
 /// Σ terms in `f32` in the fixed order: 16 lanes, the tree, then the tail in order.
 pub(crate) fn work_sum(terms: &[f32]) -> f32 {
-    run(|| work_sum_inline(terms))
+    run(
+        #[inline(always)]
+        || work_sum_inline(terms),
+    )
 }
 
 #[inline(always)]
@@ -536,7 +557,10 @@ pub(crate) fn code_pass(
     b: &[f32],
     term: impl Fn(f32, f32, f32) -> f32,
 ) -> f32 {
-    run(|| code_pass_inline(code, a, b, term))
+    run(
+        #[inline(always)]
+        || code_pass_inline(code, a, b, term),
+    )
 }
 
 #[inline(always)]

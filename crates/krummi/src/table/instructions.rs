@@ -69,7 +69,8 @@ fn chosen() -> Chosen {
 
 /// Runs `kernel` compiled for the chosen set. `kernel` and everything it calls must be inlined into it
 /// (`#[inline(always)]`), or that code keeps the baseline instructions: hence the attribute on every helper of the
-/// kernels in `distance` and `value`. A helper without it still gives the same bits, so no test notices; only the
+/// kernels in `distance` and `value`, and on the closure itself at every call (`run(#[inline(always)] || ...)`), which
+/// the compiler otherwise may leave out of line once its body grows. A helper without it still gives the same bits, so no test notices; only the
 /// measurements do.
 #[inline(always)]
 pub(crate) fn run<R>(kernel: impl FnOnce() -> R) -> R {

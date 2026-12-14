@@ -582,7 +582,10 @@ const LANES: usize = 16;
 /// added in a fixed tree (8, 4, 2, 1); then the tail in order; then one square root. An `i8` vector's norm is that of
 /// the dequantized vector: the exact integer sum of squares times the scale squared, then the square root.
 pub fn vector_norm(vector: &VectorType, bytes: &[u8]) -> f64 {
-    super::instructions::run(|| vector_norm_inline(vector, bytes))
+    super::instructions::run(
+        #[inline(always)]
+        || vector_norm_inline(vector, bytes),
+    )
 }
 
 /// [`vector_norm`] compiled into the caller, for the distance kernels' choice of instruction set.
