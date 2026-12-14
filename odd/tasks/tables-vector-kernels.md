@@ -24,7 +24,7 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   detrás de una interfaz segura; la biblioteca sigue sin código no seguro fuera del Pager y de la interfaz C [...] La
   ejecución elige la dependencia y la anota, con su motivo, en D12 de la raíz". "Es la única dependencia nueva de la
   biblioteca."
-- **S4 (NV4).** "una opción de compilación de la biblioteca [...] fija el conjunto más alto que los núcleos pueden usar:
+- **S4 (NV4, AC-NV2).** "una opción de compilación de la biblioteca [...] fija el conjunto más alto que los núcleos pueden usar:
   SSE2, AVX2 o AVX-512. Sin ella, el tope es AVX-512; si se fijan varios, vale el más bajo." "no hay variable de
   entorno ni opción en tiempo de ejecución que lo cambie."
 - **S5 (NV5, AC-NV2).** "una operación pública nueva de la biblioteca, de solo lectura, que no recibe argumentos ni
@@ -45,10 +45,10 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   gets the instruction line "después de su línea del índice vectorial" and "siempre, una sección de coseno".
 - **S9 (NV9, AC-NV7).** "la consulta de umbral L2 de 17.4 rinde al menos **1,3 veces** con el tope AVX2 que con el
   tope SSE2" in a paired 20-round A/B on the Linux machine; W40 and AVX-512 ratios reported without threshold.
-- **S10 (NV10).** All loads before and after on Windows and Linux with the N11 rule; 10 to 20 rounds of W38 and W39.
-- **S11 (NV11).** Tests on Windows and Linux with each cap the CPU has; CI runs caps SSE2 and AVX2 and no cap; AVX-512
+- **S10 (NV10, AC-NV8).** All loads before and after on Windows and Linux with the N11 rule; 10 to 20 rounds of W38 and W39.
+- **S11 (NV11, AC-NV1).** Tests on Windows and Linux with each cap the CPU has; CI runs caps SSE2 and AVX2 and no cap; AVX-512
   tested on the Linux machine.
-- **S12 (annotations).** The PRD's *Anotaciones a otros PRD*, dated on closing, in Spanish and English.
+- **S12 (annotations, AC-NV5: the D12 annotation).** The PRD's *Anotaciones a otros PRD*, dated on closing, in Spanish and English.
 
 ## Tasks
 
@@ -131,8 +131,8 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 - **L10 (RDD, the advisories' fix).** `review assess` on `d0a4cee2..70237909`: risk medium, `review_due` false
   (`under_budget`), 150 lines. Not reviewed; the reviewed boundary stays at `d0a4cee2` for the last slice.
 - **L11 (T4, AC-NV3 on Windows).** `scripts/bench/nv_differential.py --base c61a3109 --work work/nv-differential --caps
-  sse2,avx2` (log `work/nv-differential.log`): the base build writes a store of 12,000 rows with f32 and f16 vector
-  columns, plain and cosine, extreme values among them, and a ready index per metric; the base, cap SSE2 and cap AVX2
+  sse2,avx2` (log `work/nv-differential.log`): the base build writes a store of 12,000 rows with `f32`, `f16` and `i8`
+  vector columns, plain and cosine, extreme values among them, and a ready index per metric; the base, cap SSE2 and cap AVX2
   builds each read their own copy (exact searches with and without a filter, approximate with 1 and 4 probes, 17.4
   projection, nearest and threshold queries). Result: `base: 432 lines, sha256 a15950a7...`; `cap-sse2 ... identical`;
   `cap-avx2 ... identical`; 0 error lines. The machine has no AVX-512; that cap runs on the Linux runner in T5.
@@ -241,4 +241,20 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   and a computed norm can only be bad through damage, since a column's default passes the same validation that refuses
   a zero vector on a cosine column (`value.rs:399`, `schema.rs:366`). R3-002 (SUGGESTION) no worker-level test of that
   computed-norm path: dismissed for the same reason (reachable only through a damaged catalog default).
+- **L27 (RDD, the advisories' fix).** `review assess` on `7b8415ae..2192f381`: risk high, `review_due` true, 134 lines.
+  Lenses reliability, resilience; consent granted; lineage `review-5e7653cfea20fbb4`. Result: approved, acknowledged.
+  Advisories: R3-001 (WARNING, `nv_differential.py:107`) an expected error line would always fail the check now, and no
+  rerun shows a clean run has none: answered by the rerun at `2192f381` (L28). R3-002 (SUGGESTION, `instruction_ab.py:70`)
+  a cap running before `caps[0]` in round 1 is not compared: dismissed, round 1 runs `caps` unrotated
+  (`instruction_ab.py:61`, `(r - 1) % len(caps)` is 0), so `caps[0]` runs first. R3-003 (SUGGESTION,
+  `distance_instructions.rs:152-157`) the `code_pass` scan is heuristic (a `||` operator before the closure, `move`,
+  parentheses in literals): accepted without change; each gap gives a loud false failure, never a silent pass, and the
+  exact counts catch a closure the scan misses.
+- **L28 (coverage and AC-NV5).** Coverage gate (`coverage_gate.py`): it had four DRIFT lines (S4, S10, S11, S12 cited no
+  criterion); fixed by citing AC-NV2, AC-NV8, AC-NV1 and AC-NV5, then "Cobertura completa (criterios: 8, specs: 12,
+  tareas: 6)". The log of L11 said f32 and f16 columns; the differential has `i8` columns too (`q`, `qc`), corrected.
+  AC-NV5: `cargo tree -p krummi -e normal,build` lists `pulp` 0.22.3 and its dependencies (`bytemuck`, `cfg-if`, `libm`,
+  `num-complex`, `num-traits`, `autocfg`, `paste`, `pulp-wasm-simd-flag`, `raw-cpuid`, `bitflags`, `reborrow`,
+  `version_check`); `cargo tree -p krummi -e normal,build -i cc` finds no `cc`: none compiles C. `unsafe_policy` passes
+  in the workspace run.
 
