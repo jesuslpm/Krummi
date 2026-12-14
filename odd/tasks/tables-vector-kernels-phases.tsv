@@ -8,3 +8,6 @@
 2026-12-14T10:29:46+00:00	bg-end	checks	T2+T3 workspace checks
 2026-12-14T10:31:01+00:00	bg-start	checks	T2+T3 workspace tests
 2026-12-14T11:13:40+00:00	bg-end	checks	T2+T3 workspace tests
+2026-12-14T11:15:18+00:00	bg-start	acceptance	T4 differential Windows
+2026-12-14T11:16:35+00:00	bg-end	acceptance	T4 differential Windows
+2026-12-14T11:16:53+00:00	bg-start	acceptance	T4 differential Windows

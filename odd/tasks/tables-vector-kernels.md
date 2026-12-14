@@ -115,3 +115,16 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 - **L8 (checks, T2+T3).** `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -D warnings` clean
   after one fix (`useless_format` in the new test); `cargo test --workspace --no-fail-fast`: 114 suites, 1,982 passed,
   0 failed, 38 ignored.
+- **L9 (RDD, T2+T3).** `review assess` on `c0f7eb2a..d0a4cee2` (untracked T4/T5 scripts excluded): risk high,
+  `review_due` true (`high_risk`, evidence: shell in `pgvector_compare.sh` and `ci.yml`), 2,092 lines, 30 paths. Lenses
+  risk, resilience, reliability, readability; consent granted; lineage `review-ffc996f348c0e8f4`. Result: approved,
+  acknowledged (authority burned). Advisory findings, non-blocking: R1-001 (SUGGESTION), R4-001 and R3-001 (WARNING), the
+  same point: `stored_vector` appended a computed norm for a vector the row does not store without checking it, so a
+  zero default could reach an `expect` and panic the worker; R2-001 (SUGGESTION) `work_vector` took a bare `norm: f64`
+  ignored off cosine; R2-002 (SUGGESTION) `Queries` reached its damage flag as `.1`; R2-003 (SUGGESTION) the example's
+  `TABLE_HEAD` doc said it held rows; R3-002 (SUGGESTION) the worker-retry check leaned on a 500 ms timing assertion, and
+  no test covered the norm computed again for rows without a stored one. Resolution, all in the next commit: the
+  computed norm is checked like a stored one (damage, no panic); `work_vector` takes `Option<f64>` with a debug
+  assertion; `Queries` has named fields; the doc fixed; the timing assertion dropped (the pending row proves the failing
+  batch); unit test `the_stored_norm_gives_the_bits_of_the_computed_one` (stored vs computed bits, and 0, -1, NaN, ±inf
+  and a missing norm give none).

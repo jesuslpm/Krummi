@@ -300,10 +300,10 @@ fn work_vectors_and_kernels() {
     let mut value = vec![2u8, 0xFE, 0];
     value.extend(0.5f32.to_le_bytes());
     let mut out = Vec::new();
-    work_vector(&ty, &value, 0.0, &mut out);
+    work_vector(&ty, &value, None, &mut out);
     assert_eq!(out, [1.0, -1.0, 0.0]);
     let ty = f32_type(2, true);
-    work_vector(&ty, &bytes_of(&[3.0, 4.0]), 5.0, &mut out);
+    work_vector(&ty, &bytes_of(&[3.0, 4.0]), Some(5.0), &mut out);
     assert_eq!(out, [0.6, 0.8]);
     let a: Vec<f32> = (0..35).map(|i| i as f32 * 0.5).collect();
     let b: Vec<f32> = (0..35).map(|i| 3.0 - i as f32).collect();
@@ -457,7 +457,8 @@ fn every_dispatched_kernel_keeps_its_pinned_bits() {
                     if ty.cosine && a.iter().all(|&x| x == 0.0) {
                         continue;
                     }
-                    work_vector(&ty, value, vector_norm(&ty, value), &mut work);
+                    let norm = ty.cosine.then(|| vector_norm(&ty, value));
+                    work_vector(&ty, value, norm, &mut work);
                     for x in &work {
                         digest.add(u64::from(x.to_bits()));
                     }
@@ -472,4 +473,33 @@ fn every_dispatched_kernel_keeps_its_pinned_bits() {
         digest.count,
         digest.hash
     );
+}
+
+/// NV6 of the vector kernels PRD: the cosine key from a row's stored norm has the bits of the key that computes the
+/// norm again, which a row without a stored norm uses (a copied row, the default of a column added after the row); a
+/// stored norm that is zero, negative, a NaN or an infinity, or missing, gives none.
+#[test]
+fn the_stored_norm_gives_the_bits_of_the_computed_one() {
+    for dim in [1u16, 7, 16, 33, 768] {
+        let ty = f32_type(dim, true);
+        let a: Vec<f32> = (0..dim).map(|i| 0.5 + i as f32 * 0.25).collect();
+        let b: Vec<f32> = (0..dim).map(|i| 3.0 - i as f32 * 0.125).collect();
+        let (ba, bb) = (bytes_of(&a), bytes_of(&b));
+        let exact = Exact::new(ty, VectorMetric::Cosine, &ba);
+        let mut stored = bb.clone();
+        stored.extend_from_slice(&vector_norm(&ty, &bb).to_le_bytes());
+        let key = exact.row_key(&bb, Some(&stored)).unwrap();
+        assert_eq!(key.to_bits(), exact.key(&bb).to_bits(), "{dim}");
+        assert_eq!(
+            key.to_bits(),
+            exact.row_key(&bb, None).unwrap().to_bits(),
+            "{dim}"
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut damaged = bb.clone();
+            damaged.extend_from_slice(&f64::to_le_bytes(bad));
+            assert_eq!(exact.row_key(&bb, Some(&damaged)), None, "{dim} {bad}");
+        }
+        assert_eq!(exact.row_key(&bb, Some(&bb)), None, "{dim}: no norm");
+    }
 }

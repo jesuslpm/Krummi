@@ -1015,11 +1015,9 @@ impl Searched<'_> {
         footprint.add(QUERY_VECTORS * dimension * size_of::<f32>(), on_step)?;
         let mut work = Vec::new();
         // The query vector's norm, which no row stores.
-        let norm = if vector.cosine {
-            super::value::vector_norm(&vector, bytes)
-        } else {
-            0.0
-        };
+        let norm = vector
+            .cosine
+            .then(|| super::value::vector_norm(&vector, bytes));
         super::distance::work_vector(&vector, bytes, norm, &mut work);
         let space = match metric {
             VectorMetric::L2 => super::ivf::Space::L2,

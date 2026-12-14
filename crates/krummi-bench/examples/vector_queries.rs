@@ -218,7 +218,7 @@ fn compare(folder: &Path, data: Data, rows: u64, files: &Files) -> Result<Compar
     })
 }
 
-/// The header and the rows of a table of queries.
+/// The header and the separator line of a table of queries; [`row`] writes its rows.
 const TABLE_HEAD: &str =
     "| Consulta | Filas por consulta | recall@10 | p50 ms | p95 ms |\n|---|---|---|---|---|\n";
 

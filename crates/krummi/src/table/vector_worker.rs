@@ -774,8 +774,9 @@ fn scan_rows<'t>(
 
 /// The vector at `place` of `row`, the row of `key` in the rows tree at `rows_root`, a value of `ty` as its column
 /// stores it: on a cosine column, followed by its norm, which is checked (NV6 of the vector kernels PRD, VI13); a
-/// vector the row does not store, the default of a column added after it, gets its norm computed. `None` for a null;
-/// the damage of the row's page when its stored norm is not finite and positive.
+/// vector the row does not store, the default of a column added after it, gets its norm computed, and checked the same
+/// way. `None` for a null; the damage of the row's page when the norm is not finite and positive, so that
+/// [`row_work_vector`] never fails on what this gives.
 fn stored_vector<'r, S: PageSource + ?Sized>(
     tx: &S,
     rows_root: u64,
@@ -787,18 +788,21 @@ fn stored_vector<'r, S: PageSource + ?Sized>(
     let Some(Value::Vector(value)) = row.value(place) else {
         return Ok(None);
     };
-    let Some(stored) = row.stored_bytes(place) else {
-        let mut value = value.into_owned();
-        if ty.cosine {
-            let norm = vector_norm(ty, &value);
-            value.extend_from_slice(&norm.to_le_bytes());
+    let stored = match row.stored_bytes(place) {
+        Some(stored) => Cow::Borrowed(stored),
+        None => {
+            let mut value = value.into_owned();
+            if ty.cosine {
+                let norm = vector_norm(ty, &value);
+                value.extend_from_slice(&norm.to_le_bytes());
+            }
+            Cow::Owned(value)
         }
-        return Ok(Some(Cow::Owned(value)));
     };
-    if ty.cosine && stored_norm(ty, stored).is_none() {
+    if ty.cosine && stored_norm(ty, &stored).is_none() {
         return Err(row_damage(tx, rows_root, key));
     }
-    Ok(Some(Cow::Borrowed(stored)))
+    Ok(Some(stored))
 }
 
 // ---- Batches ----------------------------------------------------------------------------------------------------

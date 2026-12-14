@@ -274,11 +274,9 @@ fn ac_nv4_a_damaged_stored_norm_is_damage_where_its_distance_is_computed() {
         let before = info(&store);
         insert_damaged(&store, norm);
 
-        // The worker reads the row and its batch fails; it retries, so it never becomes idle.
-        assert!(
-            !store.wait_vector_idle_for(Duration::from_millis(500)),
-            "{norm}"
-        );
+        // The worker reads the row and its batch fails, again at each retry: the row stays pending, where a batch that
+        // skipped it would leave none.
+        store.wait_vector_idle_for(Duration::from_millis(500));
         let after = info(&store);
         assert_eq!(after.state, VectorIndexState::Ready, "{norm}");
         assert_eq!(after.pending, 1, "{norm}");

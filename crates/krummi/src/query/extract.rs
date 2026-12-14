@@ -94,7 +94,10 @@ impl DistanceOf {
 /// a damaged stored norm (NV6 of the vector kernels PRD), shared by its copies, which the execution's cursor turns into
 /// its failure ([`damaged`](Queries::damaged)).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Queries(Option<Vectors>, Option<Arc<AtomicBool>>);
+pub(crate) struct Queries {
+    vectors: Option<Vectors>,
+    damaged: Option<Arc<AtomicBool>>,
+}
 
 #[derive(Debug, Clone)]
 enum Vectors {
@@ -140,7 +143,7 @@ impl Queries {
     /// type, or a null; a cosine distance's is never zero.
     pub(crate) fn copied(extractions: &[Extraction], args: &[Arg]) -> Result<Queries> {
         let Some(copies) = copies(extractions, args)? else {
-            return Ok(Queries(None, None));
+            return Ok(Queries::default());
         };
         let mut slots = Vec::new();
         krummi_tx::try_reserve(&mut slots, copies.len())?;
@@ -148,10 +151,10 @@ impl Queries {
             copy: Mutex::new(copy),
             vector: OnceLock::new(),
         }));
-        Ok(Queries(
-            Some(Vectors::Deferred(slots.into())),
-            Some(Arc::default()),
-        ))
+        Ok(Queries {
+            vectors: Some(Vectors::Deferred(slots.into())),
+            damaged: Some(Arc::default()),
+        })
     }
 
     /// The query vectors [`copied`](Queries::copied) and prepared at once: what each holds past its copy counts in
@@ -164,7 +167,7 @@ impl Queries {
         nearest: Option<&str>,
     ) -> Result<Queries> {
         let Some(copies) = copies(extractions, args)? else {
-            return Ok(Queries(None, None));
+            return Ok(Queries::default());
         };
         for (d, _) in copies.iter().flatten() {
             reserve(d, control, nearest)?;
@@ -174,16 +177,16 @@ impl Queries {
         vectors.extend(
             (copies.into_iter()).map(|c| c.map(|(d, copy)| Exact::owned(d.vector, d.metric, copy))),
         );
-        Ok(Queries(
-            Some(Vectors::Ready(vectors.into())),
-            Some(Arc::default()),
-        ))
+        Ok(Queries {
+            vectors: Some(Vectors::Ready(vectors.into())),
+            damaged: Some(Arc::default()),
+        })
     }
 
     /// Whether the query vector of a distance among the extractions `numbers` waits for
     /// [`prepare`](Queries::prepare).
     pub(crate) fn pending(&self, numbers: &[usize]) -> bool {
-        let Some(Vectors::Deferred(slots)) = &self.0 else {
+        let Some(Vectors::Deferred(slots)) = &self.vectors else {
             return false;
         };
         (numbers.iter()).any(|&n| slots.get(n).is_some_and(|s| s.vector.get().is_none()))
@@ -198,7 +201,7 @@ impl Queries {
         path: Option<&str>,
         numbers: &[usize],
     ) -> Result<()> {
-        let Some(Vectors::Deferred(slots)) = &self.0 else {
+        let Some(Vectors::Deferred(slots)) = &self.vectors else {
             return Ok(());
         };
         for slot in numbers.iter().filter_map(|&n| slots.get(n)) {
@@ -229,7 +232,7 @@ impl Queries {
         value: Value<'_>,
         stored: Option<&[u8]>,
     ) -> Value<'static> {
-        let query = match &self.0 {
+        let query = match &self.vectors {
             None => None,
             Some(Vectors::Ready(vectors)) => vectors.get(number).and_then(Option::as_ref),
             Some(Vectors::Deferred(slots)) => {
@@ -240,7 +243,7 @@ impl Queries {
             }
         };
         x.of(query, value, stored).unwrap_or_else(|| {
-            if let Some(damaged) = &self.1 {
+            if let Some(damaged) = &self.damaged {
                 damaged.store(true, Ordering::Relaxed);
             }
             Value::Null
@@ -249,7 +252,9 @@ impl Queries {
 
     /// Whether a distance of the execution met a damaged stored norm, which fails it (NV6 of the vector kernels PRD).
     pub(crate) fn damaged(&self) -> bool {
-        self.1.as_ref().is_some_and(|d| d.load(Ordering::Relaxed))
+        self.damaged
+            .as_ref()
+            .is_some_and(|d| d.load(Ordering::Relaxed))
     }
 }
 

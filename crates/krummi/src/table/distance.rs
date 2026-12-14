@@ -448,10 +448,9 @@ pub(crate) fn row_work_vector(
     stored: &[u8],
     out: &mut Vec<f32>,
 ) -> Option<()> {
-    let norm = if vector.cosine {
-        stored_norm(vector, stored)?
-    } else {
-        0.0
+    let norm = match vector.cosine {
+        true => Some(stored_norm(vector, stored)?),
+        false => None,
     };
     work_vector(vector, stored, norm, out);
     Some(())
@@ -460,8 +459,14 @@ pub(crate) fn row_work_vector(
 /// The `f32` work vector of a value of `vector` (not `bit`), as an index trains, assigns and quantizes it: `f32`
 /// elements as they are, `f16` ones exactly, `i8` ones times the scale in `f32`; for the cosine, divided by `norm`, the
 /// value's norm (in `f64`, then rounded), so that the order of 1 - cos is the order of the negated dot product of unit
-/// vectors. Bytes past the value are not read.
-pub(crate) fn work_vector(vector: &VectorType, value: &[u8], norm: f64, out: &mut Vec<f32>) {
+/// vectors. `norm` is given for a cosine column and only for one. Bytes past the value are not read.
+pub(crate) fn work_vector(
+    vector: &VectorType,
+    value: &[u8],
+    norm: Option<f64>,
+    out: &mut Vec<f32>,
+) {
+    debug_assert_eq!(norm.is_some(), vector.cosine);
     out.clear();
     let dim = usize::from(vector.dimension);
     match vector.element {
@@ -478,7 +483,7 @@ pub(crate) fn work_vector(vector: &VectorType, value: &[u8], norm: f64, out: &mu
         }
         VectorElement::Bit => unreachable!("no index over a bit column"),
     }
-    if vector.cosine {
+    if let Some(norm) = norm {
         for x in out.iter_mut() {
             *x = (f64::from(*x) / norm) as f32;
         }
