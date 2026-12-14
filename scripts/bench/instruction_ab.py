@@ -50,6 +50,8 @@ def main():
     rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 20
     caps = (sys.argv[4] if len(sys.argv) > 4 else "sse2,avx2,avx512").split(",")
     extra = sys.argv[5:]
+    if rounds < 1:
+        sys.exit("instruction_ab.py: at least one round")
     work.mkdir(parents=True, exist_ok=True)
     results.mkdir(parents=True, exist_ok=True)
     binaries = {cap: build(cap) for cap in caps}
@@ -60,9 +62,15 @@ def main():
         for cap in order:
             folder = work / f"r{r}-{cap}"
             shutil.rmtree(folder, ignore_errors=True)
-            out = subprocess.run([str(binaries[cap]), str(folder), *extra], check=True, capture_output=True, text=True, encoding="utf-8")
+            out = subprocess.run([str(binaries[cap]), str(folder), *extra], capture_output=True, text=True, encoding="utf-8")
+            if out.returncode != 0:
+                sys.exit(f"round {r}, cap {cap}: the example failed ({out.returncode}):\n{out.stderr}")
             (results / f"r{r}-{cap}.txt").write_text(out.stdout, encoding="utf-8", newline="\n")
             p50, chosen[cap] = parse(out.stdout)
+            if not p50 or (measured[caps[0]] and set(p50) != set(measured[caps[0]][0])):
+                sys.exit(f"round {r}, cap {cap}: the example's table has other queries: {sorted(p50)}")
+            if min(p50.values()) <= 0:
+                sys.exit(f"round {r}, cap {cap}: a p50 of 0 gives no ratio: {p50}")
             measured[cap].append(p50)
             shutil.rmtree(folder, ignore_errors=True)
             print(f"round {r} {cap} ({chosen[cap]}): {p50}", flush=True)

@@ -242,7 +242,7 @@ fn read(folder: &Path, output: &Path) {
     let read = store.read().unwrap();
     let t = read.open_table("t").unwrap();
     let mut out = String::new();
-    for (c, (column, element, cosine, indexes)) in COLUMNS.iter().enumerate() {
+    for (c, (column, element, _, indexes)) in COLUMNS.iter().enumerate() {
         let descriptor = format!(
             r#"{{"type":"vector","element":"{}","dim":{DIM}}}"#,
             element_name(*element)
@@ -317,7 +317,6 @@ fn read(folder: &Path, output: &Path) {
                 }
             }
         }
-        let _ = cosine;
     }
     std::fs::write(output, out).unwrap();
 }

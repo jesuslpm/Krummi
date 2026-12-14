@@ -127,6 +127,8 @@ struct Hooks {
     /// The longest a batch held the write turn since the last reset.
     longest_turn: Duration,
     batches: u64,
+    /// The failed passes, each retried after its pause (VI13), since the store opened.
+    failures: u64,
     /// The rows the training counts, instead of those it read (AC-VI15).
     training_rows: Option<u64>,
     thresholds: Option<RebuildThresholds>,
@@ -307,6 +309,7 @@ fn run(shared: &Shared) {
                 // The pause is its own: commits do not cut it short, and it ends only with the close.
                 Err(_) => {
                     failures += 1;
+                    lock(&work.hooks).failures += 1;
                     let pause = Duration::from_millis(10u64 << failures.min(7));
                     let held = lock(&work.held);
                     if !work.stopping() {
@@ -1665,6 +1668,13 @@ impl crate::Store {
         hooks.longest_turn = Duration::ZERO;
         hooks.batches = 0;
         taken
+    }
+
+    /// A test hook, not part of the interface: the worker's failed passes since the store opened, each one retried
+    /// after its pause (VI13).
+    #[doc(hidden)]
+    pub fn vector_failures(&self) -> u64 {
+        lock(&self.shared().vectors.hooks).failures
     }
 
     /// A test hook, not part of the interface: waits until the worker waits at the held `point` (at most a minute), and

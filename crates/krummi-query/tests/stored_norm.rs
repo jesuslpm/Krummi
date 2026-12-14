@@ -276,7 +276,15 @@ fn ac_nv4_a_damaged_stored_norm_is_damage_where_its_distance_is_computed() {
 
         // The worker reads the row and its batch fails, again at each retry: the row stays pending, where a batch that
         // skipped it would leave none.
-        store.wait_vector_idle_for(Duration::from_millis(500));
+        let failed = store.vector_failures();
+        let start = Instant::now();
+        while store.vector_failures() < failed + 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "the batch never failed twice: {norm}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let after = info(&store);
         assert_eq!(after.state, VectorIndexState::Ready, "{norm}");
         assert_eq!(after.pending, 1, "{norm}");

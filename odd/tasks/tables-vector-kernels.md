@@ -224,4 +224,21 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   `work/runner/20261214T160308.112Z-7084449b12b1-run` (Krummi with `avx512`; PostgreSQL 17.12, pgvector 0.8.7), p50 ms
   Krummi / pgvector: W38 4.04 / 4.60; W39 0.20 / 0.88 (recall@10 0.191 / 0.181); L2 threshold **10.92 / 13.09**; W40
   5.41 / 20.36; W41 0.62 / 1.74 (recall@10 0.084 / 0.071); cosine threshold 26.57 / 157.08.
+- **L26 (RDD, last slice).** `review assess` on `d0a4cee2..7b8415ae`: risk high, `review_due` true (`high_risk`), 1,062
+  lines, 31 files. Lenses resilience, readability, reliability; consent granted; lineage `review-2089f3c2ef9421d2`.
+  Result: approved, acknowledged (authority burned). Advisory findings, non-blocking, and their disposition:
+  R3-001 (WARNING, `stored_norm.rs:277-279`) the worker check could not tell a failing batch from a worker that had not
+  run yet: fixed, test hook `Store::vector_failures()` counts the failed passes and the test waits for two after the
+  damaged row (a batch that skipped the row would never fail and time out at 60 s). R4-002 (WARNING,
+  `nv_differential.py:103-105`) outputs that agree because every side failed the same way exited 0: fixed, an error
+  line in the base output fails the check. R2-001 and R3-003 (SUGGESTION, `distance_instructions.rs`) the floor `>= 9`
+  was a magic number, comment text could match, and the SQ8 `term` closures were not covered: fixed, comment lines and
+  `*_tests.rs` skipped, exact counts `RUN_CLOSURES` 9 and `CODE_PASS_CLOSURES` 2 with their reason, and every closure
+  handed to `code_pass` checked (RED by mutation in `ivf.rs`, GREEN restored). R2-002 (SUGGESTION) the dead `let _ =
+  cosine;`: removed. R3-004 (SUGGESTION, `instruction_ab.py`) zero rounds, a missing query, a 0 p50 and a hidden stderr:
+  fixed, each refused with its message. R4-001 (WARNING, `vector_worker.rs:802`) a bad computed norm retried forever as
+  page damage with no backoff: dismissed with evidence, the retry pauses grow to 1.28 s (`vector_worker.rs:306-313`, VI13),
+  and a computed norm can only be bad through damage, since a column's default passes the same validation that refuses
+  a zero vector on a cosine column (`value.rs:399`, `schema.rs:366`). R3-002 (SUGGESTION) no worker-level test of that
+  computed-norm path: dismissed for the same reason (reachable only through a damaged catalog default).
 

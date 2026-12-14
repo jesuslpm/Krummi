@@ -5,7 +5,8 @@ usage: python -I scripts/bench/nv_differential.py --base <commit> --work <folder
 
 It exports the base commit with `git archive`, builds `nv_differential/` once against it and once against the working
 tree with each cap feature, writes the store with the base build, gives each build its own copy, and compares their
-outputs byte for byte. Exit status 0 when every output is the base's, 1 otherwise.
+outputs byte for byte. Exit status 0 when every output is the base's and the base's has no error line, 1
+otherwise.
 """
 
 import argparse
@@ -100,9 +101,10 @@ def main():
                 if a != b:
                     print(f"  first difference at line {n + 1}:\n  base: {a[:300]}\n  {side}: {b[:300]}")
                     break
+    # Outputs that agree only because every side failed the same way compared no distance: an error line fails too.
     errors = sum(" error " in line for line in reference)
     print(f"lines with an error in the base output: {errors}")
-    sys.exit(0 if same else 1)
+    sys.exit(0 if same and errors == 0 else 1)
 
 
 main()
