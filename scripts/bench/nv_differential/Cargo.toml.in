@@ -1,0 +1,16 @@
+# The manifest of the AC-NV3 differential check; nv_differential.py fills in the source folder of each side and
+# builds a copy of this crate outside the workspace.
+[package]
+name = "nv_differential"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+krummi = { path = "@SOURCE@/crates/krummi"@FEATURES@ }
+krummi-query = { path = "@SOURCE@/crates/krummi-query" }
+
+[profile.release]
+debug = false

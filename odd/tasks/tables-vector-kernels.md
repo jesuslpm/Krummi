@@ -57,7 +57,7 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 | T1 | S1–S5, S11 | inline (Risk: items 5 and 3) | done | this commit (`feat(table): ...instruction set at run time`) |
 | T2 | S6 | inline (Risk: item 3, shared kernels and cursor) | done | `feat(table): use the stored cosine norm...` |
 | T3 | S7, S8 (bench, example, pgvector script) | delegated writer, parallel with T1/T2 (writer trigger a: disjoint surface, several files) | done | `feat(bench): add the cosine loads...` |
-| T4 | S2 (AC-NV3 differential) | inline | pending | |
+| T4 | S2 (AC-NV3 differential) | inline | done | `test(table): add the AC-NV3 differential check...` (Windows; the Linux run with AVX-512 in T5) |
 | T5 | S9, S10, S8 measurements | inline, runner in background | pending | |
 | T6 | S12, docs | inline | pending | |
 
@@ -128,3 +128,11 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   assertion; `Queries` has named fields; the doc fixed; the timing assertion dropped (the pending row proves the failing
   batch); unit test `the_stored_norm_gives_the_bits_of_the_computed_one` (stored vs computed bits, and 0, -1, NaN, ±inf
   and a missing norm give none).
+- **L10 (RDD, the advisories' fix).** `review assess` on `d0a4cee2..70237909`: risk medium, `review_due` false
+  (`under_budget`), 150 lines. Not reviewed; the reviewed boundary stays at `d0a4cee2` for the last slice.
+- **L11 (T4, AC-NV3 on Windows).** `scripts/bench/nv_differential.py --base c61a3109 --work work/nv-differential --caps
+  sse2,avx2` (log `work/nv-differential.log`): the base build writes a store of 12,000 rows with f32 and f16 vector
+  columns, plain and cosine, extreme values among them, and a ready index per metric; the base, cap SSE2 and cap AVX2
+  builds each read their own copy (exact searches with and without a filter, approximate with 1 and 4 probes, 17.4
+  projection, nearest and threshold queries). Result: `base: 432 lines, sha256 a15950a7...`; `cap-sse2 ... identical`;
+  `cap-avx2 ... identical`; 0 error lines. The machine has no AVX-512; that cap runs on the Linux runner in T5.
