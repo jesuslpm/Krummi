@@ -63,3 +63,11 @@ aggregate's rows that can execute, and the test that drives it, `a_sort_over_an_
 covers the reachable path. No test of a `top_k` over an aggregate is added, because no such plan prepares.
 
 Status: claimed, unverified until a follow-up review.
+
+## 2026-12-15 (verification, round 3)
+
+Follow-up [2026-12-15-code-03.md](2026-12-15-code-03.md), wrapper status `approved`, threadId
+`01a27765-5ea9-7492-854e-808b1385c912`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer `krummi-review`
+(`gpt-6.1-sol` / `high`). Verdict: "Approved within the requested follow-up scope."
+
+- R2: "verified resolved".

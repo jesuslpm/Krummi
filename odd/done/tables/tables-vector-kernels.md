@@ -332,3 +332,10 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
 - **L37 (2026-12-15, user request).** The user accepts the vector performance and asks to record as pending, verbatim:
   "Anótalo como pendiente: medirel racall del índice con embeddings reales." W39 recall@10 is 0.159 for Krummi and
   0.152 for pgvector (L18), which points at the synthetic data; recall with real embeddings is not measured.
+- **L38 (2026-12-15, user request).** Verbatim: "Arreglalo", for the pre-existing spilled `nearest` sort defect (L32).
+  Fixed as a separate bug fix: `00013932` (a sort, `top_k` or `nearest` over a `nearest` keeps, when it spills, the
+  table's vector column instead of its copy), `21680947` (nearest over nearest case), `0a616c40` (Codex R1: positions
+  over an aggregate stay as they are), `f187d167` (whole-row assertion). Checks at `0a616c40`: fmt, clippy, workspace
+  tests 1,991 passed, 0 failed. RDD: `review-9c9fc1d8ecc399f9`, `review-407d1c91cff0eec7`, `review-db24cf30ad008bbf`,
+  all approved and acknowledged. Codex: R1 major (fixed), R2 minor (resolution rationale, corrected), approved in
+  round 3 (`docs/reviews/nearest-sort-spill/`).

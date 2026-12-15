@@ -252,6 +252,11 @@ Frente a pgvector, el umbral de coseno tarda 25,87 ms contra 153,69.
   - Reproducido en `c61a3109`: la primera fila da `F64(0.164...)` en memoria y `Null` con un límite de 64 KiB.
   - No bloquea porque no viene de esta ejecución. Pide un arreglo aparte, en la disposición de columnas del plan
     (`query/tree.rs` y `query/bind_plan.rs`).
+  - **Arreglado (2026-12-15), a pedido del usuario («Arreglalo»):** `00013932`, `21680947`, `0a616c40` y `f187d167`.
+    Un orden encima de un `nearest` que se vuelca a disco guarda la columna vectorial de la tabla y no su copia, y
+    sobre las filas de un agregado deja sus posiciones como están. Codex lo aprobó en la ronda 3
+    ([informe](../../../docs/reviews/nearest-sort-spill/2026-12-15-code.md),
+    [resoluciones](../../../docs/reviews/nearest-sort-spill/2026-12-15-code-resolutions.md)).
 - **Recall de W39:** cambia entre construcciones del índice con el mismo código (0,147 a 0,191). Es variación del
   entrenamiento, no de este cambio.
 - **Recall del índice con embeddings reales (2026-12-15, pedido del usuario):** medir el recall del índice vectorial
