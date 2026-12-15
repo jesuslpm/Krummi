@@ -1,4 +1,4 @@
-# Núcleos de distancia con el conjunto de instrucciones elegido al ejecutar: verificados, con NV9 abierto para el usuario
+# Núcleos de distancia con el conjunto de instrucciones elegido al ejecutar: verificados, con NV9 cerrado en 1,24 por decisión del usuario
 
 Informe de cierre de `tables-vector-kernels` (2026-12-14). Enfoque de ejecución: ODD.
 Fuente de producto: [tables-vector-kernels.prd.md](../../../docs/prd/krummi/tables/tables-vector-kernels.prd.md).
@@ -243,8 +243,8 @@ Frente a pgvector, el umbral de coseno tarda 25,87 ms contra 153,69.
 
 ## Pendientes (no bloqueantes)
 
-- **NV9, decisión del usuario:** el umbral L2 rinde 1,24 veces con AVX2, y el PRD pide 1,3. El PRD deja al usuario
-  decidir si se cierra así.
+- **NV9, decidido (2026-12-15):** el umbral L2 rinde 1,24 veces con AVX2, y el PRD pide 1,3. El usuario lo cerró
+  así: «Ciérralo con 1,24».
 - **Tope por defecto, decisión del usuario:** AVX-512 frente a AVX2 da 0,99 en W38 y en el umbral L2, 1,02 en W40 y 1,09
   en W41. El tope por defecto es AVX-512.
 - **Defecto anterior a este cambio:** un plan `project(distancia coseno) → sort → nearest → table_scan` devuelve

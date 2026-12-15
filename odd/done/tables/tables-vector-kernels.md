@@ -325,3 +325,5 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   of the run appended to `docs/methodology/review-findings.tsv` (`review_patterns.py check`: valid, 1,624 findings;
   every repeated pattern has a rule). Closing report: [tables-vector-kernels-report.md](tables-vector-kernels-report.md).
   Pending for the user: NV9 at 1.24, the default cap, and the pre-existing spilled `nearest` sort defect (L32).
+- **L35 (2026-12-15, user decision on NV9).** Verbatim: "Ciérralo con 1,24". NV9 is closed with the L2 threshold ratio
+  at 1.24 (L31). Still pending for the user: the default cap and the pre-existing spilled `nearest` sort defect (L32).
