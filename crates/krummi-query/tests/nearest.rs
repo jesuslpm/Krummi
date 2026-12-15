@@ -793,9 +793,16 @@ fn a_sort_over_an_aggregate_over_a_nearest_measures_its_results() {
     // With three columns, the nearest's distance is extraction 0 and its vector column extraction 1, at position 4:
     // the position of the last result. The text is the first or the second result, so a result taken for the vector
     // column would measure the text twice in the second order.
-    for first in [
-        r#"{"fn":"max","col":"name","as":"text"},{"fn":"count","as":"n"}"#,
-        r#"{"fn":"count","as":"n"},{"fn":"max","col":"name","as":"text"}"#,
+    let (one, id) = (Value::U64(1), Value::I64(1));
+    for (first, text_at) in [
+        (
+            r#"{"fn":"max","col":"name","as":"text"},{"fn":"count","as":"n"}"#,
+            0,
+        ),
+        (
+            r#"{"fn":"count","as":"n"},{"fn":"max","col":"name","as":"text"}"#,
+            1,
+        ),
     ] {
         let root = format!(
             r#"{{"op":"sort","keys":[{{"col":"n"}}],"input":{{"op":"aggregate","aggregates":[{first},{counts}],"input":{input}}}}}"#
@@ -809,8 +816,10 @@ fn a_sort_over_an_aggregate_over_a_nearest_measures_its_results() {
         }
         let mut cursor = statement.execute(&read, &a, &options).unwrap();
         let all = rows(&mut cursor);
-        assert_eq!(all.len(), 1, "{first}");
-        assert!(all[0].contains(&s(&text)), "{first}");
+        // Each result as it is, `max(id)` at the position of the vector column included.
+        let mut expected = vec![one.clone(), one.clone(), id.clone(), id.clone()];
+        expected.insert(text_at, s(&text));
+        assert_eq!(all, [expected], "{first}");
     }
 }
 
