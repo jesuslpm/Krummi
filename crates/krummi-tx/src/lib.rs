@@ -631,7 +631,7 @@ impl Engine {
         self.scratch.journal_durable()
     }
 
-    /// Sets the bytes the journal's queue holds before a commit waits for room (tests).
+    /// Sets the memory the journal's queued records may keep before a commit waits for room (tests).
     #[cfg(feature = "test-hooks")]
     pub fn set_journal_queue_limit(&self, bytes: u64) {
         self.scratch.set_journal_queue_limit(bytes);
