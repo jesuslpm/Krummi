@@ -29,3 +29,16 @@ Status: claimed, unverified until a follow-up review.
 Review record: [2026-12-15-code.md](2026-12-15-code.md), wrapper status `findings`, threadId
 `01a2773f-bc1a-7e93-9c20-7bf6ac0e13b8`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer `krummi-review`
 (`gpt-6.1-sol` / `high`).
+
+## 2026-12-15 (RDD review of the R1 fix)
+
+RDD review of `21680947..ceabe7e0`, lenses reliability and resilience, lineage `review-db24cf30ad008bbf`: approved
+and acknowledged, with two advisories.
+
+- R3-test-weak-value-assertions (SUGGESTION): the test checked only the row count and the text. Accepted in `f187d167`: it
+  asserts the whole row, so `max(id)`, at the position of the nearest's vector copy, is proved kept as itself.
+- R3-topk-aggregate-unproved (WARNING): no test drives a `top_k` over an aggregate over a `nearest`. Not added: a
+  `top_k` gives only its key columns, so over an aggregate the sort keeps only the key results, and the guard is the
+  one `Builder::kept` that all three sort sites call, which the plain-sort test exercises.
+
+Status: claimed, unverified until a follow-up review.
