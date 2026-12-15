@@ -700,8 +700,8 @@ fn ac_cs6_a_nearest_past_its_memory_fails_or_spills() {
     );
 }
 
-/// A `sort` or a `top_k` over the rows of a `nearest` that spills keeps the vector column they come with, so that the
-/// distance read above it is the one it gives in memory, never null.
+/// A `sort`, a `top_k` or a `nearest` over the rows of a `nearest` that spills keeps the vector column they come with,
+/// so that the distance read above it is the one it gives in memory, never null.
 #[test]
 fn a_sort_over_a_nearest_that_spills_keeps_its_vector_column() {
     let spilling = ExecuteOptions {
@@ -716,6 +716,7 @@ fn a_sort_over_a_nearest_that_spills_keeps_its_vector_column() {
     let ordered = [
         r#""op":"sort","keys":[{"col":"id","desc":true}]"#.to_owned(),
         format!(r#""op":"top_k","keys":[{{"col":"v",{DISTANCE},"desc":true}}],"k":{{"param":1}}"#),
+        format!(r#""op":"nearest","col":"v",{DISTANCE},"k":{{"param":1}}"#),
     ];
     for op in &ordered {
         let root = format!(
