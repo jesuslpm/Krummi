@@ -700,6 +700,52 @@ fn ac_cs6_a_nearest_past_its_memory_fails_or_spills() {
     );
 }
 
+/// A `sort` or a `top_k` over the rows of a `nearest` that spills keeps the vector column they come with, so that the
+/// distance read above it is the one it gives in memory, never null.
+#[test]
+fn a_sort_over_a_nearest_that_spills_keeps_its_vector_column() {
+    let spilling = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(SMALL),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let on_disk = store(Some(tmp.path()));
+    let ordered = [
+        r#""op":"sort","keys":[{"col":"id","desc":true}]"#.to_owned(),
+        format!(r#""op":"top_k","keys":[{{"col":"v",{DISTANCE},"desc":true}}],"k":{{"param":1}}"#),
+    ];
+    for op in &ordered {
+        let root = format!(
+            r#"{{"op":"project","columns":["id",{{"col":"v",{DISTANCE},"as":"d"}}],"input":{{{op},"input":{}}}}}"#,
+            nearest(&table_scan(r#"["id","v"]"#))
+        );
+        let doc = plan(&on_disk, &["id", "v"], &[], PARAMS, &root);
+        let in_memory = run(&on_disk, &doc, &args(900));
+        assert_eq!(in_memory.len(), 900, "{op}");
+        assert!(in_memory.iter().all(|r| r[1] != Value::Null), "{op}");
+        let read = on_disk.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut a = statement.args();
+        for (at, v) in args(900).iter().enumerate() {
+            a.set(at, v.clone()).unwrap();
+        }
+        let mut cursor = statement.execute(&read, &a, &spilling).unwrap();
+        assert!(cursor.next().unwrap().is_some(), "{op}");
+        assert!(
+            std::fs::read_dir(tmp.path().join("krummi.sort"))
+                .is_ok_and(|mut entries| entries.next().is_some()),
+            "{op} spilled"
+        );
+        drop(cursor);
+        let mut cursor = statement.execute(&read, &a, &spilling).unwrap();
+        let spilled = rows(&mut cursor);
+        assert_eq!(spilled, in_memory, "{op}");
+    }
+}
+
 /// AC-CS10 (*Salida* of the vectors in queries PRD): the vector column that a `nearest` gives is an owned copy, while
 /// the columns read above it with `key_lookup`, the vector column too, borrow the store's pages.
 #[test]

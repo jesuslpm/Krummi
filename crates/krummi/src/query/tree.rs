@@ -255,6 +255,25 @@ impl Builder<'_> {
             .collect()
     }
 
+    /// The positions a sort keeps of rows whose columns are at `layout`: the values its spill writes. The vector column
+    /// that a `nearest` gives as a copy (VQ5) is kept as the table's column it copies, so that after a spill the copy
+    /// and the distances above it, computed from that column, are read again, never null.
+    fn kept(&self, layout: &[usize]) -> Arc<[usize]> {
+        let width = self.columns.len();
+        (layout.iter())
+            .map(
+                |&at| match at.checked_sub(width).and_then(|n| self.extractions.get(n)) {
+                    Some(Extraction {
+                        col: Some(col),
+                        copy: Some(_),
+                        ..
+                    }) => *col,
+                    _ => at,
+                },
+            )
+            .collect()
+    }
+
     fn index(&self, name: &str) -> usize {
         (self.schema.indexes().iter())
             .position(|i| i.name == name)
@@ -341,7 +360,7 @@ impl Builder<'_> {
                 let node = Node::Sort {
                     path,
                     keys,
-                    project: built.layout.clone().into(),
+                    project: self.kept(&built.layout),
                     window: None,
                     top_k: false,
                     nearest: None,
@@ -438,7 +457,7 @@ impl Builder<'_> {
                 let node = Node::Sort {
                     path,
                     keys: columns,
-                    project: layout.clone().into(),
+                    project: self.kept(&layout),
                     window: Some((Some(*k), *offset)),
                     top_k: true,
                     nearest: None,
@@ -480,14 +499,16 @@ impl Builder<'_> {
                 keys.extend(primary.clone().zip(self.primary.iter().map(|(_, c)| *c)));
                 // The rows keep the vector column and the key, which a spill writes; the operators above read the
                 // vector column as its copy (VQ5), computed from it.
-                let project = std::iter::once(built.layout[*col]).chain(primary.clone());
+                let project: Vec<usize> = std::iter::once(built.layout[*col])
+                    .chain(primary.clone())
+                    .collect();
                 let layout = std::iter::once(self.columns.len() + copy)
                     .chain(primary)
                     .collect();
                 let node = Node::Sort {
                     path,
                     keys,
-                    project: project.collect(),
+                    project: self.kept(&project),
                     window: Some((Some(*k), None)),
                     top_k: true,
                     nearest: Some((distance, through)),
