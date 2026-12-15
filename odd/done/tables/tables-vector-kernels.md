@@ -327,3 +327,5 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   Pending for the user: NV9 at 1.24, the default cap, and the pre-existing spilled `nearest` sort defect (L32).
 - **L35 (2026-12-15, user decision on NV9).** Verbatim: "Ciérralo con 1,24". NV9 is closed with the L2 threshold ratio
   at 1.24 (L31). Still pending for the user: the default cap and the pre-existing spilled `nearest` sort defect (L32).
+- **L36 (2026-12-15, user decision on the default cap).** Verbatim: "Sí AVX-512 como tope por defecto". The default cap
+  stays AVX-512 (L31). Still pending for the user: the pre-existing spilled `nearest` sort defect (L32).

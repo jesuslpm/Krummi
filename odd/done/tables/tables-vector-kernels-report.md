@@ -245,8 +245,8 @@ Frente a pgvector, el umbral de coseno tarda 25,87 ms contra 153,69.
 
 - **NV9, decidido (2026-12-15):** el umbral L2 rinde 1,24 veces con AVX2, y el PRD pide 1,3. El usuario lo cerró
   así: «Ciérralo con 1,24».
-- **Tope por defecto, decisión del usuario:** AVX-512 frente a AVX2 da 0,99 en W38 y en el umbral L2, 1,02 en W40 y 1,09
-  en W41. El tope por defecto es AVX-512.
+- **Tope por defecto, decidido (2026-12-15):** AVX-512 frente a AVX2 da 0,99 en W38 y en el umbral L2, 1,02 en W40 y
+  1,09 en W41. El usuario mantuvo AVX-512: «Sí AVX-512 como tope por defecto».
 - **Defecto anterior a este cambio:** un plan `project(distancia coseno) → sort → nearest → table_scan` devuelve
   distancias nulas cuando el orden se vuelca a disco.
   - Reproducido en `c61a3109`: la primera fila da `F64(0.164...)` en memoria y `Null` con un límite de 64 KiB.
