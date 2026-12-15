@@ -329,3 +329,6 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   at 1.24 (L31). Still pending for the user: the default cap and the pre-existing spilled `nearest` sort defect (L32).
 - **L36 (2026-12-15, user decision on the default cap).** Verbatim: "Sí AVX-512 como tope por defecto". The default cap
   stays AVX-512 (L31). Still pending for the user: the pre-existing spilled `nearest` sort defect (L32).
+- **L37 (2026-12-15, user request).** The user accepts the vector performance and asks to record as pending, verbatim:
+  "Anótalo como pendiente: medirel racall del índice con embeddings reales." W39 recall@10 is 0.159 for Krummi and
+  0.152 for pgvector (L18), which points at the synthetic data; recall with real embeddings is not measured.

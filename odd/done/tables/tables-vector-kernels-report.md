@@ -254,6 +254,9 @@ Frente a pgvector, el umbral de coseno tarda 25,87 ms contra 153,69.
     (`query/tree.rs` y `query/bind_plan.rs`).
 - **Recall de W39:** cambia entre construcciones del índice con el mismo código (0,147 a 0,191). Es variación del
   entrenamiento, no de este cambio.
+- **Recall del índice con embeddings reales (2026-12-15, pedido del usuario):** medir el recall del índice vectorial
+  con embeddings reales. En W39, Krummi y pgvector aciertan casi lo mismo (recall@10 0,159 y 0,152), lo que apunta a los
+  datos sintéticos y no al índice; con embeddings reales no está medido.
 
 **Riesgo:** ítem 3, en código compartido por todas las consultas.
 - Copias de filas: formato del volcado, conjunto de claves, memoria del orden.
