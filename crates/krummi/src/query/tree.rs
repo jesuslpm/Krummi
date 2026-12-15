@@ -255,10 +255,14 @@ impl Builder<'_> {
             .collect()
     }
 
-    /// The positions a sort keeps of rows whose columns are at `layout`: the values its spill writes. The vector column
-    /// that a `nearest` gives as a copy (VQ5) is kept as the table's column it copies, so that after a spill the copy
-    /// and the distances above it, computed from that column, are read again, never null.
-    fn kept(&self, layout: &[usize]) -> Arc<[usize]> {
+    /// The positions a sort keeps of the rows of `input`, whose columns are at `layout`: the values its spill writes.
+    /// The vector column that a `nearest` gives as a copy (VQ5) is kept as the table's column it copies, so that after a
+    /// spill the copy and the distances above it, computed from that column, are read again, never null. The positions
+    /// of an aggregate's rows are its results', never extractions, and stay as they are.
+    fn kept(&self, input: &Node, layout: &[usize]) -> Arc<[usize]> {
+        if input.aggregated() {
+            return layout.into();
+        }
         let width = self.columns.len();
         (layout.iter())
             .map(
@@ -360,7 +364,7 @@ impl Builder<'_> {
                 let node = Node::Sort {
                     path,
                     keys,
-                    project: self.kept(&built.layout),
+                    project: self.kept(&built.node, &built.layout),
                     window: None,
                     top_k: false,
                     nearest: None,
@@ -457,7 +461,7 @@ impl Builder<'_> {
                 let node = Node::Sort {
                     path,
                     keys: columns,
-                    project: self.kept(&layout),
+                    project: self.kept(&built.node, &layout),
                     window: Some((Some(*k), *offset)),
                     top_k: true,
                     nearest: None,
@@ -508,7 +512,7 @@ impl Builder<'_> {
                 let node = Node::Sort {
                     path,
                     keys,
-                    project: self.kept(&project),
+                    project: self.kept(&built.node, &project),
                     window: Some((Some(*k), None)),
                     top_k: true,
                     nearest: Some((distance, through)),
@@ -710,6 +714,17 @@ fn at_path(control: &mut Control, path: &Arc<str>) {
 }
 
 impl Node {
+    /// Whether its rows are an aggregate's, whose positions are its results', as [`Node::read_distances`] finds.
+    fn aggregated(&self) -> bool {
+        match self {
+            Node::Aggregate { .. } => true,
+            Node::Filter { input, .. } | Node::Limit { input, .. } | Node::Sort { input, .. } => {
+                input.aggregated()
+            }
+            Node::Scan { .. } | Node::KeyLookup { .. } | Node::Keys { .. } => false,
+        }
+    }
+
     /// See [`Template::read_distances`]: whether its rows are an aggregate's.
     fn read_distances(&mut self, width: usize, extractions: &[Extraction]) -> Result<bool> {
         let mut found = DistanceFinder::new(width, extractions);

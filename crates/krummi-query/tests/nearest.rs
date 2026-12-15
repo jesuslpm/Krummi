@@ -747,6 +747,73 @@ fn a_sort_over_a_nearest_that_spills_keeps_its_vector_column() {
     }
 }
 
+/// A `sort` over the results of an `aggregate` over a `nearest` measures each result once, wherever its position falls:
+/// a result whose position matches that of the vector column the `nearest` gives is not taken for it, and a row that
+/// fits the memory budget does not fail.
+#[test]
+fn a_sort_over_an_aggregate_over_a_nearest_measures_its_results() {
+    let store = Store::open_temporary(&StoreOptions::default()).unwrap();
+    let vector = VectorType {
+        element: VectorElement::F32,
+        dimension: 2,
+        cosine: false,
+    };
+    let schema = Schema::new(
+        vec![
+            Column::new("id", ColumnType::I64).not_null(),
+            Column::new("v", ColumnType::Vector(vector)),
+            Column::new("name", ColumnType::String),
+        ],
+        &["id"],
+    );
+    let mut write = store.write().unwrap();
+    let p = write
+        .open_table_with("p", TableMode::CreateNew(&schema))
+        .unwrap();
+    let text = "x".repeat(40 << 10);
+    let row = [
+        ("id", Value::I64(1)),
+        ("v", f32s(&[1.0, 2.0])),
+        ("name", s(&text)),
+    ];
+    write.insert_row(&p, &row).unwrap();
+    write.commit().unwrap();
+    let options = ExecuteOptions {
+        limits: ExecutionLimits {
+            memory_bytes: Some(SMALL),
+            ..ExecutionLimits::default()
+        },
+        ..ExecuteOptions::default()
+    };
+    let input = format!(
+        r#"{{"op":"key_lookup","table":"p","cols":["id","name"],"input":{}}}"#,
+        nearest(&table_scan(r#"["id","v"]"#))
+    );
+    let counts = r#"{"fn":"count","col":"id","as":"c"},{"fn":"min","col":"id","as":"lo"},{"fn":"max","col":"id","as":"hi"}"#;
+    // With three columns, the nearest's distance is extraction 0 and its vector column extraction 1, at position 4:
+    // the position of the last result. The text is the first or the second result, so a result taken for the vector
+    // column would measure the text twice in the second order.
+    for first in [
+        r#"{"fn":"max","col":"name","as":"text"},{"fn":"count","as":"n"}"#,
+        r#"{"fn":"count","as":"n"},{"fn":"max","col":"name","as":"text"}"#,
+    ] {
+        let root = format!(
+            r#"{{"op":"sort","keys":[{{"col":"n"}}],"input":{{"op":"aggregate","aggregates":[{first},{counts}],"input":{input}}}}}"#
+        );
+        let doc = plan(&store, &["id", "v", "name"], &[], PARAMS, &root);
+        let read = store.read().unwrap();
+        let statement = krummi_query::prepare(&read, &doc).unwrap();
+        let mut a = statement.args();
+        for (at, v) in [f32s(&[1.0, 2.0]), Value::U64(1)].iter().enumerate() {
+            a.set(at, v.clone()).unwrap();
+        }
+        let mut cursor = statement.execute(&read, &a, &options).unwrap();
+        let all = rows(&mut cursor);
+        assert_eq!(all.len(), 1, "{first}");
+        assert!(all[0].contains(&s(&text)), "{first}");
+    }
+}
+
 /// AC-CS10 (*Salida* of the vectors in queries PRD): the vector column that a `nearest` gives is an owned copy, while
 /// the columns read above it with `key_lookup`, the vector column too, borrow the store's pages.
 #[test]
