@@ -42,3 +42,24 @@ and acknowledged, with two advisories.
   one `Builder::kept` that all three sort sites call, which the plain-sort test exercises.
 
 Status: claimed, unverified until a follow-up review.
+
+## 2026-12-15 (verification)
+
+Follow-up [2026-12-15-code-02.md](2026-12-15-code-02.md), wrapper status `findings`, threadId
+`01a27760-5337-7311-97c4-bfe8ddb01c13`; telemetry: coordinator `gpt-6.1-sol` / `high`, reviewer `krummi-review`
+(`gpt-6.1-sol` / `high`). Verdict: "Changes required."
+
+- R1: "verified resolved".
+- R2 (new, minor): "The resolution justifies a missing test using an unreachable execution path".
+
+### R2 — minor: The resolution justifies a missing test using an unreachable execution path
+
+Disposition: fixed, by this correction. The rationale recorded for `R3-topk-aggregate-unproved` in the section above
+is wrong: a `top_k` over an aggregate never reaches execution. Preparing it fails with `missing_key` ("the {} at {}
+does not give the primary key column {name} of the table", `crates/krummi/src/query/bind_plan.rs:765`), as PE5
+requires: an aggregate's column is not the table's key, even with the key's name and type. The same holds for a
+`nearest` over an aggregate, which also needs the primary key. So the plain `sort` is the only sort over an
+aggregate's rows that can execute, and the test that drives it, `a_sort_over_an_aggregate_over_a_nearest_measures_its_results`,
+covers the reachable path. No test of a `top_k` over an aggregate is added, because no such plan prepares.
+
+Status: claimed, unverified until a follow-up review.
