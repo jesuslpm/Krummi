@@ -255,7 +255,8 @@ Frente a pgvector, el umbral de coseno tarda 25,87 ms contra 153,69.
   - **Arreglado (2026-12-15), a pedido del usuario («Arreglalo»):** `00013932`, `21680947`, `0a616c40` y `f187d167`.
     Un orden encima de un `nearest` que se vuelca a disco guarda la columna vectorial de la tabla y no su copia, y
     sobre las filas de un agregado deja sus posiciones como están. Codex lo aprobó en la ronda 3
-    ([informe](../../../docs/reviews/nearest-sort-spill/2026-12-15-code.md),
+    ([aprobación](../../../docs/reviews/nearest-sort-spill/2026-12-15-code-03.md),
+    [primer informe](../../../docs/reviews/nearest-sort-spill/2026-12-15-code.md),
     [resoluciones](../../../docs/reviews/nearest-sort-spill/2026-12-15-code-resolutions.md)).
 - **Recall de W39:** cambia entre construcciones del índice con el mismo código (0,147 a 0,191). Es variación del
   entrenamiento, no de este cambio.

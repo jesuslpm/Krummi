@@ -339,3 +339,7 @@ Source: the PRD's decisions and acceptance criteria; the Spanish PRD is authorit
   tests 1,991 passed, 0 failed. RDD: `review-9c9fc1d8ecc399f9`, `review-407d1c91cff0eec7`, `review-db24cf30ad008bbf`,
   all approved and acknowledged. Codex: R1 major (fixed), R2 minor (resolution rationale, corrected), approved in
   round 3 (`docs/reviews/nearest-sort-spill/`).
+- **L39 (2026-12-15, RDD of the last slice).** `ceabe7e0..461a6f01`, lenses reliability and readability, lineage
+  `review-e36aa98c20d21008`: approved and acknowledged. Advisories: the report's "approved in round 3" linked the
+  round-1 report (R2-001, R3-001), fixed by linking the round-3 report; the test's `one`/`id` names do not say which
+  aggregate gives each value (R2-002), left as is.
